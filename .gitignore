@@ -1,0 +1,8 @@
+/build/
+/.cache/
+compile_commands.json
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+__pycache__/
+*.gguf

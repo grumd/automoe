@@ -1,0 +1,60 @@
+# Architecture
+
+Living description of `automoe`'s structure, invariants, and module boundaries. Update this file in place when code structure changes.
+
+## 1. Runtime Model
+
+One process, one **engine thread** driving all GPUs:
+
+| Thread pool | Responsibility | Hard rule |
+|---|---|---|
+| HTTP workers (`cpp-httplib`) | Request parsing, chat template, tokenization, SSE streaming | Never touches GPU |
+| Engine thread (single) | Scheduling, step launch on all GPUs, elastic VRAM remaps, online tuning | Never blocks on disk/network I/O |
+| CPU expert workers | Compute offloaded MoE expert misses via GPU memop doorbell (short hot spin, then futex sleep) | Never calls CUDA |
+| I/O workers | `pread` / async weight & table row reads into pinned buffers | — |
+
+One engine thread avoids multi-rank consensus overhead: decode is graphed (one launch per GPU), and every memory/cache/tuning decision is made once.
+
+## 2. Module Layering
+
+Enforced by CMake (`cmake/module.cmake`). Each layer may link only layers above it:
+
+| Module | Owns |
+|---|---|
+| `base` | `Result<T>`, logging, timing, CPU topology & ISA detection, host memory queries, parallel-for |
+| `gguf` | Pure GGUF v3 mmap reader (`gguf.cpp`), table-driven companion file discovery (`companion.cpp`), `QuantType` geometry table (`quant.h/.cpp` with compile-time `quant_block_elems`/`quant_block_bytes`) |
+| `gpu` | Sole CUDA runtime/driver wrapper: `Device`, `Stream`, `Event`, `Graph`, `ChunkPool`, `VirtualBuffer`, `PinnedBuffer`, `Doorbell`, peer copy |
+| `kernels` | Generic GPU & CPU compute ops (`quant/` with `quant_blocks.cuh`/`quant_codebooks.cuh`/`quant_traits.cuh`, `float/`, `cpu/` runtime ISA dispatch, `norm`, `rope`, `sampler`/`sampler_spec`, `router`, `moe_combine`, `p2p`) plus architecture-specific kernels isolated under `kernels/arch/` (`qsa`, `gdn`, `hc`, `ple`, `dflash`, `vision`) |
+| `runtime` | Strictly model-agnostic execution services: `HostTier` (pinned host RAM slabs), spec-driven paged `KvPool` (optional indexer slabs), opaque region-based `StateSlots` + `VerifyScratch`, generic disk `RowStore`, `ExpertStore` + `MoeExecutor` (`moe_planner`, `moe_cache`, `moe_stream`, `moe_executor`), `Tuner`, P2P transport |
+| `model` | `Model`, `ModelSpec`, `Drafter`, `VisionEncoder`, and `load_model()` factory; concrete families live in subdirectories (e.g. `model/qwen4/` with MoE & Dense FFN support, PLE `RowStore` ownership, `MtpDrafter`, `DflashDrafter`, and `qwen4/vision/`) |
+| `engine` | Model-agnostic orchestration split into `engine.cpp` (facade/loop), `engine_init.cpp` (budgeting & startup), `memory_planner.cpp` (elastic VRAM policy), `sequence_manager.cpp` (admission & radix `PrefixCache`), `step_runner.cpp` (prefill/decode plans, CUDA graphs, sampling), `spec_controller.cpp` (generic `Drafter` verify/commit) |
+| `text` | BPE `Tokenizer`, `PreTokenizer` registry, Jinja `ChatTemplate`, `OutputParser` interface (`QwenOutputParser` selected by architecture), and `TextPipeline` bundle |
+| `server` | OpenAI-compatible HTTP + SSE endpoints driven by `Engine` + `TextPipeline` |
+| `app` | Grouped CLI configuration (`cli.cpp`) and startup wiring (`main.cpp`) |
+
+## 3. Core Invariants
+
+### Elastic VRAM & CUDA Graphs
+- Elastic regions (expert cache, KV pages, recurrent state slots, prefill scratch) use fixed virtual address ranges (`gpu::VirtualBuffer`) backed by 2 MiB `gpu::ChunkPool` physical chunks. Fixed VAs allow remapping without re-capturing decode graphs.
+- **Fenced remaps only:** all `cuMemUnmap` / resize operations run on the engine thread *between steps*, after synchronizing events on every stream of every GPU.
+- **Zero-on-recycle:** recycled chunks are zeroed before reuse (MMQ may read past slot end when `K % 128 != 0`).
+- **Fixed peer buffers:** buffers accessed over P2P live in fixed allocations outside the elastic pool.
+
+### Step Execution
+- Steps are either **decode** (all running sequences, 1 or `W` tokens each, graphed) or **prefill** (one sequence, chunked to memory + latency cap). No mixed prefill/decode steps.
+- **MoE decode:** router/top-k -> GPU classify (hit / PCIe fetch / CPU miss with fractional fetch credit) -> GPU doorbell wakes CPU workers -> side stream fetches misses while main stream computes shared + hits + fetched -> doorbell wait + fp32 merge. A plain arm (no doorbell, fetch all misses) is also graphed and selected online by the tuner.
+- **MoE prefill:** chooses on-demand, routed (unique set + CPU split), or streamed (double-buffered layer N+1 prefetch) by token count and online cutoff tuner.
+- **Speculative verify:** verify steps (`W` tokens) write into non-mutating `VerifyScratch`; `commit(L)` applies accepted tokens on-device so one graph handles any accepted count `L`.
+
+### Auto-Tuning
+- Startup `HostProfile` measures per-GPU H2D bandwidth (alone and simultaneous), CPU expert throughput vs threads, and combined CPU+H2D throughput after weight upload warms PCIe.
+- Online A/B tuners (`Tuner`) adjust decode fetch share / plain arm (per batch bucket & verify width) and routed-vs-streamed prefill cutoff using whole-step GPU events.
+
+## 4. Extension Boundaries
+
+Adding a new model family or quantization format touches only well-defined seams:
+
+- **Model & Drafter (`src/model/`):** implement `Model` (reporting `ModelSpec` with `KvGeometry`, opaque `StateLayout` regions, optional `moe_layers`, and `SamplingDefaults`) and register it in `model_factory.cpp`. Dense models leave `moe_layers` empty and `Engine` skips all MoE services automatically. Speculative drafters implement `Drafter` (`on_admit`, `on_prefill`, `propose`, `on_verify_commit`).
+- **Architecture Kernels (`src/kernels/arch/`):** place model-specific CUDA kernels here rather than in generic `src/kernels/`.
+- **Quantization (`src/gguf/quant.h`, `src/kernels/quant/`):** `AM_QUANT_TYPES` is the single source of truth for block geometry; `quant_blocks.cuh` and `quant_traits.cuh` enforce compile-time `static_assert`s verifying every block struct size and every `AM_GPU_*_TYPES` dispatch entry has a matching `QuantTraits` specialization.
+- **Text & Server (`src/text/`):** register model-specific pre-tokenizers in `pre_tokenizer.cpp` and reasoning/tool-call parsers via `OutputParser`; `server` and `engine` remain completely model-agnostic.
