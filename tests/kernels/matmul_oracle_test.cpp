@@ -15,6 +15,7 @@
 #include <cstring>
 #include <doctest.h>
 #include <random>
+#include <string>
 
 using namespace am;
 using am::test::must;
@@ -123,7 +124,7 @@ TEST_CASE("matmul matches ggml mul_mat") {
             const kernels::WeightView view{wd.data(), type, s.n_in, s.n_out, q.size() / size_t(s.n_out)};
 
             for (const int64_t n_tokens : kTokens) {
-                INFO(name_of(type), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+                INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
                 const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, 1, 1}, q.data()},
                                             {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
@@ -159,7 +160,7 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
             view_pinned.data = pinned.device_ptr();
 
             for (const int64_t n_tokens : kTokens) {
-                INFO(name_of(type), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+                INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
                 const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
                 const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, kExperts, 1}, q.data()},
