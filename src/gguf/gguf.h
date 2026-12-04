@@ -24,13 +24,27 @@ struct TensorInfo {
     uint64_t file_offset = 0;        // absolute, for pread and O_DIRECT readers
 };
 
+// GGUF metadata value types, with their ids in the file (ggml's gguf.h).
+enum class GgufType : uint32_t { U8, I8, U16, I16, U32, I32, F32, Bool, Str, Array, U64, I64, F64 };
+std::string_view gguf_type_name(GgufType type); // "u8", "str", ...
+
+// One metadata entry as stored in the file; nothing is decoded or copied.
+struct MetaValue {
+    std::string_view key;
+    GgufType type{}; // the element type for arrays
+    bool is_array = false;
+    uint64_t count = 1;             // elements; 1 for scalars
+    std::span<const std::byte> raw; // scalars: the value (strings without their length); arrays: the element payload
+};
+
 // One model made of one or more GGUF files: split parts, plus companion files such as the engram (PLE)
 // table or an MTP pack. Files are mmapped read-only; nothing is copied at open.
 class GgufModel {
 public:
     // Opens the given files. A path to the first part of a split ("-00001-of-0000N.gguf") pulls in its
-    // siblings. Metadata comes from the file that defines general.architecture; tensor names must be
-    // unique across files.
+    // siblings; the other paths are companions. Metadata comes from the one file that defines
+    // general.architecture. Tensor names must be unique across files, except that a companion holding only
+    // per_layer_token_embd.weight replaces that tensor of the main file or split set.
     static Result<GgufModel> open(std::span<const std::string> paths);
 
     GgufModel(GgufModel&&) noexcept;
@@ -52,6 +66,7 @@ public:
     Result<std::vector<std::string>> strs(std::string_view key) const;
     // A key that may hold either one integer for every layer or a per-layer array (llama.cpp's get_key_or_arr).
     Result<std::vector<int64_t>> per_layer_ints(std::string_view key, int n_layers) const;
+    std::span<const MetaValue> metadata() const; // in file order
 
     const TensorInfo* tensor(std::string_view name) const; // nullptr when absent
     std::span<const TensorInfo> tensors() const;

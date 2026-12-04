@@ -5,50 +5,57 @@
 
 namespace am {
 
-// Values are ggml_type ids as stored in GGUF files (ggml.h). Ids not listed here fail at load.
+// The one list of quant types: X(name, ggml_type id, weights per block, bytes per block). Ids, block sizes
+// and names match ggml's type_traits and gguf-py at llama.cpp c59af87cb. Ids not listed here fail at load.
+#define AM_QUANT_TYPES(X)                                                                                              \
+    X(F32, 0, 1, 4)                                                                                                    \
+    X(F16, 1, 1, 2)                                                                                                    \
+    X(Q4_0, 2, 32, 18)                                                                                                 \
+    X(Q4_1, 3, 32, 20)                                                                                                 \
+    X(Q5_0, 6, 32, 22)                                                                                                 \
+    X(Q5_1, 7, 32, 24)                                                                                                 \
+    X(Q8_0, 8, 32, 34)                                                                                                 \
+    X(Q8_1, 9, 32, 36)                                                                                                 \
+    X(Q2_K, 10, 256, 84)                                                                                               \
+    X(Q3_K, 11, 256, 110)                                                                                              \
+    X(Q4_K, 12, 256, 144)                                                                                              \
+    X(Q5_K, 13, 256, 176)                                                                                              \
+    X(Q6_K, 14, 256, 210)                                                                                              \
+    X(Q8_K, 15, 256, 292)                                                                                              \
+    X(IQ2_XXS, 16, 256, 66)                                                                                            \
+    X(IQ2_XS, 17, 256, 74)                                                                                             \
+    X(IQ3_XXS, 18, 256, 98)                                                                                            \
+    X(IQ1_S, 19, 256, 50)                                                                                              \
+    X(IQ4_NL, 20, 32, 18)                                                                                              \
+    X(IQ3_S, 21, 256, 110)                                                                                             \
+    X(IQ2_S, 22, 256, 82)                                                                                              \
+    X(IQ4_XS, 23, 256, 136)                                                                                            \
+    X(I8, 24, 1, 1)                                                                                                    \
+    X(I16, 25, 1, 2)                                                                                                   \
+    X(I32, 26, 1, 4)                                                                                                   \
+    X(I64, 27, 1, 8)                                                                                                   \
+    X(F64, 28, 1, 8)                                                                                                   \
+    X(IQ1_M, 29, 256, 56)                                                                                              \
+    X(BF16, 30, 1, 2)                                                                                                  \
+    X(MXFP4, 39, 32, 17)                                                                                               \
+    X(NVFP4, 40, 64, 36)                                                                                               \
+    X(Q1_0, 41, 128, 18)                                                                                               \
+    X(Q2_0, 42, 64, 18)                                                                                                \
+    X(F8_E4M3, 43, 1, 1)
+
+// Values are ggml_type ids as stored in GGUF files (ggml.h).
 enum class QuantType : uint32_t {
-    F32 = 0,
-    F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q5_0 = 6,
-    Q5_1 = 7,
-    Q8_0 = 8,
-    Q8_1 = 9,
-    Q2_K = 10,
-    Q3_K = 11,
-    Q4_K = 12,
-    Q5_K = 13,
-    Q6_K = 14,
-    Q8_K = 15,
-    IQ2_XXS = 16,
-    IQ2_XS = 17,
-    IQ3_XXS = 18,
-    IQ1_S = 19,
-    IQ4_NL = 20,
-    IQ3_S = 21,
-    IQ2_S = 22,
-    IQ4_XS = 23,
-    I8 = 24,
-    I16 = 25,
-    I32 = 26,
-    I64 = 27,
-    F64 = 28,
-    IQ1_M = 29,
-    BF16 = 30,
-    MXFP4 = 39,
-    NVFP4 = 40,
-    Q1_0 = 41,
-    Q2_0 = 42,
-    F8_E4M3 = 43,
+#define AM_QUANT_ENUM_(name, id, elems, bytes) name = id,
+    AM_QUANT_TYPES(AM_QUANT_ENUM_)
+#undef AM_QUANT_ENUM_
 };
 
 // The single table that describes every type's storage. Whether a type has kernels is a separate
 // question answered by the kernels module (ARCHITECTURE.md section 3, variation points).
 struct QuantInfo {
-    std::string_view name;
-    uint32_t block_elems; // weights per block
-    uint32_t block_bytes; // bytes per block
+    std::string_view name; // the enum name, as gguf-py spells it
+    uint32_t block_elems;  // weights per block
+    uint32_t block_bytes;  // bytes per block
 };
 
 // nullptr for ids this build doesn't know.

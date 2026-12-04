@@ -26,6 +26,8 @@ add_test(NAME header_check COMMAND header_check)
 set_tests_properties(header_check PROPERTIES LABELS unit)
 
 automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp DEPS base LABELS unit)
+automoe_test(gguf_unit SOURCES gguf/gguf_test.cpp gguf/quant_test.cpp DEPS gguf LABELS unit)
+automoe_test(gguf_parity SOURCES gguf/gguf_parity_test.cpp DEPS gguf LABELS parity)
 
 # The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.
 # Assumes CPUs 0 and 1 are in the allowed set.
