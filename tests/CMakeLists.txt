@@ -1,7 +1,35 @@
-# Test tiers: unit (CPU), kernel oracle (vs pinned upstream ggml), layer parity (vs llama.cpp dumps), end-to-end KLD.
+# Test tiers are ctest labels: unit, gpu, oracle, parity, e2e (see tests/README.md).
+
+# doctest is a SYSTEM include so its own warnings don't fail the build.
+add_library(automoe_doctest_main STATIC doctest_main.cpp)
+target_include_directories(automoe_doctest_main SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party/doctest)
+automoe_warnings(automoe_doctest_main)
+
+# automoe_test(<name> SOURCES ... DEPS <module>... LABELS <tier>...)
+function(automoe_test name)
+  cmake_parse_arguments(T "" "" "SOURCES;DEPS;LABELS" ${ARGN})
+  add_executable(${name} ${T_SOURCES})
+  automoe_warnings(${name})
+  target_link_libraries(${name} PRIVATE automoe_doctest_main)
+  foreach(dep IN LISTS T_DEPS)
+    target_link_libraries(${name} PRIVATE automoe_${dep})
+  endforeach()
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES LABELS "${T_LABELS}")
+endfunction()
 
 add_executable(header_check header_check.cpp)
 target_include_directories(header_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(header_check PRIVATE CUDA::cudart)
 automoe_warnings(header_check)
 add_test(NAME header_check COMMAND header_check)
+set_tests_properties(header_check PROPERTIES LABELS unit)
+
+automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp DEPS base LABELS unit)
+
+# The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.
+find_program(TASKSET taskset)
+if(TASKSET)
+  add_test(NAME base_unit_taskset COMMAND ${TASKSET} -c 0,1 $<TARGET_FILE:base_unit>)
+  set_tests_properties(base_unit_taskset PROPERTIES LABELS unit ENVIRONMENT AUTOMOE_TEST_EXPECT_CPUS=2)
+endif()

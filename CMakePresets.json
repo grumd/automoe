@@ -37,6 +37,12 @@
   ],
   "testPresets": [
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
-    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } }
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
+    {
+      "name": "unit",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "unit" } }
+    }
   ]
 }

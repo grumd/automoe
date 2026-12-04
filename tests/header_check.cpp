@@ -15,16 +15,6 @@
 #include "runtime/moe.h"
 #include "runtime/state.h"
 
-namespace {
-am::Result<int> parse(int x) {
-    if (x < 0)
-        return am::make_error("negative: {}", x);
-    return x * 2;
+int main() {
+    return 0;
 }
-am::Result<int> twice(int x) {
-    AM_TRY(int y, parse(x));
-    return y * 2;
-}
-} // namespace
-
-int main() { return twice(1).value() == 4 ? 0 : 1; }

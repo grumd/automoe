@@ -11,15 +11,13 @@ struct Error {
     std::string message;
 };
 
-template <class... Args>
-Error make_error(std::format_string<Args...> fmt, Args&&... args) {
+template <class... Args> Error make_error(std::format_string<Args...> fmt, Args&&... args) {
     return Error{std::format(fmt, std::forward<Args>(args)...)};
 }
 
 // No exceptions cross module boundaries (AGENTS.md): fallible functions return Result.
-template <class T>
-class [[nodiscard]] Result {
-public:
+template <class T> class [[nodiscard]] Result {
+  public:
     Result(T value) : v_(std::move(value)) {}
     Result(Error error) : v_(std::move(error)) {}
 
@@ -31,13 +29,12 @@ public:
     T&& value() && { return std::get<0>(std::move(v_)); }
     const Error& error() const { return std::get<1>(v_); }
 
-private:
+  private:
     std::variant<T, Error> v_;
 };
 
-template <>
-class [[nodiscard]] Result<void> {
-public:
+template <> class [[nodiscard]] Result<void> {
+  public:
     Result() = default;
     Result(Error error) : error_(std::move(error)), ok_(false) {}
 
@@ -45,7 +42,7 @@ public:
     explicit operator bool() const { return ok_; }
     const Error& error() const { return error_; }
 
-private:
+  private:
     Error error_;
     bool ok_ = true;
 };
