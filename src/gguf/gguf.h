@@ -24,14 +24,14 @@ struct TensorInfo {
     uint64_t file_offset = 0;        // absolute, for pread and O_DIRECT readers
 };
 
-// GGUF metadata value types, with their ids in the file (gguf.h).
+// GGUF metadata value types, with their ids in the file (ggml's gguf.h).
 enum class GgufType : uint32_t { U8, I8, U16, I16, U32, I32, F32, Bool, Str, Array, U64, I64, F64 };
 std::string_view gguf_type_name(GgufType type); // "u8", "str", ...
 
 // One metadata entry as stored in the file; nothing is decoded or copied.
 struct MetaValue {
     std::string_view key;
-    GgufType type; // the element type for arrays
+    GgufType type{}; // the element type for arrays
     bool is_array = false;
     uint64_t count = 1;             // elements; 1 for scalars
     std::span<const std::byte> raw; // scalars: the value (strings without their length); arrays: the element payload

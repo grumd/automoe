@@ -443,6 +443,17 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         parsed.push_back(std::move(p).value());
     }
 
+    // A split part opened under another name would otherwise load as a partial model.
+    if (find(parsed[0].meta, "split.count")) {
+        auto count = get_u64(parsed[0].meta, "split.count");
+        if (!count)
+            return make_error("{}: {}", impl->paths[0], count.error().message);
+        if (count.value() != n_main)
+            return make_error("{}: split.count is {}, but {} part(s) were opened; open the split by its "
+                              "-00001-of-{:05}.gguf part",
+                              impl->paths[0], count.value(), n_main, count.value());
+    }
+
     if (n_split > 1) {
         size_t found = 0;
         for (size_t i = 0; i < n_main; ++i) {
@@ -585,6 +596,8 @@ Result<std::vector<std::string>> GgufModel::strs(std::string_view key) const {
 }
 
 Result<std::vector<int64_t>> GgufModel::per_layer_ints(std::string_view key, int n_layers) const {
+    if (n_layers < 0)
+        return make_error("per_layer_ints('{}'): n_layers is {}", key, n_layers);
     AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
     if (!v->is_array) {
         AM_TRY(int64_t x, i64(key));

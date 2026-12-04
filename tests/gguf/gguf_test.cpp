@@ -164,6 +164,7 @@ TEST_CASE("metadata: every value type and getter") {
     check_error(m.per_layer_ints("layers.arr", 4).error(), {"layers.arr", "3", "4"});
     check_error(m.per_layer_ints("v.str", 3).error(), {"v.str", "str"});
     check_error(m.per_layer_ints("v.nope", 3).error(), {"v.nope"});
+    check_error(m.per_layer_ints("v.u16", -1).error(), {"v.u16", "-1"});
 }
 
 TEST_CASE("tensors point into the mapped file") {
@@ -250,6 +251,18 @@ TEST_CASE("a numbered split is opened by its first part") {
     SUBCASE("a wrong split.tensors.count") {
         write_parts(2, -1, 7);
         check_fails(open_files({part(0)}), {"split.tensors.count is 7", "6 tensors"});
+    }
+    SUBCASE("a part opened under a non-split name fails") {
+        write_parts(2, -1, 6);
+        std::filesystem::copy_file(part(0), dir.file("renamed.gguf"));
+        check_fails(open_files({dir.file("renamed.gguf")}), {"renamed.gguf", "split.count is 3", "-00001-of-00003"});
+        // As a companion it is exempt: its tensors are simply added.
+        GgufWriter main = minimal();
+        main.write(dir.file("main.gguf"));
+        std::filesystem::copy_file(part(1), dir.file("renamed2.gguf"));
+        auto r = open_files({dir.file("main.gguf"), dir.file("renamed2.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().tensors().size() == 2);
     }
     SUBCASE("a lone -00001-of-00001 file needs no split keys") {
         minimal().write(dir.file("solo-00001-of-00001.gguf"));
