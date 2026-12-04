@@ -133,6 +133,9 @@ Result<Graph> Graph::end_capture(const Stream& stream) {
     for (CUgraphNode node : nodes) {
         CUgraphNodeType type{};
         AM_CUDA_TRY(cuGraphNodeGetType(node, &type));
+        // Doorbell ops inside a child or conditional graph would not be patched at launch.
+        if (type == CU_GRAPH_NODE_TYPE_GRAPH || type == CU_GRAPH_NODE_TYPE_CONDITIONAL)
+            return make_error("Graph::end_capture: child-graph and conditional nodes are not supported");
         if (type != CU_GRAPH_NODE_TYPE_BATCH_MEM_OP)
             continue;
         CUDA_BATCH_MEM_OP_NODE_PARAMS params{};

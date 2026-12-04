@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <immintrin.h>
+#include <new>
 #include <utility>
 
 namespace am::gpu {
@@ -11,9 +12,10 @@ namespace am::gpu {
 Result<Doorbell> Doorbell::create() {
     AM_CHECK(detail::init());
     void* p = nullptr;
-    // Mapped pinned memory: the device pointer equals the host pointer (unified addressing). The allocation is
-    // page-granular, so the counter has its cache line to itself.
-    AM_CUDA_TRY(cudaHostAlloc(&p, sizeof(uint64_t), cudaHostAllocMapped | cudaHostAllocPortable));
+    // Mapped pinned memory: the device pointer equals the host pointer (unified addressing). cudaHostAlloc
+    // suballocates small sizes, so ask for a whole cache line to keep the counter's line to itself.
+    AM_CUDA_TRY(
+        cudaHostAlloc(&p, std::hardware_destructive_interference_size, cudaHostAllocMapped | cudaHostAllocPortable));
     auto* counter = static_cast<uint64_t*>(p);
     std::atomic_ref<uint64_t>(*counter).store(0, std::memory_order_release);
     return Doorbell(counter);

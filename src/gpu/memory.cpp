@@ -1,5 +1,6 @@
 #include "gpu/memory.h"
 
+#include "base/log.h"
 #include "gpu/cuda_check.h"
 #include "gpu/device.h"
 
@@ -70,6 +71,9 @@ struct ChunkPool::Impl {
     std::vector<CUmemGenericAllocationHandle> free;
 
     ~Impl() {
+        // A VirtualBuffer still maps chunks: releasing them would leave it pointing at freed memory.
+        if (free.size() != all.size())
+            fatal("ChunkPool of device {} destroyed with {} chunks still mapped", device, all.size() - free.size());
         for (CUmemGenericAllocationHandle h : all)
             AM_CUDA(cuMemRelease(h));
     }
@@ -110,6 +114,7 @@ Result<ChunkPool> ChunkPool::create(int device, size_t bytes) {
         CUmemGenericAllocationHandle h{};
         AM_CUDA_TRY(cuMemCreate(&h, impl->chunk_bytes, &prop, 0));
         impl->all.push_back(h);
+        impl->free.push_back(h);
     }
 
     // The first cuMemSetAccess on a fresh chunk scrubs it (~53 us per 2 MiB): pay that here, not at run time.
@@ -123,8 +128,6 @@ Result<ChunkPool> ChunkPool::create(int device, size_t bytes) {
     for (size_t i = 0; i < chunks; ++i)
         AM_CUDA(cuMemUnmap(va + i * impl->chunk_bytes, impl->chunk_bytes));
     AM_CUDA(cuMemAddressFree(va, total));
-
-    impl->free = impl->all;
     return ChunkPool(std::move(impl));
 }
 
