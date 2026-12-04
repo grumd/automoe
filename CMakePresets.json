@@ -14,7 +14,7 @@
     {
       "name": "release",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "AUTOMOE_BUILD_ORACLE": "ON" }
     },
     {
       "name": "relwithdebinfo",
@@ -26,6 +26,7 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "AUTOMOE_BUILD_ORACLE": "ON",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
       }
     }

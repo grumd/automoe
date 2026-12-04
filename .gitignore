@@ -7,3 +7,4 @@ compile_commands.json
 __pycache__/
 *.gguf
 /.claude/worktrees/
+CMakeUserPresets.json

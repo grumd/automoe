@@ -19,6 +19,7 @@ struct DeviceInfo {
     int cc_major = 0;
     int cc_minor = 0;
     int sm_count = 0;
+    size_t smem_per_block_optin = 0; // max. shared memory per block after opting in (cudaFuncSetAttribute)
     size_t vram_total = 0;
     std::string pci_bus_id;
     PcieLink link_max;     // from sysfs max_link_speed; max_link_width can overstate the slot (measured), see link_now
@@ -37,6 +38,10 @@ bool can_access_peer(int device, int peer);
 
 // Makes `device` current for the calling thread. The engine thread switches between devices per launch.
 void set_device(int device);
+
+// The current device's info, from list_devices() cached at first use. Kernels read device properties only
+// through this, never from CUDA. Calls fatal() if the device can't be queried.
+const DeviceInfo& current_device_info();
 
 // Checks the last CUDA error and calls fatal() on any: CUDA errors are unrecoverable (ARCHITECTURE.md section 9).
 void check_last_error(const char* what);

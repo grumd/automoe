@@ -12,6 +12,7 @@
 // The quantized matmul family is declared here. Model ops (norms, RoPE, GDN, QSA, HC, PLE, router,
 // sampler) are added by their implementation tasks in their own headers, following these conventions.
 
+#include "base/result.h"
 #include "gguf/quant.h"
 
 #include <cstddef>
@@ -28,7 +29,8 @@ struct WeightView {
     uint64_t row_bytes = 0;
 };
 
-// n same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at data + i * matrix_bytes.
+// n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
+// data + i * matrix_bytes.
 struct BankView {
     const void* data = nullptr;
     QuantType type = QuantType::F32;
@@ -36,6 +38,7 @@ struct BankView {
     int64_t n_out = 0;
     uint64_t row_bytes = 0;
     uint64_t matrix_bytes = 0;
+    int64_t n_matrices = 0;
 };
 
 struct Workspace {
@@ -43,9 +46,16 @@ struct Workspace {
     size_t bytes = 0;
 };
 
+// Once per device at startup, with the device current: sets the kernels' launch attributes, so that calls need
+// none. Fails if the device is older than SM 6.1 or has no device code in this build.
+Status init();
+
 // Whether this build has GPU and CPU kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
+
+// The matmuls need n_in to be a multiple of 256 and rows (and matrices) to be whole blocks apart. Workspace
+// sizes are for the current device and cover every call with up to n_tokens tokens.
 
 // y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
@@ -53,8 +63,9 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
 // y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
-// are left untouched), which lets one launch cover only the routes resident in a given bank.
-size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens, int n_routes);
+// are left untouched), which lets one launch cover only the routes resident in a given bank. Other ids must be
+// below bank.n_matrices.
+size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes);
 void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes, float* y,
                 Workspace ws, cudaStream_t stream);
 

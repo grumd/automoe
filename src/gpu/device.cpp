@@ -144,6 +144,7 @@ Result<std::vector<DeviceInfo>> list_devices() {
         info.cc_major = prop.major;
         info.cc_minor = prop.minor;
         info.sm_count = prop.multiProcessorCount;
+        info.smem_per_block_optin = prop.sharedMemPerBlockOptin;
         info.vram_total = prop.totalGlobalMem;
         info.pci_bus_id = bus_id;
         info.link_max = read_link(info.pci_bus_id, "max_link_speed", "max_link_width");
@@ -175,6 +176,18 @@ void set_device(int device) {
     if (Status s = detail::init(); !s.ok())
         fatal("set_device({}): {}", device, s.error().message);
     AM_CUDA(cudaSetDevice(device));
+}
+
+const DeviceInfo& current_device_info() {
+    static const std::vector<DeviceInfo> devices = [] {
+        Result<std::vector<DeviceInfo>> r = list_devices();
+        if (!r.ok())
+            fatal("current_device_info: {}", r.error().message);
+        return std::move(r).value();
+    }();
+    int device = 0;
+    AM_CUDA(cudaGetDevice(&device));
+    return devices.at(size_t(device));
 }
 
 void check_last_error(const char* what) {
