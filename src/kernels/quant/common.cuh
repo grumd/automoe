@@ -23,8 +23,14 @@
 #define CC_BLACKWELL 1200
 #define CC_GB10 1210
 
+#define CC_RUBIN 1300
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_TURING
 #define TURING_MMA_AVAILABLE
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
+#define CP_ASYNC_AVAILABLE
 #endif
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
@@ -163,6 +169,18 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
 #pragma unroll
     for (int offset = width / 2; offset > 0; offset >>= 1)
         x += ggml_cuda_shfl_xor(x, offset, width);
+    return x;
+}
+
+template <typename T, int width = WARP_SIZE>
+static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+    const int lane_id = threadIdx.x % width;
+#pragma unroll
+    for (int offset = 1; offset < width; offset <<= 1) {
+        const T t = __shfl_up_sync(0xffffffff, x, offset, width);
+        if (lane_id >= offset)
+            x += t;
+    }
     return x;
 }
 

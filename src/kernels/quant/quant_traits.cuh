@@ -3,6 +3,7 @@
 // Everything the matmul kernels need to know about a weight type, in one place per type (quant_types.h lists them).
 // The device functions are ported from llama.cpp c59af87cb (vecdotq.cuh, mmq_tiles.cuh).
 
+#include "kernels/quant/mmq_few_dot.cuh"
 #include "kernels/quant/mmq_tiles.cuh"
 #include "kernels/quant/vecdotq.cuh"
 
@@ -18,6 +19,9 @@ struct QuantTraits;
 //   sram_layout, dp4a_tile_sizes(I): the shared memory weight tile in the mma and dp4a data layouts
 //   vec_dot: one mmvq dot product step against q8_1 activations
 //   load_tiles, vec_dot_dp4a, vec_dot_mma: the MMQ tile loader and tile products (SM < 7.5 and SM >= 7.5)
+//   few_one_unit, few_nstages, few_tall: the few-row MMQ copies 1 (else up to 2) units of 256 values per stage
+//     into a ring of few_nstages stages, and has 32-row tiles if few_tall
+//   vec_dot_few: the few-row MMQ product of one unit of 256 values (Ampere+)
 
 template <>
 struct QuantTraits<QuantType::Q8_0> {
@@ -43,6 +47,14 @@ struct QuantTraits<QuantType::Q8_0> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q8_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = false;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q8_0<ncg>(x, yf, sum);
     }
 };
 
@@ -71,6 +83,14 @@ struct QuantTraits<QuantType::Q4_K> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q4_K, J, fallback>(x, y, sum, k00);
     }
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q45_K<QuantType::Q4_K, ncg>(x, yf, sum);
+    }
 };
 
 template <>
@@ -98,6 +118,14 @@ struct QuantTraits<QuantType::Q5_K> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q5_K, J, fallback>(x, y, sum, k00);
     }
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q45_K<QuantType::Q5_K, ncg>(x, yf, sum);
+    }
 };
 
 template <>
@@ -124,6 +152,14 @@ struct QuantTraits<QuantType::Q6_K> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q6_K_q8_1_mma<QuantType::Q6_K, J, fallback>(x, y, sum, k00);
+    }
+    static constexpr bool few_one_unit = true;
+    static constexpr int few_nstages = 3;
+    static constexpr bool few_tall = false;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q6_K<ncg>(x, yf, sum);
     }
 };
 
