@@ -1,16 +1,13 @@
 #include "base/cpu.h"
 
-#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cpuid.h>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <sched.h>
 #include <set>
-#include <utility>
 
 namespace am {
 
@@ -96,6 +93,20 @@ std::string cpu_dir(int cpu) {
 
 } // namespace
 
+std::string_view cpu_isa_name(CpuIsa isa) {
+    switch (isa) {
+    case CpuIsa::Scalar:
+        return "scalar";
+    case CpuIsa::Avx2:
+        return "avx2";
+    case CpuIsa::Avx512:
+        return "avx512";
+    case CpuIsa::Avx512Vnni:
+        return "avx512-vnni";
+    }
+    return "?";
+}
+
 CpuInfo detect_cpu() {
     CpuInfo info;
     info.name = detect_name();
@@ -107,17 +118,18 @@ CpuInfo detect_cpu() {
         return info;
     info.logical_cpus = CPU_COUNT(&mask);
 
-    std::map<std::pair<int64_t, int64_t>, int> cores; // (package, core) -> lowest allowed CPU on it
-    std::set<std::string> l3_seen;                    // by shared_cpu_list
+    // A core is named by its sibling set (core_cpus_list), which stays unique across packages and dies.
+    // Ascending CPU order keeps the lowest allowed CPU of each core and leaves the list sorted.
+    std::set<std::string> cores_seen;
+    std::set<std::string> l3_seen; // by shared_cpu_list
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET(cpu, &mask))
             continue;
         const std::string dir = cpu_dir(cpu);
 
-        const int64_t package = parse_number(read_line(dir + "/topology/physical_package_id"));
-        const int64_t core = parse_number(read_line(dir + "/topology/core_id"));
-        if (package >= 0 && core >= 0)
-            cores.try_emplace({package, core}, cpu);
+        const std::string core = read_line(dir + "/topology/core_cpus_list");
+        if (!core.empty() && cores_seen.insert(core).second)
+            info.physical_core_cpus.push_back(cpu);
 
         for (int index = 0;; ++index) {
             const std::string cache = dir + "/cache/index" + std::to_string(index);
@@ -131,9 +143,6 @@ CpuInfo detect_cpu() {
                 info.l3_bytes += size_t(size);
         }
     }
-    for (const auto& [key, cpu] : cores)
-        info.physical_core_cpus.push_back(cpu);
-    std::sort(info.physical_core_cpus.begin(), info.physical_core_cpus.end());
     return info;
 }
 

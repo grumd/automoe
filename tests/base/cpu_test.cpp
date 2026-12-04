@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <doctest.h>
-#include <filesystem>
 #include <fstream>
 #include <sched.h>
 #include <set>
@@ -22,6 +21,21 @@ cpu_set_t affinity_mask() {
 
 std::string cpu_dir(int cpu) {
     return "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+}
+
+std::string read_line(const std::string& path) {
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    return line;
+}
+
+// A core named by its (package, die, core) ids: a different sysfs view than the sibling lists detect_cpu reads.
+// die_id is absent on older kernels.
+std::string core_key(int cpu) {
+    const std::string topo = cpu_dir(cpu) + "/topology/";
+    return read_line(topo + "physical_package_id") + "/" + read_line(topo + "die_id") + "/" +
+           read_line(topo + "core_id");
 }
 
 int first_allowed(const cpu_set_t& mask) {
@@ -53,18 +67,21 @@ TEST_CASE("detect_cpu counts only CPUs in the affinity mask") {
     if (const char* expected = std::getenv("AUTOMOE_TEST_EXPECT_CPUS"))
         CHECK(info.logical_cpus == std::atoi(expected));
 
+    std::set<std::string> allowed_cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &mask))
+            allowed_cores.insert(core_key(cpu));
+
     REQUIRE_FALSE(info.physical_core_cpus.empty());
     CHECK(int(info.physical_core_cpus.size()) <= info.logical_cpus);
+    // One entry for every allowed core, not just some of them.
+    CHECK(info.physical_core_cpus.size() == allowed_cores.size());
     CHECK(std::is_sorted(info.physical_core_cpus.begin(), info.physical_core_cpus.end()));
     std::set<std::string> cores;
     for (int cpu : info.physical_core_cpus) {
         CAPTURE(cpu);
         CHECK(CPU_ISSET(cpu, &mask));
-        // core_cpus_list names a core by its sibling set, independently of the ids detect_cpu reads.
-        std::ifstream in(cpu_dir(cpu) + "/topology/core_cpus_list");
-        std::string siblings;
-        REQUIRE(std::getline(in, siblings));
-        CHECK(cores.insert(siblings).second);
+        CHECK(cores.insert(core_key(cpu)).second);
     }
 }
 
@@ -72,10 +89,13 @@ TEST_CASE("detect_cpu finds the L3 when sysfs describes it") {
     const am::CpuInfo info = am::detect_cpu();
     const int cpu = first_allowed(affinity_mask());
     REQUIRE(cpu >= 0);
-    std::ifstream level(cpu_dir(cpu) + "/cache/index3/level");
-    std::string line;
-    if (std::getline(level, line) && line == "3")
-        CHECK(info.l3_bytes > 0);
+    const std::string index3 = cpu_dir(cpu) + "/cache/index3/";
+    if (read_line(index3 + "level") != "3")
+        return;
+    // sysfs prints cache sizes in KiB, e.g. "32768K".
+    const std::string size = read_line(index3 + "size");
+    REQUIRE(size.ends_with('K'));
+    CHECK(info.l3_bytes >= size_t(std::stoull(size)) * 1024);
 }
 
 TEST_CASE("pin_current_thread") {

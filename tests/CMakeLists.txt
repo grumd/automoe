@@ -28,8 +28,10 @@ set_tests_properties(header_check PROPERTIES LABELS unit)
 automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp DEPS base LABELS unit)
 
 # The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.
+# Assumes CPUs 0 and 1 are in the allowed set.
 find_program(TASKSET taskset)
-if(TASKSET)
+cmake_host_system_information(RESULT host_logical_cpus QUERY NUMBER_OF_LOGICAL_CORES)
+if(TASKSET AND host_logical_cpus GREATER_EQUAL 2)
   add_test(NAME base_unit_taskset COMMAND ${TASKSET} -c 0,1 $<TARGET_FILE:base_unit>)
   set_tests_properties(base_unit_taskset PROPERTIES LABELS unit ENVIRONMENT AUTOMOE_TEST_EXPECT_CPUS=2)
 endif()

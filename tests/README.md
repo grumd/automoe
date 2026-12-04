@@ -8,6 +8,8 @@ automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp DEPS base 
 
 It links the listed modules and the shared doctest main, applies the project warnings and registers the executable with ctest under its labels.
 
+`base_unit_taskset` reruns the `base` tests under `taskset -c 0,1`. It is registered only when `taskset` exists and the host has at least 2 logical CPUs, and it assumes CPUs 0 and 1 are in the allowed set.
+
 ## Tiers
 
 Tiers are ctest labels.

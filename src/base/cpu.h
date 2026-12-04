@@ -4,12 +4,15 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace am {
 
 // Ordered: a level implies every level below it.
 enum class CpuIsa { Scalar, Avx2, Avx512, Avx512Vnni };
+
+std::string_view cpu_isa_name(CpuIsa isa);
 
 struct CpuInfo {
     std::string name;
