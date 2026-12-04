@@ -1,0 +1,2 @@
+# The CUDA driver keeps allocations for the life of the process; leaks in our code are still reported.
+leak:libcuda.so

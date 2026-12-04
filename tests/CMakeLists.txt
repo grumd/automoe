@@ -28,6 +28,12 @@ set_tests_properties(header_check PROPERTIES LABELS unit)
 automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp DEPS base LABELS unit)
 automoe_test(gguf_unit SOURCES gguf/gguf_test.cpp gguf/quant_test.cpp DEPS gguf LABELS unit)
 automoe_test(gguf_parity SOURCES gguf/gguf_parity_test.cpp DEPS gguf LABELS parity)
+automoe_test(gpu_test
+  SOURCES gpu/device_test.cpp gpu/stream_test.cpp gpu/memory_test.cpp gpu/doorbell_test.cpp gpu/test_kernels.cu
+  DEPS gpu LABELS gpu)
+automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS gpu LABELS gpu multigpu)
+# A broken doorbell spins forever: fail instead.
+set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 
 # The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.
 # Assumes CPUs 0 and 1 are in the allowed set.
