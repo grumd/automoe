@@ -29,6 +29,18 @@ TEST_CASE("list_devices reports every device with plausible fields") {
     }
 }
 
+TEST_CASE("current_device_info follows the current device") {
+    std::vector<DeviceInfo> devices = must(list_devices());
+    for (const DeviceInfo& d : devices) {
+        set_device(d.ordinal);
+        const DeviceInfo& cur = current_device_info();
+        CHECK(cur.ordinal == d.ordinal);
+        CHECK(cur.pci_bus_id == d.pci_bus_id);
+        CHECK(cur.smem_per_block_optin >= size_t(48) * 1024);
+    }
+    set_device(0);
+}
+
 TEST_CASE("read_link_now reaches link_max's generation under H2D traffic") {
     std::vector<DeviceInfo> devices = must(list_devices());
     constexpr size_t kBytes = size_t(64) << 20;

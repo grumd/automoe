@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <thread>
 
 namespace am::oracle {
@@ -114,6 +115,24 @@ std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_
     }
     for (std::thread& t : threads)
         t.join();
+    return dst;
+}
+
+std::vector<uint8_t> random_quantized(ggml_type type, int64_t n_rows, int64_t n_per_row, uint64_t seed) {
+    const size_t row_size = ggml_row_size(type, n_per_row);
+    std::vector<uint8_t> dst(row_size * size_t(n_rows));
+    const int64_t chunk_rows = std::max<int64_t>(1, (int64_t(1) << 24) / n_per_row);
+    std::vector<float> src;
+    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+        const int64_t rows = std::min(chunk_rows, n_rows - r0);
+        src.resize(size_t(rows * n_per_row));
+        std::mt19937_64 rng(seed * 1000003 + uint64_t(r0));
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (float& v : src)
+            v = dist(rng);
+        const std::vector<uint8_t> q = quantize(type, src, rows, n_per_row);
+        std::copy(q.begin(), q.end(), dst.begin() + std::ptrdiff_t(size_t(r0) * row_size));
+    }
     return dst;
 }
 

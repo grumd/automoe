@@ -34,6 +34,24 @@ automoe_test(gpu_test
 automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS gpu LABELS gpu multigpu)
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
+automoe_test(kernels_test SOURCES kernels/matmul_test.cpp DEPS kernels LABELS gpu)
+
+# The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
+if(AUTOMOE_BUILD_ORACLE)
+  add_library(automoe_oracle STATIC oracle/ggml_oracle.cpp)
+  target_include_directories(automoe_oracle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/oracle)
+  target_link_libraries(automoe_oracle PUBLIC ggml)
+  automoe_warnings(automoe_oracle)
+
+  automoe_test(kernels_oracle SOURCES kernels/matmul_oracle_test.cpp DEPS kernels LABELS gpu oracle)
+  target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
+  set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600)
+
+  # Timing runs: not a ctest test.
+  add_executable(kernels_matmul_bench oracle/matmul_bench.cpp)
+  automoe_warnings(kernels_matmul_bench)
+  target_link_libraries(kernels_matmul_bench PRIVATE automoe_doctest_main automoe_kernels automoe_oracle)
+endif()
 
 # The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.
 # Assumes CPUs 0 and 1 are in the allowed set.
