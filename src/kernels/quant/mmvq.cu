@@ -1,7 +1,7 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvq.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to NVIDIA SM 6.1+ and the quant types of quant_types.h. Changes: no fusion, no PDL; routes with a negative
-// id are skipped; the extra rows of a block's last row group are clamped instead of read past the matrix. The
+// id are skipped; a last row group that would read past the matrix moves back into it instead. The
 // GB10 and Orin parameter tables are dropped (those devices use the generic one).
 
 #include "gpu/device.h"
@@ -80,6 +80,9 @@ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id()) * WARP_SIZ
 
     const int tid = warp_size * threadIdx.y + threadIdx.x;
     const int row0 = rows_per_cuda_block * blockIdx.x;
+    // A last row group past the end moves back into the matrix and writes only its own rows (needs n_out >= rows
+    // per block); one base row keeps the register count of ggml's kernel.
+    const int row0_x = rows_per_cuda_block == 1 ? row0 : max(min(row0, int(nrows_x) - rows_per_cuda_block), 0);
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps * warp_size / qi;
 
@@ -93,7 +96,7 @@ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id()) * WARP_SIZ
     float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1* y = (const block_q8_1*)vy;
-    const int kbx_offset = channel_x * stride_channel_x;
+    const int kbx_offset = channel_x * stride_channel_x + row0_x * stride_row_x;
 
     for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1); // y block index that aligns with kbx
@@ -105,8 +108,7 @@ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id()) * WARP_SIZ
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                const int row = rows_per_cuda_block == 1 ? row0 : min(row0 + i, int(nrows_x) - 1);
-                tmp[j][i] += T::vec_dot(vx, &y[j * stride_col_y + kby], kbx_offset + row * stride_row_x + kbx, kqs);
+                tmp[j][i] += T::vec_dot(vx, &y[j * stride_col_y + kby], kbx_offset + i * stride_row_x + kbx, kqs);
             }
         }
     }
@@ -127,7 +129,7 @@ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id()) * WARP_SIZ
         return;
     }
 
-    dst += channel_dst * stride_channel_dst + row0;
+    dst += channel_dst * stride_channel_dst + row0_x;
 
     // sum up partial sums and write back result
 #pragma unroll
@@ -141,7 +143,7 @@ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id()) * WARP_SIZ
 
             tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
 
-            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_x)) {
+            if (threadIdx.x == i && (rows_per_cuda_block == 1 || (row0_x + i >= row0 && row0_x + i < int(nrows_x)))) {
                 dst[j * stride_col_dst + i] = tmp[j][i];
             }
         }
@@ -166,6 +168,7 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
 
     const uint32_t token_idx = threadIdx.y;
     const int row0 = c_rows_per_block * blockIdx.x;
+    const int row0_x = max(min(row0, int(nrows_x) - c_rows_per_block), 0); // as in mul_mat_vec_q_kernel
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * warp_size / qi;
 
@@ -175,12 +178,12 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
         return;
     }
 
-    const int channel_x = ids[channel_dst + token_idx * ids_stride];
-    if (channel_x < 0)
+    const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+    if (int32_t(channel_x) < 0)
         return;
 
     const block_q8_1* y = ((const block_q8_1*)vy) + token_idx * stride_col_y;
-    const int kbx_offset = channel_x * stride_channel_x;
+    const int kbx_offset = channel_x * stride_channel_x + row0_x * stride_row_x;
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -191,8 +194,7 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            const int row = min(row0 + i, int(nrows_x) - 1);
-            tmp[i] += T::vec_dot(vx, &y[kby], kbx_offset + row * stride_row_x + kbx, kqs);
+            tmp[i] += T::vec_dot(vx, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
         }
     }
 
@@ -202,8 +204,9 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
         tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
     }
 
-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row0 + threadIdx.x] = tmp[threadIdx.x];
+    const int row = row0_x + int(threadIdx.x);
+    if (threadIdx.x < c_rows_per_block && row >= row0 && row < int(nrows_x)) {
+        dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row] = tmp[threadIdx.x];
     }
 }
 

@@ -85,7 +85,9 @@ std::vector<float> run(std::span<const Input> inputs, const BuildOp& build) {
 
 double time_op(std::span<const Input> inputs, const BuildOp& build, int n_ops, int reps) {
     const Graph g(inputs, build, n_ops);
-    for (int k = 0; k < 5; ++k) // ggml captures its CUDA graph after a few identical computes
+    // ggml captures its CUDA graph after a few identical computes; the rest of the warm-up raises the GPU clocks.
+    const auto w0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < 5 || std::chrono::steady_clock::now() - w0 < std::chrono::milliseconds(300); ++k)
         g.compute();
     std::vector<double> seconds;
     for (int k = 0; k < reps; ++k) {

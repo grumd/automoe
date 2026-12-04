@@ -40,9 +40,12 @@ double time_ours(const gpu::Stream& stream, Enqueue enqueue) {
         enqueue();
     gpu::Graph graph = must(gpu::Graph::end_capture(stream));
     uint64_t seq = 1;
-    for (int k = 0; k < 5; ++k)
+    // Warm-up, mostly for the GPU clocks, which drop while the host prepares the next case.
+    const auto w0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - w0 < std::chrono::milliseconds(300)) {
         graph.launch(stream, seq++);
-    stream.sync();
+        stream.sync();
+    }
     std::vector<double> seconds;
     for (int k = 0; k < kReps; ++k) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -121,3 +124,4 @@ TEST_CASE("matmul speed vs ggml") {
         }
     }
 }
+

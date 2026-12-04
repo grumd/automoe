@@ -26,7 +26,8 @@ using BuildOp = std::function<ggml_tensor*(ggml_context* ctx, std::span<ggml_ten
 // Computes the op on CUDA device 0 and returns its f32 result.
 std::vector<float> run(std::span<const Input> inputs, const BuildOp& build);
 
-// Seconds per op: a graph of n_ops copies of the op over the same inputs, computed reps times after warm-up;
+// Seconds per op: a graph of n_ops copies of the op over the same inputs, computed reps times after 300 ms of
+// warm-up (GPU clocks);
 // the median wall-clock time of one compute (to synchronize) divided by n_ops.
 double time_op(std::span<const Input> inputs, const BuildOp& build, int n_ops, int reps);
 
