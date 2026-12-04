@@ -1,5 +1,5 @@
 # Module layering (AGENTS.md): a module may link only modules earlier in this list.
-set(AUTOMOE_LAYERS base gguf kernels model runtime sched server app)
+set(AUTOMOE_LAYERS base gguf gpu kernels runtime model engine text server app)
 
 # automoe_module(<name> SOURCES ... [DEPS ...] [CUDA])
 function(automoe_module name)
@@ -14,8 +14,8 @@ function(automoe_module name)
       message(FATAL_ERROR "module '${name}' may not depend on '${dep}': dependencies must point down the layer list")
     endif()
   endforeach()
-  if(name STREQUAL "base" AND M_CUDA)
-    message(FATAL_ERROR "module 'base' must not use CUDA")
+  if((name STREQUAL "base" OR name STREQUAL "gguf") AND M_CUDA)
+    message(FATAL_ERROR "modules base and gguf must not use CUDA")
   endif()
 
   add_library(automoe_${name} STATIC ${M_SOURCES})
