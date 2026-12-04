@@ -7,6 +7,23 @@
 #include <cstdlib>
 #include <fstream>
 
+#if defined(__SANITIZE_ADDRESS__)
+// Debug builds only. This file is linked into every program that uses the module (init() lives here), so ASan
+// builds run without setting environment variables.
+// cudart maps memory inside ASan's shadow gap: without this, cuInit fails with CUDA_ERROR_OUT_OF_MEMORY.
+extern "C" const char* __asan_default_options() {
+    return "protect_shadow_gap=0";
+}
+// The driver keeps allocations for the life of the process. This also hides CUDA objects we leak (streams,
+// events, allocations), so only direct heap leaks in our own code are reported.
+extern "C" const char* __lsan_default_suppressions() {
+    return "leak:libcuda.so\n";
+}
+extern "C" const char* __lsan_default_options() {
+    return "print_suppressions=0";
+}
+#endif
+
 namespace am::gpu {
 
 namespace detail {
