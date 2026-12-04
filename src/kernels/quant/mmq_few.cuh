@@ -17,9 +17,9 @@ namespace am::kernels {
 // entry e = t * n_routes + j of pair p uses its matrix and writes row t * stride_channel_dst + j * stride_col_dst.
 struct MmqFewArgs {
     QuantType type;
-    const char* x;     // weights, matrix 0 of the bank when routed
-    const int4* y;     // activations
-    const int* pairs;  // routed: from quantize_mmq_few_id_q8_1, else nullptr
+    const char* x;    // weights, matrix 0 of the bank when routed
+    const int4* y;    // activations
+    const int* pairs; // routed: from quantize_mmq_few_id_q8_1, else nullptr
     float* dst;
     int n_in;
     int nrows_x;              // n_out

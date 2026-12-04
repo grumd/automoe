@@ -1,0 +1,2 @@
+# ggml_cuda_init leaks a small NVML allocation (libnvidia-ml is dlclosed, so its frames have no module name).
+leak:ggml_cuda_init

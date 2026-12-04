@@ -1,16 +1,16 @@
 // Times kernels::matmul and kernels::matmul_ids against ggml's mul_mat and mul_mat_id. A doctest executable that
-// is not registered with ctest; run it under flock /tmp/automoe-gpu.lock. Both sides run a CUDA graph of kOps identical ops; a sample is the
-// wall-clock time of one graph launch until synchronized, divided by kOps; the median of kReps samples is shown.
+// is not registered with ctest; run it under flock /tmp/automoe-gpu.lock. Both sides run a CUDA graph of kOps identical
+// ops; a sample is the wall-clock time of one graph launch until synchronized, divided by kOps; the median of kReps
+// samples is shown.
 
 #include "../kernels/matmul_test_util.h"
 #include "ggml_oracle.h"
 #include "gpu/device.h"
 #include "kernels/quant/quant_types.h"
 
-#include <doctest.h>
-
 #include <chrono>
 #include <cstdio>
+#include <doctest.h>
 
 using namespace am;
 using am::test::as;
@@ -100,7 +100,8 @@ TEST_CASE("matmul speed vs ggml") {
             gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
             gpu::copy_async(wd.data(), q.data(), q.size(), stream);
             const uint64_t row_bytes = q.size() / size_t(kExperts * n_out);
-            const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, row_bytes * uint64_t(n_out), kExperts};
+            const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, row_bytes * uint64_t(n_out),
+                                         kExperts};
             for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(512)}) {
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 4);
                 const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
@@ -108,11 +109,10 @@ TEST_CASE("matmul speed vs ggml") {
                                             {GGML_TYPE_F32, {n_in, 1, n_tokens, 1}, x.data()},
                                             {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
                 const double g = oracle::time_op(
-                    in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps,
-                    kReps);
-                test::MatmulBuffers b = test::matmul_buffers(
-                    x.size(), size_t(n_tokens * kRoutes * n_out), ids.size(),
-                    kernels::matmul_ids_workspace_bytes(type, n_in, kExperts, n_tokens, kRoutes));
+                    in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps, kReps);
+                test::MatmulBuffers b =
+                    test::matmul_buffers(x.size(), size_t(n_tokens * kRoutes * n_out), ids.size(),
+                                         kernels::matmul_ids_workspace_bytes(type, n_in, kExperts, n_tokens, kRoutes));
                 gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
                 gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
                 const double o = time_ours(stream, [&] {
@@ -124,4 +124,3 @@ TEST_CASE("matmul speed vs ggml") {
         }
     }
 }
-

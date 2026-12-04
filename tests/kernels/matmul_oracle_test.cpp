@@ -9,12 +9,11 @@
 #include "kernels/quant/quant_types.h"
 #include "matmul_test_util.h"
 
-#include <doctest.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <doctest.h>
 #include <random>
 
 using namespace am;
@@ -154,7 +153,7 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
             gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
             gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
             std::memcpy(pinned.host(), q.data(), q.size());
-            kernels::BankView view{vram.data(), type,         s.n_in,  s.n_out, matrix_bytes / size_t(s.n_out),
+            kernels::BankView view{vram.data(),  type,    s.n_in, s.n_out, matrix_bytes / size_t(s.n_out),
                                    matrix_bytes, kExperts};
             kernels::BankView view_pinned = view;
             view_pinned.data = pinned.device_ptr();
@@ -166,8 +165,8 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
                 const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, kExperts, 1}, q.data()},
                                             {GGML_TYPE_F32, {s.n_in, 1, n_tokens, 1}, x.data()},
                                             {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
-                const std::vector<float> want = oracle::run(
-                    in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
+                const std::vector<float> want =
+                    oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
 
                 const std::vector<float> got = test::run_matmul_ids(view, x, ids, n_tokens, kRoutes, dev.stream);
                 const std::vector<float> got_pinned =
@@ -206,4 +205,3 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
     }
     summary.print();
 }
-

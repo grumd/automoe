@@ -1,14 +1,13 @@
 // kernels::matmul and kernels::matmul_ids: picks mmvq, few-row MMQ or MMQ like ggml_cuda_mul_mat and
 // ggml_cuda_mul_mat_id at llama.cpp c59af87cb (ggml-cuda.cu) and carves the workspace for them.
 
+#include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/kernels.h"
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
 #include "kernels/quant/quantize.cuh"
-
-#include "base/log.h"
 
 #include <algorithm>
 
@@ -35,8 +34,10 @@ constexpr MmvqLimit mmvq_dense_limits[] = {
 
 // Pascal and Volta-class Jetsons (SM 6.1 to 7.2 except 7.0); the rest use the default for these types.
 constexpr MmvqLimit mmvq_routed_limits[] = {
-    {CC_DP4A, CC_TURING - 1, QuantType::Q8_0, 4}, {CC_DP4A, CC_TURING - 1, QuantType::Q4_K, 5},
-    {CC_DP4A, CC_TURING - 1, QuantType::Q5_K, 5}, {CC_DP4A, CC_TURING - 1, QuantType::Q6_K, 4},
+    {CC_DP4A, CC_TURING - 1, QuantType::Q8_0, 4},
+    {CC_DP4A, CC_TURING - 1, QuantType::Q4_K, 5},
+    {CC_DP4A, CC_TURING - 1, QuantType::Q5_K, 5},
+    {CC_DP4A, CC_TURING - 1, QuantType::Q6_K, 4},
 };
 
 template <size_t n>
@@ -415,8 +416,8 @@ void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_
     const int64_t n_rows = n_tokens * n_routes;
     const bool fallback = mmq_needs_fallback(bank.n_out);
     const int J = mmq_tile_width(bank.type, (n_rows + bank.n_matrices - 1) / bank.n_matrices, fallback);
-    launch_mm_ids_helper(ids, parts.ids_src1_inv, parts.ids_dst, parts.tile_spec, int(bank.n_matrices),
-                         int(n_tokens), n_routes, J, stream);
+    launch_mm_ids_helper(ids, parts.ids_src1_inv, parts.ids_dst, parts.tile_spec, int(bank.n_matrices), int(n_tokens),
+                         n_routes, J, stream);
     quantize_scatter_mmq_q8_1(x, parts.ids_src1_inv, parts.y, ds_layout(bank.type), bank.n_in, bank.n_in,
                               padded(bank.n_in), n_tokens, n_rows, n_routes, stream);
     MmqArgs a{};

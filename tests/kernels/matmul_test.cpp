@@ -3,10 +3,9 @@
 #include "gpu/device.h"
 #include "matmul_test_util.h"
 
-#include <doctest.h>
-
 #include <cstring>
 #include <cuda_fp16.h>
+#include <doctest.h>
 
 using namespace am;
 using am::test::as;
@@ -70,8 +69,8 @@ TEST_CASE("matmul and matmul_ids give the same result when captured in a graph")
 
         gpu::Graph::begin_capture(stream);
         kernels::matmul(w, as<float>(b.x.data()), y, n_tokens, ws, stream.get());
-        kernels::matmul_ids(bank, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes,
-                            y + y_floats, ws, stream.get());
+        kernels::matmul_ids(bank, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes, y + y_floats,
+                            ws, stream.get());
         gpu::Graph graph = must(gpu::Graph::end_capture(stream));
         graph.launch(stream, 1);
 

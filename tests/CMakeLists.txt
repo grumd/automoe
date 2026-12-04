@@ -45,7 +45,8 @@ if(AUTOMOE_BUILD_ORACLE)
 
   automoe_test(kernels_oracle SOURCES kernels/matmul_oracle_test.cpp DEPS kernels LABELS gpu oracle)
   target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
-  set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600)
+  set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600
+    ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/oracle/lsan.supp:print_suppressions=0")
 
   # Timing runs: not a ctest test.
   add_executable(kernels_matmul_bench oracle/matmul_bench.cpp)

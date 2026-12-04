@@ -101,9 +101,9 @@ static __device__ __forceinline__ void mmq_write_back_dp4a(const float* __restri
 }
 
 template <QuantType type, int J, bool fallback>
-static __device__ __forceinline__ void mmq_write_back_mma(const float* __restrict__ sum, const int* __restrict__ ids_dst,
-                                                          float* __restrict__ dst, const int stride, const int i_max,
-                                                          const int j_sup) {
+static __device__ __forceinline__ void mmq_write_back_mma(const float* __restrict__ sum,
+                                                          const int* __restrict__ ids_dst, float* __restrict__ dst,
+                                                          const int stride, const int i_max, const int j_sup) {
     typedef mma::tile<16, 8, int> tile_C;
 
     constexpr int rows_per_warp = mmq_get_config(type, J, fallback).rows_per_warp();
@@ -136,13 +136,11 @@ static __device__ __forceinline__ void mmq_write_back_mma(const float* __restric
 }
 
 template <QuantType type, int J, bool fallback, bool fixup>
-static __device__ __forceinline__ void mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x,
-                                                              const int* __restrict__ y,
-                                                              const int* __restrict__ ids_dst, float* __restrict__ dst,
-                                                              float* __restrict__ tmp_fixup, const int stride_row_x,
-                                                              const int ncols_y, const int stride_col_dst,
-                                                              const int tile_x_i_max, const int tile_y_j_sup,
-                                                              const int kb0_start, const int kb0_stop) {
+static __device__ __forceinline__ void
+mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int* __restrict__ y,
+                       const int* __restrict__ ids_dst, float* __restrict__ dst, float* __restrict__ tmp_fixup,
+                       const int stride_row_x, const int ncols_y, const int stride_col_dst, const int tile_x_i_max,
+                       const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
     using T = QuantTraits<type>;
     constexpr int warp_size = WARP_SIZE;
     constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
@@ -285,10 +283,9 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             const int tile_x_i_max = nrows_x - it * I - 1;
             const int offset_x = zt * stride_channel_x + it * I * stride_row_x;
 
-            mul_mat_q_process_tile<type, J, fallback, false>(x, offset_x, y + offset_y, ids_dst_shared,
-                                                             dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
-                                                             stride_col_dst, tile_x_i_max, col_high - col_low, 0,
-                                                             blocks_per_ne00.z);
+            mul_mat_q_process_tile<type, J, fallback, false>(
+                x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+                stride_col_dst, tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
             return;
         }
 
@@ -353,10 +350,9 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             const int offset_x = zt * stride_channel_x + it * I * stride_row_x;
 
             // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-            mul_mat_q_process_tile<type, J, fallback, false>(x, offset_x, y + offset_y, ids_dst_shared,
-                                                             dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
-                                                             stride_col_dst, tile_x_i_max, col_high - col_low,
-                                                             kb0_start, kb0_stop);
+            mul_mat_q_process_tile<type, J, fallback, false>(
+                x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+                stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
 
             kbc += blocks_per_ne00.z;
             kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -413,8 +409,8 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
 
         // The last index writes its data to the fixup buffer to avoid data races with other blocks.
         mul_mat_q_process_tile<type, J, fallback, true>(x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst,
-                                                        tmp_fixup, stride_row_x, ncols_y, stride_col_dst,
-                                                        tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+                                                        tmp_fixup, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max,
+                                                        col_high - col_low, kb0_start, kb0_stop);
     }
 }
 
@@ -483,7 +479,8 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads / 2, 1) __global__
 
             // If this block started in a previous tile we are done and don't need to combine additional partial
             // results.
-            if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < fastdiv(kbc0, blocks_per_ne00)) {
+            if (fastmodulo(kbc, blocks_per_ne00) == 0 ||
+                fastdiv(kbc, blocks_per_ne00) < fastdiv(kbc0, blocks_per_ne00)) {
                 break;
             }
             bidx--;
@@ -648,12 +645,10 @@ void mul_mat_q_case(const MmqArgs& args, cudaStream_t stream) {
 template <QuantType type>
 void mmq_init_type() {
     const int smpbo = int(gpu::current_device_info().smem_per_block_optin);
-#define AM_INIT_(J)                                                                                                    \
-    cudaFuncSetAttribute(mul_mat_q<type, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smpbo);
+#define AM_INIT_(J) cudaFuncSetAttribute(mul_mat_q<type, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smpbo);
     AM_MMQ_TILE_WIDTHS(AM_INIT_)
 #undef AM_INIT_
-#define AM_INIT_(J)                                                                                                    \
-    cudaFuncSetAttribute(mul_mat_q<type, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smpbo);
+#define AM_INIT_(J) cudaFuncSetAttribute(mul_mat_q<type, J, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smpbo);
     AM_MMQ_TILE_WIDTHS_FALLBACK(AM_INIT_)
 #undef AM_INIT_
 }

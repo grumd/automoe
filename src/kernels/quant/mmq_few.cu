@@ -7,12 +7,11 @@
 // raw weight rows into their own cp.async ring. Routed: one column group per matrix and block; for short rows the
 // warps split the rows instead of K.
 
+#include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
-
-#include "base/log.h"
 
 #include <cstdint>
 
@@ -21,54 +20,32 @@ namespace am::kernels {
 namespace {
 
 // ---------------------------------------------------------------------------------------------------------------------
-// cp.async (cp-async.cuh)
+// cp.async (cp-async.cuh), only in the device code that uses it (Ampere+).
 
-static __device__ __forceinline__ unsigned int cvta_generic_to_shared(void* generic_ptr) {
 #ifdef CP_ASYNC_AVAILABLE
+static __device__ __forceinline__ unsigned int cvta_generic_to_shared(void* generic_ptr) {
     return unsigned(__cvta_generic_to_shared(generic_ptr));
-#else
-    (void)generic_ptr;
-    NO_DEVICE_CODE;
-    return 0;
-#endif
 }
 
 // Copies 16 bytes from global to shared memory, bypassing L1. Both pointers must be 16 byte aligned.
 static __device__ __forceinline__ void cp_async_cg_16(const unsigned int dst, const void* src) {
-#ifdef CP_ASYNC_AVAILABLE
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(dst), "l"(src));
-#else
-    (void)dst;
-    (void)src;
-    NO_DEVICE_CODE;
-#endif
 }
 
 static __device__ __forceinline__ void cp_async_wait_all() {
-#ifdef CP_ASYNC_AVAILABLE
     asm volatile("cp.async.wait_all;");
-#else
-    NO_DEVICE_CODE;
-#endif
 }
 
 static __device__ __forceinline__ void cp_async_commit_group() {
-#ifdef CP_ASYNC_AVAILABLE
     asm volatile("cp.async.commit_group;");
-#else
-    NO_DEVICE_CODE;
-#endif
 }
 
 // Waits until at most n of this thread's copy groups are pending; no synchronization beyond that.
 template <int n>
 static __device__ __forceinline__ void cp_async_wait_group() {
-#ifdef CP_ASYNC_AVAILABLE
     asm volatile("cp.async.wait_group %0;" : : "n"(n));
-#else
-    NO_DEVICE_CODE;
-#endif
 }
+#endif // CP_ASYNC_AVAILABLE
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Configuration
@@ -308,8 +285,8 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
                 if (i < nrows_x && j < ncols) {
                     if constexpr (has_ids) {
                         const int e = pair[2 + j]; // t * n_routes + j
-                        dst[int64_t(e / ncols_dst) * stride_channel_dst + int64_t(e % ncols_dst) * stride_col_dst +
-                            i] = sum[m][c][l];
+                        dst[int64_t(e / ncols_dst) * stride_channel_dst + int64_t(e % ncols_dst) * stride_col_dst + i] =
+                            sum[m][c][l];
                     } else {
                         dst[int64_t(j) * stride_col_dst + i] = sum[m][c][l];
                     }
@@ -335,8 +312,7 @@ void launch_mul_mat_q_few(const MmqFewArgs& a, cudaStream_t stream) {
 
     const int nbytes_shared = mmq_few_nbytes_shared<type>(ncg, nmt);
     const int nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS) * nmt * MMQ_FEW_NROWS;
-    const dim3 block_nums(unsigned((a.nrows_x + nrows_blk - 1) / nrows_blk), has_ids ? unsigned(a.npairs_max) : 1u,
-                          1);
+    const dim3 block_nums(unsigned((a.nrows_x + nrows_blk - 1) / nrows_blk), has_ids ? unsigned(a.npairs_max) : 1u, 1);
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
     mul_mat_q_few<type, ncg, nmt, has_ids><<<block_nums, block_dims, size_t(nbytes_shared), stream>>>(
         a.x, a.y, a.dst, nunits, a.nrows_x, a.ncols_dst, a.stride_row_x, a.stride_col_dst, a.stride_channel_x,
@@ -396,8 +372,8 @@ struct FewInfo {
 
 template <QuantType type>
 FewInfo few_info_of() {
-    FewInfo f{mmq_few_unit_size<type>(), int(sizeof(typename QuantTraits<type>::block)), QuantTraits<type>::few_tall,
-              {}};
+    FewInfo f{
+        mmq_few_unit_size<type>(), int(sizeof(typename QuantTraits<type>::block)), QuantTraits<type>::few_tall, {}};
     for (int ncg = 1; ncg <= MMQ_FEW_MAX_NCG; ++ncg)
         for (int nmt = 1; nmt <= 2; ++nmt)
             f.nunits_stage[ncg][nmt] = mmq_few_nunits_stage<type>(ncg, nmt);
@@ -434,9 +410,8 @@ bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bo
         return false;
     const FewInfo f = few_info(type);
     const int ncg = routed ? 1 : mmq_few_ncg(ncols);
-    const int nmt = routed || !f.tall || ncg != 2 || n_out < int64_t(gpu::current_device_info().sm_count) * 2 * 16
-                        ? 1
-                        : 2;
+    const int nmt =
+        routed || !f.tall || ncg != 2 || n_out < int64_t(gpu::current_device_info().sm_count) * 2 * 16 ? 1 : 2;
     const int nunits_stage = f.nunits_stage[ncg][nmt];
     if (n_in % (nunits_stage * QK_K) != 0)
         return false;

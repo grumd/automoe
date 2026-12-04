@@ -54,7 +54,8 @@ Status init();
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
 
-// The matmuls need n_in to be a multiple of 256 and rows (and matrices) to be whole blocks apart. Workspace
+// The matmuls need n_in to be a multiple of 256 and rows (and matrices) to be whole blocks apart. Weights are read in
+// aligned 16-byte chunks, so they must stay readable up to the next 16-byte boundary past their end. Workspace
 // sizes are for the current device and cover every call with up to n_tokens tokens.
 
 // y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens.

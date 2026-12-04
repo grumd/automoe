@@ -134,8 +134,8 @@ static __device__ __forceinline__ void mmq_few_mma_k16_add(const int (&lo)[2], c
 // The lane decodes the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of each sub-block, its A fragments.
 
 template <QuantType type, int ncg>
-static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char* const (&x)[2],
-                                                             const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
     using block_t = std::conditional_t<type == QuantType::Q4_K, block_q4_K, block_q5_K>;
     const int t = threadIdx.x % 4;
 

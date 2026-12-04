@@ -3,11 +3,10 @@
 // Changes: only the inverse map for ids_src1 (activations are always one row per token); routes with a negative id
 // go to an extra block past the last matrix that writes empty tiles.
 
+#include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/common.cuh"
 #include "kernels/quant/mmid.cuh"
-
-#include "base/log.h"
 
 #include <algorithm>
 
@@ -211,7 +210,7 @@ __launch_bounds__(WARP_SIZE, 1) __global__
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
     while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
         tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)] = {expert, col_low, skipped ? col_low : col_high,
-                                                                       /*padding =*/0};
+                                                                      /*padding =*/0};
 
         col_low = col_high;
         col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
@@ -226,8 +225,8 @@ __launch_bounds__(WARP_SIZE, 1) __global__
 
 template <int n_expert_used_template>
 void launch_mm_ids_helper_n(const int32_t* ids, int32_t* ids_src1_inv, int32_t* ids_dst, MmidTileSpec* tile_spec,
-                            const int n_experts, const int n_tokens, const int n_expert_used_var,
-                            const int tile_width, cudaStream_t stream) {
+                            const int n_experts, const int n_tokens, const int n_expert_used_var, const int tile_width,
+                            cudaStream_t stream) {
     if (n_tokens >= (1 << 22) || n_expert_used_var >= (1 << 10))
         fatal("mm_ids_helper: {} tokens x {} routes exceed its 22/10 bit indices", n_tokens, n_expert_used_var);
 
@@ -238,8 +237,8 @@ void launch_mm_ids_helper_n(const int32_t* ids, int32_t* ids_src1_inv, int32_t* 
     const dim3 block_size(WARP_SIZE, 1, 1);
     const size_t ne_shared_pad =
         n_expert_used_template == 0 ? size_t(std::max(n_expert_used_var, WARP_SIZE)) : size_t(n_unroll * WARP_SIZE);
-    const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store),
-                                              size_t(n_tokens) * sizeof(mm_ids_helper_store));
+    const size_t nbytes_store_core =
+        std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), size_t(n_tokens) * sizeof(mm_ids_helper_store));
     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
     const int ne_store = int(nbytes_shared / sizeof(mm_ids_helper_store));
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>(
@@ -256,7 +255,7 @@ void launch_mm_ids_helper(const int32_t* ids, int32_t* ids_src1_inv, int32_t* id
     switch (n_routes) {
 #define AM_CASE_(n)                                                                                                    \
     case n:                                                                                                            \
-        launch_mm_ids_helper_n<n>(ids, ids_src1_inv, ids_dst, tile_spec, n_experts, n_tokens, n_routes, tile_width,   \
+        launch_mm_ids_helper_n<n>(ids, ids_src1_inv, ids_dst, tile_spec, n_experts, n_tokens, n_routes, tile_width,    \
                                   stream);                                                                             \
         break;
         AM_MM_IDS_HELPER_SIZES(AM_CASE_)

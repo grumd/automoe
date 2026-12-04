@@ -1,11 +1,9 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/quantize.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
 
-#include "kernels/quant/quantize.cuh"
-
-#include "gpu/device.h"
-
 #include "base/log.h"
+#include "gpu/device.h"
+#include "kernels/quant/quantize.cuh"
 
 namespace am::kernels {
 
@@ -172,8 +170,8 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 
 // Each thread quantizes 4 values of one column.
 template <MmqDsLayout ds_layout>
-__global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* __restrict__ vy_ptr,
-                                             const int64_t ne00, const int64_t s01, const int ne1) {
+__global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* __restrict__ vy_ptr, const int64_t ne00,
+                                             const int64_t s01, const int ne1) {
     int4* __restrict__ vy = (int4*)vy_ptr;
     const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
 
@@ -278,8 +276,8 @@ __global__ void quantize_mmq_few_id_q8_1_kernel(const float* __restrict__ x, con
 }
 
 template <bool scatter>
-void launch_quantize_mmq(const float* x, const int32_t* ids, void* vy, MmqDsLayout ds_layout, int64_t ne00,
-                         int64_t s01, int64_t ne0, int64_t nrows, int64_t ne1, int n_routes, cudaStream_t stream) {
+void launch_quantize_mmq(const float* x, const int32_t* ids, void* vy, MmqDsLayout ds_layout, int64_t ne00, int64_t s01,
+                         int64_t ne0, int64_t nrows, int64_t ne1, int n_routes, cudaStream_t stream) {
     // The rows tend to be the largest dimension, so they are the "x" dimension of the grid.
     const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(unsigned(nrows), unsigned(block_num_y), 1);

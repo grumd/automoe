@@ -56,8 +56,8 @@ size_t mmq_y_bytes(QuantType type, int64_t n_in, int64_t nrows) {
         for (const bool fallback : {false, true}) {
             const MmqConfig config = mmq_config_for_arch(arch, type, J, fallback);
             if (config.J != 0)
-                padding = std::max(padding, AM_PAD(size_t(J) * sizeof(block_q8_1_mmq),
-                                                   size_t(config.nthreads) * sizeof(int)));
+                padding = std::max(padding,
+                                   AM_PAD(size_t(J) * sizeof(block_q8_1_mmq), size_t(config.nthreads) * sizeof(int)));
         }
     }
     const int64_t n_in_padded = AM_PAD(n_in, int64_t(MATRIX_ROW_PADDING));

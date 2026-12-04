@@ -1,13 +1,12 @@
 #include "ggml_oracle.h"
 
-#include <ggml-alloc.h>
-#include <ggml-backend.h>
-#include <ggml-cuda.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ggml-alloc.h>
+#include <ggml-backend.h>
+#include <ggml-cuda.h>
 #include <random>
 #include <thread>
 
@@ -40,8 +39,7 @@ struct Graph {
     Graph(std::span<const Input> inputs, const BuildOp& build, int n_ops) {
         const size_t n_tensors = inputs.size() + size_t(n_ops) * 4;
         const ggml_init_params params = {
-            n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(size_t(n_ops) * 4, false), nullptr,
-            true};
+            n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(size_t(n_ops) * 4, false), nullptr, true};
         ctx = ggml_init(params);
         std::vector<ggml_tensor*> in;
         for (const Input& i : inputs)

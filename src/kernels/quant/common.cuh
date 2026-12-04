@@ -7,8 +7,8 @@
 #include "gguf/quant.h"
 
 #include <climits>
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 

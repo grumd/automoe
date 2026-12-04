@@ -23,3 +23,25 @@ Tiers are ctest labels.
 | `e2e` | the reference model | `ctest --preset release -L e2e` |
 
 `ctest --preset release` runs everything; `ctest --preset debug` runs everything under ASan and UBSan. A test that can't find its resource fails with a message naming what is missing and how to provide it. It never passes silently.
+
+## The ggml oracle
+
+`AUTOMOE_BUILD_ORACLE` (on in the `release` and `debug` presets) builds unmodified upstream ggml with its CUDA backend at the pinned llama.cpp commit (`cmake/oracle.cmake`) and links it only into oracle-labelled tests and their tools. Configure fails if the source isn't at that commit or has local changes in `ggml/`.
+
+Without further setup, configure clones llama.cpp. To build from a local checkout instead, add a git-ignored `CMakeUserPresets.json` with presets that set `FETCHCONTENT_SOURCE_DIR_LLAMA_CPP`, and configure with them once; the cache keeps the path for the normal presets:
+
+```json
+{
+  "version": 6,
+  "configurePresets": [
+    {"name": "release-local", "inherits": "release", "binaryDir": "${sourceDir}/build/release",
+     "cacheVariables": {"FETCHCONTENT_SOURCE_DIR_LLAMA_CPP": "$env{AUTOMOE_TEST_LLAMA_CPP}"}},
+    {"name": "debug-local", "inherits": "debug", "binaryDir": "${sourceDir}/build/debug",
+     "cacheVariables": {"FETCHCONTENT_SOURCE_DIR_LLAMA_CPP": "$env{AUTOMOE_TEST_LLAMA_CPP}"}}
+  ]
+}
+```
+
+`tests/oracle/ggml_oracle.h` runs one ggml op on the CUDA backend from host arrays and quantizes with ggml's reference code; later kernel tasks reuse it.
+
+`kernels_matmul_bench` (built with the oracle, not registered with ctest) times the matmuls against ggml: `flock /tmp/automoe-gpu.lock build/release/bin/kernels_matmul_bench`.

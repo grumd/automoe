@@ -3,11 +3,10 @@
 // The oracle: single ops of unmodified upstream ggml (llama.cpp c59af87cb) on its CUDA backend, from host arrays.
 // Linked only into tests labelled oracle; every kernel task compares its kernels against it.
 
-#include <ggml.h>
-
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <ggml.h>
 #include <span>
 #include <vector>
 

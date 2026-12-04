@@ -4,12 +4,11 @@
 // id are skipped; a last row group that would read past the matrix moves back into it instead. The
 // GB10 and Orin parameter tables are dropped (those devices use the generic one).
 
+#include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/mmvq.cuh"
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
-
-#include "base/log.h"
 
 namespace am::kernels {
 
@@ -224,8 +223,8 @@ void launch_mmvq(const MmvqArgs& a, mmvq_parameter_table_id table_id, cudaStream
 template <QuantType type>
 void mul_mat_vec_q_type(const MmvqArgs& a, cudaStream_t stream) {
     using T = QuantTraits<type>;
-    const int arch = highest_compiled_arch(gpu::current_device_info().cc_major * 100 +
-                                           gpu::current_device_info().cc_minor * 10);
+    const int arch =
+        highest_compiled_arch(gpu::current_device_info().cc_major * 100 + gpu::current_device_info().cc_minor * 10);
     const mmvq_parameter_table_id table_id = get_device_table_id(arch);
 
     if (a.ids && a.ncols_dst > 1) {
