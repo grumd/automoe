@@ -1,0 +1,167 @@
+#include "gpu/device.h"
+
+#include "base/log.h"
+#include "gpu/cuda_check.h"
+
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+
+namespace am::gpu {
+
+namespace detail {
+
+void check(cudaError_t err, const char* what) {
+    if (err != cudaSuccess)
+        fatal("CUDA error in {}: {} ({})", what, cudaGetErrorName(err), cudaGetErrorString(err));
+}
+
+void check(CUresult err, const char* what) {
+    if (err == CUDA_SUCCESS)
+        return;
+    const char* name = "unknown";
+    const char* text = "unknown";
+    cuGetErrorName(err, &name);
+    cuGetErrorString(err, &text);
+    fatal("CUDA error in {}: {} ({})", what, name, text);
+}
+
+Error error(cudaError_t err, const char* what) {
+    cudaGetLastError();
+    return make_error("{} failed: {} ({})", what, cudaGetErrorName(err), cudaGetErrorString(err));
+}
+
+Error error(CUresult err, const char* what) {
+    const char* name = "unknown";
+    const char* text = "unknown";
+    cuGetErrorName(err, &name);
+    cuGetErrorString(err, &text);
+    return make_error("{} failed: {} ({})", what, name, text);
+}
+
+Status init() {
+    static const Status status = []() -> Status {
+        // With lazy loading, a kernel's first launch can deadlock behind a blocked stream wait (measured). The
+        // driver reads this once, at initialization.
+        setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+        AM_CUDA_TRY(cuInit(0));
+        CUmoduleLoadingMode mode{};
+        AM_CUDA_TRY(cuModuleGetLoadingMode(&mode));
+        if (mode != CU_MODULE_EAGER_LOADING)
+            return make_error("CUDA modules load lazily: CUDA was initialized before the gpu module");
+        return {};
+    }();
+    return status;
+}
+
+DeviceGuard::DeviceGuard(int device) : device_(device) {
+    AM_CUDA(cudaGetDevice(&prev_));
+    if (prev_ != device_)
+        AM_CUDA(cudaSetDevice(device_));
+}
+
+DeviceGuard::~DeviceGuard() {
+    if (prev_ != device_)
+        AM_CUDA(cudaSetDevice(prev_));
+}
+
+} // namespace detail
+
+namespace {
+
+// The one place that maps a PCIe link speed to a generation.
+struct PcieSpeed {
+    double gts;
+    int gen;
+};
+constexpr PcieSpeed kPcieSpeeds[] = {{2.5, 1}, {5.0, 2}, {8.0, 3}, {16.0, 4}, {32.0, 5}, {64.0, 6}};
+
+// CUDA spells the domain with 4 or 8 hex digits and may use upper case; sysfs uses 4 and lower case.
+std::string sysfs_bus_id(const std::string& pci_bus_id) {
+    std::string id = pci_bus_id;
+    size_t colon = id.find(':');
+    if (colon != std::string::npos && colon > 4)
+        id.erase(0, colon - 4);
+    for (char& c : id)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    return id;
+}
+
+// Missing or unreadable files leave the field 0.
+PcieLink read_link(const std::string& pci_bus_id, const char* speed_file, const char* width_file) {
+    std::string dir = "/sys/bus/pci/devices/" + sysfs_bus_id(pci_bus_id) + "/";
+    PcieLink link;
+    double gts = 0;
+    std::ifstream(dir + speed_file) >> gts;
+    for (const PcieSpeed& s : kPcieSpeeds)
+        if (gts == s.gts)
+            link.gen = s.gen;
+    std::ifstream(dir + width_file) >> link.width;
+    return link;
+}
+
+int device_attribute(CUdevice dev, CUdevice_attribute attr) {
+    int value = 0;
+    AM_CUDA(cuDeviceGetAttribute(&value, attr, dev));
+    return value;
+}
+
+} // namespace
+
+Result<std::vector<DeviceInfo>> list_devices() {
+    AM_CHECK(detail::init());
+    int count = 0;
+    AM_CUDA_TRY(cudaGetDeviceCount(&count));
+    std::vector<DeviceInfo> devices;
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        AM_CUDA_TRY(cudaGetDeviceProperties(&prop, i));
+        char bus_id[32] = {};
+        AM_CUDA_TRY(cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), i));
+        CUdevice dev = 0;
+        AM_CUDA_TRY(cuDeviceGet(&dev, i));
+
+        DeviceInfo info;
+        info.ordinal = i;
+        info.name = prop.name;
+        info.cc_major = prop.major;
+        info.cc_minor = prop.minor;
+        info.sm_count = prop.multiProcessorCount;
+        info.vram_total = prop.totalGlobalMem;
+        info.pci_bus_id = bus_id;
+        info.link_max = read_link(info.pci_bus_id, "max_link_speed", "max_link_width");
+        info.vmm = device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) != 0;
+        info.memops64 = device_attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS) != 0;
+        devices.push_back(std::move(info));
+    }
+    return devices;
+}
+
+PcieLink read_link_now(const std::string& pci_bus_id) {
+    return read_link(pci_bus_id, "current_link_speed", "current_link_width");
+}
+
+bool can_access_peer(int device, int peer) {
+    if (!detail::init().ok())
+        return false;
+    int can = 0;
+    cudaError_t err = cudaDeviceCanAccessPeer(&can, device, peer);
+    if (err == cudaErrorInvalidDevice) {
+        cudaGetLastError();
+        return false;
+    }
+    AM_CUDA(err);
+    return can != 0;
+}
+
+void set_device(int device) {
+    if (Status s = detail::init(); !s.ok())
+        fatal("set_device({}): {}", device, s.error().message);
+    AM_CUDA(cudaSetDevice(device));
+}
+
+void check_last_error(const char* what) {
+    detail::check(cudaGetLastError(), what);
+}
+
+} // namespace am::gpu

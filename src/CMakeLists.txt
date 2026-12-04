@@ -2,6 +2,7 @@
 
 automoe_module(base SOURCES base/cpu.cpp base/log.cpp)
 automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
+automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 
 add_executable(automoe app/main.cpp)
 automoe_warnings(automoe)

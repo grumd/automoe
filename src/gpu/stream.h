@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <driver_types.h>
+#include <memory>
 
 namespace am::gpu {
 
@@ -49,6 +50,7 @@ private:
 // sequence number at launch (values baked in at capture break on the second replay).
 class Graph {
 public:
+    // Thread-local capture mode: other threads' CUDA calls neither join nor break the capture.
     static void begin_capture(const Stream& stream);
     static Result<Graph> end_capture(const Stream& stream);
     Graph(Graph&&) noexcept;
@@ -59,8 +61,8 @@ public:
 
 private:
     struct Impl;
-    explicit Graph(Impl* impl) : impl_(impl) {}
-    Impl* impl_ = nullptr;
+    explicit Graph(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace am::gpu

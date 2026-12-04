@@ -45,10 +45,16 @@ private:
     size_t bytes_ = 0;
 };
 
+// Unified addressing: host, pinned and device pointers of any device, in any direction.
+void copy_async(void* dst, const void* src, size_t bytes, const Stream& stream);
+void memset_async(void* dst, int value, size_t bytes, const Stream& stream);
+
 // All physical VRAM chunks of one device, created and pre-touched once at startup. At run time
 // chunks are only mapped and unmapped (~40 us per 2 MiB vs ~100 us with create/release).
+// The pool must outlive every VirtualBuffer that uses it.
 class ChunkPool {
 public:
+    // `bytes` is rounded down to whole chunks of the device's VMM granularity.
     static Result<ChunkPool> create(int device, size_t bytes);
     ChunkPool(ChunkPool&&) noexcept;
     ChunkPool& operator=(ChunkPool&&) noexcept;
@@ -70,7 +76,8 @@ private:
 // data() never changes, so captured graphs stay valid across resizes (measured).
 class VirtualBuffer {
 public:
-    // `access_devices` are granted access after every remap (peers must be re-granted).
+    // `access_devices` are granted access after every remap (peers must be re-granted). They must
+    // include the pool's device, and every other one must have P2P access to it.
     static Result<VirtualBuffer> reserve(ChunkPool& pool, size_t max_bytes, std::vector<int> access_devices);
     VirtualBuffer(VirtualBuffer&&) noexcept;
     VirtualBuffer& operator=(VirtualBuffer&&) noexcept;
@@ -83,6 +90,8 @@ public:
     // Maps or unmaps chunks so that at least `bytes` (rounded up to chunks) are mapped. Shrinking
     // requires that no stream on any device can still touch the unmapped range: an unfenced unmap
     // kills the process (measured). The engine guarantees this by resizing only between fenced steps.
+    // Fails without changing anything when `bytes` exceeds max_bytes() or the pool runs out of chunks;
+    // CUDA errors are fatal.
     Status resize(size_t bytes);
 
 private:
