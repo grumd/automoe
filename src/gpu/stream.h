@@ -1,0 +1,66 @@
+#pragma once
+
+#include "base/result.h"
+
+#include <cstdint>
+#include <driver_types.h>
+
+namespace am::gpu {
+
+class Stream {
+public:
+    static Result<Stream> create(int device);
+    Stream(Stream&&) noexcept;
+    Stream& operator=(Stream&&) noexcept;
+    ~Stream();
+
+    cudaStream_t get() const { return stream_; }
+    int device() const { return device_; }
+    void sync() const;
+
+private:
+    Stream(cudaStream_t s, int device) : stream_(s), device_(device) {}
+    cudaStream_t stream_ = nullptr;
+    int device_ = -1;
+};
+
+class Event {
+public:
+    // Timing events cost more to record; step phase timings use them, fences don't.
+    static Result<Event> create(int device, bool timing);
+    Event(Event&&) noexcept;
+    Event& operator=(Event&&) noexcept;
+    ~Event();
+
+    void record(const Stream& stream);
+    void make_wait(const Stream& stream) const; // `stream` waits for this event
+    bool done() const;
+    void sync() const;
+    float elapsed_ms_since(const Event& start) const;
+    cudaEvent_t get() const { return event_; }
+
+private:
+    Event(cudaEvent_t e, int device) : event_(e), device_(device) {}
+    cudaEvent_t event_ = nullptr;
+    int device_ = -1;
+};
+
+// A captured CUDA graph. Every doorbell op captured into it is patched to the current step's
+// sequence number at launch (values baked in at capture break on the second replay).
+class Graph {
+public:
+    static void begin_capture(const Stream& stream);
+    static Result<Graph> end_capture(const Stream& stream);
+    Graph(Graph&&) noexcept;
+    Graph& operator=(Graph&&) noexcept;
+    ~Graph();
+
+    void launch(const Stream& stream, uint64_t step_seq);
+
+private:
+    struct Impl;
+    explicit Graph(Impl* impl) : impl_(impl) {}
+    Impl* impl_ = nullptr;
+};
+
+} // namespace am::gpu

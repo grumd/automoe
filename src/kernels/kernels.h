@@ -1,0 +1,61 @@
+#pragma once
+
+// Conventions for every kernel entry point in this module:
+// - A free function taking raw device pointers, explicit sizes and a cudaStream_t last. Kernels never
+//   allocate, never synchronize, and know nothing about models, layers or where memory came from.
+// - Activations are fp32, row-major [n_tokens, n] and contiguous unless a stride argument says otherwise.
+//   This matches llama.cpp's CUDA path, so per-layer parity is exact up to accumulation order.
+// - Weights are consumed in GGUF layout, described by WeightView or BankView.
+// - Scratch memory comes from the caller as a Workspace sized by the matching *_workspace_bytes().
+// - Every entry point must be capturable in a CUDA graph.
+//
+// The quantized matmul family is declared here. Model ops (norms, RoPE, GDN, QSA, HC, PLE, router,
+// sampler) are added by their implementation tasks in their own headers, following these conventions.
+
+#include "gguf/quant.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <driver_types.h>
+
+namespace am::kernels {
+
+struct WeightView {
+    const void* data = nullptr; // device-accessible: VRAM or mapped pinned host memory (zero-copy)
+    QuantType type = QuantType::F32;
+    int64_t n_in = 0;  // ne[0]
+    int64_t n_out = 0; // ne[1]
+    uint64_t row_bytes = 0;
+};
+
+// n same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at data + i * matrix_bytes.
+struct BankView {
+    const void* data = nullptr;
+    QuantType type = QuantType::F32;
+    int64_t n_in = 0;
+    int64_t n_out = 0;
+    uint64_t row_bytes = 0;
+    uint64_t matrix_bytes = 0;
+};
+
+struct Workspace {
+    void* data = nullptr;
+    size_t bytes = 0;
+};
+
+// Whether this build has GPU and CPU kernels for `type`. The loader rejects models with unsupported types.
+bool gpu_supports(QuantType type);
+bool cpu_supports(QuantType type);
+
+// y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens.
+size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
+void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
+
+// Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
+// y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
+// are left untouched), which lets one launch cover only the routes resident in a given bank.
+size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens, int n_routes);
+void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes, float* y,
+                Workspace ws, cudaStream_t stream);
+
+} // namespace am::kernels

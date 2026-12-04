@@ -1,0 +1,33 @@
+#pragma once
+
+#include "base/result.h"
+#include "gpu/stream.h"
+
+#include <cstdint>
+
+namespace am::gpu {
+
+// A monotonically increasing 64-bit counter in mapped pinned memory, rung and awaited by GPU streams
+// (stream memops) and CPU threads (plain atomics). Values are step sequence numbers, starting at 1:
+// a wait for `v` passes once the counter is >= v. Inside a graph capture the value is a placeholder
+// that Graph::launch patches to the step's sequence number.
+class Doorbell {
+public:
+    static Result<Doorbell> create();
+    Doorbell(Doorbell&&) noexcept;
+    Doorbell& operator=(Doorbell&&) noexcept;
+    ~Doorbell();
+
+    void gpu_ring(const Stream& stream, uint64_t value) const;
+    void gpu_wait(const Stream& stream, uint64_t value) const;
+
+    void cpu_ring(uint64_t value) const;
+    void cpu_wait(uint64_t value) const; // spins with pause: callers sleep on a futex between steps instead
+    uint64_t load() const;
+
+private:
+    explicit Doorbell(uint64_t* counter) : counter_(counter) {}
+    uint64_t* counter_ = nullptr;
+};
+
+} // namespace am::gpu

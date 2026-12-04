@@ -1,0 +1,44 @@
+#pragma once
+
+#include "base/result.h"
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace am::gpu {
+
+struct PcieLink {
+    int gen = 0;
+    int width = 0;
+};
+
+struct DeviceInfo {
+    int ordinal = 0;
+    std::string name;
+    int cc_major = 0;
+    int cc_minor = 0;
+    int sm_count = 0;
+    size_t vram_total = 0;
+    std::string pci_bus_id;
+    PcieLink link_max; // from sysfs max_link_speed; max_link_width can overstate the slot (measured), see link_now
+    bool vmm = false;      // CUDA virtual memory management
+    bool memops64 = false; // 64-bit stream memops (doorbells)
+};
+
+// All visible devices. Fails if the CUDA driver is missing.
+Result<std::vector<DeviceInfo>> list_devices();
+
+// The link's current state. Idle links drop to Gen1 after 1-3 s and need 100-250 ms of traffic to
+// return to full speed (measured), so callers measuring bandwidth wake the link first.
+PcieLink read_link_now(const std::string& pci_bus_id);
+
+bool can_access_peer(int device, int peer);
+
+// Makes `device` current for the calling thread. The engine thread switches between devices per launch.
+void set_device(int device);
+
+// Checks the last CUDA error and calls fatal() on any: CUDA errors are unrecoverable (ARCHITECTURE.md section 9).
+void check_last_error(const char* what);
+
+} // namespace am::gpu
