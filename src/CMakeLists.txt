@@ -1,6 +1,7 @@
 # Modules are added bottom-up with automoe_module() as their tasks land (see AGENTS.md layering).
 
 automoe_module(base SOURCES base/cpu.cpp base/log.cpp)
+automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
 
 add_executable(automoe app/main.cpp)
 automoe_warnings(automoe)
