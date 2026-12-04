@@ -21,7 +21,7 @@ struct DeviceInfo {
     int sm_count = 0;
     size_t vram_total = 0;
     std::string pci_bus_id;
-    PcieLink link_max; // from sysfs max_link_speed; max_link_width can overstate the slot (measured), see link_now
+    PcieLink link_max;     // from sysfs max_link_speed; max_link_width can overstate the slot (measured), see link_now
     bool vmm = false;      // CUDA virtual memory management
     bool memops64 = false; // 64-bit stream memops (doorbells)
 };

@@ -15,10 +15,10 @@ namespace am {
 // One sequence's part of a step. Decode steps have n_tokens = 1 (or W when verifying a draft);
 // a prefill chunk is one sequence with many tokens (ARCHITECTURE.md section 5).
 struct SeqSlice {
-    int state_slot = 0;            // StateSlots index
-    int first_token = 0;           // into StepPlan::tokens
+    int state_slot = 0;  // StateSlots index
+    int first_token = 0; // into StepPlan::tokens
     int n_tokens = 0;
-    int64_t start_pos = 0;         // position of the first token
+    int64_t start_pos = 0;             // position of the first token
     std::span<const int32_t> kv_pages; // pages covering [0, start_pos + n_tokens)
 };
 

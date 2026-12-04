@@ -16,8 +16,8 @@ namespace am {
 // changing callers.
 struct KvGeometry {
     int n_attn_layers = 0;
-    int page_tokens = 0;          // a multiple of the QSA compress ratio
-    size_t bytes_per_token = 0;   // per layer: K, V and indexer key rows
+    int page_tokens = 0;        // a multiple of the QSA compress ratio
+    size_t bytes_per_token = 0; // per layer: K, V and indexer key rows
 };
 
 enum class PageLocation : uint8_t { Vram, Host };
@@ -54,7 +54,7 @@ public:
 
     size_t bytes_per_slot() const;
     void* slot(int index) const; // device pointer
-    int allocate();               // -1 when full
+    int allocate();              // -1 when full
     void release(int index);
 
 private:

@@ -52,8 +52,8 @@ public:
     MoeExecutor& operator=(MoeExecutor&&) noexcept;
     ~MoeExecutor();
 
-    void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens, float* out,
-             cudaStream_t stream);
+    void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
+             float* out, cudaStream_t stream);
 
 private:
     struct Impl;

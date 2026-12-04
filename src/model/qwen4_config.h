@@ -46,7 +46,7 @@ struct Qwen4Config {
     // GDN (linear attention)
     int ssm_conv_kernel = 0;
     int ssm_inner = 0;
-    int ssm_state = 0;   // key head dim
+    int ssm_state = 0;    // key head dim
     int ssm_n_v_head = 0; // time_step_rank
     int ssm_n_k_head = 0; // group_count
 

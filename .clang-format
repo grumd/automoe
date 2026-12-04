@@ -6,3 +6,5 @@ AllowShortFunctionsOnASingleLine: Inline
 AllowShortIfStatementsOnASingleLine: Never
 IncludeBlocks: Regroup
 SortIncludes: CaseSensitive
+BreakTemplateDeclarations: Yes
+AccessModifierOffset: -4
