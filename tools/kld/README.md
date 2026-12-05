@@ -1,6 +1,6 @@
 # KLD reference
 
-The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it, and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files. Results and command lines: `docs/reference/kld.md`.
+The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it (K = 2048, chosen by `kcheck`), and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files. Results and command lines: `docs/reference/kld.md`.
 
 - `kld.cpp`, `CMakeLists.txt`: the `kld` program, two modes (`record`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
 - `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. Every step skips what is already done, per part or per transcript, so a stopped run resumes.
@@ -32,10 +32,10 @@ python3 -I tools/kld/kld.py record                    # the BF16 reference, all 
 python3 -I tools/kld/kld.py manifest
 python3 -I tools/kld/kld.py score q4-fused            # one candidate run; runs are listed in RUNS in kld.py
 python3 -I tools/kld/kld.py table q4-fused q4-unfused # Markdown tables of finished runs
-python3 -I tools/kld/kld.py kcheck                    # the K validation (writes and then deletes ~13 GB)
+python3 -I tools/kld/kld.py kcheck                    # the K validation (writes, then deletes, 12.7 GB; delete kcheck/ to redo)
 ```
 
-- GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs.
+- GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `record` 19 min, `score` 5 min for UD-Q4_K_XL and 17 min for BF16.
 - Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
 - Delete an output to redo it. `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
 - The transcripts are not reproducible token for token: llama-server batches 16 requests whose logits depend on the batch. They are the corpus, so they are kept and hashed, never regenerated for a comparison.
@@ -51,8 +51,8 @@ Header, one `key value` per line; the value is the rest of the line:
 automoe-kld 1                       first line, the format version
 part chat
 n_vocab 248320
-k 128                               entries per record
-record_bytes 1032                   8 + 8 * k
+k 2048                              entries per record
+record_bytes 16392                  8 + 8 * k
 n_seq 40
 model <path of the reference GGUF>
 command <the kld command line, including llama.cpp's arguments>
@@ -100,7 +100,7 @@ Per part, per sequence, and for chat transcripts per span (`prompt`: positions p
 | `wiki` | 12 x 4096 | 49,152 | the start of the wikitext-2 test set (`wiki.test.raw`) |
 | `code` | 24 x 4096 | 98,304 | whole files concatenated per language, each preceded by a comment with its path: C++ 4, Python 4, Rust 4, TypeScript 4, Go 4, shell 2, SQL 2 |
 | `text` | 25 x 4096 | 102,400 | English prose 2, dialogue 2 (Hamlet, Plato), math as LaTeX 3, science 3, Chinese 3, Japanese 2, Russian 3, Hebrew 2, French 2, German 2, Spanish 1 |
-| `chat` | 40 | see `docs/reference/kld.md` | `prompts/*.json` rendered with the GGUF's chat template, reasoning on, plus BF16's sampled answer |
+| `chat` | 40 | 92,707 (4,511 prompt + 88,196 generated) | `prompts/*.json` rendered with the GGUF's chat template, reasoning on, plus BF16's sampled answer |
 | `long` | 2 x 131072 | 262,144 | one prose document, one code repository |
 
 Each sequence starts at the start of its text and the next sequence continues where it ended. Text from Project Gutenberg is cut between its `*** START OF` and `*** END OF` lines (the licence is not included); the LaTeX book between `\mainmatter` and `\backmatter`. Line ends are LF. Text is tokenized with `llama-tokenize --no-bos --no-parse-special` (BF16's vocabulary; the vocab has no BOS), so special-token text in a source stays plain text.
