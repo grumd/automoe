@@ -52,7 +52,9 @@ def main():
         wall = time.perf_counter() - t0
         # turn 0 prefills the whole session start cold; later turns show prefix reuse
         ttft = sum(t['ttft_s'] for t in turns[1:]) / (len(turns) - 1)
-        rate = sum(t['decode_tps'] for t in turns) / len(turns)
+        # a 1-token reply has no decode rate
+        tps = [t['decode_tps'] for t in turns if t['decode_tps'] is not None]
+        rate = sum(tps) / len(tps) if tps else None
         client.record('agent_turns', session=rep, turn='total', turns=args.turns, wall_s=wall,
                       ttft_first_s=turns[0]['ttft_s'], ttft_mean_rest_s=ttft, decode_tps_mean=rate,
                       prompt_tokens_last=turns[-1]['prompt_tokens'],

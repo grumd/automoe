@@ -81,20 +81,19 @@ class Client:
         finally:
             conn.close()
 
-    def chat(self, messages, max_tokens, ignore_eos=True):
-        """One streamed chat completion at temperature 0 with thinking off. Returns the timings, token counts and
-        the reply text. Raises RuntimeError on an HTTP error (for example a prompt longer than the context)."""
+    def chat(self, messages, max_tokens):
+        """One streamed chat completion at temperature 0, thinking off, ignore_eos. Returns the timings and token
+        counts. Raises RuntimeError on an HTTP error (for example a prompt longer than the context) or when the server
+        sends no usage."""
         body = {'model': self.model, 'messages': messages, 'max_tokens': max_tokens, 'temperature': 0,
-                'stream': True, 'stream_options': {'include_usage': True},
+                'stream': True, 'stream_options': {'include_usage': True}, 'ignore_eos': True,
                 'chat_template_kwargs': {'enable_thinking': False}}
-        if ignore_eos:
-            body['ignore_eos'] = True
         t0 = time.perf_counter()
         conn, r = self._request('POST', '/v1/chat/completions', body)
         try:
             if r.status != 200:
                 raise RuntimeError(f'HTTP {r.status}: {r.read()[:500]!r}')
-            arrivals, text, usage, timings, finish = [], [], None, None, None
+            arrivals, usage, timings, finish = [], None, None, None
             while line := r.readline():
                 t = time.perf_counter()
                 if not line.startswith(b'data: '):
@@ -112,17 +111,18 @@ class Client:
                     piece = (delta.get('content') or '') + (delta.get('reasoning_content') or '')
                     if piece or delta.get('tool_calls'):
                         arrivals.append(t)
-                        text.append(delta.get('content') or '')
                     finish = choice.get('finish_reason') or finish
             t_end = time.perf_counter()
         finally:
             conn.close()
         if not arrivals:
             raise RuntimeError('no tokens streamed')
-        n = (usage or {}).get('completion_tokens') or len(arrivals)
+        if not usage or not usage.get('completion_tokens'):
+            raise RuntimeError('the server sent no usage (stream_options.include_usage): token counts unknown')
+        n = usage['completion_tokens']
         span = arrivals[-1] - arrivals[0]
         return {
-            'prompt_tokens': (usage or {}).get('prompt_tokens'),
+            'prompt_tokens': usage.get('prompt_tokens'),
             'completion_tokens': n,
             'stream_chunks': len(arrivals),
             'ttft_s': arrivals[0] - t0,
@@ -130,7 +130,6 @@ class Client:
             'wall_s': t_end - t0,
             'finish_reason': finish,
             'server_timings': timings,
-            'text': ''.join(text),
         }
 
     def record(self, bench, **fields):
@@ -139,7 +138,6 @@ class Client:
         rec = {'bench': bench, 'server': a.server, 'server_version': self.version, 'model_file': a.model_file,
                'model_id': self.model, 'server_cmd': a.server_cmd, 'gpus': a.gpus, 'url': a.url,
                'session_started': self.started, 'time': now(), **fields}
-        rec.pop('text', None)
         with open(a.out, 'a') as f:
             f.write(json.dumps(rec) + '\n')
         return rec

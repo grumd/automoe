@@ -25,7 +25,7 @@ Common arguments (all scripts):
 | `--out` | JSONL file the records are appended to (large result sets go in `$AUTOMOE_TEST_DATA/bench/`) |
 | `--repeat` | timed runs per measurement (default 3) |
 
-Every request is a streamed chat completion at temperature 0 with `chat_template_kwargs: {"enable_thinking": false}` and `stream_options: {"include_usage": true}`. Speed doesn't depend on whether the model thinks, and thinking off keeps the agent history identical to what the model generated.
+Every request is a streamed chat completion at temperature 0 with `chat_template_kwargs: {"enable_thinking": false}` and `stream_options: {"include_usage": true}`; a server that sends no `usage` is an error, since the token counts come from it. Speed doesn't depend on whether the model thinks, and replies without a reasoning part are shorter to read in the records.
 
 | script | what it does | extra arguments |
 |---|---|---|
@@ -35,7 +35,7 @@ Every request is a streamed chat completion at temperature 0 with `chat_template
 
 Each script prints the median and the spread (`(max - min) / median`) of its repeats.
 
-Decode and prefill repeats send the same prompt, so they get the same text back and agree closely, unless the server drafts speculatively and its acceptance varies from run to run. Agent sessions can't repeat exactly: the unique first line changes every reply, and with it the experts each turn routes to. On a server with an expert cache that alone moves a session's decode rate by 5-8%. Compare agent numbers by their medians over sessions, and check them against a second run of the script.
+Decode and prefill repeats send the same prompt, so they get the same text back and agree closely, unless the server drafts speculatively and its acceptance varies from run to run. Agent sessions read identical prompts apart from the unique first line, which changes the replies a little. With the scripted history, llama.cpp's sessions agree within 0.3-1.7% in wall time and decode rate, and two runs of the script within 0.4%. Compare agent numbers by their medians over sessions, and check them against a second run of the script.
 
 `ignore_eos` is sent everywhere, but not every server honours it (Strata's chat endpoint doesn't): check `completion_tokens` before comparing wall times.
 
