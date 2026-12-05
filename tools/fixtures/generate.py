@@ -21,6 +21,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -109,6 +110,8 @@ def step_chat():
             if server.poll() is not None:
                 sys.exit('llama-server exited during startup')
             time.sleep(0.5)
+        else:
+            sys.exit(f'llama-server not healthy on port {SERVER_PORT} after 300 s')
         for chat in sorted((HERE / 'chats').glob('*.json')):
             body = json.loads(chat.read_text(encoding='utf-8'))
             prompt = post('/apply-template', body)['prompt']
@@ -148,7 +151,9 @@ def step_tokenizer():
 def step_dump(name):
     prompt, opts, n_ctx, n_ub = DUMPS[name]
     out = OUT / 'dump' / name
-    out.mkdir(parents=True, exist_ok=True)
+    # start empty so that no stale file reaches the manifest
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
     t0 = time.time()
     # repo paths relative to the repo root, so that run.txt does not depend on the checkout location
     rel = lambda p: p.relative_to(REPO) if p.is_relative_to(REPO) else p

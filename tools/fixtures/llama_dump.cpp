@@ -83,9 +83,9 @@ bool dump_tensor(DumpState& st, ggml_tensor* t) {
 
     // keep[i]: index along `axis` in this slice; rows[i]: its global position (no rows: no token axis)
     std::vector<int64_t> keep, rows;
+    const int64_t first = std::max(st.out_first, st.ub_first);
+    const int64_t n_out = std::max<int64_t>(0, st.ub_first + st.ub_n - first);
     if (std::strcmp(t->name, "result_output") == 0) {
-        const int64_t first = std::max(st.out_first, st.ub_first);
-        const int64_t n_out = std::max<int64_t>(0, st.ub_first + st.ub_n - first);
         if (t->ne[axis] != n_out && !(n_out == 0 && ggml_nelements(t) == 0)) {
             LOG_ERR("%s: result_output has %lld rows, expected %lld\n", __func__, (long long)t->ne[axis],
                     (long long)n_out);
@@ -108,6 +108,11 @@ bool dump_tensor(DumpState& st, ggml_tensor* t) {
         }
     } else if (st.sliced) {
         LOG_ERR("%s: %s has no token axis and the prompt spans several slices\n", __func__, t->name);
+        return false;
+    } else if (n_out < st.ub_n && t->ne[axis] == n_out) {
+        // likely cropped to the output rows (result_norm), which only result_output is labeled for
+        LOG_ERR("%s: %s looks cropped to the %lld output rows; dump it with --outputs 0\n", __func__, t->name,
+                (long long)n_out);
         return false;
     } else {
         for (int64_t i = 0; i < t->ne[axis]; ++i) {
@@ -221,11 +226,15 @@ bool write_dump(const DumpState& st, const std::string& dir) {
     return ok;
 }
 
-std::string read_file(const std::string& path) {
+bool read_file(const std::string& path, std::string& out) {
     std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
     std::stringstream ss;
     ss << in.rdbuf();
-    return ss.str();
+    out = ss.str();
+    return true;
 }
 
 } // namespace
@@ -280,6 +289,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::string prompt;
+    if (!read_file(prompt_path, prompt)) {
+        LOG_ERR("cannot read the prompt file %s\n", prompt_path.c_str());
+        return 1;
+    }
+
     DumpState st;
     st.names = std::regex(names);
     st.edge = edge;
@@ -298,7 +313,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::string prompt = read_file(prompt_path);
     const llama_vocab* vocab = llama_model_get_vocab(model);
     const std::vector<llama_token> tokens = common_tokenize(vocab, prompt, llama_vocab_get_add_bos(vocab), true);
     st.n_tokens = (int64_t)tokens.size();
@@ -374,8 +388,7 @@ int main(int argc, char** argv) {
         run << "device " << d << ": " << ggml_backend_dev_name(dev) << " (" << ggml_backend_dev_description(dev)
             << ")\n";
     }
-    run << "layers: " << n_layer << " trunk + " << llama_model_n_layer_nextn(model)
-        << " MTP; MTP not run: llama.cpp skips the blk." << n_layer << " tensors and builds only the trunk graph\n";
+    run << "layers: " << n_layer << " trunk + " << llama_model_n_layer_nextn(model) << " MTP\n";
 
     llama_perf_context_print(ctx);
     llama_backend_free();

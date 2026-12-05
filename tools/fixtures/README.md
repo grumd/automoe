@@ -15,7 +15,8 @@ python3 -I tools/fixtures/generate.py short      # one step; steps: build chat t
 - The GPU steps (`short`, `code`, `long`, `kld`) run on GPU 0 (`CUDA_VISIBLE_DEVICES=0`) under `flock /tmp/automoe-gpu.lock`.
 - Only `manifest` writes `manifest.sha256`. To check that a step reproduces its files, run the step, then `sha256sum -c --ignore-missing`.
 - Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory).
-- `kld/perplexity.log` holds timings and is the only file left out of the manifest.
+- The `.log` files hold timings and are left out of the manifest: `kld/perplexity.log` (the base run) and `kld/kld-unfused-vs-base.log` (the fusion-off KLD floor, see the Outcome).
+- The `run.txt` files hold the absolute paths of `$AUTOMOE_TEST_DATA` and the model files, so they reproduce byte for byte only with the same locations.
 
 Model settings shared by the dumps and the KLD run: `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` (dense weights, KV and compute on the GPU; routed experts in RAM, which llama.cpp copies to the GPU per ubatch for batches of 32 tokens and more). The MTP block (`blk.40`) is never run: llama.cpp skips its tensors at load ("unused tensor") and builds only the trunk graph.
 
@@ -37,7 +38,7 @@ Written by `llama_dump`, which installs a `cb_eval` callback and decodes one pro
 | dump | prompt | tensors | rows | size |
 |---|---|---|---|---|
 | `short` | `chat/system_user.prompt.txt`, 54 tokens | every node named by `cb()`: 2,282 tensors, all layers, plus `model.input_embed`, `hc_init`, `ple_embd`, `h_nextn`, `result_norm`, `result_output` (logits for every position) | all | 1.70 GB |
-| `code` | `prompts/code.txt`, 1,835 tokens | `layer_inp`, `attn_output`, `linear_attn_out`, `ffn_out`, `l_last` of every layer, `result_output` | first 64 and last 64 positions (the full dump would be ~103 MB per layer); logits for the last 64 | 420 MB |
+| `code` | `prompts/code.txt`, 1,835 tokens | `layer_inp`, `attn_output`, `linear_attn_out`, `ffn_out`, `l_last` of every layer, `result_output` | first 64 and last 64 positions (all rows would be 105.2 MB per QSA layer, 135.3 MB per GDN layer); logits for the last 64 | 420 MB |
 | `long` | `prompts/long.txt`, 16,029 tokens | `l_last` of every layer, `result_output` | first 64 and last 64 positions; logits for the last 64 | 231 MB |
 
 Files in each directory:
@@ -48,7 +49,7 @@ Files in each directory:
   - `type` is `f32` or `i32`; the shape is the dumped one; `offset` is the byte offset in `tensors.bin`.
   - `rows` is `all`, or the token positions held along the outermost axis with `ne > 1`, as inclusive ranges (`0-63,1771-1834`). For `result_output` that axis holds the positions that have logits.
 - `tokens.txt`: the prompt token ids, space separated (tokenized with special-token parsing, no BOS: the vocab has `add_bos_token = false`).
-- `run.txt`: the exact command line, llama.cpp build, `n_ctx`, `n_batch`, `n_ubatch`, the ubatches the prompt was decoded in, flash attention, threads, devices, and the MTP note. No timings, so it is reproducible too.
+- `run.txt`: the exact command line, llama.cpp build, `n_ctx`, `n_batch`, `n_ubatch`, the ubatches the prompt was decoded in, flash attention, threads, devices, and the trunk and MTP layer counts. No timings, so it is reproducible too.
 
 Names are llama.cpp's: `name-il` for layer `il`, `name` for global nodes. When a name labels more than one node in a graph, later ones get `#1`, `#2`: the HC mixer before the FFN is `hc_norm-il#1` (`hc_gate`, `hc_mixed`, `hc_inject` likewise), the attention one has no suffix; `Kcur-il` is the K projection and `Kcur-il#1` the K after norm and RoPE (`Vcur` likewise); `conv_state_at-1#1` is the PLE conv history. A few names mean different things by layer kind: on GDN layers `attn_output-il` is the gated delta rule output `[128, 32, T]` (from `delta-net-base.cpp`) and `linear_attn_out-il` the layer's token-mixer output; on QSA layers `attn_output-il` is the token-mixer output. `layer_inp-il` is the mean over the 4 HC streams of the residual entering layer `il`; llama.cpp builds it only on request (`llama_set_embeddings_layer_inp`), so it is in `short` and `code` only.
 
