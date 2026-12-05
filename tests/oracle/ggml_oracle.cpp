@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml-cuda.h>
@@ -37,14 +38,16 @@ struct Graph {
     ggml_tensor* out = nullptr;
 
     Graph(std::span<const Input> inputs, const BuildOp& build, int n_ops) {
-        const size_t n_tensors = inputs.size() + size_t(n_ops) * 4;
-        const ggml_init_params params = {
-            n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(size_t(n_ops) * 4, false), nullptr, true};
+        const size_t per_op = 32;
+        const size_t n_tensors = inputs.size() + size_t(n_ops) * per_op;
+        const ggml_init_params params = {n_tensors * ggml_tensor_overhead() +
+                                             ggml_graph_overhead_custom(size_t(n_ops) * per_op, false),
+                                         nullptr, true};
         ctx = ggml_init(params);
         std::vector<ggml_tensor*> in;
         for (const Input& i : inputs)
             in.push_back(ggml_new_tensor_4d(ctx, i.type, i.ne[0], i.ne[1], i.ne[2], i.ne[3]));
-        graph = ggml_new_graph_custom(ctx, size_t(n_ops) * 4, false);
+        graph = ggml_new_graph_custom(ctx, size_t(n_ops) * per_op, false);
         for (int k = 0; k < n_ops; ++k) {
             out = build(ctx, in);
             ggml_build_forward_expand(graph, out);
@@ -71,6 +74,22 @@ struct Graph {
 
 } // namespace
 
+std::vector<float> Output::as_f32() const {
+    if (type != GGML_TYPE_F32)
+        die("Output::as_f32: tensor is not f32");
+    std::vector<float> v(bytes.size() / sizeof(float));
+    std::memcpy(v.data(), bytes.data(), bytes.size());
+    return v;
+}
+
+std::vector<int32_t> Output::as_i32() const {
+    if (type != GGML_TYPE_I32)
+        die("Output::as_i32: tensor is not i32");
+    std::vector<int32_t> v(bytes.size() / sizeof(int32_t));
+    std::memcpy(v.data(), bytes.data(), bytes.size());
+    return v;
+}
+
 std::vector<float> run(std::span<const Input> inputs, const BuildOp& build) {
     const Graph g(inputs, build, 1);
     if (g.out->type != GGML_TYPE_F32)
@@ -79,6 +98,43 @@ std::vector<float> run(std::span<const Input> inputs, const BuildOp& build) {
     std::vector<float> result(size_t(ggml_nelements(g.out)));
     ggml_backend_tensor_get(g.out, result.data(), 0, ggml_nbytes(g.out));
     return result;
+}
+
+std::vector<Output> run_multi(std::span<const Input> inputs, const BuildMultiOp& build) {
+    const size_t cap = inputs.size() + 64;
+    const ggml_init_params params = {cap * ggml_tensor_overhead() + ggml_graph_overhead_custom(64, false), nullptr,
+                                     true};
+    ggml_context* ctx = ggml_init(params);
+    std::vector<ggml_tensor*> in;
+    for (const Input& i : inputs)
+        in.push_back(ggml_new_tensor_4d(ctx, i.type, i.ne[0], i.ne[1], i.ne[2], i.ne[3]));
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
+    std::vector<ggml_tensor*> outs = build(ctx, in);
+    for (ggml_tensor* o : outs)
+        ggml_build_forward_expand(graph, o);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend());
+    if (buffer == nullptr)
+        die("backend allocation failed");
+    for (size_t k = 0; k < inputs.size(); ++k)
+        ggml_backend_tensor_set(in[k], inputs[k].data, 0, ggml_nbytes(in[k]));
+    if (ggml_backend_graph_compute(backend(), graph) != GGML_STATUS_SUCCESS)
+        die("graph compute failed");
+    ggml_backend_synchronize(backend());
+    std::vector<Output> res;
+    res.reserve(outs.size());
+    for (ggml_tensor* o : outs) {
+        ggml_tensor* src = o;
+        while (src->view_src != nullptr)
+            src = src->view_src;
+        Output item;
+        item.type = src->type;
+        item.bytes.resize(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, item.bytes.data(), 0, ggml_nbytes(src));
+        res.push_back(std::move(item));
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return res;
 }
 
 double time_op(std::span<const Input> inputs, const BuildOp& build, int n_ops, int reps) {

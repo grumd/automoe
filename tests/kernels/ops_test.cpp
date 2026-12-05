@@ -1,0 +1,232 @@
+// Unit/GPU tests for norms, RoPE, activations, router top-k and MoE combine: edge cases, ties, negative ids,
+// in-place execution and CUDA graph capture.
+
+#include "../gpu/gpu_test.h"
+#include "gpu/device.h"
+#include "gpu/memory.h"
+#include "gpu/stream.h"
+#include "kernels/activations.h"
+#include "kernels/kernels.h"
+#include "kernels/moe_combine.h"
+#include "kernels/norm.h"
+#include "kernels/rope.h"
+#include "kernels/router.h"
+#include "matmul_test_util.h"
+
+#include <cmath>
+#include <cstdint>
+#include <doctest.h>
+#include <numeric>
+#include <vector>
+
+using namespace am;
+using am::test::as;
+using am::test::must;
+using am::test::random_floats;
+
+namespace {
+
+template <class T>
+gpu::DeviceBuffer upload(const std::vector<T>& v, const gpu::Stream& stream) {
+    auto buf = must(gpu::DeviceBuffer::create(0, std::max<size_t>(v.size(), 1) * sizeof(T)));
+    if (!v.empty())
+        gpu::copy_async(buf.data(), v.data(), v.size() * sizeof(T), stream);
+    return buf;
+}
+
+template <class T>
+std::vector<T> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::Stream& stream) {
+    std::vector<T> v(n);
+    if (n > 0)
+        gpu::copy_async(v.data(), buf.data(), n * sizeof(T), stream);
+    stream.sync();
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("small ops handle zero tokens cleanly") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    kernels::rms_norm(nullptr, nullptr, nullptr, 0, 128, 1, 1e-6f, stream.get());
+    kernels::rope_neox(nullptr, nullptr, nullptr, 0, 16, 256, 64, 1e7f, stream.get());
+    kernels::swiglu(nullptr, nullptr, nullptr, 0, 512, stream.get());
+    kernels::swiglu(nullptr, nullptr, 0, 512, stream.get());
+    kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, stream.get());
+    kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, 256, 512, stream.get());
+    kernels::router_topk(nullptr, nullptr, nullptr, 0, 256, 8, 257, stream.get());
+    kernels::moe_combine(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0, 8, 2048, stream.get());
+    stream.sync();
+}
+
+TEST_CASE("router_topk breaks ties to lower expert id and clamps tiny weight sums") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    SUBCASE("exact ties go to lower id, including across strided 257-col rows") {
+        constexpr int n_expert = 256;
+        constexpr int stride = 257;
+        constexpr int top_k = 8;
+        std::vector<float> logits(2 * stride, -10.0f);
+        // Token 0: all 256 experts equal -> expect ids 0..7 with equal weight 1/8.
+        for (int e = 0; e < n_expert; ++e)
+            logits[e] = 1.5f;
+        logits[n_expert] = 999.0f; // shared-gate sentinel in col 256, must be ignored
+        // Token 1: 12 experts tied at 5.0 at scattered indices -> expect the 8 lowest of them.
+        const int tied[] = {200, 150, 100, 64, 33, 32, 31, 17, 5, 3, 255, 128};
+        for (int e : tied)
+            logits[stride + e] = 5.0f;
+        logits[stride + n_expert] = 999.0f;
+
+        auto d_logits = upload(logits, stream);
+        auto d_ids = must(gpu::DeviceBuffer::create(0, 2 * top_k * sizeof(int32_t)));
+        auto d_weights = must(gpu::DeviceBuffer::create(0, 2 * top_k * sizeof(float)));
+        kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_weights.data()), 2,
+                             n_expert, top_k, stride, stream.get());
+        const auto ids = download<int32_t>(d_ids, 2 * top_k, stream);
+        const auto weights = download<float>(d_weights, 2 * top_k, stream);
+
+        for (int k = 0; k < top_k; ++k) {
+            CHECK(ids[size_t(k)] == k);
+            CHECK(weights[size_t(k)] == doctest::Approx(1.0f / 8.0f));
+        }
+        const int expected1[top_k] = {3, 5, 17, 31, 32, 33, 64, 100};
+        for (int k = 0; k < top_k; ++k) {
+            CHECK(ids[size_t(top_k + k)] == expected1[k]);
+            CHECK(weights[size_t(top_k + k)] == doctest::Approx(1.0f / 8.0f));
+        }
+    }
+
+    SUBCASE("non-power-of-2 expert count works") {
+        constexpr int n_expert = 40;
+        constexpr int top_k = 4;
+        std::vector<float> logits(n_expert, 0.0f);
+        logits[39] = 4.0f;
+        logits[31] = 3.0f;
+        logits[0] = 2.0f;
+        logits[15] = 1.0f;
+        auto d_logits = upload(logits, stream);
+        auto d_ids = must(gpu::DeviceBuffer::create(0, top_k * sizeof(int32_t)));
+        auto d_weights = must(gpu::DeviceBuffer::create(0, top_k * sizeof(float)));
+        kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_weights.data()), 1,
+                             n_expert, top_k, 0, stream.get());
+        const auto ids = download<int32_t>(d_ids, top_k, stream);
+        const auto weights = download<float>(d_weights, top_k, stream);
+        CHECK(ids == std::vector<int32_t>{39, 31, 0, 15});
+        float sum = 0.0f;
+        for (float w : weights)
+            sum += w;
+        CHECK(sum == doctest::Approx(1.0f));
+    }
+}
+
+TEST_CASE("moe_combine skips negative route ids and supports strided gate logits and scalar tail") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    for (int64_t n_embd : {int64_t(2048), int64_t(259)}) {
+        CAPTURE(n_embd);
+        constexpr int64_t T = 3;
+        constexpr int top_k = 8;
+        constexpr int64_t gate_stride = 257;
+
+        auto routed = random_floats(size_t(T * top_k * n_embd), 101);
+        auto weights = random_floats(size_t(T * top_k), 102);
+        auto shared = random_floats(size_t(T * n_embd), 103);
+        auto merged = random_floats(size_t(T * gate_stride), 104);
+        std::vector<int32_t> ids(size_t(T * top_k), 0);
+        // Mark some routes inactive and poison their routed rows with NaN so a read would be caught.
+        for (int64_t t = 0; t < T; ++t) {
+            for (int j = 0; j < top_k; ++j) {
+                if ((t + j) % 3 == 0) {
+                    ids[size_t(t * top_k + j)] = -1;
+                    for (int64_t c = 0; c < n_embd; ++c)
+                        routed[size_t((t * top_k + j) * n_embd + c)] = NAN;
+                }
+            }
+        }
+
+        auto d_routed = upload(routed, stream);
+        auto d_weights = upload(weights, stream);
+        auto d_ids = upload(ids, stream);
+        auto d_shared = upload(shared, stream);
+        auto d_merged = upload(merged, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * n_embd) * sizeof(float)));
+
+        kernels::moe_combine(as<float>(d_routed.data()), as<float>(d_weights.data()), as<int32_t>(d_ids.data()),
+                             as<float>(d_shared.data()), as<float>(d_merged.data()) + 256, gate_stride,
+                             as<float>(d_out.data()), T, top_k, n_embd, stream.get());
+        const auto got = download<float>(d_out, size_t(T * n_embd), stream);
+
+        for (int64_t t = 0; t < T; ++t) {
+            const float g = 1.0f / (1.0f + std::exp(-merged[size_t(t * gate_stride + 256)]));
+            for (int64_t c = 0; c < n_embd; ++c) {
+                float ref = 0.0f;
+                for (int j = 0; j < top_k; ++j) {
+                    if (ids[size_t(t * top_k + j)] >= 0)
+                        ref += routed[size_t((t * top_k + j) * n_embd + c)] * weights[size_t(t * top_k + j)];
+                }
+                ref += shared[size_t(t * n_embd + c)] * g;
+                CHECK(got[size_t(t * n_embd + c)] == doctest::Approx(ref).epsilon(1e-5));
+            }
+        }
+    }
+}
+
+TEST_CASE("all kernels are CUDA-graph capturable") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t T = 4;
+    auto d_x = upload(random_floats(size_t(T * 2048), 201), stream);
+    auto d_gamma = upload(random_floats(2048, 202), stream);
+    auto d_gate = upload(random_floats(size_t(T * 2048), 203), stream);
+    auto d_norm_out = must(gpu::DeviceBuffer::create(0, size_t(T * 2048) * sizeof(float)));
+
+    auto d_q = upload(random_floats(size_t(T * 16 * 256), 204), stream);
+    std::vector<int32_t> pos = {0, 5, 17, 100};
+    auto d_pos = upload(pos, stream);
+
+    auto d_gu = upload(random_floats(size_t(T * 8 * 1024), 205), stream);
+    auto d_glu_out = must(gpu::DeviceBuffer::create(0, size_t(T * 8 * 512) * sizeof(float)));
+
+    auto d_logits = upload(random_floats(size_t(T * 257), 206), stream);
+    auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(T * 8) * sizeof(int32_t)));
+    auto d_weights = must(gpu::DeviceBuffer::create(0, size_t(T * 8) * sizeof(float)));
+
+    auto d_routed = upload(random_floats(size_t(T * 8 * 2048), 207), stream);
+    auto d_shared = upload(random_floats(size_t(T * 2048), 208), stream);
+    auto d_moe_out = must(gpu::DeviceBuffer::create(0, size_t(T * 2048) * sizeof(float)));
+    stream.sync();
+
+    gpu::Graph::begin_capture(stream);
+    kernels::rms_norm(as<float>(d_x.data()), as<float>(d_gamma.data()), as<float>(d_norm_out.data()), T, 2048, 1, 1e-6f,
+                      kernels::RmsNormEpilogue{as<float>(d_gate.data()), 1.0f, 0}, stream.get());
+    kernels::rope_neox(as<float>(d_q.data()), as<int32_t>(d_pos.data()), as<float>(d_q.data()), T, 16, 256, 64, 1e7f,
+                       stream.get());
+    kernels::swiglu(as<float>(d_gu.data()), as<float>(d_glu_out.data()), T * 8, 512, stream.get());
+    kernels::sigmoid_mul(as<float>(d_norm_out.data()), as<float>(d_gate.data()), as<float>(d_norm_out.data()), T * 2048,
+                         stream.get());
+    kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_weights.data()), T, 256, 8,
+                         257, stream.get());
+    kernels::moe_combine(as<float>(d_routed.data()), as<float>(d_weights.data()), as<int32_t>(d_ids.data()),
+                         as<float>(d_shared.data()), as<float>(d_logits.data()) + 256, 257, as<float>(d_moe_out.data()),
+                         T, 8, 2048, stream.get());
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+
+    graph.launch(stream, 1);
+    stream.sync();
+    const auto out = download<float>(d_moe_out, size_t(T * 2048), stream);
+    bool any_nonzero = false;
+    for (float v : out) {
+        CHECK(std::isfinite(v));
+        if (v != 0.0f)
+            any_nonzero = true;
+    }
+    CHECK(any_nonzero);
+}

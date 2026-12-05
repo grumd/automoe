@@ -25,6 +25,19 @@ using BuildOp = std::function<ggml_tensor*(ggml_context* ctx, std::span<ggml_ten
 // Computes the op on CUDA device 0 and returns its f32 result.
 std::vector<float> run(std::span<const Input> inputs, const BuildOp& build);
 
+// Builds a multi-output graph (e.g. router top-k returning ids and weights).
+using BuildMultiOp = std::function<std::vector<ggml_tensor*>(ggml_context* ctx, std::span<ggml_tensor* const> in)>;
+
+struct Output {
+    ggml_type type = GGML_TYPE_F32;
+    std::vector<uint8_t> bytes;
+
+    std::vector<float> as_f32() const;
+    std::vector<int32_t> as_i32() const;
+};
+
+std::vector<Output> run_multi(std::span<const Input> inputs, const BuildMultiOp& build);
+
 // Seconds per op: a graph of n_ops copies of the op over the same inputs, computed reps times after 300 ms of
 // warm-up (GPU clocks);
 // the median wall-clock time of one compute (to synchronize) divided by n_ops.
