@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Translate into German, keeping the tone informal:\n\n\"Hey! Just wanted to let you know the meeting got moved to Thursday at 3. Bring the slides if you can, and don't worry about the budget numbers, Sarah's got them covered. Grab a coffee on the way, it's going to be a long one.\""
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

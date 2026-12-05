@@ -1,0 +1,76 @@
+{
+ "sources": {
+  "wikitext-2": {"url": "https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", "sha256": "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11", "licence": "CC BY-SA 3.0", "what": "WikiText-2 (raw), Merity et al. 2016"},
+  "fmt": {"url": "https://github.com/fmtlib/fmt/archive/refs/tags/11.0.2.tar.gz", "sha256": "6cb1e6d37bdcb756dbbe59be438790db409cdb4868c66e888d5df9f13f7c027f", "licence": "MIT", "what": "fmt 11.0.2"},
+  "requests": {"url": "https://github.com/psf/requests/archive/refs/tags/v2.32.3.tar.gz", "sha256": "f665576fc02d02e7b7f21630b915d70c14288f48decf76fad89b16a9f3975c42", "licence": "Apache-2.0", "what": "requests 2.32.3"},
+  "serde_json": {"url": "https://github.com/serde-rs/json/archive/refs/tags/v1.0.128.tar.gz", "sha256": "3d26f47324ccfe6a1d125fb2de41036b77bebdab3615f26666b3fd9320d936a9", "licence": "MIT OR Apache-2.0", "what": "serde_json 1.0.128"},
+  "zod": {"url": "https://github.com/colinhacks/zod/archive/refs/tags/v3.23.8.tar.gz", "sha256": "ecd3ac7eb5bac88202b1146c308c8bbd48e63fc64d6d7f14b5577dde5da02c48", "licence": "MIT", "what": "zod 3.23.8"},
+  "cobra": {"url": "https://github.com/spf13/cobra/archive/refs/tags/v1.8.1.tar.gz", "sha256": "5d45f6fcce63f9f4dd12b34a15669335a35ca3f7bf297ba465c3fbf62308e5fe", "licence": "Apache-2.0", "what": "cobra 1.8.1"},
+  "nvm": {"url": "https://github.com/nvm-sh/nvm/archive/refs/tags/v0.40.1.tar.gz", "sha256": "b1c750e61acfa6abe9f5ad504ba0e14a7f65c1f3afc69bf0e6051e4358f4a3df", "licence": "MIT", "what": "nvm 0.40.1"},
+  "pg-window-sql": {"url": "https://raw.githubusercontent.com/postgres/postgres/REL_16_4/src/test/regress/sql/window.sql", "sha256": "229d8f34b295982cc429026a70b29c8f8783f9543a3d2b4b9b85e016878953e6", "licence": "PostgreSQL License", "what": "PostgreSQL 16.4 regression test src/test/regress/sql/window.sql"},
+  "pg-join-sql": {"url": "https://raw.githubusercontent.com/postgres/postgres/REL_16_4/src/test/regress/sql/join.sql", "sha256": "a107f7172413924705266248f985ea3569dab1a908e21f31f3ae3e9237d3e3e2", "licence": "PostgreSQL License", "what": "PostgreSQL 16.4 regression test src/test/regress/sql/join.sql"},
+  "lua": {"url": "https://www.lua.org/ftp/lua-5.4.7.tar.gz", "sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30", "licence": "MIT", "what": "Lua 5.4.7"},
+  "pg1342": {"url": "https://www.gutenberg.org/cache/epub/1342/pg1342.txt", "sha256": "3f6bb9d6f78e0293b56acd4714dd68cb7d6d1d293402031ce9d5a216bcaf9d75", "licence": "public domain", "what": "Jane Austen, Pride and Prejudice (Project Gutenberg #1342)"},
+  "pg1524": {"url": "https://www.gutenberg.org/cache/epub/1524/pg1524.txt", "sha256": "31584c19795779431b5933499a45b9cecb03e8c246b6ea7e245a2b6d65e8e784", "licence": "public domain", "what": "William Shakespeare, Hamlet (Project Gutenberg #1524)"},
+  "pg1497": {"url": "https://www.gutenberg.org/cache/epub/1497/pg1497.txt", "sha256": "3d2e397122881d7737a48fb80e71cddf4c78cda54ceac7e0905fe945dfab48fd", "licence": "public domain", "what": "Plato, The Republic, tr. Jowett (Project Gutenberg #1497)"},
+  "pg33283": {"url": "https://www.gutenberg.org/files/33283/33283-t/33283-t.tex", "sha256": "fb6a9195621aeba3302d2359af4ff7cd74b285d9fb57c16431c21c0b85ed5776", "licence": "public domain", "what": "Silvanus P. Thompson, Calculus Made Easy, LaTeX source (Project Gutenberg #33283)"},
+  "pg1228": {"url": "https://www.gutenberg.org/cache/epub/1228/pg1228.txt", "sha256": "362142cb7c6f90850477520cfe2a62fe423ae92ea8eb6d9cd8b30ddb39de60b9", "licence": "public domain", "what": "Charles Darwin, On the Origin of Species (Project Gutenberg #1228)"},
+  "pg30155": {"url": "https://www.gutenberg.org/cache/epub/30155/pg30155.txt", "sha256": "86ed8156239455cbb6ed33e06097707d3ab7c40d46e9aa5ff32d3c3f94ef68fd", "licence": "public domain", "what": "Albert Einstein, Relativity: The Special and General Theory, tr. Lawson (Project Gutenberg #30155)"},
+  "pg14474": {"url": "https://www.gutenberg.org/cache/epub/14474/pg14474.txt", "sha256": "ee17c709443e87dd8d36e2f8d7065e54344bc5182e0dc856c08f058fbd9b013f", "licence": "public domain", "what": "Michael Faraday, The Chemical History of a Candle (Project Gutenberg #14474)"},
+  "pg23962": {"url": "https://www.gutenberg.org/cache/epub/23962/pg23962.txt", "sha256": "bd18088ccb70d3164e3a4bc9805a6ea72095d6cc3891e4f172ed0a3d281292bb", "licence": "public domain", "what": "Wu Cheng'en, 西遊記 (Project Gutenberg #23962)"},
+  "pg27166": {"url": "https://www.gutenberg.org/cache/epub/27166/pg27166.txt", "sha256": "ddf28d52eff750e9b62b53e065a16d666d27f7d468fd038a44bc887c4a429732", "licence": "public domain", "what": "Lu Xun, 吶喊 (Project Gutenberg #27166)"},
+  "pg35327": {"url": "https://www.gutenberg.org/cache/epub/35327/pg35327.txt", "sha256": "053ca25cd1358185cb0470d2618d6a0c34d2a2ef136994d76db4e3ed6bfded8c", "licence": "public domain", "what": "Nagai Kafū, あめりか物語 (Project Gutenberg #35327)"},
+  "pg31617": {"url": "https://www.gutenberg.org/cache/epub/31617/pg31617.txt", "sha256": "ca10fea32f83c95f60165df1e1d108fc2118e66ac5a05d2ad24a1bc4f71f3d65", "licence": "public domain", "what": "Tanizaki Jun'ichirō, 刺靑 (Project Gutenberg #31617)"},
+  "pg30774": {"url": "https://www.gutenberg.org/cache/epub/30774/pg30774.txt", "sha256": "46aa60d1dd9d3145748e1040e67c51f212fac3c3e5be6e6096fd0359e99a92a8", "licence": "public domain", "what": "P. N. Apostol, Московия в представлении иностранцев XVI-XVII в. (Project Gutenberg #30774)"},
+  "pg37196": {"url": "https://www.gutenberg.org/cache/epub/37196/pg37196.txt", "sha256": "548791b3cbd9fe1e60f7a4228850fd50b9b5fd743b18c628acdbb120f9ce4214", "licence": "public domain", "what": "Женское международное движение: Сборник статей, 1920 (Project Gutenberg #37196)"},
+  "pg45252": {"url": "https://www.gutenberg.org/cache/epub/45252/pg45252.txt", "sha256": "6af0928ce2184da749afe268863a70d5734a9b148fddcc4eb9eea5709f34b0c6", "licence": "public domain", "what": "Isaac Erter, הצופה לבית ישראל (Project Gutenberg #45252)"},
+  "pg61024": {"url": "https://www.gutenberg.org/cache/epub/61024/pg61024.txt", "sha256": "19d9d80664143f0c90ab7fe5c0305a1d52e2785dc1ba663c9ecabb004b921287", "licence": "public domain", "what": "Gautier of Metz, צל העולם, Hebrew translation (Project Gutenberg #61024)"},
+  "pg17489": {"url": "https://www.gutenberg.org/cache/epub/17489/pg17489.txt", "sha256": "a5de514ba7b9f2e1790e7e259c4e8b7a35ae1d29e4bf9a5f8767039c58b80503", "licence": "public domain", "what": "Victor Hugo, Les Misérables, tome I (Project Gutenberg #17489)"},
+  "pg14155": {"url": "https://www.gutenberg.org/cache/epub/14155/pg14155.txt", "sha256": "93f0a2259dbaf5fde6e7b96adc22346d52f80eb1e9319336c8381a045efe40cd", "licence": "public domain", "what": "Gustave Flaubert, Madame Bovary (Project Gutenberg #14155)"},
+  "pg22367": {"url": "https://www.gutenberg.org/cache/epub/22367/pg22367.txt", "sha256": "359d3f5983c812393f4bd7ee49a350ffffc7d476015e58d6b84b6c848dd2b0e9", "licence": "public domain", "what": "Franz Kafka, Die Verwandlung (Project Gutenberg #22367)"},
+  "pg2229": {"url": "https://www.gutenberg.org/cache/epub/2229/pg2229.txt", "sha256": "fed2a58edd6910ee96d27ada614d34bcc41f03750d86541c41246bb74c564ff7", "licence": "public domain", "what": "Johann Wolfgang von Goethe, Faust: Der Tragödie erster Teil (Project Gutenberg #2229)"},
+  "pg2000": {"url": "https://www.gutenberg.org/cache/epub/2000/pg2000.txt", "sha256": "8a3738c61aa507f2319fad526a886c2de74c17c7ba1d64726c53d3591fa62321", "licence": "public domain", "what": "Miguel de Cervantes, Don Quijote (Project Gutenberg #2000)"},
+  "pg2701": {"url": "https://www.gutenberg.org/cache/epub/2701/pg2701.txt", "sha256": "b5e88b71a1cda068e9ab1d94344c9d932338ba6da1a66def97a1aecd9cfcc87d", "licence": "public domain", "what": "Herman Melville, Moby-Dick (Project Gutenberg #2701)"}
+ },
+ "parts": {
+  "wiki": [
+   {"label": "wikitext", "source": "wikitext-2", "files": ["wikitext-2-raw/wiki.test.raw"], "sequences": 12}
+  ],
+  "code": [
+   {"label": "cpp", "source": "fmt", "files": ["*/include/fmt/*.h"], "comment": "//", "sequences": 4},
+   {"label": "python", "source": "requests", "files": ["*/src/requests/*.py"], "comment": "#", "sequences": 4},
+   {"label": "rust", "source": "serde_json", "files": ["*/src/*.rs", "*/src/*/*.rs"], "comment": "//", "sequences": 4},
+   {"label": "ts", "source": "zod", "files": ["*/src/*.ts", "*/src/helpers/*.ts"], "comment": "//", "sequences": 4},
+   {"label": "go", "source": "cobra", "files": ["*/*.go"], "comment": "//", "sequences": 4},
+   {"label": "shell", "source": "nvm", "files": ["*/nvm.sh", "*/install.sh"], "comment": "#", "sequences": 2},
+   {"label": "sql-window", "source": "pg-window-sql", "comment": "--", "sequences": 1},
+   {"label": "sql-join", "source": "pg-join-sql", "comment": "--", "sequences": 1}
+  ],
+  "text": [
+   {"label": "en-austen", "source": "pg1342", "cut": ["*** START OF", "*** END OF"], "sequences": 2},
+   {"label": "en-hamlet", "source": "pg1524", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "en-plato", "source": "pg1497", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "math-calculus", "source": "pg33283", "cut": ["\\mainmatter", "\\backmatter"], "sequences": 3},
+   {"label": "sci-darwin", "source": "pg1228", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "sci-einstein", "source": "pg30155", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "sci-faraday", "source": "pg14474", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "zh-xiyouji", "source": "pg23962", "cut": ["*** START OF", "*** END OF"], "sequences": 2},
+   {"label": "zh-luxun", "source": "pg27166", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "ja-kafu", "source": "pg35327", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "ja-tanizaki", "source": "pg31617", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "ru-apostol", "source": "pg30774", "cut": ["*** START OF", "*** END OF"], "sequences": 2},
+   {"label": "ru-articles", "source": "pg37196", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "he-erter", "source": "pg45252", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "he-gautier", "source": "pg61024", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "fr-hugo", "source": "pg17489", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "fr-flaubert", "source": "pg14155", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "de-kafka", "source": "pg22367", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "de-goethe", "source": "pg2229", "cut": ["*** START OF", "*** END OF"], "sequences": 1},
+   {"label": "es-cervantes", "source": "pg2000", "cut": ["*** START OF", "*** END OF"], "sequences": 1}
+  ],
+  "long": [
+   {"label": "prose", "source": "pg2701", "cut": ["*** START OF", "*** END OF"], "sequences": 1, "length": 131072},
+   {"label": "code", "source": "lua", "files": ["*/src/*.h", "*/src/*.c"], "comment": "//", "sequences": 1, "length": 131072}
+  ]
+ }
+}

@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "How do I read a CSV file in Python and compute the average of one column?"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "Use the csv module or pandas. Show both briefly.",
+   "content": "With the standard library:\n\n```python\nimport csv\n\nwith open(\"data.csv\", newline=\"\") as f:\n    values = [float(row[\"price\"]) for row in csv.DictReader(f)]\nprint(sum(values) / len(values))\n```\n\nWith pandas: `pd.read_csv(\"data.csv\")[\"price\"].mean()`."
+  },
+  {
+   "role": "user",
+   "content": "Some rows have an empty price and the file is 20 GB. What should I change?"
+  }
+ ]
+}

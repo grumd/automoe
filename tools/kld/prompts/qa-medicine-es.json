@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "¿Cuál es la diferencia entre la diabetes tipo 1 y tipo 2? Explica las causas, los síntomas y los tratamientos más comunes."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

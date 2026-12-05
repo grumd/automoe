@@ -6,5 +6,6 @@ Developer scripts: GGUF inventory, reference fixture generation, plots. Python i
 
 - `gguf_dump.py <name> <model.gguf> [companion ...]`: the gguf-py summary that the `gguf_parity` test compares against (`fixtures/gguf/<name>.txt`).
 - `bench/`: the benchmarks (`decode_depth.py`, `prefill.py`, `agent_turns.py`) against any OpenAI-compatible server, and `calibrate.py` for their prompt corpus. See `bench/README.md`.
-- `fixtures/generate.py [step ...]`: the llama.cpp reference fixtures of the reference model (activation dumps, KLD logits, tokenizer and chat template goldens), with the `llama_dump` C++ dumper. See `fixtures/README.md`.
+- `fixtures/generate.py [step ...]`: the llama.cpp reference fixtures of the reference model (activation dumps, tokenizer and chat template goldens), with the `llama_dump` C++ dumper. See `fixtures/README.md`.
+- `kld/kld.py <step>`: the end-to-end KLD reference (BF16 top-K log-probabilities over a multi-domain corpus) and its scorer, the `kld` C++ program. See `kld/README.md`.
 - `gguf_inventory.py <model.gguf | first split> [engram.gguf_file]`: the inventory of a `qwen4exp` GGUF in `docs/reference/<model file name>.md` (metadata, tensors by role, expert pools, memory sizes, the op table). It regenerates everything above the hand-written marker and keeps the notes below it. The op table's text lives in the script (`OPS`); its types come from the file and its kernel column from `src/kernels/quant/quant_types.h`.

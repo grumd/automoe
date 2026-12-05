@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Translate this technical paragraph into Japanese:\n\n\"The scheduler assigns each request to a worker thread based on the current queue depth. If all queues exceed the threshold, new requests are rejected with HTTP 503 and a Retry-After header, so that clients back off instead of piling up.\""
+  }
+ ]
+}

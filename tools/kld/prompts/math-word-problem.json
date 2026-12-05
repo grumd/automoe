@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "A tank is filled by pipe A in 6 hours and by pipe B in 9 hours, and drained by pipe C in 12 hours. The tank starts one third full. A and C are opened at 8:00, and B is opened at 9:30. At what time is the tank full?"
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

@@ -1,0 +1,31 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "A loan of 250,000 EUR at 3.85% yearly interest, compounded monthly, is repaid over 25 years. What is the monthly payment, and how much interest is paid in total? Use the calculator."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "calculator",
+    "description": "Evaluate an arithmetic expression exactly.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expression": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expression"
+     ]
+    }
+   }
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

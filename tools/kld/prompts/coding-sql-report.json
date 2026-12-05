@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Given these PostgreSQL tables:\n\norders(id bigint primary key, customer_id bigint, created_at timestamptz, status text)\norder_items(order_id bigint, product_id bigint, quantity int, unit_price numeric(10,2))\nproducts(id bigint primary key, name text, category text)\n\nWrite a query that returns, for each category and calendar month of 2025, the revenue of completed orders, the number of distinct customers, and the category's rank by revenue within the month. Explain the indexes you would add."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

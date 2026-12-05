@@ -1,0 +1,16 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Je vais à Lyon pour trois jours en octobre. Que me conseilles-tu de visiter ?"
+  },
+  {
+   "role": "assistant",
+   "content": "Lyon est superbe en octobre ! Je te conseille le Vieux-Lyon et ses traboules, la colline de Fourvière, les Halles Paul Bocuse et le parc de la Tête d'Or."
+  },
+  {
+   "role": "user",
+   "content": "Super. Peux-tu me faire un programme jour par jour, avec des restaurants pas trop chers ?"
+  }
+ ]
+}

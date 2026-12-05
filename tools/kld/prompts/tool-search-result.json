@@ -1,0 +1,50 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "Search the web and return the top results.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "max_results": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Who won the 2022 Fields Medal and for what?"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "web_search",
+      "arguments": "{\"query\": \"2022 Fields Medal winners\", \"max_results\": 3}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "[{\"title\": \"Fields Medal 2022 - IMU\", \"snippet\": \"The 2022 Fields Medals were awarded to Hugo Duminil-Copin, June Huh, James Maynard and Maryna Viazovska at the IMU award ceremony in Helsinki.\"}, {\"title\": \"Maryna Viazovska\", \"snippet\": \"Viazovska solved the sphere packing problem in dimension 8 and, with collaborators, in dimension 24.\"}, {\"title\": \"June Huh\", \"snippet\": \"Huh brought ideas of Hodge theory to combinatorics, proving the Read-Rota-Heron and Mason conjectures.\"}]"
+  }
+ ]
+}

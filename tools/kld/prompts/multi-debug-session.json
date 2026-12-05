@@ -1,0 +1,24 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "My Node.js server crashes with \"JavaScript heap out of memory\" after a few hours."
+  },
+  {
+   "role": "assistant",
+   "content": "That usually means a memory leak. Do you keep anything in module-level arrays or maps, or add event listeners per request?"
+  },
+  {
+   "role": "user",
+   "content": "We have a cache: `const cache = new Map()` and we set `cache.set(req.url, body)` on every request. URLs include query strings with timestamps."
+  },
+  {
+   "role": "assistant",
+   "content": "That is the leak: every unique URL adds an entry that is never removed."
+  },
+  {
+   "role": "user",
+   "content": "OK. How should I fix it properly, and how can I confirm the fix with heap snapshots?"
+  }
+ ]
+}

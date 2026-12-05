@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Implement a thread-safe LRU cache in C++20 with `get` and `put`, O(1) operations, and a fixed capacity given at construction. Keys are std::string, values are std::vector<float>. Include a short test in main()."
+  }
+ ]
+}

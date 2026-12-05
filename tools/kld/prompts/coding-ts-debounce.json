@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "In TypeScript, write a generic `debounce` function that preserves the argument types of the wrapped function, supports `leading` and `trailing` options and a `cancel()` method. Then show how to use it in a React component that searches as the user types."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}
