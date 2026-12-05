@@ -12,6 +12,7 @@
 #include <cstring>
 #include <doctest.h>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <random>
 #include <string>
@@ -137,6 +138,29 @@ TEST_CASE("the reference model loads as the inventory describes") {
     check_ends(w.layers[1].ple.key, stream);             // PLE
     check_ends(w.layers[20].hc_ffn.down_inject, stream); // HC
     check_ends(w.layers[39].ffn.shared_down, stream);    // shared expert
+
+    // The router and the shared-expert scale as one 257-row F32 matmul: its bytes are ffn_gate_inp, then
+    // ffn_gate_inp_shexp, as in the file.
+    for (const int il : {0, 39}) {
+        CAPTURE(il);
+        const am::FfnWeights& f = w.layers[size_t(il)].ffn;
+        const am::kernels::WeightView v = f.router_and_shared_scale();
+        CHECK(v.type == am::QuantType::F32);
+        CHECK(v.n_in == 2048);
+        CHECK(v.n_out == 257);
+        CHECK(v.row_bytes == 8192);
+        const am::TensorInfo* router = model.tensor(std::format("blk.{}.ffn_gate_inp.weight", il));
+        const am::TensorInfo* shared = model.tensor(std::format("blk.{}.ffn_gate_inp_shexp.weight", il));
+        REQUIRE(router != nullptr);
+        REQUIRE(shared != nullptr);
+        std::vector<std::byte> want(router->data, router->data + router->bytes);
+        want.insert(want.end(), shared->data, shared->data + shared->bytes);
+        REQUIRE(want.size() == v.row_bytes * uint64_t(v.n_out));
+        std::vector<std::byte> got(want.size());
+        am::gpu::copy_async(got.data(), v.data, got.size(), stream);
+        stream.sync();
+        CHECK(got == want);
+    }
 
     const am::Stopwatch expert_timer;
     const am::ExpertStore store = must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu()));

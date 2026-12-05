@@ -15,6 +15,12 @@ kernels::WeightView DenseWeight::view() const {
     return {data, tensor->type, tensor->ne[0], tensor->ne[1], row_bytes(*quant_info(tensor->type), tensor->ne[0])};
 }
 
+kernels::WeightView FfnWeights::router_and_shared_scale() const {
+    kernels::WeightView v = router.view();
+    v.n_out += 1;
+    return v;
+}
+
 namespace {
 
 std::string shape_str(std::span<const int64_t> ne) {
@@ -39,7 +45,7 @@ int block_of(std::string_view name) {
 }
 
 enum class Role {
-    Vector, // F32 vector
+    F32,    // F32 only: vectors (norm gammas, biases), and the router, which shares a matmul with a vector
     Matrix, // a matmul weight: quantized with GPU kernels, or float
     Rows,   // gathered by row (token embeddings): any type
 };
@@ -70,10 +76,12 @@ public:
         AM_TRY(f.tensor, take(name, shape, hint));
         const QuantType type = f.tensor->type;
         const std::string_view type_name = quant_info(type)->name;
-        if (role == Role::Vector && type != QuantType::F32)
+        if (role == Role::F32 && type != QuantType::F32)
             return make_error("tensor '{}' has type {}, expected F32", name, type_name);
         if (role == Role::Matrix && !is_float(type) && !kernels::gpu_supports(type))
             return make_error("tensor '{}' has type {}, which has no GPU matmul", name, type_name);
+        if (role == Role::Rows && !kernels::gpu_gathers(type))
+            return make_error("tensor '{}' has type {}, which has no GPU row gather", name, type_name);
         dense_.push_back(&f);
         return {};
     }
@@ -99,7 +107,7 @@ constexpr std::string_view kUnfused = "only the fused form is supported (the unf
 Status bind_hc(Binder& b, HcWeights& w, const Qwen4Config& c, int il, std::string_view mixer) {
     const int64_t hc_dim = int64_t(c.hc_count) * c.n_embd;
     const auto name = [&](std::string_view part) { return std::format("blk.{}.hc_{}_{}.weight", il, mixer, part); };
-    AM_CHECK(b.dense(w.norm, name("norm"), Role::Vector, {hc_dim}));
+    AM_CHECK(b.dense(w.norm, name("norm"), Role::F32, {hc_dim}));
     AM_CHECK(b.dense(w.down_inject, name("down_inject"), Role::Matrix, {hc_dim, c.hc_rank + c.hc_count}, kUnfused));
     AM_CHECK(b.dense(w.up, name("up"), Role::Matrix, {c.hc_rank, hc_dim}));
     return {};
@@ -123,9 +131,9 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
         AM_CHECK(
             b.dense(g.beta_alpha, name("ssm_beta_alpha.weight"), Role::Matrix, {n_embd, 2 * c.ssm_n_v_head}, kUnfused));
         AM_CHECK(b.dense(g.conv1d, name("ssm_conv1d.weight"), Role::Matrix, {c.ssm_conv_kernel, conv_dim}));
-        AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), Role::Vector, {c.ssm_n_v_head}));
-        AM_CHECK(b.dense(g.a, name("ssm_a"), Role::Vector, {c.ssm_n_v_head}));
-        AM_CHECK(b.dense(g.norm, name("ssm_norm.weight"), Role::Vector, {c.ssm_state}));
+        AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), Role::F32, {c.ssm_n_v_head}));
+        AM_CHECK(b.dense(g.a, name("ssm_a"), Role::F32, {c.ssm_n_v_head}));
+        AM_CHECK(b.dense(g.norm, name("ssm_norm.weight"), Role::F32, {c.ssm_state}));
         AM_CHECK(b.dense(g.out, name("ssm_out.weight"), Role::Matrix, {value_dim, n_embd}));
     } else {
         QsaWeights& q = w.qsa;
@@ -135,13 +143,13 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
         AM_CHECK(b.dense(q.k, name("attn_k.weight"), Role::Matrix, {n_embd, kv_dim}));
         AM_CHECK(b.dense(q.v, name("attn_v.weight"), Role::Matrix, {n_embd, kv_dim}));
         AM_CHECK(b.dense(q.out, name("attn_output.weight"), Role::Matrix, {q_dim, n_embd}));
-        AM_CHECK(b.dense(q.q_norm, name("attn_q_norm.weight"), Role::Vector, {c.head_dim}));
-        AM_CHECK(b.dense(q.k_norm, name("attn_k_norm.weight"), Role::Vector, {c.head_dim}));
+        AM_CHECK(b.dense(q.q_norm, name("attn_q_norm.weight"), Role::F32, {c.head_dim}));
+        AM_CHECK(b.dense(q.k_norm, name("attn_k_norm.weight"), Role::F32, {c.head_dim}));
         AM_CHECK(b.dense(q.index_q, name("indexer.q_proj.weight"), Role::Matrix,
                          {n_embd, int64_t(c.index_n_head) * c.index_head_dim}));
         AM_CHECK(b.dense(q.index_k, name("indexer.k_proj.weight"), Role::Matrix, {n_embd, c.index_head_dim}));
-        AM_CHECK(b.dense(q.index_q_norm, name("indexer.q_norm.weight"), Role::Vector, {c.index_head_dim}));
-        AM_CHECK(b.dense(q.index_k_norm, name("indexer.k_norm.weight"), Role::Vector, {c.index_head_dim}));
+        AM_CHECK(b.dense(q.index_q_norm, name("indexer.q_norm.weight"), Role::F32, {c.index_head_dim}));
+        AM_CHECK(b.dense(q.index_k_norm, name("indexer.k_norm.weight"), Role::F32, {c.index_head_dim}));
     }
 
     if (lc.ple) {
@@ -149,16 +157,18 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
         const int64_t emb_dim = int64_t(c.ple_n_heads()) * c.ple_head_dim; // the gathered rows, flattened
         AM_CHECK(b.dense(p.key, name("ple_key.weight"), Role::Matrix, {emb_dim, hc_dim}));
         AM_CHECK(b.dense(p.value, name("ple_value.weight"), Role::Matrix, {emb_dim, n_embd}));
-        AM_CHECK(b.dense(p.norm_key, name("ple_norm_key.weight"), Role::Vector, {hc_dim}));
-        AM_CHECK(b.dense(p.norm_query, name("ple_norm_query.weight"), Role::Vector, {hc_dim}));
-        AM_CHECK(b.dense(p.norm_conv, name("ple_norm_conv.weight"), Role::Vector, {hc_dim}));
+        AM_CHECK(b.dense(p.norm_key, name("ple_norm_key.weight"), Role::F32, {hc_dim}));
+        AM_CHECK(b.dense(p.norm_query, name("ple_norm_query.weight"), Role::F32, {hc_dim}));
+        AM_CHECK(b.dense(p.norm_conv, name("ple_norm_conv.weight"), Role::F32, {hc_dim}));
         AM_CHECK(b.dense(p.conv1d, name("ple_conv1d.weight"), Role::Matrix, {c.ple_conv_kernel, hc_dim}));
     }
 
     // Load rejects dense FFNs before binding, so every layer here is MoE.
     FfnWeights& f = w.ffn;
-    AM_CHECK(b.dense(f.router, name("ffn_gate_inp.weight"), Role::Matrix, {n_embd, c.n_expert}));
-    AM_CHECK(b.dense(f.shared_scale, name("ffn_gate_inp_shexp.weight"), Role::Vector, {n_embd}));
+    // The shared scale is bound (and so uploaded) right after the router: together they are one matmul
+    // (router_and_shared_scale), which Qwen4::load checks.
+    AM_CHECK(b.dense(f.router, name("ffn_gate_inp.weight"), Role::F32, {n_embd, c.n_expert}));
+    AM_CHECK(b.dense(f.shared_scale, name("ffn_gate_inp_shexp.weight"), Role::F32, {n_embd}));
     AM_CHECK(b.dense(f.shared_gate, name("ffn_gate_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
     AM_CHECK(b.dense(f.shared_up, name("ffn_up_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
     AM_CHECK(b.dense(f.shared_down, name("ffn_down_shexp.weight"), Role::Matrix, {c.shared_ffn, n_embd}));
@@ -187,7 +197,7 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
     AM_CHECK(b.dense(g.token_embd, "token_embd.weight", Role::Rows, {c.n_embd, c.n_vocab}));
     AM_CHECK(b.dense(g.output, "output.weight", Role::Matrix, {c.n_embd, c.n_vocab},
                      "an LM head tied to the token embeddings is not supported"));
-    AM_CHECK(b.dense(g.output_hc_norm, "output_hc_norm.weight", Role::Vector, {hc_dim}));
+    AM_CHECK(b.dense(g.output_hc_norm, "output_hc_norm.weight", Role::F32, {hc_dim}));
     AM_CHECK(b.dense(g.output_hc_down, "output_hc_down.weight", Role::Matrix, {hc_dim, c.hc_rank}));
     AM_CHECK(b.dense(g.output_hc_up, "output_hc_up.weight", Role::Matrix, {c.hc_rank, hc_dim}));
 

@@ -227,6 +227,14 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.types["blk.0.ssm_out.weight"] = am::QuantType::Q4_0;
         check_fails(tiny, {"blk.0.ssm_out.weight", "Q4_0"});
     }
+    SUBCASE("a router that isn't F32 (it shares a matmul with the F32 shared-expert scale)") {
+        tiny.types["blk.1.ffn_gate_inp.weight"] = am::QuantType::BF16;
+        check_fails(tiny, {"blk.1.ffn_gate_inp.weight", "BF16", "expected F32"});
+    }
+    SUBCASE("token embeddings of a type without a GPU gather") {
+        tiny.types["token_embd.weight"] = am::QuantType::Q4_0;
+        check_fails(tiny, {"token_embd.weight", "Q4_0", "gather"});
+    }
     SUBCASE("the PLE table has fewer rows than the heads address") {
         tiny.shapes["per_layer_token_embd.weight"] = {32, 39};
         check_fails(tiny, {"per_layer_token_embd.weight", "40"});

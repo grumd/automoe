@@ -44,9 +44,13 @@ struct PleWeights {
 
 // The dense part of a MoE FFN. The routed experts are described by Qwen4Weights::moe and live in the ExpertStore.
 struct FfnWeights {
-    DenseWeight router;
-    DenseWeight shared_scale; // sigmoid(shared_scale . x) scales the shared expert
+    DenseWeight router;       // F32
+    DenseWeight shared_scale; // sigmoid(shared_scale . x) scales the shared expert; in the arena right after the router
     DenseWeight shared_gate, shared_up, shared_down;
+
+    // The router and the shared-expert scale as one F32 matmul of n_expert + 1 rows: the router logits, then the
+    // shared scale's logit. One launch instead of two, and no one-row matmul (Lowtide does the same).
+    kernels::WeightView router_and_shared_scale() const;
 };
 
 // A trunk layer. Only the mixer of the layer's kind is bound, and ple only on PLE layers.
