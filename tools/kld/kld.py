@@ -71,6 +71,7 @@ Q4_ARGS = ['-m', Q4, '--ple', ENGRAM, '-fa', 'on', '-t', '8']
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
 REFERENCE = (BF16_ARGS, UNFUSED)
 RUNS = {
+    'bf16-unfused': REFERENCE,  # the reference against itself: KLD 0 up to the fp32 storage of the records
     'bf16-fused': (BF16_ARGS, {}),  # the noise floor of the reference
     'q4-fused': (Q4_ARGS, {}),  # llama.cpp's default
     'q4-unfused': (Q4_ARGS, UNFUSED),
@@ -205,7 +206,7 @@ def step_corpus(*parts):
                 text = ''.join(f'{e["comment"]} {name}\n{body.rstrip()}\n\n' for name, body in files)
             else:
                 text = ''.join(body for _, body in files)
-            text = text.replace('\r\n', '\n').lstrip('﻿')
+            text = text.replace('\r\n', '\n').lstrip('\ufeff')
             if 'cut' in e:
                 text = cut(text, e['cut'])
             n_seq, length = e['sequences'], e.get('length', SEQ_LEN)
@@ -230,8 +231,8 @@ def post(path, body):
 
 
 class Server:
-    """llama-server for the lifetime of the `with` block, holding the GPU lock. The lock is taken here, not with
-    flock(1), which would leave the server running (and holding the lock) when only flock is terminated."""
+    """llama-server for the lifetime of the `with` block, holding the GPU lock. The server inherits the lock's file
+    descriptor, so the lock lives exactly as long as the server, and it gets SIGTERM if this process dies."""
 
     def __init__(self, args, logfile):
         self.cmd = [BIN / 'llama-server', *args, '--host', '127.0.0.1', '--port', str(SERVER_PORT)]
@@ -243,17 +244,20 @@ class Server:
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         log(' '.join(str(c) for c in self.cmd))
         self.logf = open(self.logfile, 'w')
-        self.proc = subprocess.Popen([str(c) for c in self.cmd], stdout=self.logf, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen([str(c) for c in self.cmd], stdout=self.logf, stderr=subprocess.STDOUT,
+                                     pass_fds=(self.lock.fileno(),), preexec_fn=die_with_parent)
         for _ in range(3600):
             try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health') as r:
+                with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health', timeout=10) as r:
                     if r.status == 200:
                         return self
             except OSError:
                 pass
             if self.proc.poll() is not None:
+                self.__exit__()
                 sys.exit(f'llama-server exited during startup, see {self.logfile}')
             time.sleep(1)
+        self.__exit__()
         sys.exit(f'llama-server not healthy on port {SERVER_PORT} after an hour')
 
     def __exit__(self, *exc):
@@ -261,6 +265,13 @@ class Server:
         self.proc.wait()
         self.logf.close()
         self.lock.close()
+
+
+def die_with_parent():
+    """Runs in the child before exec: PR_SET_PDEATHSIG, so the server cannot outlive the driver."""
+    import ctypes
+    import signal
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)
 
 
 # -------------------------------------------------------------------------------------------------------- generate
@@ -292,8 +303,13 @@ def step_generate():
 
     t0 = time.time()
     with server:
-        with concurrent.futures.ThreadPoolExecutor(16) as pool:
-            list(pool.map(one, todo))
+        pool = concurrent.futures.ThreadPoolExecutor(16)
+        try:
+            for f in concurrent.futures.as_completed([pool.submit(one, p) for p in todo]):
+                f.result()
+        finally:
+            # on a failed request, drop the queued ones; stopping the server ends the ones in flight
+            pool.shutdown(wait=False, cancel_futures=True)
     log(f'generate: {time.time() - t0:.0f} s')
     (CHAT / 'run.txt').write_text(
         'command: ' + ' '.join(str(c) for c in server.cmd) + '\n'
@@ -394,18 +410,24 @@ def step_kcheck():
                        ('max', 'Maximum KLD:'), ('p999', '99.9%   KLD:')):
         full[key] = float(text.split(label, 1)[1].split()[0])
     full['same_top'] = float(text.split('Same top p:', 1)[1].split()[0]) / 100
-    rows = ['| K | mean KLD | vs full | median | p99 | vs full | p99.9 | max | same top |', '|---|---|---|---|---|---|---|---|---|',
-            f'| llama.cpp full logits | {full["mean"]:.6f} | | {full["median"]:.6f} | {full["p99"]:.6f} | | '
-            f'{full["p999"]:.6f} | {full["max"]:.4f} | {100 * full["same_top"]:.3f}% |']
+    exact = json.loads((kc / f'q4-k{n_vocab}.json').read_text())['all']
+    rel = lambda x, ref: f'{100 * (x / ref - 1):+.2f}%'
+    rows = ['| K | mean KLD | vs exact | vs llama.cpp | median | p99 | vs exact | vs llama.cpp | p99.9 | max | same top |',
+            '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+            f'| llama.cpp full logits | {full["mean"]:.6f} | {rel(full["mean"], exact["kld_mean"])} | | '
+            f'{full["median"]:.6f} | {full["p99"]:.6f} | {rel(full["p99"], exact["kld_p99"])} | | {full["p999"]:.6f} | '
+            f'{full["max"]:.4f} | {100 * full["same_top"]:.3f}% |']
     for k in (*KCHECK, n_vocab):
         a = json.loads((kc / f'q4-k{k}.json').read_text())['all']
-        rows.append(f'| {"all (" + str(k) + ")" if k == n_vocab else k} | {a["kld_mean"]:.6f} | '
-                    f'{100 * (a["kld_mean"] / full["mean"] - 1):+.2f}% | {a["kld_median"]:.6f} | {a["kld_p99"]:.6f} | '
-                    f'{100 * (a["kld_p99"] / full["p99"] - 1):+.2f}% | {a["kld_p999"]:.6f} | {a["kld_max"]:.4f} | '
+        rows.append(f'| {"exact (all " + str(k) + ")" if k == n_vocab else k} | {a["kld_mean"]:.6f} | '
+                    f'{rel(a["kld_mean"], exact["kld_mean"])} | {rel(a["kld_mean"], full["mean"])} | '
+                    f'{a["kld_median"]:.6f} | {a["kld_p99"]:.6f} | {rel(a["kld_p99"], exact["kld_p99"])} | '
+                    f'{rel(a["kld_p99"], full["p99"])} | {a["kld_p999"]:.6f} | {a["kld_max"]:.4f} | '
                     f'{100 * a["same_top"]:.3f}% |')
     (kc / 'kcheck.md').write_text('\n'.join(rows) + '\n')
     print('\n'.join(rows))
-    for f in (base, kc / 'ref-full.bin', kc / 'ref-full.txt'):
+    # the header ref-full.txt stays: it is what tells a rerun that the record was done
+    for f in (base, kc / 'ref-full.bin'):
         if f.exists():
             log(f'deleting {f} ({f.stat().st_size} B)')
             f.unlink()

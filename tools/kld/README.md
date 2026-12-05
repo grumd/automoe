@@ -37,7 +37,7 @@ python3 -I tools/kld/kld.py kcheck                    # the K validation (writes
 
 - GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `record` 19 min, `score` 5 min for UD-Q4_K_XL and 17 min for BF16.
 - Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
-- Delete an output to redo it. `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
+- Delete an output to redo it (`kcheck`: delete `kcheck/`). `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
 - The transcripts are not reproducible token for token: llama-server batches 16 requests whose logits depend on the batch. They are the corpus, so they are kept and hashed, never regenerated for a comparison.
 - To score another quant, add a run to `RUNS` in `kld.py` (its llama.cpp arguments and environment) and run `score`.
 
@@ -91,7 +91,7 @@ p_rest = exp(log_rest),  q_rest = the candidate's probability of every token out
 
 in fp64. This is the exact KL divergence between the two distributions coarsened to k + 1 outcomes, so it is a lower bound on the full KL. `--k K` (K below the file's k) uses only the first K entries and moves the rest into `p_rest`; `kcheck` uses it.
 
-Per part, per sequence, and for chat transcripts per span (`prompt`: positions predicting a prompt token; `generated`: positions predicting a sampled token), the JSON has: positions, mean KLD and its standard error, median, p90, p99, p99.9, max, the same-top-token rate (candidate argmax = reference top 1), and the candidate's perplexity over positions that predict a non-generated token. Parts with sequences over 4096 tokens also get depth buckets by the position of the predicting token: 0-4k, 4-16k, 16-32k, 32-64k, 64-128k.
+Per part, per sequence, and for chat transcripts per span (`prompt`: positions predicting a prompt token; `generated`: positions predicting a sampled token), the JSON has: positions, mean KLD and its standard error over positions (`kld_stderr`; it treats positions as independent, so it understates the uncertainty), median, p90, p99, p99.9, max, the same-top-token rate (candidate argmax = reference top 1), and the candidate's perplexity over positions that predict a non-generated token. Parts with sequences over 4096 tokens also get depth buckets by the position of the predicting token: 0-4k, 4-16k, 16-32k, 32-64k, 64-128k.
 
 ## Corpus
 

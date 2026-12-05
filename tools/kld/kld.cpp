@@ -74,6 +74,34 @@ std::string env_lines() {
     return s;
 }
 
+// Model outputs must be finite: a NaN would make the top-K order and every statistic meaningless.
+bool all_finite(const float* l, int n) {
+    for (int j = 0; j < n; ++j) {
+        if (!std::isfinite(l[j])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Writes `data` to path.tmp, then renames it to path, so a stopped run leaves no partial file.
+bool write_file(const std::string& path, const std::string& data) {
+    {
+        std::ofstream f(path + ".tmp", std::ios::binary);
+        f << data;
+        f.close();
+        if (!f) {
+            LOG_ERR("cannot write %s.tmp\n", path.c_str());
+            return false;
+        }
+    }
+    if (std::rename((path + ".tmp").c_str(), path.c_str()) != 0) {
+        LOG_ERR("cannot rename %s.tmp\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
 // Runs `fn(i, n)` on n_threads threads over [0, n), static interleaved partition.
 void parallel_for(int64_t n, const std::function<void(int, int64_t)>& fn) {
     const int n_threads = (int)std::max(1u, std::thread::hardware_concurrency());
@@ -233,6 +261,7 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
     for (const Sequence& s : seqs) {
         total += (int64_t)s.tokens.size();
     }
+    std::atomic<bool> bad_logits = false;
     const auto t_start = std::chrono::steady_clock::now();
     for (size_t si = 0; si < seqs.size(); ++si) {
         Sequence& s = seqs[si];
@@ -244,6 +273,10 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
             out.assign((size_t)n * rec_bytes, 0);
             parallel_for(n, [&](int t, int64_t i) {
                 const float* l = rows[i];
+                if (!all_finite(l, n_vocab)) {
+                    bad_logits = true;
+                    return;
+                }
                 std::vector<int32_t>& ix = idx[t];
                 float mx = l[0];
                 for (int j = 1; j < n_vocab; ++j) {
@@ -279,8 +312,8 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
             written = written && std::fwrite(out.data(), 1, out.size(), bin) == out.size();
         });
         offset += (uint64_t)s.n_records() * rec_bytes;
-        if (!ok || !written) {
-            LOG_ERR("%s: failed\n", s.label.c_str());
+        if (!ok || !written || bad_logits) {
+            LOG_ERR("%s: %s\n", s.label.c_str(), bad_logits ? "non-finite logits" : "failed");
             return 1;
         }
         done += (int64_t)s.tokens.size();
@@ -308,10 +341,12 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
     for (const Sequence& s : seqs) {
         h << "seq " << s.label << " " << s.tokens.size() << " " << s.first << " " << s.gen << " " << s.offset << "\n";
     }
-    std::ofstream(prefix + ".txt.tmp") << h.str();
-    if (std::rename(bin_tmp.c_str(), (prefix + ".bin").c_str()) != 0 ||
-        std::rename((prefix + ".txt.tmp").c_str(), (prefix + ".txt").c_str()) != 0) {
-        LOG_ERR("cannot rename the outputs of %s\n", prefix.c_str());
+    // the header last: its presence marks a finished part
+    if (std::rename(bin_tmp.c_str(), (prefix + ".bin").c_str()) != 0) {
+        LOG_ERR("cannot rename %s\n", bin_tmp.c_str());
+        return 1;
+    }
+    if (!write_file(prefix + ".txt", h.str())) {
         return 1;
     }
     LOG_INF("record: %lld tokens in %.1f s\n", (long long)total,
@@ -441,7 +476,7 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
                                            std::vector<uint8_t>(n_vocab, 0));
     std::vector<std::vector<Score>> scores(ref.seqs.size());
     std::vector<uint8_t> recs;
-    std::atomic<bool> bad = false;
+    std::atomic<bool> bad = false, bad_logits = false;
     int64_t done = 0, total = 0;
     for (const Sequence& s : ref.seqs) {
         total += (int64_t)s.tokens.size();
@@ -469,6 +504,10 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
                 const float* lp = (const float*)(r + 4 + 4 * (size_t)kf);
                 if (next != s.tokens[pos + 1]) {
                     bad = true;
+                    return;
+                }
+                if (!all_finite(l, n_vocab)) {
+                    bad_logits = true;
                     return;
                 }
                 float mx = l[0];
@@ -513,8 +552,9 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
                 o.pos = pos;
             });
         });
-        if (!ok || bad) {
-            LOG_ERR("%s: %s\n", s.label.c_str(), bad ? "the records do not match the tokens" : "decode failed");
+        if (!ok || bad || bad_logits) {
+            LOG_ERR("%s: %s\n", s.label.c_str(),
+                    bad ? "the records do not match the tokens" : bad_logits ? "non-finite logits" : "decode failed");
             return 1;
         }
         done += (int64_t)s.tokens.size();
@@ -569,7 +609,9 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
         js["label"] = ref.seqs[si].label;
         j["sequences"].push_back(js);
     }
-    std::ofstream(out_path) << j.dump(1) << "\n";
+    if (!write_file(out_path, j.dump(1) + "\n")) {
+        return 1;
+    }
     const auto& a = j["all"];
     LOG_INF("score %s: %zu positions, KLD mean %.6f +/- %.6f, median %.6f, p99 %.6f, max %.4f, same top %.4f\n",
             j["part"].get<std::string>().c_str(), all.size(), a["kld_mean"].get<double>(),
