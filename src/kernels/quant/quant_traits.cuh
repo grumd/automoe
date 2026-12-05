@@ -1,7 +1,7 @@
 #pragma once
 
 // Everything the matmul kernels need to know about a weight type, in one place per type (quant_types.h lists them).
-// The device functions are ported from llama.cpp c59af87cb (vecdotq.cuh, mmq_tiles.cuh).
+// The device functions are ported from llama.cpp c59af87cb (vecdotq.cuh, mmq_tiles.cuh, dequantize.cuh).
 
 #include "kernels/quant/mmq_few_dot.cuh"
 #include "kernels/quant/mmq_tiles.cuh"
@@ -24,6 +24,9 @@ struct QuantTraits;
 //   vec_dot_few: the few-row MMQ product of one unit of 256 values (Ampere+)
 //   few_min_tokens: dense matmuls of this many tokens and more (up to 24) take the few-row MMQ on Ampere to
 //     Blackwell (ggml_cuda_mmq_few_min_ncols at c59af87cb)
+// Gather types (AM_GPU_GATHER_TYPES) also have:
+//   qr, dequantize: dequantize(x, ib, iqs, v) sets v to the values at iqs and iqs + (qr == 1 ? 1 : qk / 2) of block
+//     ib, as fp32 (get_rows)
 
 template <>
 struct QuantTraits<QuantType::Q8_0> {
@@ -33,9 +36,18 @@ struct QuantTraits<QuantType::Q8_0> {
     static constexpr int vdr_mmvq = VDR_Q8_0_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
+    static constexpr int qr = QR8_0;
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q8_0_q8_1(vx, y, kbx, iqs);
+    }
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q8_0* x = (const block_q8_0*)vx;
+        const float d = x[ib].d;
+        v.x = x[ib].qs[iqs + 0];
+        v.y = x[ib].qs[iqs + 1];
+        v.x *= d;
+        v.y *= d;
     }
     template <int J, bool fallback>
     static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
@@ -146,6 +158,24 @@ struct QuantTraits<QuantType::Q6_K> {
     static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
                                                        float (&sum)[ncg][4]) {
         mmq_few_vec_dot_q6_K<ncg>(x, yf, sum);
+    }
+};
+
+// Gather only: no matmul kernels.
+template <>
+struct QuantTraits<QuantType::IQ4_NL> {
+    using block = block_iq4_nl;
+    static constexpr int qk = QK4_NL;
+    static constexpr int qr = QR4_NL;
+
+    // ggml's get_rows dequantizes IQ4_NL with a per-super-block kernel (dequantize_iq4_nl); the values are the same
+    // product d * kvalue in either layout.
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_iq4_nl* x = (const block_iq4_nl*)vx;
+        const float d = x[ib].d;
+        const int q = x[ib].qs[iqs];
+        v.x = d * kvalues_iq4nl[q & 0xf];
+        v.y = d * kvalues_iq4nl[q >> 4];
     }
 };
 

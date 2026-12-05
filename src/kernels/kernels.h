@@ -50,18 +50,21 @@ struct Workspace {
 // none. Fails if this build has no device code for the device; the floor is SM 7.5 (int8 tensor cores).
 Status init();
 
-// Whether this build has GPU and CPU kernels for `type`. The loader rejects models with unsupported types.
+// Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
 
 // Contracts of the matmuls (violations call fatal() where checked):
-// - n_in is a multiple of 256, n_out is at least 4, and rows (and matrices) are whole blocks apart.
+// - Quantized types: n_in is a multiple of 256, n_out is at least 4, and rows (and matrices) are whole blocks apart.
+//   The weights may be read in the 16-byte aligned chunks that contain their bytes.
+// - Float types (F32, BF16; matmul only): n_in is a multiple of 64, any n_out, and the weights and every weight row
+//   are 16-byte aligned (checked).
 // - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
-//   up to n_tokens tokens.
-// - The weights may be read in the 16-byte aligned chunks that contain their bytes.
+//   up to n_tokens tokens. Float types need none.
 
-// y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens.
+// y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens. Float weights accumulate in fp32; BF16 batches past the
+// small-batch kernels round x to bf16, as ggml's cuBLAS path does.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 
@@ -72,5 +75,13 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes);
 void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes, float* y,
                 Workspace ws, cudaStream_t stream);
+
+// Whether get_rows dequantizes `type` (Q8_0, IQ4_NL).
+bool gpu_gathers(QuantType type);
+
+// out[r, c] = table[ids[r], c] dequantized to f32, for r < n_ids and c < n_cols. Table rows are row_bytes apart and
+// hold n_cols values (whole blocks); ids must be valid rows. The table may be in VRAM or mapped pinned host memory.
+void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_cols, const int32_t* ids, int64_t n_ids,
+              float* out, cudaStream_t stream);
 
 } // namespace am::kernels

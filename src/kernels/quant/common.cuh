@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -74,12 +75,24 @@ constexpr int highest_compiled_arch(int arch) {
 #define QI5_K (QK_K / (4 * QR5_K))
 #define QR6_K 2
 #define QI6_K (QK_K / (4 * QR6_K))
+#define QK4_NL 32
+#define QR4_NL 2
 
 struct block_q8_0 {
     half d;
     int8_t qs[QK8_0];
 };
 static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0);
+
+// Gathered only (token embeddings): 4-bit indices into kvalues_iq4nl.
+struct block_iq4_nl {
+    half d;
+    uint8_t qs[QK4_NL / 2];
+};
+static_assert(sizeof(block_iq4_nl) == sizeof(half) + QK4_NL / 2);
+
+static __device__ const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                    1,    13,   25,  38,  53,  69,  89,  113};
 
 // Activations: d and d * sum(qs).
 struct block_q8_1 {

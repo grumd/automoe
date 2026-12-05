@@ -1,8 +1,12 @@
-// kernels::matmul and kernels::matmul_ids: picks mmvq, few-row MMQ or MMQ like ggml_cuda_mul_mat and
-// ggml_cuda_mul_mat_id at llama.cpp c59af87cb (ggml-cuda.cu) and carves the workspace for them.
+// kernels::matmul and kernels::matmul_ids: picks mmvq, few-row MMQ or MMQ for quantized weights and mmvf, mmf or the
+// tiled GEMM for float weights, like ggml_cuda_mul_mat and ggml_cuda_mul_mat_id at llama.cpp c59af87cb
+// (ggml-cuda.cu), and carves the workspace for them.
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/float/gemm.cuh"
+#include "kernels/float/mmf.cuh"
+#include "kernels/float/mmvf.cuh"
 #include "kernels/kernels.h"
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
@@ -10,6 +14,7 @@
 #include "kernels/quant/quantize.cuh"
 
 #include <algorithm>
+#include <mutex>
 
 namespace am::kernels {
 
@@ -66,9 +71,12 @@ int few_min_tokens_dense(QuantType type) {
 
 constexpr int64_t kFewMaxTokens = MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS;
 
+bool is_float(QuantType type);
+
+// Quantized types only.
 const QuantInfo& checked_info(QuantType type, int64_t n_in, const char* what) {
     const QuantInfo* q = quant_info(type);
-    if (!gpu_supports(type) || q == nullptr)
+    if (!gpu_supports(type) || is_float(type) || q == nullptr)
         fatal("{}: no GPU kernel for this quant type", what);
     if (n_in % MMQ_ITER_K != 0)
         fatal("{}: n_in {} is not a multiple of {}", what, n_in, MMQ_ITER_K);
@@ -211,6 +219,75 @@ void check_workspace(const Carver& c, const Workspace& ws, const char* what) {
         fatal("{}: workspace of {} bytes, needs {}", what, ws.bytes, c.used());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Float weights: the small-batch kernels as ggml_cuda_should_use_mmvf / ggml_cuda_should_use_mmf pick them for NVIDIA,
+// then the tiled GEMM where ggml calls cuBLAS. ggml multiplies F32 weights on TF32 tensor cores from 4 tokens on (mmf
+// and cuBLAS); automoe keeps them in fp32: mmvf, the multi-row mmvf, then the SIMT GEMM.
+
+bool is_float(QuantType type) {
+    return type == QuantType::F32 || type == QuantType::BF16;
+}
+
+enum class FloatPath { mmvf, mmvf_multi, mmf, gemm };
+
+// The GEMM takes over where the small-batch kernels end (16 tokens for every type): kernels_matmul_bench measured
+// it slower than them at every token count up to there on the reference GPU (Outcome).
+constexpr int64_t kFloatSmallMaxTokens = MMF_MAX_COLS;
+static_assert(MMVF_MULTI_MAX_BATCH_SIZE == kFloatSmallMaxTokens);
+
+bool ampere_mma(int cc) {
+    return highest_compiled_arch(cc) >= CC_AMPERE;
+}
+
+FloatPath float_path(const WeightView& w, int64_t n_tokens) {
+    if (n_tokens > kFloatSmallMaxTokens)
+        return FloatPath::gemm;
+    const int cc = device_cc();
+    if (w.type == QuantType::BF16 && ampere_mma(cc) && mmf_fits(w.n_in, w.n_out, n_tokens)) {
+        // mmf tiles 32 rows per block, so with few rows and a long row mmvf (a block per row) wins at small batches.
+        const bool blackwell = cc >= CC_BLACKWELL;
+        const int64_t max_tokens = blackwell ? MMVF_MAX_BATCH_SIZE : 5;
+        const int64_t max_k = blackwell ? 6144 : 4096;
+        if (w.n_in >= 1024 && n_tokens <= max_tokens &&
+            w.n_out * n_tokens * 256 <= gpu::current_device_info().sm_count * std::min(w.n_in, max_k))
+            return FloatPath::mmvf;
+        return n_tokens == 1 ? FloatPath::mmvf : FloatPath::mmf;
+    }
+    return n_tokens <= MMVF_MAX_BATCH_SIZE ? FloatPath::mmvf : FloatPath::mmvf_multi;
+}
+
+void check_float_call(const WeightView& w, const float* x, const Workspace& ws) {
+    if (w.n_in % 64 != 0)
+        fatal("matmul: n_in {} of a float matrix is not a multiple of 64", w.n_in);
+    const uint64_t elem = w.type == QuantType::F32 ? 4 : 2;
+    if (uintptr_t(w.data) % 16 != 0 || w.row_bytes % 16 != 0 || w.row_bytes % elem != 0 ||
+        w.row_bytes < uint64_t(w.n_in) * elem)
+        fatal("matmul: float weights must be 16-byte aligned with whole rows of at least n_in values");
+    if (uintptr_t(x) % 16 != 0)
+        fatal("matmul: activations must be 16-byte aligned");
+    if (uintptr_t(ws.data) % 256 != 0)
+        fatal("matmul: the workspace must be 256-byte aligned");
+}
+
+void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, cudaStream_t stream) {
+    const int64_t stride_row = int64_t(w.row_bytes / (w.type == QuantType::F32 ? 4 : 2));
+    const FloatPath path = float_path(w, n_tokens);
+    switch (path) {
+    case FloatPath::mmvf:
+    case FloatPath::mmvf_multi:
+        mul_mat_vec_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out,
+                       path == FloatPath::mmvf_multi},
+                      stream);
+        return;
+    case FloatPath::mmf:
+        mul_mat_f({w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
+        return;
+    case FloatPath::gemm:
+        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row}, stream);
+        return;
+    }
+}
+
 } // namespace
 
 Status init() {
@@ -223,6 +300,13 @@ Status init() {
     if (few_row_device())
         mmq_few_init();
     mm_ids_helper_init();
+    AM_CHECK(gemm_init());
+    static std::once_flag logged;
+    std::call_once(logged, [] {
+        log_info("kernels: float matmuls take the tiled GEMM above {} tokens (F32 and BF16): the small-batch kernels' "
+                 "limit, below which they measured faster on the reference GPU",
+                 kFloatSmallMaxTokens);
+    });
     return {};
 }
 
@@ -231,6 +315,8 @@ bool gpu_supports(QuantType type) {
 #define AM_CASE_(name) case QuantType::name:
         AM_GPU_QUANT_TYPES(AM_CASE_)
 #undef AM_CASE_
+    case QuantType::F32:
+    case QuantType::BF16:
         return true;
     default:
         return false;
@@ -243,6 +329,8 @@ bool cpu_supports(QuantType /*type*/) {
 
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
+    if (is_float(type))
+        return 0;
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
@@ -259,6 +347,12 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
 }
 
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+    if (is_float(w.type)) {
+        check_float_call(w, x, ws);
+        if (n_tokens > 0)
+            float_matmul(w, x, y, n_tokens, stream);
+        return;
+    }
     const QuantInfo& q = checked_info(w.type, w.n_in, "matmul");
     if (n_tokens <= 0)
         return;

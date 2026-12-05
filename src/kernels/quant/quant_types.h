@@ -4,3 +4,7 @@
 // this list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its
 // ported device functions (ARCHITECTURE.md section 3, variation points).
 #define AM_GPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
+
+// The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows). Each needs QuantTraits::qr and
+// QuantTraits::dequantize; a gather-only type (IQ4_NL) has nothing else.
+#define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(IQ4_NL)

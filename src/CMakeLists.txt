@@ -4,7 +4,9 @@ automoe_module(base SOURCES base/cpu.cpp base/host_memory.cpp base/log.cpp base/
 automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
-  SOURCES kernels/matmul.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu kernels/quant/mmvq.cu kernels/quant/quantize.cu
+  SOURCES kernels/matmul.cu kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu
+    kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu kernels/quant/mmvq.cu
+    kernels/quant/quantize.cu
   DEPS base gguf gpu CUDA)
 # ggml-cuda builds with fast math; the same flag keeps results bit-identical to the oracle.
 target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)

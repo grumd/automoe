@@ -2,7 +2,7 @@
 
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mma.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to the int8 tensor core tiles of the Turing+ MMQ path.
+// Trimmed to the int8 tiles of the Turing+ MMQ path and the bf16 tiles of the Ampere+ float matmuls.
 //
 // Primitives for the tensor core PTX instructions, used like nvcuda::wmma but with a well-defined memory layout
 // (https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-multiply-accumulate-operation-using-mma-instruction).
@@ -20,7 +20,7 @@ struct tile {
     static constexpr int I = I_;
     static constexpr int J = J_;
     static constexpr int ne = I * J / 32;
-    T x[ne] = {0};
+    T x[ne] = {};
 
     static __device__ __forceinline__ int get_i(const int l) {
         if constexpr (I == 8 && (J == 4 || J == 8)) {
@@ -52,6 +52,13 @@ static __device__ __forceinline__ void load_generic(tile<I, J, T>& t, const T* _
 #pragma unroll
     for (int l = 0; l < t.ne; ++l)
         t.x[l] = xs0[t.get_i(l) * stride + t.get_j(l)];
+}
+
+template <typename T>
+static __device__ __forceinline__ void load_ldmatrix(tile<8, 8, T>& t, const T* __restrict__ xs0, const int stride) {
+    int* xi = (int*)t.x;
+    const int* xs = (const int*)xs0 + (threadIdx.x % t.I) * stride + ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];" : "=r"(xi[0]), "=r"(xi[1]) : "l"(xs));
 }
 
 template <typename T>
@@ -106,6 +113,24 @@ static __device__ __forceinline__ void mma(tile<16, 8, int>& D, const tile<16, 8
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};"
         : "+r"(D.x[2]), "+r"(D.x[3])
         : "r"(A.x[3]), "r"(B.x[1]));
+#endif
+}
+
+// bf16 inputs with fp32 accumulation (Ampere+).
+static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16, 8, nv_bfloat162>& A,
+                                           const tile<8, 8, nv_bfloat162>& B) {
+#if __CUDA_ARCH__ >= CC_AMPERE
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    int* Dxi = (int*)D.x;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, "
+        "%2, "
+        "%3};"
+        : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]));
+#else
+    (void)D, (void)A, (void)B;
+    NO_DEVICE_CODE;
 #endif
 }
 

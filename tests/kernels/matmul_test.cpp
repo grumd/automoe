@@ -3,7 +3,10 @@
 #include "gpu/device.h"
 #include "matmul_test_util.h"
 
+#include <bit>
+#include <cmath>
 #include <cstring>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <doctest.h>
 
@@ -101,4 +104,123 @@ TEST_CASE("workspace sizes cover every smaller token count") {
             prev_ids = ws_ids;
         }
     }
+}
+
+namespace {
+
+std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
+    std::vector<uint16_t> r(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        r[i] = std::bit_cast<uint16_t>(__float2bfloat16_rn(v[i]));
+    return r;
+}
+
+float from_bf16(uint16_t b) {
+    return std::bit_cast<float>(uint32_t(b) << 16);
+}
+
+// Float weights in VRAM, and the values the kernels see (bf16-rounded for BF16).
+struct FloatMatrix {
+    gpu::DeviceBuffer device;
+    std::vector<float> values;
+    kernels::WeightView view;
+
+    FloatMatrix(QuantType type, int64_t n_in, int64_t n_out, uint64_t seed, const gpu::Stream& stream)
+        : device(must(gpu::DeviceBuffer::create(0, size_t(n_in * n_out) * (type == QuantType::F32 ? 4 : 2)))),
+          values(test::random_floats(size_t(n_in * n_out), seed)) {
+        if (type == QuantType::F32) {
+            gpu::copy_async(device.data(), values.data(), device.bytes(), stream);
+        } else {
+            const std::vector<uint16_t> b = to_bf16(values);
+            for (size_t i = 0; i < b.size(); ++i)
+                values[i] = from_bf16(b[i]);
+            gpu::copy_async(device.data(), b.data(), device.bytes(), stream);
+            stream.sync();
+        }
+        view = {device.data(), type, n_in, n_out, device.bytes() / size_t(n_out)};
+    }
+};
+
+} // namespace
+
+// Every float path (mmvf, multi-row mmvf, mmf, the GEMM's three tile sizes) on row counts down to 1, against an fp64
+// reference. mmf and the BF16 GEMM round x to bf16, which bounds the BF16 error.
+TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    uint64_t seed = 50;
+    for (const QuantType type : {QuantType::F32, QuantType::BF16})
+        for (const int64_t n_out : {int64_t(1), int64_t(3), int64_t(33), int64_t(257), int64_t(384)}) {
+            const int64_t n_in = 512;
+            const FloatMatrix w(type, n_in, n_out, seed++, stream);
+            for (const int64_t n_tokens : {1, 2, 7, 12, 16, 17, 100, 300}) {
+                INFO(quant_info(type)->name, " n_out ", n_out, ", tokens ", n_tokens);
+                const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+                const std::vector<float> got = test::run_matmul(w.view, x, n_tokens, stream);
+                double num = 0, den = 0;
+                for (int64_t t = 0; t < n_tokens; ++t)
+                    for (int64_t o = 0; o < n_out; ++o) {
+                        double ref = 0;
+                        for (int64_t i = 0; i < n_in; ++i)
+                            ref += double(w.values[size_t(o * n_in + i)]) * double(x[size_t(t * n_in + i)]);
+                        const double d = double(got[size_t(t * n_out + o)]) - ref;
+                        num += d * d;
+                        den += ref * ref;
+                    }
+                CHECK(std::sqrt(num / den) <= (type == QuantType::BF16 ? 5e-3 : 2e-6));
+            }
+        }
+}
+
+TEST_CASE("float matmul and get_rows give the same result when captured in a graph") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 1024, n_out = 256;
+    for (const QuantType type : {QuantType::F32, QuantType::BF16}) {
+        const FloatMatrix w(type, n_in, n_out, 7, stream);
+        for (const int64_t n_tokens : {1, 4, 12, 64, 1000}) {
+            INFO(quant_info(type)->name, ", tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
+            const std::vector<float> eager = test::run_matmul(w.view, x, n_tokens, stream);
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0, 0);
+            gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+            gpu::Graph::begin_capture(stream);
+            kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens, {b.ws.data(), 0},
+                            stream.get());
+            gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+            graph.launch(stream, 1);
+            std::vector<float> got(eager.size());
+            gpu::copy_async(got.data(), b.y.data(), got.size() * sizeof(float), stream);
+            stream.sync();
+            CHECK(got == eager);
+        }
+    }
+
+    // A gathered Q8_0 table.
+    const std::vector<uint8_t> table = random_q8_0(100, 128, 9);
+    const std::vector<int32_t> ids = {99, 0, 5, 5, 42};
+    const size_t n_floats = ids.size() * 128;
+    gpu::DeviceBuffer td = must(gpu::DeviceBuffer::create(0, table.size()));
+    gpu::DeviceBuffer idd = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+    gpu::DeviceBuffer out = must(gpu::DeviceBuffer::create(0, 2 * n_floats * sizeof(float)));
+    gpu::copy_async(td.data(), table.data(), table.size(), stream);
+    gpu::copy_async(idd.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    const auto gather = [&](float* dst) {
+        kernels::get_rows(QuantType::Q8_0, td.data(), 34 * 4, 128, as<int32_t>(idd.data()), int64_t(ids.size()), dst,
+                          stream.get());
+    };
+    gather(as<float>(out.data()));
+    gpu::Graph::begin_capture(stream);
+    gather(as<float>(out.data()) + n_floats);
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+    graph.launch(stream, 1);
+    std::vector<float> got(2 * n_floats);
+    gpu::copy_async(got.data(), out.data(), got.size() * sizeof(float), stream);
+    stream.sync();
+    CHECK(std::equal(got.begin(), got.begin() + std::ptrdiff_t(n_floats), got.begin() + std::ptrdiff_t(n_floats)));
+    // Row 5 of the table, block 0: d * qs.
+    const float d = __half2float(*reinterpret_cast<const __half*>(table.data() + 5 * 136));
+    CHECK(got[2 * 128] == d * float(int8_t(table[5 * 136 + 2])));
 }

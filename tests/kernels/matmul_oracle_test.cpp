@@ -1,4 +1,5 @@
-// kernels::matmul and kernels::matmul_ids against ggml's mul_mat and mul_mat_id on its CUDA backend.
+// kernels::matmul, kernels::matmul_ids and kernels::get_rows against ggml's mul_mat, mul_mat_id and get_rows on its
+// CUDA backend.
 
 #include "../gpu/gpu_test.h"
 #include "ggml_oracle.h"
@@ -10,9 +11,11 @@
 #include "matmul_test_util.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cuda_bf16.h>
 #include <doctest.h>
 #include <random>
 #include <string>
@@ -50,6 +53,52 @@ ggml_type ggml_of(QuantType t) {
 
 const char* name_of(QuantType t) {
     return quant_info(t)->name.data();
+}
+
+// Float weights on the model's float shapes: the router with the shared-expert gate (F32), the indexer q and k
+// projections and the PLE key and value (BF16).
+struct FloatCase {
+    QuantType type;
+    Shape shape;
+};
+constexpr FloatCase kFloatCases[] = {{QuantType::F32, {2048, 257}},
+                                     {QuantType::BF16, {2048, 512}},
+                                     {QuantType::BF16, {2048, 128}},
+                                     {QuantType::BF16, {2048, 8192}},
+                                     {QuantType::BF16, {2048, 2048}}};
+constexpr int64_t kFloatTokens[] = {1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 64, 512, 4096};
+
+// Where ggml runs mmvf or mmf (ggml_cuda_should_use_mmvf / ggml_cuda_should_use_mmf on Ampere+ for these shapes) and
+// automoe runs the same kernel. Past that ggml calls cuBLAS: BF16 with fp32 accumulation, F32 with TF32 tensor cores
+// (its cuBLAS handle allows TF32), while automoe's F32 path stays in fp32.
+bool ggml_runs_same_kernel(QuantType type, int64_t n_tokens) {
+    return type == QuantType::F32 ? n_tokens <= 3 : n_tokens <= 16;
+}
+
+// Bounds where ggml calls cuBLAS: BF16 differs only in fp32 accumulation order; F32 against
+// ggml's TF32 result is bounded by TF32 rounding, and against an fp64 reference by fp32 accumulation order.
+constexpr double kBf16MaxRelRms = 1e-5;
+constexpr double kF32Tf32MaxRelRms = 2e-3;
+constexpr double kF32Fp64MaxRelRms = 2e-6;
+
+std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
+    std::vector<uint16_t> r(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        r[i] = std::bit_cast<uint16_t>(__float2bfloat16_rn(v[i]));
+    return r;
+}
+
+// y[t, o] in fp64 for the first n_ref tokens.
+std::vector<float> reference_f32(const std::vector<float>& w, const std::vector<float>& x, Shape s, int64_t n_ref) {
+    std::vector<float> y(size_t(n_ref * s.n_out));
+    for (int64_t t = 0; t < n_ref; ++t)
+        for (int64_t o = 0; o < s.n_out; ++o) {
+            double acc = 0;
+            for (int64_t i = 0; i < s.n_in; ++i)
+                acc += double(w[size_t(o * s.n_in + i)]) * double(x[size_t(t * s.n_in + i)]);
+            y[size_t(t * s.n_out + o)] = float(acc);
+        }
+    return y;
 }
 
 struct Err {
@@ -205,4 +254,108 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
         }
     }
     summary.print();
+}
+
+TEST_CASE("float matmul matches ggml mul_mat") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 2000;
+    for (const FloatCase c : kFloatCases) {
+        const Shape s = c.shape;
+        const std::vector<float> wf = test::random_floats(size_t(s.n_in * s.n_out), seed++);
+        const std::vector<uint16_t> wb = to_bf16(wf);
+        const bool f32 = c.type == QuantType::F32;
+        const void* host = f32 ? static_cast<const void*>(wf.data()) : static_cast<const void*>(wb.data());
+        const size_t row_bytes = size_t(s.n_in) * (f32 ? 4 : 2);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, row_bytes * size_t(s.n_out)));
+        gpu::copy_async(wd.data(), host, wd.bytes(), dev.stream);
+        const kernels::WeightView view{wd.data(), c.type, s.n_in, s.n_out, row_bytes};
+
+        for (const int64_t n_tokens : kFloatTokens) {
+            INFO(std::string(name_of(c.type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
+            const oracle::Input in[] = {{ggml_of(c.type), {s.n_in, s.n_out, 1, 1}, host},
+                                        {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); });
+            const std::vector<float> got = test::run_matmul(view, x, n_tokens, dev.stream);
+            const Err e = compare(got, want);
+            if (ggml_runs_same_kernel(c.type, n_tokens)) {
+                summary.add("matmul same", c.type, e);
+                CHECK(e.rel_rms == 0);
+                CHECK(e.max_abs == 0);
+            } else if (!f32) {
+                summary.add("matmul cuBLAS", c.type, e);
+                CHECK(e.rel_rms <= kBf16MaxRelRms);
+            } else {
+                summary.add("matmul TF32", c.type, e);
+                CHECK(e.rel_rms <= kF32Tf32MaxRelRms);
+                // Ours stays at fp32 accuracy; ggml's TF32 result is the less accurate of the two.
+                const int64_t n_ref = std::min<int64_t>(n_tokens, 64);
+                const std::vector<float> ref = reference_f32(wf, x, s, n_ref);
+                const Err e_ours =
+                    compare(std::vector<float>(got.begin(), got.begin() + std::ptrdiff_t(ref.size())), ref);
+                const Err e_ggml =
+                    compare(std::vector<float>(want.begin(), want.begin() + std::ptrdiff_t(ref.size())), ref);
+                summary.add("ours-fp64", c.type, e_ours);
+                summary.add("ggml-fp64", c.type, e_ggml);
+                CHECK(e_ours.rel_rms <= kF32Fp64MaxRelRms);
+                CHECK(e_ours.rel_rms < e_ggml.rel_rms);
+            }
+        }
+    }
+    summary.print();
+}
+
+TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
+    Device& dev = device();
+    struct Table {
+        QuantType type;
+        int64_t n_cols, n_rows;
+    };
+    // The token embedding (IQ4_NL, rows of 2048) and PLE rows (Q8_0, rows of 128), plus Q8_0 with long rows.
+    constexpr Table kTables[] = {
+        {QuantType::IQ4_NL, 2048, 3000}, {QuantType::Q8_0, 128, 20000}, {QuantType::Q8_0, 2048, 3000}};
+    std::mt19937 rng(11);
+    uint64_t seed = 3000;
+    for (const Table tb : kTables) {
+        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(tb.type), tb.n_rows, tb.n_cols, seed++);
+        const uint64_t row_bytes = q.size() / size_t(tb.n_rows);
+        gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
+        gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
+        std::memcpy(pinned.host(), q.data(), q.size());
+
+        for (const int64_t n_ids : {int64_t(1), int64_t(7), int64_t(16), int64_t(512), int64_t(4096)}) {
+            INFO(std::string(name_of(tb.type)), " rows of ", tb.n_cols, ", ", n_ids, " ids");
+            // Random rows with repeats, and the first and last row.
+            std::uniform_int_distribution<int32_t> row(0, int32_t(tb.n_rows - 1));
+            std::vector<int32_t> ids(static_cast<size_t>(n_ids));
+            for (int32_t& id : ids)
+                id = row(rng);
+            ids[0] = int32_t(tb.n_rows - 1);
+            if (n_ids > 2) {
+                ids[1] = 0;
+                ids[2] = ids[size_t(n_ids) - 1];
+            }
+            const oracle::Input in[] = {{ggml_of(tb.type), {tb.n_cols, tb.n_rows, 1, 1}, q.data()},
+                                        {GGML_TYPE_I32, {n_ids, 1, 1, 1}, ids.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+
+            gpu::DeviceBuffer ids_d = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+            gpu::DeviceBuffer out = must(gpu::DeviceBuffer::create(0, size_t(n_ids * tb.n_cols) * sizeof(float)));
+            gpu::copy_async(ids_d.data(), ids.data(), ids.size() * sizeof(int32_t), dev.stream);
+            for (const void* table :
+                 {static_cast<const void*>(vram.data()), static_cast<const void*>(pinned.device_ptr())}) {
+                gpu::memset_async(out.data(), 0xff, out.bytes(), dev.stream);
+                kernels::get_rows(tb.type, table, row_bytes, tb.n_cols, test::as<int32_t>(ids_d.data()), n_ids,
+                                  test::as<float>(out.data()), dev.stream.get());
+                std::vector<float> got(size_t(n_ids * tb.n_cols));
+                gpu::copy_async(got.data(), out.data(), got.size() * sizeof(float), dev.stream);
+                dev.stream.sync();
+                CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+            }
+        }
+    }
 }
