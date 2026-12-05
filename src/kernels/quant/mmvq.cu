@@ -1,6 +1,6 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvq.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA SM 6.1+ and the quant types of quant_types.h. Changes: no fusion, no PDL; routes with a negative
+// Trimmed to NVIDIA SM 7.5+ and the quant types of quant_types.h. Changes: no fusion, no PDL; routes with a negative
 // id are skipped; a last row group that would read past the matrix moves back into it instead. The
 // GB10 and Orin parameter tables are dropped (those devices use the generic one).
 
@@ -16,31 +16,23 @@ namespace {
 
 enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GENERIC = 0,
-    MMVQ_PARAMETERS_PASCAL_DP4A,
     MMVQ_PARAMETERS_TURING,
 };
 
 constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_VOLTA && __CUDA_ARCH__ < CC_AMPERE
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < CC_AMPERE
     return MMVQ_PARAMETERS_TURING;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_DP4A && __CUDA_ARCH__ < CC_VOLTA
-    return MMVQ_PARAMETERS_PASCAL_DP4A;
 #else
     return MMVQ_PARAMETERS_GENERIC;
 #endif
 }
 
 mmvq_parameter_table_id get_device_table_id(int arch) {
-    if (arch >= CC_VOLTA && arch < CC_AMPERE)
-        return MMVQ_PARAMETERS_TURING;
-    if (arch >= CC_DP4A && arch < CC_VOLTA)
-        return MMVQ_PARAMETERS_PASCAL_DP4A;
-    return MMVQ_PARAMETERS_GENERIC;
+    return arch < CC_AMPERE ? MMVQ_PARAMETERS_TURING : MMVQ_PARAMETERS_GENERIC;
 }
 
 constexpr __host__ __device__ bool is_k_quant(QuantType type) {
-    return type == QuantType::Q2_K || type == QuantType::Q3_K || type == QuantType::Q4_K || type == QuantType::Q5_K ||
-           type == QuantType::Q6_K;
+    return type == QuantType::Q4_K || type == QuantType::Q5_K || type == QuantType::Q6_K;
 }
 
 constexpr __host__ __device__ int calc_nwarps(QuantType type, int ncols_dst, mmvq_parameter_table_id table_id) {
@@ -49,9 +41,6 @@ constexpr __host__ __device__ int calc_nwarps(QuantType type, int ncols_dst, mmv
             return is_k_quant(type) ? 2 : 4;
         return ncols_dst <= 4 ? 4 : ncols_dst <= 8 ? 2 : 1;
     }
-    // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
-    if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1)
-        return 2;
     return ncols_dst <= 4 ? 4 : ncols_dst <= 8 ? 2 : 1;
 }
 

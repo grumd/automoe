@@ -15,52 +15,56 @@ namespace am::kernels {
 
 namespace {
 
-// The most tokens for which mmvq beats MMQ, where it differs from MMVQ_MAX_BATCH_SIZE (ggml_cuda_should_use_mmvq
-// for dense matmuls, by exact compute capability; get_mmvq_mmid_max_batch for routed ones, by architecture).
-struct MmvqLimit {
-    int cc_min; // compute capability range [cc_min, cc_max]
-    int cc_max;
-    QuantType type;
-    int max_tokens;
-};
-
-constexpr MmvqLimit mmvq_dense_limits[] = {
-    {CC_VOLTA, CC_VOLTA, QuantType::Q4_K, 5},         {CC_VOLTA, CC_VOLTA, QuantType::Q5_K, 6},
-    {CC_VOLTA, CC_VOLTA, QuantType::Q6_K, 7},         {CC_ORIN, CC_ORIN, QuantType::Q4_K, 1},
-    {CC_ORIN, CC_ORIN, QuantType::Q5_K, 1},           {CC_ORIN, CC_ORIN, QuantType::Q6_K, 1},
-    {CC_BLACKWELL, CC_BLACKWELL, QuantType::Q4_K, 5}, {CC_BLACKWELL, CC_BLACKWELL, QuantType::Q5_K, 6},
-    {CC_BLACKWELL, CC_BLACKWELL, QuantType::Q6_K, 7},
-};
-
-// Pascal and Volta-class Jetsons (SM 6.1 to 7.2 except 7.0); the rest use the default for these types.
-constexpr MmvqLimit mmvq_routed_limits[] = {
-    {CC_DP4A, CC_TURING - 1, QuantType::Q8_0, 4},
-    {CC_DP4A, CC_TURING - 1, QuantType::Q4_K, 5},
-    {CC_DP4A, CC_TURING - 1, QuantType::Q5_K, 5},
-    {CC_DP4A, CC_TURING - 1, QuantType::Q6_K, 4},
-};
-
-template <size_t n>
-int mmvq_max_tokens(const MmvqLimit (&limits)[n], QuantType type, int cc) {
-    for (const MmvqLimit& l : limits)
-        if (l.type == type && cc >= l.cc_min && cc <= l.cc_max)
-            return l.max_tokens;
-    return MMVQ_MAX_BATCH_SIZE;
-}
+// Path selection, as in ggml_cuda_mul_mat and ggml_cuda_mul_mat_id at c59af87cb, for SM 7.5 and newer.
 
 int device_cc() {
     const gpu::DeviceInfo& info = gpu::current_device_info();
     return info.cc_major * 100 + info.cc_minor * 10;
 }
 
+// The most tokens for which mmvq beats MMQ in dense matmuls, where it differs from MMVQ_MAX_BATCH_SIZE
+// (ggml_cuda_should_use_mmvq, by exact compute capability).
+struct MmvqLimit {
+    int cc;
+    QuantType type;
+    int max_tokens;
+};
+constexpr MmvqLimit mmvq_dense_limits[] = {
+    {CC_ORIN, QuantType::Q4_K, 1},      {CC_ORIN, QuantType::Q5_K, 1},      {CC_ORIN, QuantType::Q6_K, 1},
+    {CC_BLACKWELL, QuantType::Q4_K, 5}, {CC_BLACKWELL, QuantType::Q5_K, 6}, {CC_BLACKWELL, QuantType::Q6_K, 7},
+};
+
 int mmvq_max_tokens_dense(QuantType type) {
-    return mmvq_max_tokens(mmvq_dense_limits, type, device_cc());
+    const int cc = device_cc();
+    for (const MmvqLimit& l : mmvq_dense_limits)
+        if (l.type == type && l.cc == cc)
+            return l.max_tokens;
+    return MMVQ_MAX_BATCH_SIZE;
 }
 
-int mmvq_max_tokens_routed(QuantType type) {
-    const int arch = highest_compiled_arch(device_cc());
-    return arch == CC_VOLTA ? MMVQ_MAX_BATCH_SIZE : mmvq_max_tokens(mmvq_routed_limits, type, arch);
+// Routed matmuls (get_mmvq_mmid_max_batch): the default for these types on every architecture from Turing on.
+constexpr int64_t kMmvqMaxTokensRouted = MMVQ_MAX_BATCH_SIZE;
+
+// The few-row MMQ runs on Ampere to Blackwell (ggml_cuda_mmq_few_min_ncols), but on GB10 only with GB10 device
+// code (an L2 prefetch), which isn't ported.
+bool few_row_device() {
+    const int cc = device_cc();
+    return highest_compiled_arch(cc) >= CC_AMPERE && cc < CC_RUBIN && cc != CC_GB10;
 }
+
+int few_min_tokens_dense(QuantType type) {
+    switch (type) {
+#define AM_CASE_(name)                                                                                                 \
+    case QuantType::name:                                                                                              \
+        return QuantTraits<QuantType::name>::few_min_tokens;
+        AM_GPU_QUANT_TYPES(AM_CASE_)
+#undef AM_CASE_
+    default:
+        return 0;
+    }
+}
+
+constexpr int64_t kFewMaxTokens = MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS;
 
 const QuantInfo& checked_info(QuantType type, int64_t n_in, const char* what) {
     const QuantInfo* q = quant_info(type);
@@ -117,48 +121,35 @@ private:
 
 enum class Path { mmvq, few, mmq };
 
-// Where ggml_cuda_mul_mat picks the few-row MMQ over mmvq (ggml_cuda_mmq_few_min_ncols for NVIDIA Ampere to
-// Blackwell); routed matmuls pick it from one token past mmvq. mmq_few_fits() checks the rest.
-struct FewLimit {
-    QuantType type;
-    int min_tokens;
-};
-constexpr FewLimit few_dense_limits[] = {
-    {QuantType::Q8_0, 5},
-    {QuantType::Q4_K, 4},
-    {QuantType::Q5_K, 3},
-    {QuantType::Q6_K, 4},
-};
-
-int few_min_tokens_dense(QuantType type) {
-    for (const FewLimit& l : few_dense_limits)
-        if (l.type == type)
-            return l.min_tokens;
-    return 0;
-}
-
-constexpr int64_t kFewMaxTokens = MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS;
-
-bool aligned16(const void* p) {
-    return uintptr_t(p) % 16 == 0;
-}
-
-Path dense_path(const WeightView& w, const float* x, int64_t n_tokens) {
+// Dense: the few-row MMQ from the type's threshold up to 24 tokens; routed: from one token past mmvq. Either way only
+// where mmq_few_fits() (row length, alignment) and, routed, where the pair sort's two ints per matrix fit into the
+// default shared memory.
+Path dense_path(const WeightView& w, int64_t n_tokens) {
     const int few_min = few_min_tokens_dense(w.type);
-    if (few_min > 0 && n_tokens >= few_min && aligned16(x) &&
+    if (few_min > 0 && n_tokens >= few_min && few_row_device() &&
         mmq_few_fits(w.type, w.n_in, w.n_out, n_tokens, false, w.data, w.row_bytes, w.row_bytes * uint64_t(w.n_out)))
         return Path::few;
     return n_tokens <= mmvq_max_tokens_dense(w.type) ? Path::mmvq : Path::mmq;
 }
 
-Path routed_path(const BankView& b, const float* x, int64_t n_tokens) {
-    if (n_tokens <= mmvq_max_tokens_routed(b.type))
+Path routed_path(const BankView& b, int64_t n_tokens) {
+    if (n_tokens <= kMmvqMaxTokensRouted)
         return Path::mmvq;
-    // The pair sort keeps two ints per matrix in (non-opt-in) shared memory.
-    if (aligned16(x) && b.n_matrices * 8 + 4 <= 48 * 1024 &&
+    if (few_row_device() && size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
     return Path::mmq;
+}
+
+// The contracts of kernels.h that the kernels rely on.
+void check_call(const float* x, const Workspace& ws, int64_t n_out, const char* what) {
+    if (uintptr_t(x) % 16 != 0)
+        fatal("{}: activations must be 16-byte aligned", what);
+    if (uintptr_t(ws.data) % 256 != 0)
+        fatal("{}: the workspace must be 256-byte aligned", what);
+    // mmvq's last row group of up to 4 rows moves back into the matrix instead of reading past it.
+    if (n_out < 4)
+        fatal("{}: n_out {} is below 4", what, n_out);
 }
 
 // The workspace pieces of each path.
@@ -167,7 +158,7 @@ struct DenseParts {
     float* fixup;
 };
 
-DenseParts carve_dense(Carver& c, Path path, QuantType type, int64_t n_in, int64_t n_tokens) {
+DenseParts carve_dense(Carver& c, Path path, int64_t n_in, int64_t n_tokens) {
     switch (path) {
     case Path::mmvq:
         return {c.take<void>(mmvq_y_bytes(n_in, n_tokens)), nullptr};
@@ -176,8 +167,8 @@ DenseParts carve_dense(Carver& c, Path path, QuantType type, int64_t n_in, int64
     case Path::mmq:
         break;
     }
-    void* y = c.take<void>(mmq_y_bytes(type, n_in, n_tokens));
-    return {y, c.take<float>(mmq_fixup_bytes(type))};
+    void* y = c.take<void>(mmq_y_bytes(n_in, n_tokens));
+    return {y, c.take<float>(mmq_fixup_bytes())};
 }
 
 // Routed MMQ adds the route sort of mm_ids_helper. Sizes cover every tile width (ids_dst is padded by J - 1,
@@ -191,8 +182,7 @@ struct RoutedParts {
     int* pairs;
 };
 
-RoutedParts carve_routed(Carver& c, Path path, QuantType type, int64_t n_in, int64_t n_matrices, int64_t n_tokens,
-                         int n_routes) {
+RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes) {
     RoutedParts p{};
     switch (path) {
     case Path::mmvq:
@@ -208,8 +198,8 @@ RoutedParts carve_routed(Carver& c, Path path, QuantType type, int64_t n_in, int
         break;
     }
     const int64_t n_rows = n_tokens * n_routes;
-    p.y = c.take<void>(mmq_y_bytes(type, n_in, n_rows));
-    p.fixup = c.take<float>(mmq_fixup_bytes(type));
+    p.y = c.take<void>(mmq_y_bytes(n_in, n_rows));
+    p.fixup = c.take<float>(mmq_fixup_bytes());
     p.ids_src1_inv = c.take<int32_t>(size_t(n_rows) * sizeof(int32_t));
     p.ids_dst = c.take<int32_t>(size_t(n_rows + 127) * sizeof(int32_t));
     p.tile_spec = c.take<MmidTileSpec>(size_t((n_rows + 7) / 8 + n_matrices) * sizeof(MmidTileSpec));
@@ -225,15 +215,13 @@ void check_workspace(const Carver& c, const Workspace& ws, const char* what) {
 
 Status init() {
     const int cc = device_cc();
-    if (cc < CC_DP4A)
-        return make_error("kernels: SM {}.{} is too old, the matmuls need SM 6.1", cc / 100, cc % 100 / 10);
-    if (highest_compiled_arch(cc) < CC_DP4A)
-        return make_error("kernels: this build has no device code for SM {}.{}", cc / 100, cc % 100 / 10);
-    // ggml uses cuBLAS below this; MMQ's smallest tiles need it.
-    if (gpu::current_device_info().smem_per_block_optin < 48 * 1024)
-        return make_error("kernels: the matmuls need 48 KiB of shared memory per block");
+    if (highest_compiled_arch(cc) < CC_TURING)
+        return make_error("kernels: no device code for SM {}.{} in this build (the matmuls need SM 7.5+ and a "
+                          "matching CMAKE_CUDA_ARCHITECTURES)",
+                          cc / 100, cc % 100 / 10);
     mmq_init();
-    mmq_few_init();
+    if (few_row_device())
+        mmq_few_init();
     mm_ids_helper_init();
     return {};
 }
@@ -258,7 +246,7 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
-        carve_dense(c, path, type, n_in, n);
+        carve_dense(c, path, n_in, n);
         bytes = std::max(bytes, c.used());
     };
     path_bytes(Path::mmvq, std::min<int64_t>(n_tokens, mmvq_max_tokens_dense(type)));
@@ -274,9 +262,10 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
     const QuantInfo& q = checked_info(w.type, w.n_in, "matmul");
     if (n_tokens <= 0)
         return;
-    const Path path = dense_path(w, x, n_tokens);
+    check_call(x, ws, w.n_out, "matmul");
+    const Path path = dense_path(w, n_tokens);
     Carver c(ws.data);
-    const DenseParts parts = carve_dense(c, path, w.type, w.n_in, n_tokens);
+    const DenseParts parts = carve_dense(c, path, w.n_in, n_tokens);
     check_workspace(c, ws, "matmul");
     const int64_t stride_row = blocks(q, w.row_bytes, "matmul");
 
@@ -337,14 +326,15 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
     mul_mat_q(a, stream);
 }
 
-size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes) {
+size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t n_tokens,
+                                  int n_routes) {
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
-        carve_routed(c, path, type, n_in, n_matrices, n, n_routes);
+        carve_routed(c, path, n_in, n_matrices, n, n_routes);
         bytes = std::max(bytes, c.used());
     };
-    const int64_t mmvq_max = mmvq_max_tokens_routed(type);
+    const int64_t mmvq_max = kMmvqMaxTokensRouted;
     path_bytes(Path::mmvq, std::min(n_tokens, mmvq_max));
     if (n_tokens > mmvq_max) {
         path_bytes(Path::few, std::min(n_tokens, kFewMaxTokens));
@@ -358,9 +348,10 @@ void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_
     const QuantInfo& q = checked_info(bank.type, bank.n_in, "matmul_ids");
     if (n_tokens <= 0 || n_routes <= 0)
         return;
-    const Path path = routed_path(bank, x, n_tokens);
+    check_call(x, ws, bank.n_out, "matmul_ids");
+    const Path path = routed_path(bank, n_tokens);
     Carver c(ws.data);
-    const RoutedParts parts = carve_routed(c, path, bank.type, bank.n_in, bank.n_matrices, n_tokens, n_routes);
+    const RoutedParts parts = carve_routed(c, path, bank.n_in, bank.n_matrices, n_tokens, n_routes);
     check_workspace(c, ws, "matmul_ids");
     const int64_t stride_row = blocks(q, bank.row_bytes, "matmul_ids");
     const int64_t stride_matrix = blocks(q, bank.matrix_bytes, "matmul_ids");

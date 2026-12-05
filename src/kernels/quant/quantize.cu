@@ -50,8 +50,7 @@ template <MmqDsLayout ds_layout, bool scatter>
 __global__ void quantize_mmq_q8_1_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                          void* __restrict__ vy, const int64_t ne00, const int64_t s01,
                                          const int64_t ne0, const int ne1, const int n_routes) {
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+    constexpr int vals_per_scale = QK8_1; // and per partial sum
 
     const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
 
@@ -92,9 +91,9 @@ __global__ void quantize_mmq_q8_1_kernel(const float* __restrict__ x, const int3
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 
-        // Calculate sums across vals_per_sum/4 threads.
+        // Calculate sums across vals_per_scale/4 threads.
 #pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
+        for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
             sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
         }
 
@@ -115,14 +114,7 @@ __global__ void quantize_mmq_q8_1_kernel(const float* __restrict__ x, const int3
         char4* yqs4 = (char4*)y[ib].qs;
         yqs4[iqs / 4] = q;
 
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-            if (iqs % 16 == 0 && iqs < 96) {
-                y[ib].d2s6[2 + iqs / 16] = sum;
-                if (iqs % 64 == 0) {
-                    y[ib].d2s6[iqs / 64] = d;
-                }
-            }
-        } else if (iqs % 32 == 0) {
+        if (iqs % 32 == 0) {
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
                 y[ib].ds4[iqs / 32] = make_half2(d, sum);
             } else {
@@ -289,10 +281,6 @@ void launch_quantize_mmq(const float* x, const int32_t* ids, void* vy, MmqDsLayo
         break;
     case MMQ_Q8_1_DS_LAYOUT_DS4:
         quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4, scatter>
-            <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, ne0, int(ne1), n_routes);
-        break;
-    case MMQ_Q8_1_DS_LAYOUT_D2S6:
-        quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D2S6, scatter>
             <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, ne0, int(ne1), n_routes);
         break;
     }

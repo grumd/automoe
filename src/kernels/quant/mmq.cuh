@@ -1,9 +1,9 @@
 #pragma once
 
-// Quantized matrix multiplication for many tokens (MMQ, tensor cores or dp4a), ported from llama.cpp
+// Quantized matrix multiplication for many tokens (MMQ, int8 tensor cores), ported from llama.cpp
 // (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c, files
 // ggml/src/ggml-cuda/mmq.cuh and mmq.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA SM 6.1+, 2D activations and the quant types of quant_types.h; no fused gate/up, no FP4.
+// Trimmed to NVIDIA SM 7.5+, 2D activations and the quant types of quant_types.h; no fused gate/up, no FP4.
 // The mul_mat_q kernel implements "stream-k" work partitioning (https://arxiv.org/abs/2301.03598).
 
 #include "base/log.h"
@@ -42,10 +42,10 @@ struct MmqArgs {
 int mmq_tile_width(QuantType type, int64_t ncols, bool fallback);
 
 // Bytes of activations for nrows rows of n_in values (padded), with the over-read of a tile of any width.
-size_t mmq_y_bytes(QuantType type, int64_t n_in, int64_t nrows);
+size_t mmq_y_bytes(int64_t n_in, int64_t nrows);
 
 // Bytes of the stream-k fixup buffer, enough for any launch on the current device.
-size_t mmq_fixup_bytes(QuantType type);
+size_t mmq_fixup_bytes();
 
 void mul_mat_q(const MmqArgs& args, cudaStream_t stream);
 
@@ -56,48 +56,11 @@ void mmq_init();
 // Device code, compiled in mmq.cu.
 
 template <QuantType type>
-size_t mmq_nbytes_shared(const MmqConfig& config, int arch) {
-    using T = QuantTraits<type>;
+size_t mmq_nbytes_shared(const MmqConfig& config) {
     const size_t nbs_ids = size_t(config.J) * sizeof(int);
-    size_t nbs_x = 0;
-    if (mmq_use_mma_data_layout(arch)) {
-        nbs_x = size_t(config.I) * mmq_sram_stride(T::sram_layout) * 4;
-    } else {
-        const tile_x_sizes txs = T::dp4a_tile_sizes(config.I);
-        nbs_x = size_t(txs.qs + txs.dm + txs.sc) * 4;
-    }
+    const size_t nbs_x = size_t(config.I) * mmq_sram_stride(QuantTraits<type>::sram_layout) * 4;
     const size_t nbs_y = size_t(config.J) * sizeof(block_q8_1_mmq);
     return nbs_ids + nbs_x + AM_PAD(nbs_y, size_t(config.nthreads) * sizeof(int));
-}
-
-template <QuantType type, int J, bool fallback>
-static __device__ __forceinline__ void mmq_write_back_dp4a(const float* __restrict__ sum,
-                                                           const int32_t* __restrict__ ids_dst, float* __restrict__ dst,
-                                                           const int stride, const int i_max, const int j_sup) {
-    constexpr int warp_size = WARP_SIZE;
-    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
-    constexpr int I = mmq_get_config(type, J, fallback).I;
-    static_assert(I % warp_size == 0, "DP4A MMQ tile height must be a multiple of the warp size");
-
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += nwarps) {
-        const int j = j0 + threadIdx.y;
-
-        if (j >= j_sup) {
-            return;
-        }
-
-#pragma unroll
-        for (int i0 = 0; i0 < I; i0 += warp_size) {
-            const int i = i0 + threadIdx.x;
-
-            if (fallback && i > i_max) {
-                continue;
-            }
-
-            dst[ids_dst[j] * stride + i] = sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size];
-        }
-    }
 }
 
 template <QuantType type, int J, bool fallback>
@@ -172,10 +135,7 @@ mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int
 
         __syncthreads();
 
-        if constexpr (mmq_use_mma_data_layout())
-            T::template vec_dot_mma<J, fallback>(tile_x, tile_y, sum, 0);
-        else
-            T::template vec_dot_dp4a<J, fallback>(tile_x, tile_y, sum, 0);
+        T::template vec_dot_mma<J, fallback>(tile_x, tile_y, sum, 0);
 
         __syncthreads();
 
@@ -191,10 +151,7 @@ mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int
 
         __syncthreads();
 
-        if constexpr (mmq_use_mma_data_layout())
-            T::template vec_dot_mma<J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-        else
-            T::template vec_dot_dp4a<J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        T::template vec_dot_mma<J, fallback>(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
     }
@@ -203,10 +160,7 @@ mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int
     const int stride = fixup ? I : stride_col_dst;
     const int i_max = fixup ? I : tile_x_i_max;
     const int j_sup = fixup ? J : tile_y_j_sup;
-    if constexpr (mmq_use_mma_data_layout())
-        mmq_write_back_mma<type, J, fallback>(sum, ids_dst, out, stride, i_max, j_sup);
-    else
-        mmq_write_back_dp4a<type, J, fallback>(sum, ids_dst, out, stride, i_max, j_sup);
+    mmq_write_back_mma<type, J, fallback>(sum, ids_dst, out, stride, i_max, j_sup);
 }
 
 template <QuantType type, int J, bool fallback>
@@ -560,13 +514,11 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads / 2, 1) __global__
 
 template <QuantType type, int J, bool fallback>
 void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
-    const gpu::DeviceInfo& info = gpu::current_device_info();
-    const int arch = highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10);
-    const int nsm = info.sm_count;
+    const int nsm = gpu::current_device_info().sm_count;
 
-    const MmqConfig config = mmq_config_for_arch(arch, type, J, fallback);
+    const MmqConfig config = mmq_config(J, fallback);
     const int nwarps = config.nthreads / WARP_SIZE;
-    const size_t nbytes_shared = mmq_nbytes_shared<type>(config, arch);
+    const size_t nbytes_shared = mmq_nbytes_shared<type>(config);
 
     const dim3 block_dims(WARP_SIZE, unsigned(nwarps), 1);
 

@@ -392,18 +392,11 @@ FewInfo few_info(QuantType type) {
     }
 }
 
-bool device_has_few() {
-    const gpu::DeviceInfo& info = gpu::current_device_info();
-    const int cc = info.cc_major * 100 + info.cc_minor * 10;
-    // ggml runs it on GB10 only with GB10 device code (an L2 prefetch), which isn't ported.
-    return highest_compiled_arch(cc) >= CC_AMPERE && cc < CC_RUBIN && cc != CC_GB10;
-}
-
 } // namespace
 
 bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bool routed, const void* x,
                   uint64_t row_bytes, uint64_t matrix_bytes) {
-    if (!device_has_few() || n_in % QK_K != 0 || ncols < 1 || ncols > MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS)
+    if (n_in % QK_K != 0 || ncols < 1 || ncols > MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS)
         return false;
     // With fewer than 8 units of 256 values per row the warps idle; routed splits the rows instead.
     if (!routed && n_in < 8 * QK_K)
@@ -452,8 +445,6 @@ void mul_mat_q_few(const MmqFewArgs& args, cudaStream_t stream) {
 }
 
 void mmq_few_init() {
-    if (!device_has_few())
-        return;
 #define AM_CASE_(name) mmq_few_init_type<QuantType::name>();
     AM_GPU_QUANT_TYPES(AM_CASE_)
 #undef AM_CASE_

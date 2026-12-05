@@ -47,16 +47,19 @@ struct Workspace {
 };
 
 // Once per device at startup, with the device current: sets the kernels' launch attributes, so that calls need
-// none. Fails if the device is older than SM 6.1 or has no device code in this build.
+// none. Fails if this build has no device code for the device; the floor is SM 7.5 (int8 tensor cores).
 Status init();
 
 // Whether this build has GPU and CPU kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
 
-// The matmuls need n_in to be a multiple of 256 and rows (and matrices) to be whole blocks apart. Weights are read in
-// aligned 16-byte chunks, so they must stay readable up to the next 16-byte boundary past their end. Workspace
-// sizes are for the current device and cover every call with up to n_tokens tokens.
+// Contracts of the matmuls (violations call fatal() where checked):
+// - n_in is a multiple of 256, n_out is at least 4, and rows (and matrices) are whole blocks apart.
+// - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).
+// - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
+//   up to n_tokens tokens.
+// - The weights may be read in the 16-byte aligned chunks that contain their bytes.
 
 // y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);

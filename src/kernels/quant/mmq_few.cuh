@@ -31,8 +31,8 @@ struct MmqFewArgs {
     int npairs_max;           // routed
 };
 
-// Whether the few-row MMQ can multiply this weight with ncols columns (routed: tokens), apart from the per-type
-// thresholds: device code, row length, alignment.
+// Whether the few-row MMQ can multiply this weight with ncols columns (routed: tokens), apart from the device and
+// the per-type thresholds (matmul.cu): row length, whole ring stages, alignment.
 bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bool routed, const void* x,
                   uint64_t row_bytes, uint64_t matrix_bytes);
 
@@ -45,7 +45,7 @@ size_t mmq_few_id_y_bytes(int64_t n_in, int npairs_max);
 
 void mul_mat_q_few(const MmqFewArgs& args, cudaStream_t stream);
 
-// Lets every few-row kernel use the shared memory it needs; once per device at startup.
+// Lets every few-row kernel use the shared memory it needs; once per device at startup, on Ampere+ devices only.
 void mmq_few_init();
 
 } // namespace am::kernels

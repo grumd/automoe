@@ -2,7 +2,7 @@
 
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // files ggml/src/ggml-cuda/common.cuh and ggml/src/ggml-common.h. MIT license, Copyright (c) 2023-2026 The ggml
-// authors. Copied once and owned here: trimmed to NVIDIA SM 6.1+ and the quant types of quant_types.h.
+// authors. Copied once and owned here: trimmed to NVIDIA SM 7.5+ and the quant types of quant_types.h.
 
 #include "gguf/quant.h"
 
@@ -14,20 +14,13 @@
 
 #define WARP_SIZE 32
 
-#define CC_DP4A 610 // __dp4a
-#define CC_VOLTA 700
 #define CC_TURING 750 // int8 tensor cores (mma)
 #define CC_AMPERE 800
 #define CC_ORIN 870
-#define CC_ADA_LOVELACE 890
 #define CC_BLACKWELL 1200
 #define CC_GB10 1210
 
 #define CC_RUBIN 1300
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_TURING
-#define TURING_MMA_AVAILABLE
-#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
 #define CP_ASYNC_AVAILABLE
@@ -193,13 +186,7 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 }
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_DP4A
     return __dp4a(a, b, c);
-#else
-    const int8_t* a8 = (const int8_t*)&a;
-    const int8_t* b8 = (const int8_t*)&b;
-    return c + a8[0] * b8[0] + a8[1] * b8[1] + a8[2] * b8[2] + a8[3] * b8[3];
-#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

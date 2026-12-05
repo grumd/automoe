@@ -8,16 +8,11 @@ namespace am::kernels {
 
 namespace {
 
-int current_arch() {
-    const gpu::DeviceInfo& info = gpu::current_device_info();
-    return highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10);
-}
-
-size_t nbytes_shared(QuantType type, const MmqConfig& config, int arch) {
+size_t nbytes_shared(QuantType type, const MmqConfig& config) {
     switch (type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
-        return mmq_nbytes_shared<QuantType::name>(config, arch);
+        return mmq_nbytes_shared<QuantType::name>(config);
         AM_GPU_QUANT_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
@@ -28,14 +23,13 @@ size_t nbytes_shared(QuantType type, const MmqConfig& config, int arch) {
 } // namespace
 
 int mmq_tile_width(QuantType type, int64_t ncols, bool fallback) {
-    const int arch = current_arch();
     const size_t smpbo = gpu::current_device_info().smem_per_block_optin;
 
     int J_best = 0;
     int64_t ntiles_J_best = INT64_MAX;
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
-        const MmqConfig config = mmq_config_for_arch(arch, type, J, fallback);
-        if (config.J == 0 || nbytes_shared(type, config, arch) > smpbo)
+        const MmqConfig config = mmq_config(J, fallback);
+        if (config.J == 0 || nbytes_shared(type, config) > smpbo)
             continue;
         const int64_t ntiles = (ncols + J - 1) / J;
         if (ntiles < ntiles_J_best) {
@@ -48,13 +42,12 @@ int mmq_tile_width(QuantType type, int64_t ncols, bool fallback) {
     return J_best;
 }
 
-size_t mmq_y_bytes(QuantType type, int64_t n_in, int64_t nrows) {
+size_t mmq_y_bytes(int64_t n_in, int64_t nrows) {
     // A tile of width J can read up to J - 1 rows past the end, rounded up to what one block loads at a time.
-    const int arch = current_arch();
     size_t padding = 0;
     for (int J = 8; J <= 128; J += 8) {
         for (const bool fallback : {false, true}) {
-            const MmqConfig config = mmq_config_for_arch(arch, type, J, fallback);
+            const MmqConfig config = mmq_config(J, fallback);
             if (config.J != 0)
                 padding = std::max(padding,
                                    AM_PAD(size_t(J) * sizeof(block_q8_1_mmq), size_t(config.nthreads) * sizeof(int)));
@@ -64,13 +57,12 @@ size_t mmq_y_bytes(QuantType type, int64_t n_in, int64_t nrows) {
     return size_t(nrows * n_in_padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ + padding;
 }
 
-size_t mmq_fixup_bytes(QuantType type) {
+size_t mmq_fixup_bytes() {
     // At most one partial tile per stream-k block, and there are at most as many blocks as SMs when fixups are needed.
-    const int arch = current_arch();
     size_t tile = 0;
     for (int J = 8; J <= 128; J += 8) {
         for (const bool fallback : {false, true}) {
-            const MmqConfig config = mmq_config_for_arch(arch, type, J, fallback);
+            const MmqConfig config = mmq_config(J, fallback);
             if (config.J != 0 && config.stream_k)
                 tile = std::max(tile, size_t(J) * size_t(config.I) * sizeof(float));
         }

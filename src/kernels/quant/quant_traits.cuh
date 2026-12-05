@@ -16,12 +16,14 @@ struct QuantTraits;
 //   block, qk, qi: GGUF block, values per block, 32 bit ints of quants per block
 //   vdr_mmvq: ints per thread per mmvq vec_dot call
 //   ds_layout: how the MMQ activations store their scales (quantize_mmq_q8_1)
-//   sram_layout, dp4a_tile_sizes(I): the shared memory weight tile in the mma and dp4a data layouts
+//   sram_layout: the shared memory row layout of the MMQ weight tile
 //   vec_dot: one mmvq dot product step against q8_1 activations
-//   load_tiles, vec_dot_dp4a, vec_dot_mma: the MMQ tile loader and tile products (SM < 7.5 and SM >= 7.5)
+//   load_tiles, vec_dot_mma: the MMQ tile loader and tile product (int8 tensor cores)
 //   few_one_unit, few_nstages, few_tall: the few-row MMQ copies 1 (else up to 2) units of 256 values per stage
 //     into a ring of few_nstages stages, and has 32-row tiles if few_tall
 //   vec_dot_few: the few-row MMQ product of one unit of 256 values (Ampere+)
+//   few_min_tokens: dense matmuls of this many tokens and more (up to 24) take the few-row MMQ on Ampere to
+//     Blackwell (ggml_cuda_mmq_few_min_ncols at c59af87cb)
 
 template <>
 struct QuantTraits<QuantType::Q8_0> {
@@ -31,7 +33,6 @@ struct QuantTraits<QuantType::Q8_0> {
     static constexpr int vdr_mmvq = VDR_Q8_0_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
-    static constexpr tile_x_sizes dp4a_tile_sizes(int I) { return MMQ_DP4A_TXS_Q8_0; }
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q8_0_q8_1(vx, y, kbx, iqs);
@@ -41,13 +42,10 @@ struct QuantTraits<QuantType::Q8_0> {
         mmq_load_tiles_q8_0<QuantType::Q8_0, J, fallback>(x, tile, kbx0, i_max, stride);
     }
     template <int J, bool fallback>
-    static __device__ __forceinline__ void vec_dot_dp4a(const int* x, const int* y, float* sum, int k00) {
-        mmq_vec_dot_q8_0_q8_1_dp4a<QuantType::Q8_0, J, fallback>(x, y, sum, k00);
-    }
-    template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q8_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 5;
     static constexpr bool few_one_unit = false;
     static constexpr int few_nstages = 2;
     static constexpr bool few_tall = false;
@@ -66,7 +64,6 @@ struct QuantTraits<QuantType::Q4_K> {
     static constexpr int vdr_mmvq = VDR_Q4_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
-    static constexpr tile_x_sizes dp4a_tile_sizes(int I) { return MMQ_DP4A_TXS_Q4_K; }
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q4_K_q8_1(vx, y, kbx, iqs);
@@ -76,13 +73,10 @@ struct QuantTraits<QuantType::Q4_K> {
         mmq_load_tiles_q4_K<QuantType::Q4_K, J, fallback>(x, tile, kbx0, i_max, stride);
     }
     template <int J, bool fallback>
-    static __device__ __forceinline__ void vec_dot_dp4a(const int* x, const int* y, float* sum, int k00) {
-        mmq_vec_dot_q4_K_q8_1_dp4a<QuantType::Q4_K, J, fallback>(x, y, sum, k00);
-    }
-    template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q4_K, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
     static constexpr bool few_one_unit = false;
     static constexpr int few_nstages = 2;
     static constexpr bool few_tall = true;
@@ -101,7 +95,6 @@ struct QuantTraits<QuantType::Q5_K> {
     static constexpr int vdr_mmvq = VDR_Q5_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
-    static constexpr tile_x_sizes dp4a_tile_sizes(int I) { return MMQ_DP4A_TXS_Q5_K; }
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q5_K_q8_1(vx, y, kbx, iqs);
@@ -111,13 +104,10 @@ struct QuantTraits<QuantType::Q5_K> {
         mmq_load_tiles_q5_K<QuantType::Q5_K, J, fallback>(x, tile, kbx0, i_max, stride);
     }
     template <int J, bool fallback>
-    static __device__ __forceinline__ void vec_dot_dp4a(const int* x, const int* y, float* sum, int k00) {
-        mmq_vec_dot_q5_K_q8_1_dp4a<QuantType::Q5_K, J, fallback>(x, y, sum, k00);
-    }
-    template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q5_K, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 3;
     static constexpr bool few_one_unit = false;
     static constexpr int few_nstages = 2;
     static constexpr bool few_tall = true;
@@ -136,7 +126,6 @@ struct QuantTraits<QuantType::Q6_K> {
     static constexpr int vdr_mmvq = VDR_Q6_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q6_K;
-    static constexpr tile_x_sizes dp4a_tile_sizes(int I) { return MMQ_DP4A_TXS_Q6_K; }
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q6_K_q8_1(vx, y, kbx, iqs);
@@ -146,13 +135,10 @@ struct QuantTraits<QuantType::Q6_K> {
         mmq_load_tiles_q6_K<QuantType::Q6_K, J, fallback>(x, tile, kbx0, i_max, stride);
     }
     template <int J, bool fallback>
-    static __device__ __forceinline__ void vec_dot_dp4a(const int* x, const int* y, float* sum, int k00) {
-        mmq_vec_dot_q6_K_q8_1_dp4a<QuantType::Q6_K, J, fallback>(x, y, sum, k00);
-    }
-    template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q6_K_q8_1_mma<QuantType::Q6_K, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
     static constexpr bool few_one_unit = true;
     static constexpr int few_nstages = 3;
     static constexpr bool few_tall = false;
