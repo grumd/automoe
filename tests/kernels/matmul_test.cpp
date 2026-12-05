@@ -37,19 +37,25 @@ TEST_CASE("matmul and matmul_ids give the same result when captured in a graph")
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
 
-    constexpr int64_t n_in = 1024, n_out = 384, n_matrices = 16;
+    constexpr int64_t n_out = 384, n_matrices = 16;
     constexpr int n_routes = 4;
-    const std::vector<uint8_t> q = random_q8_0(n_matrices * n_out, n_in, 1);
-    gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
-    gpu::copy_async(wd.data(), q.data(), q.size(), stream);
-    const uint64_t row_bytes = q.size() / size_t(n_matrices * n_out);
-    const kernels::WeightView w{wd.data(), QuantType::Q8_0, n_in, n_out, row_bytes};
-    const kernels::BankView bank{wd.data(), QuantType::Q8_0, n_in, n_out, row_bytes, row_bytes * n_out, n_matrices};
     std::mt19937 rng(3);
 
-    // 1 and 4 tokens take mmvq, 64 takes MMQ.
-    for (const int64_t n_tokens : {int64_t(1), int64_t(4), int64_t(64)}) {
-        INFO("tokens ", n_tokens);
+    // 1 and 4 tokens take mmvq, 64 takes MMQ; 16 tokens with n_in = 2048 take the few-row MMQ (dense and routed) on
+    // Ampere to Blackwell.
+    struct Case {
+        int64_t n_in, n_tokens;
+    };
+    for (const Case c : {Case{1024, 1}, Case{1024, 4}, Case{1024, 64}, Case{2048, 16}}) {
+        const int64_t n_in = c.n_in, n_tokens = c.n_tokens;
+        INFO("n_in ", n_in, ", tokens ", n_tokens);
+        const std::vector<uint8_t> q = random_q8_0(n_matrices * n_out, n_in, uint64_t(n_in));
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+        const uint64_t row_bytes = q.size() / size_t(n_matrices * n_out);
+        const kernels::WeightView w{wd.data(), QuantType::Q8_0, n_in, n_out, row_bytes};
+        const kernels::BankView bank{wd.data(), QuantType::Q8_0, n_in, n_out, row_bytes, row_bytes * n_out, n_matrices};
+
         const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
         std::vector<int32_t> ids = test::random_ids(n_tokens, n_matrices, n_routes, rng);
         ids[1] = -1;
