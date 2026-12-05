@@ -300,7 +300,6 @@ Status init() {
     if (few_row_device())
         mmq_few_init();
     mm_ids_helper_init();
-    AM_CHECK(gemm_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens (F32 and BF16): the small-batch kernels' "

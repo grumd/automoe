@@ -2,7 +2,6 @@
 
 // Tiled GEMMs of float weights for prefill-sized batches. ggml uses cuBLAS here, which doesn't allow.
 
-#include "base/result.h"
 #include "gguf/quant.h"
 
 #include <cstdint>
@@ -23,9 +22,6 @@ struct GemmArgs {
     int64_t n_tokens;
     int64_t stride_row_w; // in elements
 };
-
-// Once per device at startup (kernels::init): the shared memory opt-ins of the GEMM kernels.
-Status gemm_init();
 
 void gemm(const GemmArgs& args, cudaStream_t stream);
 

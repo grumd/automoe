@@ -12,7 +12,7 @@
 namespace am::kernels {
 
 #define MMVF_MAX_BATCH_SIZE 8        // most tokens per mmvf launch (ggml's kernel, a block per row)
-#define MMVF_MULTI_ROWS 4            // rows per block of the multi-row variant
+#define MMVF_MULTI_ROWS 2            // rows per block of the multi-row variant
 #define MMVF_MULTI_MAX_BATCH_SIZE 16 // most tokens per multi-row launch
 
 // dst[t, o] = sum_i x[o, i] * y[t, i] for t < ncols_dst, with F32 or BF16 weights and fp32 activations. Any row

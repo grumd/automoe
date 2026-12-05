@@ -18,6 +18,10 @@ namespace {
 
 constexpr int kTileGroup = 8;
 
+// The dynamic shared memory every block may use without opting in (the same on every CUDA architecture), so the
+// kernels need no launch attributes.
+constexpr int kSmemNoOptIn = 48 * 1024;
+
 // The block's tile of the grid: o_tile, t_tile.
 __device__ __forceinline__ int2 tile_of_block(int n_o_tiles, int n_t_tiles) {
     const int per_group = kTileGroup * n_o_tiles;
@@ -65,6 +69,7 @@ struct TcConfig {
     static constexpr int stage = (BM + BN) * TC_SK; // bf16 per buffer
     static constexpr int smem = KSPLIT * 2 * stage * 2;
     static_assert(BM * BN * 4 <= smem || KSPLIT == 1);
+    static_assert(smem <= kSmemNoOptIn);
 };
 
 template <class C>
@@ -215,6 +220,7 @@ struct SimtConfig {
     static constexpr int stage = SIMT_BK * (lda + ldb); // floats per buffer
     static constexpr int smem = KSPLIT * 2 * stage * 4;
     static_assert(BM * BN * 4 <= smem || KSPLIT == 1);
+    static_assert(smem <= kSmemNoOptIn);
 };
 
 __device__ __forceinline__ float4 load4(const float* p) {
@@ -390,34 +396,7 @@ void pick(Configs<C, Rest...>, const GemmArgs& a, int sm_count, F&& f) {
     }
 }
 
-// Opts a kernel into the shared memory its config needs past the default.
-template <class C, class Kernel>
-Status allow_smem(Kernel kernel, const gpu::DeviceInfo& info) {
-    if (size_t(C::smem) <= info.smem_per_block)
-        return {};
-    if (size_t(C::smem) > info.smem_per_block_optin)
-        return make_error("gemm: needs {} bytes of shared memory per block, the device has {}", C::smem,
-                          info.smem_per_block_optin);
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::smem);
-    return {};
-}
-
 } // namespace
-
-Status gemm_init() {
-    const gpu::DeviceInfo& info = gpu::current_device_info();
-    if (highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10) >= CC_AMPERE) {
-        AM_CHECK(allow_smem<TcLarge>(gemm_bf16_tc<TcLarge>, info));
-        AM_CHECK(allow_smem<TcMedium>(gemm_bf16_tc<TcMedium>, info));
-        AM_CHECK(allow_smem<TcSmall>(gemm_bf16_tc<TcSmall>, info));
-    }
-    AM_CHECK(allow_smem<SimtLarge>(gemm_simt<SimtLarge, nv_bfloat16>, info));
-    AM_CHECK(allow_smem<SimtSmall>(gemm_simt<SimtSmall, nv_bfloat16>, info));
-    AM_CHECK(allow_smem<SimtLarge>(gemm_simt<SimtLarge, float>, info));
-    AM_CHECK(allow_smem<SimtSmall>(gemm_simt<SimtSmall, float>, info));
-    gpu::check_last_error("gemm_init");
-    return {};
-}
 
 void gemm(const GemmArgs& a, cudaStream_t stream) {
     if (a.n_tokens <= 0)
