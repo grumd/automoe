@@ -19,7 +19,7 @@ OFFSETS = PROMPTS / 'offsets.json'
 def parser(description):
     p = argparse.ArgumentParser(description=description)
     p.add_argument('--url', default='http://127.0.0.1:8080', help='server base URL')
-    p.add_argument('--server', required=True, help='server name: llama.cpp, lowtide, automoe, ...')
+    p.add_argument('--server', required=True, help='server name: llama.cpp, strata, automoe, ...')
     p.add_argument('--server-version', default='', help='commit or version; default: build_info from /props if served')
     p.add_argument('--model-file', required=True, help='the model file the server runs')
     p.add_argument('--server-cmd', required=True, help='the command line the server was started with')

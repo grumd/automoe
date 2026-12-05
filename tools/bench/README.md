@@ -1,6 +1,6 @@
 # Benchmarks
 
-The three measures that define "faster than Lowtide": decode vs context depth, 16k prefill, agent turns. Every script talks to an OpenAI-compatible `/v1/chat/completions` endpoint with streaming, so automoe, llama.cpp and Lowtide are measured the same way. Standard library only; run with `python3 -I`. The baselines and the exact server commands are in `docs/reference/baselines.md`.
+The three measures that define "faster than Strata": decode vs context depth, 16k prefill, agent turns. Every script talks to an OpenAI-compatible `/v1/chat/completions` endpoint with streaming, so automoe, llama.cpp and Strata are measured the same way. Standard library only; run with `python3 -I`. The baselines and the exact server commands are in `docs/reference/baselines.md`.
 
 ## Running
 
@@ -17,7 +17,7 @@ Common arguments (all scripts):
 | argument | meaning |
 |---|---|
 | `--url` | server base URL (default `http://127.0.0.1:8080`) |
-| `--server` | server name, e.g. `llama.cpp`, `lowtide`, `automoe` |
+| `--server` | server name, e.g. `llama.cpp`, `strata`, `automoe` |
 | `--server-version` | its commit or version; defaults to `build_info` from `/props` when the server has it |
 | `--model-file` | the model file(s) the server runs |
 | `--server-cmd` | the command line the server was started with, environment included |
