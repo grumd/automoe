@@ -36,7 +36,8 @@ TEST_CASE("current_device_info follows the current device") {
         const DeviceInfo& cur = current_device_info();
         CHECK(cur.ordinal == d.ordinal);
         CHECK(cur.pci_bus_id == d.pci_bus_id);
-        CHECK(cur.smem_per_block_optin >= size_t(48) * 1024);
+        CHECK(cur.smem_per_block >= size_t(48) * 1024);
+        CHECK(cur.smem_per_block_optin >= cur.smem_per_block);
     }
     set_device(0);
 }

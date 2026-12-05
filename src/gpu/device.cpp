@@ -144,6 +144,7 @@ Result<std::vector<DeviceInfo>> list_devices() {
         info.cc_major = prop.major;
         info.cc_minor = prop.minor;
         info.sm_count = prop.multiProcessorCount;
+        info.smem_per_block = prop.sharedMemPerBlock;
         info.smem_per_block_optin = prop.sharedMemPerBlockOptin;
         info.vram_total = prop.totalGlobalMem;
         info.pci_bus_id = bus_id;
