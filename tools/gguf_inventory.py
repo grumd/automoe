@@ -35,7 +35,7 @@ GROUPS = [
     ('QSA indexer', r'indexer\.\w+\.weight'),
     ('PLE', r'ple_\w+\.weight|per_layer_token_embd\.weight'),
     ('router and shared expert', r'ffn_gate_inp(_shexp)?\.weight|ffn_(gate|up|down)_shexp\.weight'),
-    ('routed experts', r'ffn_(gate|up|down)_exps\.weight'),
+    ('routed experts', r'ffn_(gate|up|down|gate_up)_exps\.weight'),
     ('MTP (nextn)', r'nextn\.\w+\.weight'),
 ]
 
@@ -113,11 +113,12 @@ OPS = [
     ('HC init', [], 'the residual starts as hc identical copies of the embedding: [n_embd, hc, T]', 'repeat_4d',
      'other'),
     ('PLE (ple.layers only; runs first in that layer, before the attention HC mix)', None),
-    ('PLE hash', [], 'per token, (ngram_size - 1) x heads_per_ngram rows: for n = 2..ngram_size, mixed = xor of t[p-j] * multiplier[j]; '
-     'row = mixed % head_vocab_size + head_offset. Missing predecessors and anything at or before an EOS read as '
-     'EOS. Predecessor tokens come from the KV cells', 'none (host code, uploaded as I32 rows)', 'host'),
-    ('PLE gather', [PLE_TENSOR], 'gather the rows (table read lazily from disk), flatten heads: emb [heads x head_dim, T]; '
-     'an optional per-tensor scale is absent here', 'get_rows', 'other'),
+    ('PLE hash', [], 'per token, (ngram_size - 1) x heads_per_ngram rows: for n = 2..ngram_size, '
+     'mixed = xor of t[p-j] * multiplier[j]; row = mixed % head_vocab_size + head_offset. Missing predecessors and '
+     'anything at or before an EOS read as EOS. Predecessor tokens come from the KV cells',
+     'none (host code, uploaded as I32 rows)', 'host'),
+    ('PLE gather', [PLE_TENSOR], 'gather the rows (table read lazily from disk), flatten heads: '
+     'emb [heads x head_dim, T]; an optional per-tensor scale is absent here', 'get_rows', 'other'),
     ('PLE key/value', ['ple_key.weight', 'ple_value.weight'], 'key = ple_key . emb (to hc x n_embd); '
      'value = ple_value . emb (to n_embd)', 'mul_mat', 'mm'),
     ('PLE gate', ['ple_norm_key.weight', 'ple_norm_query.weight'], 'grouped RMS norm (per stream, gamma [n_embd, hc]) '
@@ -145,8 +146,8 @@ OPS = [
     ('GDN (attention.recurrent_layers = 1)', None),
     ('GDN in-proj', ['attn_qkv_gate.weight', 'attn_qkv.weight', 'attn_gate.weight'], 'one matmul to '
      '2 x key_dim + 2 x value_dim rows: qkv = [q | k | v] (the conv input; q and k have group_count heads, v has '
-     'time_step_rank heads, all of state_size), then z (the output gate, like v) (files without the merged weight: separate qkv and gate matmuls)', 'mul_mat, view',
-     'mm'),
+     'time_step_rank heads, all of state_size), then z (the output gate, like v) (files without the merged '
+     'weight: separate qkv and gate matmuls)', 'mul_mat, view', 'mm'),
     ('GDN beta/alpha', ['ssm_beta_alpha.weight', 'ssm_beta.weight', 'ssm_alpha.weight'], 'one matmul to '
      '2 x time_step_rank rows: beta, then alpha (or separate beta and alpha matmuls)', 'mul_mat, view',
      'mm'),
@@ -154,31 +155,33 @@ OPS = [
      '(ssm_a stores -exp(A_log))', 'sigmoid, add, softplus, mul', 'other'),
     ('GDN conv', ['ssm_conv1d.weight'], 'depthwise causal conv over the qkv channels, width ssm.conv_kernel, '
      'with a (kernel-1)-token history per sequence; silu', 'concat (history), transpose, ssm_conv, silu', 'other'),
-    ('GDN q/k L2 norm', [], 'L2 norm of each q and k head: rms_norm(eps / state_size) x 1/sqrt(state_size)', 'rms_norm, scale',
-     'other'),
-    ('GDN core', [], 'gated delta rule, state [state_size, state_size] fp32 per value head; value head h reads q/k head '
-     'h % group_count (tiled order); q scaled by 1/sqrt(state_size) inside the op; writes the new state back',
+    ('GDN q/k L2 norm', [], 'L2 norm of each q and k head: rms_norm(eps / state_size) x 1/sqrt(state_size)',
+     'rms_norm, scale', 'other'),
+    ('GDN core', [], 'gated delta rule, state [state_size, state_size] fp32 per value head; value head h reads q/k '
+     'head h % group_count (tiled order); q scaled by 1/sqrt(state_size) inside the op; writes the new state back',
      'gated_delta_net_ext, cpy (state)', 'other'),
     ('GDN out norm', ['ssm_norm.weight'], 'RMS norm per value head (ssm_norm) x sigmoid(z) '
      '(sigmoid, not silu as in Qwen3.5)', 'rms_norm, mul, sigmoid', 'other'),
     ('GDN out-proj', ['ssm_out.weight'], 'value_dim to n_embd', 'mul_mat', 'mm'),
     ('QSA (attention.recurrent_layers = 0; also the MTP block)', None),
-    ('indexer K', ['indexer.k_proj.weight'], 'raw key k_proj . x (one head of indexer.key_length); cached per cell as [raw | pooled] '
-     '(no norm, no RoPE on the raw half)', 'mul_mat, fill, concat, set_rows (cache write)', 'mm'),
+    ('indexer K', ['indexer.k_proj.weight'], 'raw key k_proj . x (one head of indexer.key_length); cached per cell '
+     'as [raw | pooled] (no norm, no RoPE on the raw half)', 'mul_mat, fill, concat, set_rows (cache write)', 'mm'),
     ('indexer pooling', ['indexer.k_norm.weight'], 'for each block of compress_ratio cells completed this ubatch: '
      'mean of the raw keys, RMS norm (k_norm), RoPE at the block\'s first position, stored in the pooled half; '
      'then gather the pooled keys of all blocks', 'get_rows, add, scale, rms_norm, mul, rope_multi, set_rows',
      'other'),
-    ('indexer Q', ['indexer.q_proj.weight'], 'q = q_proj . x (indexer.head_count heads of indexer.key_length)', 'mul_mat', 'mm'),
+    ('indexer Q', ['indexer.q_proj.weight'], 'q = q_proj . x (indexer.head_count heads of indexer.key_length)',
+     'mul_mat', 'mm'),
     ('indexer Q norm', ['indexer.q_norm.weight'], 'RMS norm per head (q_norm), RoPE', 'rms_norm, mul, rope_multi',
      'other'),
-    ('indexer select', [], 'score[block, t] = sum over heads of relu(q_h . k_block) / sqrt(indexer.key_length), masked to visible '
-     'blocks; keep the top top_k / compress_ratio blocks plus the incomplete tail (up to compress_ratio - 1 cells): '
-     'an additive 0 / -inf mask over the cells', 'lightning_indexer, top_k, top_k_mask (fused, default); unfused: '
-     'get_rows, concat, cumsum, set_rows and friends', 'other'),
-    ('Q + gate proj', ['attn_q.weight'], 'to head_count x 2 x key_length: per head [q | gate] interleaved', 'mul_mat, view',
+    ('indexer select', [], 'score[block, t] = sum over heads of relu(q_h . k_block) / sqrt(indexer.key_length), '
+     'masked to visible blocks; keep the top top_k / compress_ratio blocks plus the incomplete tail (up to '
+     'compress_ratio - 1 cells): an additive 0 / -inf mask over the cells', 'lightning_indexer, top_k; then '
+     'top_k_mask (fused, default) or get_rows/concat/cumsum/set_rows', 'other'),
+    ('Q + gate proj', ['attn_q.weight'], 'to head_count x 2 x key_length: per head [q | gate] interleaved',
+     'mul_mat, view', 'mm'),
+    ('K, V proj', ['attn_k.weight', 'attn_v.weight'], 'to head_count_kv x key_length (value_length) each', 'mul_mat',
      'mm'),
-    ('K, V proj', ['attn_k.weight', 'attn_v.weight'], 'to head_count_kv x key_length (value_length) each', 'mul_mat', 'mm'),
     ('Q/K norm, RoPE', ['attn_q_norm.weight', 'attn_k_norm.weight'], 'RMS norm per head; IMRoPE on the first '
      'rope.dimension_count dims of each head, positions from the token position', 'rms_norm, mul, rope_multi',
      'other'),
@@ -191,8 +194,9 @@ OPS = [
     ('top-k', [], 'softmax over all experts, top expert_used_count, their probabilities divided by their sum '
      '(sum clamped to >= 6.1e-5), no scale', 'soft_max, argsort_top_k, get_rows, sum_rows, clamp, div '
      '(CUDA fuses these as topk-moe)', 'other'),
-    ('routed gate/up', ['ffn_gate_exps.weight', 'ffn_up_exps.weight'], 'per route, n_embd to expert width, two '
-     'separate banks (no fused gate_up tensor in this file)', 'mul_mat_id x2', 'mm_ids'),
+    ('routed gate/up', ['ffn_gate_up_exps.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight'], 'per route, '
+     'n_embd to expert width for gate and up: one merged [gate | up] bank, or two separate banks',
+     'mul_mat_id (x2 if separate), view', 'mm_ids'),
     ('routed SwiGLU', [], 'silu(gate) x up', 'swiglu_split', 'other'),
     ('routed down', ['ffn_down_exps.weight'], 'per route, expert width to n_embd', 'mul_mat_id', 'mm_ids'),
     ('expert sum', [], 'sum over routes of weight x expert output', 'mul, view, add x (k-1)', 'other'),
@@ -427,9 +431,17 @@ def expert_banks(m: Model):
         lt = m.layer_tensors(il)
         if 'ffn_down_exps.weight' not in lt:
             continue
-        parts = [lt[f'ffn_{p}_exps.weight'] for p in ('gate', 'up', 'down')]
+        down = lt['ffn_down_exps.weight']
+        if 'ffn_gate_up_exps.weight' in lt:
+            gate = up = lt['ffn_gate_up_exps.weight']
+            parts = [gate, down]
+        elif 'ffn_gate_exps.weight' in lt and 'ffn_up_exps.weight' in lt:
+            gate, up = lt['ffn_gate_exps.weight'], lt['ffn_up_exps.weight']
+            parts = [gate, up, down]
+        else:
+            sys.exit(f'layer {il} has ffn_down_exps but neither ffn_gate_up_exps nor ffn_gate_exps + ffn_up_exps')
         bank = sum(int(t.n_bytes) for t in parts)
-        banks[il] = (*(t.tensor_type.name for t in parts), bank // n_expert, bank)
+        banks[il] = (gate.tensor_type.name, up.tensor_type.name, down.tensor_type.name, bank // n_expert, bank)
     return banks
 
 
@@ -488,8 +500,8 @@ def section_sizes(m: Model, banks) -> list[str]:
         row = int(t.n_bytes) // int(t.shape[1])
         needed = max(o + s for o, s in zip(m.kv('ple.head_offsets'), m.kv('ple.head_vocab_sizes')))
         out += [f'PLE table in use: `{PLE_TENSOR}` {t.tensor_type.name}, {int(t.shape[1]):,} rows of '
-                f'{int(t.shape[0])} ({needed:,} addressed by the hash heads, the rest is padding), {exact(int(t.n_bytes))}. '
-                f'Each token reads {heads} rows of {row} B = {heads * row:,} B.', '']
+                f'{int(t.shape[0])} ({needed:,} addressed by the hash heads, the rest is padding), '
+                f'{exact(int(t.n_bytes))}. Each token reads {heads} rows of {row} B = {heads * row:,} B.', '']
 
     hkv, kl, vl = m.kv('attention.head_count_kv'), m.kv('attention.key_length'), m.kv('attention.value_length')
     k_b, v_b = hkv * kl * CACHE_BYTES, hkv * vl * CACHE_BYTES
@@ -503,8 +515,8 @@ def section_sizes(m: Model, banks) -> list[str]:
         ['V, one QSA layer', f'{v_b:,} ({hkv} heads x {vl})'],
         ['indexer cache, one QSA layer', f'{idx_b:,} (raw and pooled key, 2 x {m.kv("attention.indexer.key_length")})'],
         ['**one QSA layer**', f'**{per_layer:,}**'],
-        [f'trunk ({n_qsa} QSA layers)', f'{per_layer * n_qsa:,}: {human(per_layer * n_qsa * 262144)} at 262,144 tokens, '
-         f'{human(per_layer * n_qsa * ctx)} at {ctx:,}'],
+        [f'trunk ({n_qsa} QSA layers)', f'{per_layer * n_qsa:,}: {human(per_layer * n_qsa * 262144)} at '
+         f'262,144 tokens, {human(per_layer * n_qsa * ctx)} at {ctx:,}'],
         ['with the MTP layer', f'{per_layer * (n_qsa + len(m.mtp)):,}'],
     ])
 
@@ -519,8 +531,9 @@ def section_sizes(m: Model, banks) -> list[str]:
     if m.ple_layers:
         p_b = ((m.kv('ple.conv_kernel') - 1) * m.kv('ple.ngram_size') * m.kv('hyper_connection.count') *
                m.kv('embedding_length') * STATE_BYTES)
-        rows.append(['PLE conv history, one PLE layer', f'{p_b:,} ({(m.kv("ple.conv_kernel") - 1) * m.kv("ple.ngram_size")}'
-                     f' x {m.kv("hyper_connection.count") * m.kv("embedding_length")} channels fp32)'])
+        hist = (m.kv('ple.conv_kernel') - 1) * m.kv('ple.ngram_size')
+        channels = m.kv('hyper_connection.count') * m.kv('embedding_length')
+        rows.append(['PLE conv history, one PLE layer', f'{p_b:,} ({hist} x {channels} channels fp32)'])
         total += p_b * len(m.ple_layers)
     rows.append([f'**per sequence** ({n_gdn} GDN layers{" + PLE" if m.ple_layers else ""})', f'**{exact(total)}**'])
     out += ['Recurrent state per sequence (fp32, as llama.cpp keeps it):', ''] + table(['', 'bytes'], rows)
