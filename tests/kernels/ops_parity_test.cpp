@@ -9,6 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
 #include "kernels/norm.h"
@@ -393,4 +394,112 @@ TEST_CASE("ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)"
         check_router_layer(dump, il, stream);
         check_moe_ffn_layer(dump, il, stream);
     }
+}
+
+TEST_CASE("HC ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const DumpReader dump = must(DumpReader::open(am::test::fixture_dump_dir("short")));
+    const std::vector<std::string> model_paths{reference_gguf_path().string()};
+    const GgufModel model = must(GgufModel::open(model_paths));
+    const int64_t T = dump.n_tokens();
+    REQUIRE(T == 54);
+    constexpr int64_t n_embd = 2048;
+    constexpr int64_t hc = 4;
+
+    // hc_init: model.input_embed [2048, T] -> hc_init [2048, 4, T]
+    {
+        const auto embd = dump.read_f32("model.input_embed");
+        const auto ref = dump.read_f32("hc_init");
+        auto d_embd = upload(embd, stream);
+        auto d_res = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
+        kernels::hc_init(as<float>(d_embd.data()), as<float>(d_res.data()), n_embd, hc, T, stream.get());
+        const auto got = download<float>(d_res, ref.size(), stream);
+        const Metrics m = compare_f32(got, ref);
+        std::printf("[parity] init hc_init        rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", m.rel_rms, m.max_abs,
+                    m.exact_mismatches);
+        CHECK(m.exact_mismatches == 0);
+    }
+
+    auto check_hc_pre = [&](const std::string& label, const std::string& norm_name, const std::string& gate_name,
+                            const std::string& mixed_name) {
+        const auto xn = dump.read_f32(norm_name);
+        const auto gate = dump.read_f32(gate_name);
+        const auto ref = dump.read_f32(mixed_name);
+        auto d_xn = upload(xn, stream);
+        auto d_gate = upload(gate, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
+        kernels::hc_pre_gated(as<float>(d_xn.data()), as<float>(d_gate.data()), as<float>(d_out.data()), n_embd, hc, T,
+                              stream.get());
+        const auto got = download<float>(d_out, ref.size(), stream);
+        const Metrics m = compare_f32(got, ref);
+        std::printf("[parity] %-19s rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", label.c_str(), m.rel_rms, m.max_abs,
+                    m.exact_mismatches);
+        CHECK(m.rel_rms < 1e-6);
+    };
+
+    // Dumped hc_inject tensors are already scaled by 1/hc, so inject_scale = 1.0f.
+    auto check_hc_post = [&](const std::string& label, const std::string& res_in_name, const std::string& blk_name,
+                             const std::string& inj_name, const std::string& res_ref_name,
+                             const std::string& next_gamma_name, const std::string& next_norm_name) {
+        const auto res_in = dump.read_f32(res_in_name);
+        const auto blk = dump.read_f32(blk_name);
+        const auto inj = dump.read_f32(inj_name);
+        const auto res_ref = dump.read_f32(res_ref_name);
+
+        auto d_res = upload(res_in, stream);
+        auto d_blk = upload(blk, stream);
+        auto d_inj = upload(inj, stream);
+
+        kernels::hc_post(as<float>(d_res.data()), as<float>(d_blk.data()), as<float>(d_inj.data()), hc, 1.0f, n_embd,
+                         hc, T, stream.get());
+        const auto got_res = download<float>(d_res, res_ref.size(), stream);
+        const Metrics mr = compare_f32(got_res, res_ref);
+        std::printf("[parity] %-19s rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", (label + "_post").c_str(), mr.rel_rms,
+                    mr.max_abs, mr.exact_mismatches);
+        CHECK(mr.rel_rms < 1e-6);
+
+        if (!next_gamma_name.empty()) {
+            const auto norm_ref = dump.read_f32(next_norm_name);
+            auto d_res_f = upload(res_in, stream);
+            auto d_gamma = upload_tensor_f32(model, next_gamma_name, stream);
+            auto d_xn = must(gpu::DeviceBuffer::create(0, norm_ref.size() * sizeof(float)));
+            kernels::hc_post_rms_norm(as<float>(d_res_f.data()), as<float>(d_blk.data()), as<float>(d_inj.data()), hc,
+                                      1.0f, as<float>(d_gamma.data()), kRmsEps, as<float>(d_xn.data()), n_embd, hc, T,
+                                      stream.get());
+            const auto got_res_f = download<float>(d_res_f, res_ref.size(), stream);
+            const auto got_xn = download<float>(d_xn, norm_ref.size(), stream);
+            CHECK(compare_f32(got_res_f, got_res).exact_mismatches == 0);
+            const Metrics mn = compare_f32(got_xn, norm_ref);
+            std::printf("[parity] %-19s rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", (label + "_post_norm").c_str(),
+                        mn.rel_rms, mn.max_abs, mn.exact_mismatches);
+            CHECK(mn.rel_rms < 1e-6);
+        }
+    };
+
+    // Layer 0 (GDN): FFN combine does not fuse into layer 1 because layer 1 is the PLE layer.
+    check_hc_pre("L00 attn_pre", "hc_norm-0", "hc_gate-0", "hc_mixed-0");
+    check_hc_post("L00 attn", "hc_init", "linear_attn_out-0", "hc_inject-0", "hc_combine-0", "blk.0.hc_ffn_norm.weight",
+                  "hc_norm-0#1");
+    check_hc_pre("L00 ffn_pre", "hc_norm-0#1", "hc_gate-0#1", "hc_mixed-0#1");
+    check_hc_post("L00 ffn", "hc_combine-0", "ffn_out-0", "hc_inject-0#1", "l_last-0", "", "");
+
+    // Layer 3 (QSA): FFN combine fuses across the layer boundary into layer 4 attn norm.
+    check_hc_pre("L03 attn_pre", "hc_norm-3", "hc_gate-3", "hc_mixed-3");
+    check_hc_post("L03 attn", "l_last-2", "attn_output-3", "hc_inject-3", "hc_combine-3", "blk.3.hc_ffn_norm.weight",
+                  "hc_norm-3#1");
+    check_hc_pre("L03 ffn_pre", "hc_norm-3#1", "hc_gate-3#1", "hc_mixed-3#1");
+    check_hc_post("L03 ffn", "hc_combine-3", "ffn_out-3", "hc_inject-3#1", "l_last-3", "blk.4.hc_attn_norm.weight",
+                  "hc_norm-4");
+
+    // Layer 39 (QSA): FFN combine fuses into final head norm; final head pre-mix produces result_norm.
+    check_hc_pre("L39 attn_pre", "hc_norm-39", "hc_gate-39", "hc_mixed-39");
+    check_hc_post("L39 attn", "l_last-38", "attn_output-39", "hc_inject-39", "hc_combine-39",
+                  "blk.39.hc_ffn_norm.weight", "hc_norm-39#1");
+    check_hc_pre("L39 ffn_pre", "hc_norm-39#1", "hc_gate-39#1", "hc_mixed-39#1");
+    check_hc_post("L39 ffn", "hc_combine-39", "ffn_out-39", "hc_inject-39#1", "l_last-39", "output_hc_norm.weight",
+                  "hc_norm");
+    check_hc_pre("head pre", "hc_norm", "hc_gate", "result_norm");
 }

@@ -12,6 +12,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
 #include "kernels/norm.h"
