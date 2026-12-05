@@ -5,3 +5,4 @@ Developer scripts: GGUF inventory, reference fixture generation, plots. Python i
 `fixtures/manifest.sha256` lists the SHA-256 of every fixture, with paths relative to `$AUTOMOE_TEST_DATA`. Check it with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/fixtures/manifest.sha256`.
 
 - `gguf_dump.py <name> <model.gguf> [companion ...]`: the gguf-py summary that the `gguf_parity` test compares against (`fixtures/gguf/<name>.txt`).
+- `gguf_inventory.py <model.gguf | first split> [engram.gguf_file]`: the inventory of a `qwen4exp` GGUF in `docs/reference/<model file name>.md` (metadata, tensors by role, expert pools, memory sizes, the op table). It regenerates everything above the hand-written marker and keeps the notes below it. The op table's text lives in the script (`OPS`); its types come from the file and its kernel column from `src/kernels/quant/quant_types.h`.

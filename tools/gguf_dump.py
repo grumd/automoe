@@ -72,23 +72,17 @@ def split_parts(path: str) -> list[str]:
     return [f'{m[1]}-{i:05d}-of-{n:05d}.gguf' for i in range(1, n + 1)]
 
 
-def main() -> None:
-    if len(sys.argv) < 3:
-        sys.exit(__doc__)
-    name, paths = sys.argv[1], [os.path.abspath(p) for p in sys.argv[2:]]
+def open_model(paths: list[str]):
+    """Opens absolute paths like GgufModel::open. Returns (files, readers, the reader defining
+    general.architecture, tensors as {name: (file index, ReaderTensor)} in file order)."""
     files = split_parts(paths[0])
     n_main = len(files)
     files += paths[1:]
     readers = [GGUFReader(f) for f in files]
 
-    lines = ['paths ' + ' '.join(paths)]
-    lines += [f'file {i} {f}' for i, f in enumerate(files)]
-
     arch = [r for r in readers if 'general.architecture' in r.fields]
     if len(arch) != 1:
         sys.exit(f'{len(arch)} files define general.architecture, expected 1')
-    # The first three fields are the header (version, tensor count, kv count), not metadata.
-    lines += [f'kv {key} {value(field)}' for key, field in list(arch[0].fields.items())[3:]]
 
     tensors = {}  # name -> (file index, tensor); a replacement keeps the original position
     for i, r in enumerate(readers):
@@ -97,6 +91,19 @@ def main() -> None:
             if t.name in tensors and not (ple_only and tensors[t.name][0] < n_main):
                 sys.exit(f'tensor {t.name} is in both {files[tensors[t.name][0]]} and {files[i]}')
             tensors[t.name] = (i, t)
+    return files, readers, arch[0], tensors
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    name, paths = sys.argv[1], [os.path.abspath(p) for p in sys.argv[2:]]
+    files, readers, arch, tensors = open_model(paths)
+
+    lines = ['paths ' + ' '.join(paths)]
+    lines += [f'file {i} {f}' for i, f in enumerate(files)]
+    # The first three fields are the header (version, tensor count, kv count), not metadata.
+    lines += [f'kv {key} {value(field)}' for key, field in list(arch.fields.items())[3:]]
     for i, t in tensors.values():
         head = readers[i].data[t.data_offset:t.data_offset + min(t.n_bytes, 4096)].tobytes()
         shape = ','.join(str(int(d)) for d in t.shape)
