@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "model/qwen4_config.h"
+#include "model/qwen4_weights.h"
 #include "runtime/moe.h"
 #include "runtime/state.h"
 
@@ -38,16 +39,17 @@ struct ModelRuntime {
 
 class Qwen4 {
 public:
-    // Uploads dense weights to VRAM and describes the routed experts to the runtime (moe_layers()).
+    // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on
+    // `device` and describes the routed experts to the runtime (moe_layers()). `model` must outlive the Qwen4.
     static Result<Qwen4> load(const GgufModel& model, int device);
     Qwen4(Qwen4&&) noexcept;
     Qwen4& operator=(Qwen4&&) noexcept;
     ~Qwen4();
 
     const Qwen4Config& config() const;
+    const Qwen4Weights& weights() const;
     std::span<const MoeLayerDesc> moe_layers() const;
-    KvGeometry kv_geometry(int page_tokens) const;
-    size_t state_bytes_per_slot() const;
+    size_t dense_bytes() const; // the VRAM arena, alignment padding included
 
     // Enqueues one step on `stream` and returns device logits [n_out, n_vocab]. The pointer stays valid
     // until the next forward() call. When `dump` is set, writes per-layer activations in the format of

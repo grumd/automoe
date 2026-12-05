@@ -64,6 +64,7 @@ public:
     Result<std::vector<int64_t>> ints(std::string_view key) const;
     Result<std::vector<double>> floats(std::string_view key) const;
     Result<std::vector<std::string>> strs(std::string_view key) const;
+    Result<std::vector<bool>> bools(std::string_view key) const;
     // A key that may hold either one integer for every layer or a per-layer array (llama.cpp's get_key_or_arr).
     Result<std::vector<int64_t>> per_layer_ints(std::string_view key, int n_layers) const;
     std::span<const MetaValue> metadata() const; // in file order

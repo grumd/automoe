@@ -581,6 +581,16 @@ Result<std::vector<double>> GgufModel::floats(std::string_view key) const {
     return out;
 }
 
+Result<std::vector<bool>> GgufModel::bools(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+    if (!v->is_array || v->type != GgufType::Bool)
+        return wrong_type(*v, "a bool array");
+    std::vector<bool> out(v->count);
+    for (uint64_t i = 0; i < v->count; ++i)
+        out[i] = v->raw[i] != std::byte{0};
+    return out;
+}
+
 Result<std::vector<std::string>> GgufModel::strs(std::string_view key) const {
     AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
     if (!v->is_array || v->type != GgufType::Str)

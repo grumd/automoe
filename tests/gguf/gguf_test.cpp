@@ -1,5 +1,5 @@
+#include "../support/gguf_writer.h"
 #include "gguf/gguf.h"
-#include "gguf_writer.h"
 
 #include <cstdint>
 #include <cstring>
@@ -142,6 +142,7 @@ TEST_CASE("metadata: every value type and getter") {
     CHECK(m.floats("a.f32").value() == std::vector<double>{0.5, -2.0});
     CHECK(m.floats("a.f64").value() == std::vector<double>{1e-300, 3.0});
     CHECK(m.strs("a.str").value() == std::vector<std::string>{"x", "", "yz"});
+    CHECK(m.bools("a.bool").value() == std::vector<bool>{true, false});
 
     // Wrong types and missing keys name the key and the type found.
     check_error(m.u64("v.str").error(), {"v.str", "str", "integer"});
@@ -155,6 +156,8 @@ TEST_CASE("metadata: every value type and getter") {
     check_error(m.ints("a.f32").error(), {"a.f32", "arr[f32]"});
     check_error(m.floats("a.i32").error(), {"a.i32", "arr[i32]"});
     check_error(m.strs("a.bool").error(), {"a.bool", "arr[bool]"});
+    check_error(m.bools("a.u8").error(), {"a.u8", "arr[u8]"});
+    check_error(m.bools("v.bool").error(), {"v.bool", "bool"});
     check_error(m.u64("v.nope").error(), {"missing", "v.nope"});
     check_error(m.strs("v.nope").error(), {"missing", "v.nope"});
 

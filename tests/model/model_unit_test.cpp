@@ -1,0 +1,340 @@
+// Config parsing, validation and role binding on tiny synthetic qwen4exp files. No GPU.
+#include "model/qwen4.h"
+#include "tiny_model.h"
+
+#include <doctest.h>
+#include <set>
+#include <string>
+#include <vector>
+
+using am::FfnKind;
+using am::GgufModel;
+using am::MixerKind;
+using am::Qwen4Config;
+using am::Qwen4Weights;
+using am::test::TempDir;
+using am::test::TinyModel;
+
+namespace {
+
+GgufModel open_model(const std::string& path) {
+    std::vector<std::string> paths{path};
+    auto m = GgufModel::open(paths);
+    REQUIRE_MESSAGE(m.ok(), m.error().message);
+    return std::move(m).value();
+}
+
+Qwen4Config parse(const TinyModel& tiny) {
+    TempDir dir;
+    GgufModel m = open_model(tiny.write(dir));
+    auto c = Qwen4Config::from_gguf(m);
+    REQUIRE_MESSAGE(c.ok(), c.error().message);
+    return std::move(c).value();
+}
+
+// The first error of config parsing and binding, or "" when both pass.
+std::string load_error(const TinyModel& tiny) {
+    TempDir dir;
+    GgufModel m = open_model(tiny.write(dir));
+    auto c = Qwen4Config::from_gguf(m);
+    if (!c)
+        return c.error().message;
+    Qwen4Weights w;
+    auto b = am::bind_qwen4_weights(m, c.value(), w);
+    return b ? std::string() : b.error().message;
+}
+
+void check_fails(const TinyModel& tiny, std::initializer_list<std::string_view> needles) {
+    const std::string e = load_error(tiny);
+    REQUIRE_MESSAGE(!e.empty(), "expected an error mentioning ", *needles.begin());
+    for (std::string_view n : needles)
+        CHECK_MESSAGE(e.find(n) != std::string::npos, "'", n, "' not in: ", e);
+}
+
+} // namespace
+
+TEST_CASE("config of the tiny model") {
+    const Qwen4Config c = parse(TinyModel{});
+    CHECK(c.n_layer == 4);
+    CHECK_FALSE(c.has_mtp);
+    CHECK(c.n_embd == 64);
+    CHECK(c.n_vocab == 32);
+    CHECK(c.n_ctx_train == 4096);
+    CHECK(c.rms_eps == doctest::Approx(1e-6));
+    CHECK(c.hc_count == 2);
+    CHECK(c.hc_rank == 32);
+    CHECK(c.n_head == 4);
+    CHECK(c.n_head_kv == 2);
+    CHECK(c.head_dim == 32);
+    CHECK(c.rope_base == doctest::Approx(1e7));
+    CHECK(c.rope_dims == 16);
+    CHECK(c.rope_sections == std::array{3, 3, 2, 0});
+    CHECK(c.index_n_head == 2);
+    CHECK(c.index_head_dim == 16);
+    CHECK(c.index_top_k == 64);
+    CHECK(c.index_compress_ratio == 4);
+    CHECK(c.ssm_conv_kernel == 4);
+    CHECK(c.ssm_inner == 64);
+    CHECK(c.ssm_state == 16);
+    CHECK(c.ssm_n_v_head == 4);
+    CHECK(c.ssm_n_k_head == 2);
+    CHECK(c.n_expert == 8);
+    CHECK(c.n_expert_used == 2);
+    CHECK(c.expert_ffn == 32);
+    CHECK(c.shared_ffn == 32);
+    CHECK(c.dense_ffn == 0);
+    CHECK(c.ple_ngram == 3);
+    CHECK(c.ple_heads_per_ngram == 2);
+    CHECK(c.ple_n_heads() == 4);
+    CHECK(c.ple_conv_kernel == 4);
+    CHECK(c.ple_head_dim == 32);
+    CHECK(c.ple_eos_token == 5);
+    CHECK(c.ple_image_token == 6);
+    CHECK(c.ple_multipliers == std::vector<uint64_t>{3, 5, 7});
+    CHECK(c.ple_head_offsets == std::vector<uint32_t>{0, 10, 20, 30});
+    CHECK(c.ple_head_vocab == std::vector<uint32_t>{10, 10, 10, 10});
+    REQUIRE(c.layers.size() == 4);
+    for (int il = 0; il < 4; ++il) {
+        CHECK(c.layers[size_t(il)].mixer == (il == 3 ? MixerKind::Qsa : MixerKind::Gdn));
+        CHECK(c.layers[size_t(il)].ffn == FfnKind::Moe);
+        CHECK(c.layers[size_t(il)].ple == (il == 1));
+    }
+}
+
+TEST_CASE("an MTP block is not part of the trunk") {
+    TinyModel tiny;
+    tiny.mtp = true;
+    const Qwen4Config c = parse(tiny);
+    CHECK(c.n_layer == 4);
+    CHECK(c.has_mtp);
+    CHECK(c.layers.size() == 4);
+}
+
+TEST_CASE("layer kinds fall back to full_attention_interval") {
+    TinyModel tiny;
+    tiny.recurrent_key = false; // default interval 4: GDN, GDN, GDN, QSA
+    Qwen4Config c = parse(tiny);
+    CHECK(c.layers[2].mixer == MixerKind::Gdn);
+    CHECK(c.layers[3].mixer == MixerKind::Qsa);
+
+    tiny.gdn = {true, false, true, false};
+    tiny.ints["qwen4exp.full_attention_interval"] = 2;
+    tiny.ple_layer = 0;
+    c = parse(tiny);
+    for (int il = 0; il < 4; ++il)
+        CHECK(c.layers[size_t(il)].mixer == (il % 2 == 1 ? MixerKind::Qsa : MixerKind::Gdn));
+    CHECK(c.layers[0].ple);
+    CHECK(load_error(tiny).empty());
+}
+
+TEST_CASE("the image token defaults to EOS") {
+    TinyModel tiny;
+    tiny.drop.insert("qwen4exp.ple.image_token_id");
+    CHECK(parse(tiny).ple_image_token == 5);
+}
+
+TEST_CASE("metadata errors name the key") {
+    TinyModel tiny;
+    SUBCASE("missing key") {
+        tiny.drop.insert("qwen4exp.ssm.state_size");
+        check_fails(tiny, {"qwen4exp.ssm.state_size", "missing"});
+    }
+    SUBCASE("value dim disagrees with the heads") {
+        tiny.ints["qwen4exp.ssm.inner_size"] = 63;
+        check_fails(tiny, {"qwen4exp.ssm.inner_size", "63"});
+    }
+    SUBCASE("query heads are not a multiple of the KV heads") {
+        tiny.ints["qwen4exp.attention.head_count_kv"] = 3;
+        check_fails(tiny, {"qwen4exp.attention.head_count"});
+    }
+    SUBCASE("one HC stream") {
+        tiny.ints["qwen4exp.hyper_connection.count"] = 1;
+        check_fails(tiny, {"qwen4exp.hyper_connection.count"});
+    }
+    SUBCASE("rope dims disagree with the sections") {
+        tiny.ints["qwen4exp.rope.dimension_count"] = 12;
+        check_fails(tiny, {"qwen4exp.rope.dimension_count"});
+    }
+    SUBCASE("PLE arrays of different lengths") {
+        tiny.ple_offsets = {0, 10, 20};
+        check_fails(tiny, {"qwen4exp.ple.head_offsets"});
+    }
+    SUBCASE("PLE on a QSA layer") {
+        tiny.ple_layer = 3;
+        check_fails(tiny, {"qwen4exp.ple.layers", "not a GDN layer"});
+    }
+    SUBCASE("top-k beyond the experts") {
+        tiny.ints["qwen4exp.expert_used_count"] = 9;
+        check_fails(tiny, {"qwen4exp.expert_used_count"});
+    }
+    SUBCASE("RoPE scaling") {
+        tiny.strs["qwen4exp.rope.scaling.type"] = "yarn";
+        check_fails(tiny, {"qwen4exp.rope.scaling.type", "yarn"});
+    }
+    SUBCASE("grouped routing") {
+        tiny.ints["qwen4exp.expert_group_count"] = 2;
+        check_fails(tiny, {"qwen4exp.expert_group_count"});
+    }
+    SUBCASE("another architecture") {
+        tiny.arch = "qwen35moe";
+        check_fails(tiny, {"qwen35moe"});
+    }
+    SUBCASE("recurrent_layers of the wrong length") {
+        tiny.ints["qwen4exp.block_count"] = 5;
+        check_fails(tiny, {"qwen4exp.attention.recurrent_layers", "4", "5"});
+    }
+    SUBCASE("no trunk layers") {
+        tiny.ints["qwen4exp.nextn_predict_layers"] = 4;
+        check_fails(tiny, {"qwen4exp.nextn_predict_layers"});
+    }
+}
+
+TEST_CASE("tensor errors name the tensor") {
+    TinyModel tiny;
+    SUBCASE("shape mismatch") {
+        tiny.shapes["blk.0.ssm_out.weight"] = {64, 63};
+        check_fails(tiny, {"blk.0.ssm_out.weight", "[64, 63]", "[64, 64]"});
+    }
+    SUBCASE("expert bank shape mismatch") {
+        tiny.shapes["blk.2.ffn_down_exps.weight"] = {32, 64, 7};
+        check_fails(tiny, {"blk.2.ffn_down_exps.weight"});
+    }
+    SUBCASE("unknown tensor") {
+        tiny.extra.push_back({"blk.0.mystery.weight", {4}});
+        check_fails(tiny, {"unknown tensor", "blk.0.mystery.weight"});
+    }
+    SUBCASE("missing tensor") {
+        tiny.drop.insert("blk.3.indexer.k_norm.weight");
+        check_fails(tiny, {"missing tensor", "blk.3.indexer.k_norm.weight"});
+    }
+    SUBCASE("unfused GDN in-projection") {
+        tiny.drop.insert("blk.0.attn_qkv_gate.weight");
+        tiny.extra.push_back({"blk.0.attn_qkv.weight", {64, 128}});
+        tiny.extra.push_back({"blk.0.attn_gate.weight", {64, 64}});
+        check_fails(tiny, {"blk.0.attn_qkv_gate.weight", "fused"});
+    }
+    SUBCASE("unfused HC down and inject") {
+        tiny.drop.insert("blk.2.hc_ffn_down_inject.weight");
+        tiny.extra.push_back({"blk.2.hc_ffn_down.weight", {128, 32}});
+        tiny.extra.push_back({"blk.2.hc_ffn_inject.weight", {128, 2}});
+        check_fails(tiny, {"blk.2.hc_ffn_down_inject.weight", "fused"});
+    }
+    SUBCASE("a norm that isn't F32") {
+        tiny.types["blk.0.ssm_norm.weight"] = am::QuantType::F16;
+        check_fails(tiny, {"blk.0.ssm_norm.weight", "F16", "expected F32"});
+    }
+    SUBCASE("a matmul weight of a type without GPU kernels") {
+        tiny.types["blk.0.ssm_out.weight"] = am::QuantType::Q4_0;
+        check_fails(tiny, {"blk.0.ssm_out.weight", "Q4_0"});
+    }
+    SUBCASE("the PLE table has fewer rows than the heads address") {
+        tiny.shapes["per_layer_token_embd.weight"] = {32, 39};
+        check_fails(tiny, {"per_layer_token_embd.weight", "40"});
+    }
+    SUBCASE("MTP tensors without an MTP block") {
+        tiny.extra.push_back({"blk.4.nextn.enorm.weight", {64}});
+        check_fails(tiny, {"unknown tensor", "blk.4.nextn.enorm.weight"});
+    }
+}
+
+TEST_CASE("dense FFN models parse but don't load") {
+    TinyModel tiny;
+    tiny.ints["qwen4exp.expert_count"] = 0;
+    tiny.drop.insert("qwen4exp.expert_used_count");
+    tiny.ints["qwen4exp.feed_forward_length"] = 128;
+    const Qwen4Config c = parse(tiny);
+    CHECK(c.n_expert == 0);
+    CHECK(c.dense_ffn == 128);
+    CHECK(c.layers[0].ffn == FfnKind::Dense);
+
+    // Rejected before any GPU work, so this needs no device.
+    TempDir dir;
+    GgufModel m = open_model(tiny.write(dir));
+    auto q = am::Qwen4::load(m, 0);
+    REQUIRE_FALSE(q.ok());
+    CHECK(q.error().message.find("not supported yet") != std::string::npos);
+}
+
+TEST_CASE("every tensor is bound to one role or ignored") {
+    for (bool mtp : {false, true}) {
+        CAPTURE(mtp);
+        TinyModel tiny;
+        tiny.mtp = mtp;
+        TempDir dir;
+        GgufModel m = open_model(tiny.write(dir));
+        auto c = Qwen4Config::from_gguf(m);
+        REQUIRE_MESSAGE(c.ok(), c.error().message);
+        Qwen4Weights w;
+        auto r = am::bind_qwen4_weights(m, c.value(), w);
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        const std::vector<am::DenseWeight*>& dense = r.value();
+
+        // 5 globals; per layer 6 HC, 5 FFN, plus 7 GDN or 10 QSA, plus 6 PLE on layer 1.
+        CHECK(dense.size() == 5 + 3 * (6 + 5 + 7) + (6 + 5 + 10) + 6);
+        std::multiset<std::string> bound;
+        for (const am::DenseWeight* d : dense)
+            bound.insert(d->tensor->name);
+        for (const am::MoeLayerDesc& d : w.moe)
+            for (const am::TensorInfo* t : {d.gate, d.up, d.down})
+                bound.insert(t->name);
+        bound.insert(w.global.ple_table->name);
+        std::multiset<std::string> expected;
+        for (const am::TensorInfo& t : m.tensors())
+            if (!t.name.starts_with("blk.4."))
+                expected.insert(t.name);
+        CHECK(bound == expected);
+    }
+}
+
+TEST_CASE("roles hold the right tensors") {
+    TempDir dir;
+    GgufModel m = open_model(TinyModel{}.write(dir));
+    const Qwen4Config c = Qwen4Config::from_gguf(m).value();
+    Qwen4Weights w;
+    REQUIRE(am::bind_qwen4_weights(m, c, w).ok());
+
+    CHECK(w.global.token_embd.tensor->name == "token_embd.weight");
+    CHECK(w.global.output.tensor->name == "output.weight");
+    CHECK(w.global.output_hc_down.tensor->name == "output_hc_down.weight");
+    CHECK(w.global.ple_table->name == "per_layer_token_embd.weight");
+    REQUIRE(w.layers.size() == 4);
+    CHECK(w.layers[0].hc_attn.down_inject.tensor->name == "blk.0.hc_attn_down_inject.weight");
+    CHECK(w.layers[0].hc_ffn.up.tensor->name == "blk.0.hc_ffn_up.weight");
+    CHECK(w.layers[0].gdn.qkv_gate.tensor->name == "blk.0.attn_qkv_gate.weight");
+    CHECK(w.layers[0].gdn.a.tensor->name == "blk.0.ssm_a");
+    CHECK(w.layers[0].qsa.q.tensor == nullptr);
+    CHECK(w.layers[0].ple.key.tensor == nullptr);
+    CHECK(w.layers[1].ple.conv1d.tensor->name == "blk.1.ple_conv1d.weight");
+    CHECK(w.layers[3].gdn.out.tensor == nullptr);
+    CHECK(w.layers[3].qsa.out.tensor->name == "blk.3.attn_output.weight");
+    CHECK(w.layers[3].qsa.index_k.tensor->name == "blk.3.indexer.k_proj.weight");
+    CHECK(w.layers[2].ffn.shared_scale.tensor->name == "blk.2.ffn_gate_inp_shexp.weight");
+
+    REQUIRE(w.moe.size() == 4);
+    CHECK(w.moe[2].layer == 2);
+    CHECK(w.moe[2].n_expert == 8);
+    CHECK(w.moe[2].top_k == 2);
+    CHECK(w.moe[2].gate->name == "blk.2.ffn_gate_exps.weight");
+    CHECK(w.moe[2].up->name == "blk.2.ffn_up_exps.weight");
+    CHECK(w.moe[2].gate_up == nullptr);
+    CHECK(w.moe[2].down->name == "blk.2.ffn_down_exps.weight");
+
+    const am::kernels::WeightView v = w.layers[0].gdn.out.view();
+    CHECK(v.type == am::QuantType::Q8_0);
+    CHECK(v.n_in == 64);
+    CHECK(v.n_out == 64);
+    CHECK(v.row_bytes == 64 / 32 * 34);
+}
+
+TEST_CASE("KV and state sizes") {
+    const Qwen4Config c = parse(TinyModel{});
+    const am::KvGeometry g = c.kv_geometry(64);
+    CHECK(g.n_attn_layers == 1);
+    CHECK(g.page_tokens == 64);
+    // F16: K and V are 2 KV heads x 32 each, the indexer keeps a raw and a pooled 16-dim key.
+    CHECK(g.bytes_per_token == 2 * (2 * 32 + 2 * 32 + 2 * 16));
+    // fp32 per GDN layer: 4 heads x 16 x 16 state, 3 x 128 conv history; three GDN layers.
+    // PLE layer: (4 - 1) x 3 tokens of history over 2 x 64 channels.
+    CHECK(c.state_bytes_per_slot() == 4 * (3 * (4 * 16 * 16 + 3 * 128) + 3 * 3 * 128));
+    CHECK(c.state_bytes_per_slot() == 21504);
+}

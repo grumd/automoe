@@ -1,0 +1,81 @@
+#pragma once
+
+#include "base/result.h"
+#include "gguf/gguf.h"
+#include "kernels/kernels.h"
+#include "model/qwen4_config.h"
+#include "runtime/moe.h"
+
+#include <vector>
+
+namespace am {
+
+// One dense tensor bound to a role: its GGUF source and, once uploaded, its place in the device arena.
+struct DenseWeight {
+    const TensorInfo* tensor = nullptr; // nullptr for roles a layer doesn't have
+    const void* data = nullptr;         // device pointer into the dense arena
+
+    // A matmul weight in GGUF layout: ne[0] inputs per row, ne[1] rows.
+    kernels::WeightView view() const;
+    // An F32 vector (norm gammas, biases, ssm_a, the shared-expert gate); binding checks the type.
+    const float* f32() const { return static_cast<const float*>(data); }
+};
+
+// One hyper-connection mixer: grouped RMS norm, the fused down projection with the inject logits, up.
+struct HcWeights {
+    DenseWeight norm, down_inject, up;
+};
+
+struct GdnWeights {
+    DenseWeight qkv_gate;   // fused: q, k, v (the conv input), then the output gate z
+    DenseWeight beta_alpha; // fused: beta, then alpha
+    DenseWeight conv1d, dt_bias, a, norm, out;
+};
+
+struct QsaWeights {
+    DenseWeight q; // q and the output gate, interleaved per head
+    DenseWeight k, v, out, q_norm, k_norm;
+    DenseWeight index_q, index_k, index_q_norm, index_k_norm;
+};
+
+struct PleWeights {
+    DenseWeight key, value, norm_key, norm_query, norm_conv, conv1d;
+};
+
+// The dense part of a MoE FFN. The routed experts are described by Qwen4Weights::moe and live in the ExpertStore.
+struct FfnWeights {
+    DenseWeight router;
+    DenseWeight shared_scale; // sigmoid(shared_scale . x) scales the shared expert
+    DenseWeight shared_gate, shared_up, shared_down;
+};
+
+// A trunk layer. Only the mixer of the layer's kind is bound, and ple only on PLE layers.
+struct LayerWeights {
+    HcWeights hc_attn, hc_ffn;
+    GdnWeights gdn;
+    QsaWeights qsa;
+    PleWeights ple;
+    FfnWeights ffn;
+};
+
+struct GlobalWeights {
+    DenseWeight token_embd;                                   // rows are gathered, never multiplied
+    DenseWeight output;                                       // the LM head
+    DenseWeight output_hc_norm, output_hc_down, output_hc_up; // the final HC mixer, which is the output norm
+    const TensorInfo* ple_table = nullptr;                    // read by row from the file (RowStore), never uploaded
+};
+
+struct Qwen4Weights {
+    GlobalWeights global;
+    std::vector<LayerWeights> layers; // the trunk
+    std::vector<MoeLayerDesc> moe;    // the routed expert banks of every trunk MoE layer
+};
+
+// Binds every tensor of `model` to exactly one role in `w`, checking each shape against `config`, and returns
+// the dense weights in binding order: the upload list, pointing into `w`. Fails on a missing tensor, a shape
+// mismatch, an unsupported type or an unknown tensor name. MTP blocks are ignored for now; only the fused
+// forms of the GDN in-projection, beta/alpha and the HC down/inject projections are accepted.
+Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, const Qwen4Config& config,
+                                                     Qwen4Weights& w);
+
+} // namespace am

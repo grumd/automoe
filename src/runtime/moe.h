@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/cpu.h"
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/kernels.h"
@@ -26,7 +27,9 @@ struct MoeLayerDesc {
 // Later locations (VRAM slots, RAM saver re-reads from the GGUF) change only this class's bookkeeping.
 class ExpertStore {
 public:
-    static Result<ExpertStore> load(const GgufModel& model, std::span<const MoeLayerDesc> layers);
+    // Copies every bank of `layers` from the GGUF mmap into one pinned buffer, on one I/O thread per physical
+    // core of `cpu`. Fails before allocating when MemAvailable can't hold the banks plus a margin.
+    static Result<ExpertStore> load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu);
     ExpertStore(ExpertStore&&) noexcept;
     ExpertStore& operator=(ExpertStore&&) noexcept;
     ~ExpertStore();
@@ -34,7 +37,8 @@ public:
     struct LayerBanks {
         kernels::BankView gate, up, gate_up, down; // views into pinned host memory, zero-copy readable
     };
-    const LayerBanks& host_banks(int layer) const;
+    const LayerBanks& host_banks(int layer) const; // calls fatal() for a layer that has no banks
+    size_t bytes() const;                          // the pinned buffer, alignment padding included
 
 private:
     struct Impl;

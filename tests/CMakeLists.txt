@@ -25,7 +25,8 @@ automoe_warnings(header_check)
 add_test(NAME header_check COMMAND header_check)
 set_tests_properties(header_check PROPERTIES LABELS unit)
 
-automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp DEPS base LABELS unit)
+automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp base/log_test.cpp base/parallel_test.cpp DEPS base
+  LABELS unit)
 automoe_test(gguf_unit SOURCES gguf/gguf_test.cpp gguf/quant_test.cpp DEPS gguf LABELS unit)
 automoe_test(gguf_parity SOURCES gguf/gguf_parity_test.cpp DEPS gguf LABELS parity)
 automoe_test(gpu_test
@@ -35,6 +36,9 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp DEPS kernels LABELS gpu)
+automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
+automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
+automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
 
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
 if(AUTOMOE_BUILD_ORACLE)

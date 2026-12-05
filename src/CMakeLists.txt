@@ -1,6 +1,6 @@
 # Modules are added bottom-up with automoe_module() as their tasks land (see AGENTS.md layering).
 
-automoe_module(base SOURCES base/cpu.cpp base/log.cpp)
+automoe_module(base SOURCES base/cpu.cpp base/host_memory.cpp base/log.cpp base/parallel.cpp)
 automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
@@ -8,6 +8,9 @@ automoe_module(kernels
   DEPS base gguf gpu CUDA)
 # ggml-cuda builds with fast math; the same flag keeps results bit-identical to the oracle.
 target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
+automoe_module(runtime SOURCES runtime/expert_store.cpp DEPS base gguf gpu kernels)
+automoe_module(model SOURCES model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
+  DEPS base gguf gpu kernels runtime)
 
 add_executable(automoe app/main.cpp)
 automoe_warnings(automoe)

@@ -1,0 +1,191 @@
+#pragma once
+
+// A tiny synthetic qwen4exp GGUF for the model tests: 4 trunk layers (GDN, GDN, GDN, QSA), PLE on layer 1,
+// 8 experts of width 32, an optional MTP block. Tests adjust the fields before write().
+#include "../support/gguf_writer.h"
+
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace am::test {
+
+struct TinyModel {
+    static constexpr int n_embd = 64, hc = 2, hc_dim = hc * n_embd, hc_rank = 32;
+    static constexpr int n_head = 4, n_head_kv = 2, head_dim = 32, index_heads = 2, index_dim = 16, ratio = 4;
+    static constexpr int ssm_conv = 4, ssm_state = 16, ssm_k_heads = 2, ssm_v_heads = 4;
+    static constexpr int key_dim = ssm_k_heads * ssm_state, value_dim = ssm_v_heads * ssm_state;
+    static constexpr int conv_dim = 2 * key_dim + value_dim;
+    static constexpr int n_expert = 8, expert_ffn = 32, shared_ffn = 32, n_vocab = 32;
+    static constexpr int ple_ngram = 3, ple_heads_per_ngram = 2, ple_heads = 4, ple_dim = 32, ple_conv = 4;
+    static constexpr int ple_rows = 48; // the heads address 40, the rest is padding
+
+    std::string arch = "qwen4exp";
+    std::vector<bool> gdn = {true, true, true, false}; // trunk layer kinds
+    bool mtp = false;                                  // a QSA + MoE block after the trunk, with nextn.* tensors
+    bool recurrent_key = true; // write attention.recurrent_layers; otherwise rely on full_attention_interval
+    int ple_layer = 1;
+    std::vector<int64_t> ple_offsets = {0, 10, 20, 30};
+    std::set<std::string> drop;                                      // metadata keys or tensor names to leave out
+    std::map<std::string, int64_t> ints;                             // u32 metadata by key: overrides and additions
+    std::map<std::string, std::string> strs;                         // string metadata to add
+    std::map<std::string, std::vector<int64_t>> shapes;              // tensor shape overrides
+    std::map<std::string, QuantType> types;                          // tensor type overrides
+    std::vector<std::pair<std::string, std::vector<int64_t>>> extra; // extra F32 tensors
+
+    int n_block() const { return int(gdn.size()) + (mtp ? 1 : 0); }
+
+    GgufWriter writer() const {
+        GgufWriter w;
+        std::set<std::string> written;
+        auto u32 = [&](const std::string& k, int64_t v) {
+            written.insert(k);
+            if (drop.contains(k))
+                return;
+            auto it = ints.find(k);
+            w.u32(k, uint32_t(it != ints.end() ? it->second : v));
+        };
+        auto q = [](const char* s) { return std::string("qwen4exp.") + s; };
+        w.str("general.architecture", arch);
+        u32(q("block_count"), n_block());
+        if (mtp)
+            u32(q("nextn_predict_layers"), 1);
+        u32(q("context_length"), 4096);
+        u32(q("embedding_length"), n_embd);
+        u32(q("attention.head_count"), n_head);
+        u32(q("attention.head_count_kv"), n_head_kv);
+        w.array<int32_t>(q("rope.dimension_sections"), GgufType::I32, {3, 3, 2, 0});
+        w.scalar<float>(q("rope.freq_base"), GgufType::F32, 1e7f);
+        w.scalar<float>(q("attention.layer_norm_rms_epsilon"), GgufType::F32, 1e-6f);
+        u32(q("expert_count"), n_expert);
+        u32(q("expert_used_count"), 2);
+        u32(q("attention.key_length"), head_dim);
+        u32(q("attention.value_length"), head_dim);
+        u32(q("expert_feed_forward_length"), expert_ffn);
+        u32(q("expert_shared_feed_forward_length"), shared_ffn);
+        u32(q("ssm.conv_kernel"), ssm_conv);
+        u32(q("ssm.state_size"), ssm_state);
+        u32(q("ssm.group_count"), ssm_k_heads);
+        u32(q("ssm.time_step_rank"), ssm_v_heads);
+        u32(q("ssm.inner_size"), value_dim);
+        std::vector<uint8_t> recurrent;
+        std::vector<int32_t> ratios;
+        for (int il = 0; il < n_block(); ++il) {
+            const bool is_gdn = il < int(gdn.size()) && gdn[size_t(il)];
+            recurrent.push_back(is_gdn ? 1 : 0);
+            ratios.push_back(is_gdn ? 0 : ratio);
+        }
+        if (recurrent_key)
+            w.array<uint8_t>(q("attention.recurrent_layers"), GgufType::Bool, recurrent);
+        u32(q("rope.dimension_count"), 16);
+        u32(q("hyper_connection.count"), hc);
+        u32(q("hyper_connection.low_rank"), hc_rank);
+        u32(q("attention.indexer.head_count"), index_heads);
+        u32(q("attention.indexer.key_length"), index_dim);
+        u32(q("attention.indexer.top_k"), 64);
+        w.array<int32_t>(q("attention.compress_ratios"), GgufType::I32, ratios);
+        w.array<int32_t>(q("ple.layers"), GgufType::I32, {ple_layer});
+        u32(q("ple.ngram_size"), ple_ngram);
+        u32(q("ple.heads_per_ngram"), ple_heads_per_ngram);
+        u32(q("ple.conv_kernel"), ple_conv);
+        u32(q("ple.eos_token_id"), 5);
+        u32(q("ple.image_token_id"), 6);
+        u32(q("embedding_length_per_layer_input"), ple_dim);
+        w.array<uint64_t>(q("ple.layer_multipliers"), GgufType::U64, {3, 5, 7});
+        std::vector<uint64_t> offsets(ple_offsets.begin(), ple_offsets.end());
+        w.array<uint64_t>(q("ple.head_offsets"), GgufType::U64, offsets);
+        w.array<uint64_t>(q("ple.head_vocab_sizes"), GgufType::U64, {10, 10, 10, 10});
+        std::vector<std::string> tokens;
+        for (int i = 0; i < n_vocab; ++i)
+            tokens.push_back("t" + std::to_string(i));
+        w.str_array("tokenizer.ggml.tokens", tokens);
+        for (const auto& [k, v] : ints)
+            if (!written.contains(k))
+                w.u32(k, uint32_t(v));
+        for (const auto& [k, v] : strs)
+            w.str(k, v);
+
+        auto t = [&](const std::string& name, QuantType type, std::vector<int64_t> ne) {
+            if (drop.contains(name))
+                return;
+            auto shape = shapes.find(name);
+            auto ty = types.find(name);
+            w.tensor(name, ty != types.end() ? ty->second : type,
+                     shape != shapes.end() ? shape->second : std::move(ne));
+        };
+        using Q = QuantType;
+        t("token_embd.weight", Q::Q8_0, {n_embd, n_vocab});
+        t("output.weight", Q::Q8_0, {n_embd, n_vocab});
+        t("output_hc_norm.weight", Q::F32, {hc_dim});
+        t("output_hc_down.weight", Q::Q8_0, {hc_dim, hc_rank});
+        t("output_hc_up.weight", Q::Q8_0, {hc_rank, hc_dim});
+        t("per_layer_token_embd.weight", Q::Q8_0, {ple_dim, ple_rows});
+        for (int il = 0; il < n_block(); ++il) {
+            const auto n = [&](const char* part) { return "blk." + std::to_string(il) + "." + part; };
+            for (const char* mixer : {"attn", "ffn"}) {
+                const std::string hcn = std::string("hc_") + mixer;
+                t(n((hcn + "_norm.weight").c_str()), Q::F32, {hc_dim});
+                t(n((hcn + "_down_inject.weight").c_str()), Q::Q8_0, {hc_dim, hc_rank + hc});
+                t(n((hcn + "_up.weight").c_str()), Q::Q8_0, {hc_rank, hc_dim});
+            }
+            if (il < int(gdn.size()) && gdn[size_t(il)]) {
+                t(n("attn_qkv_gate.weight"), Q::Q8_0, {n_embd, conv_dim + value_dim});
+                t(n("ssm_beta_alpha.weight"), Q::Q8_0, {n_embd, 2 * ssm_v_heads});
+                t(n("ssm_conv1d.weight"), Q::F32, {ssm_conv, conv_dim});
+                t(n("ssm_dt.bias"), Q::F32, {ssm_v_heads});
+                t(n("ssm_a"), Q::F32, {ssm_v_heads});
+                t(n("ssm_norm.weight"), Q::F32, {ssm_state});
+                t(n("ssm_out.weight"), Q::Q8_0, {value_dim, n_embd});
+            } else {
+                t(n("attn_q.weight"), Q::Q8_0, {n_embd, 2 * n_head * head_dim});
+                t(n("attn_k.weight"), Q::Q8_0, {n_embd, n_head_kv * head_dim});
+                t(n("attn_v.weight"), Q::Q8_0, {n_embd, n_head_kv * head_dim});
+                t(n("attn_output.weight"), Q::Q8_0, {n_head * head_dim, n_embd});
+                t(n("attn_q_norm.weight"), Q::F32, {head_dim});
+                t(n("attn_k_norm.weight"), Q::F32, {head_dim});
+                t(n("indexer.q_proj.weight"), Q::BF16, {n_embd, index_heads * index_dim});
+                t(n("indexer.k_proj.weight"), Q::BF16, {n_embd, index_dim});
+                t(n("indexer.q_norm.weight"), Q::F32, {index_dim});
+                t(n("indexer.k_norm.weight"), Q::F32, {index_dim});
+            }
+            if (il == ple_layer) {
+                t(n("ple_key.weight"), Q::BF16, {ple_heads * ple_dim, hc_dim});
+                t(n("ple_value.weight"), Q::BF16, {ple_heads * ple_dim, n_embd});
+                t(n("ple_norm_key.weight"), Q::F32, {hc_dim});
+                t(n("ple_norm_query.weight"), Q::F32, {hc_dim});
+                t(n("ple_norm_conv.weight"), Q::F32, {hc_dim});
+                t(n("ple_conv1d.weight"), Q::F16, {ple_conv, hc_dim});
+            }
+            t(n("ffn_gate_inp.weight"), Q::F32, {n_embd, n_expert});
+            t(n("ffn_gate_inp_shexp.weight"), Q::F32, {n_embd});
+            t(n("ffn_gate_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
+            t(n("ffn_up_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
+            t(n("ffn_down_shexp.weight"), Q::Q8_0, {shared_ffn, n_embd});
+            t(n("ffn_gate_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
+            t(n("ffn_up_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
+            t(n("ffn_down_exps.weight"), Q::Q8_0, {expert_ffn, n_embd, n_expert});
+            if (il >= int(gdn.size())) {
+                t(n("nextn.eh_proj.weight"), Q::Q8_0, {2 * n_embd, n_embd});
+                t(n("nextn.enorm.weight"), Q::F32, {n_embd});
+                t(n("nextn.hnorm.weight"), Q::F32, {hc_dim});
+                t(n("nextn.hc_head_norm.weight"), Q::F32, {hc_dim});
+                t(n("nextn.hc_head_down.weight"), Q::Q8_0, {hc_dim, hc_rank});
+                t(n("nextn.hc_head_up.weight"), Q::Q8_0, {hc_rank, hc_dim});
+            }
+        }
+        for (const auto& [name, ne] : extra)
+            w.tensor(name, Q::F32, ne);
+        return w;
+    }
+
+    std::string write(const TempDir& dir, const std::string& name = "tiny.gguf") const {
+        const std::string path = dir.file(name);
+        writer().write(path);
+        return path;
+    }
+};
+
+} // namespace am::test
