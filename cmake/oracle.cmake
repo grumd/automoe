@@ -41,6 +41,10 @@ function(automoe_fetch_ggml)
 
   # Consumers see ggml's headers as system headers, so its warnings don't fail our build.
   set_target_properties(ggml ggml-base PROPERTIES SYSTEM TRUE)
+  # ggml's own sources build with ggml's flags; silence their warnings so our build log stays warning-free.
+  foreach(t ggml ggml-base ggml-cuda)
+    target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-w> $<$<COMPILE_LANGUAGE:CUDA>:-w -Xcompiler=-w>)
+  endforeach()
 endfunction()
 
 automoe_fetch_ggml()
