@@ -46,8 +46,9 @@ int block_of(std::string_view name) {
 
 enum class Role {
     F32,    // F32 only: vectors (norm gammas, biases), and the router, which shares a matmul with a vector
-    Matrix, // a matmul weight: quantized with GPU kernels, or float
-    Rows,   // gathered by row (token embeddings): any type
+    Matrix, // a matmul weight: a type with GPU matmul kernels (quantized, F32 or BF16)
+    Conv,   // a depthwise conv weight (ssm_conv1d, ple_conv1d): F32, F16 or BF16; F16 has no matmul
+    Rows,   // gathered by row (token embeddings): a type get_rows handles
 };
 
 class Binder {
@@ -78,12 +79,23 @@ public:
         const std::string_view type_name = quant_info(type)->name;
         if (role == Role::F32 && type != QuantType::F32)
             return make_error("tensor '{}' has type {}, expected F32", name, type_name);
-        if (role == Role::Matrix && !is_float(type) && !kernels::gpu_supports(type))
+        if (role == Role::Matrix && !kernels::gpu_supports(type))
             return make_error("tensor '{}' has type {}, which has no GPU matmul", name, type_name);
+        if (role == Role::Conv && !is_float(type))
+            return make_error("tensor '{}' has type {}, expected F32, F16 or BF16", name, type_name);
         if (role == Role::Rows && !kernels::gpu_gathers(type))
             return make_error("tensor '{}' has type {}, which has no GPU row gather", name, type_name);
         dense_.push_back(&f);
         return {};
+    }
+
+    // An expert bank: binds and checks it before ExpertStore pins anything (the banks are most of the file).
+    Result<const TensorInfo*> bank(const std::string& name, std::initializer_list<int64_t> shape) {
+        AM_TRY(const TensorInfo* t, take(name, shape));
+        if (!kernels::gpu_supports_ids(t->type))
+            return make_error("expert bank '{}' has type {}, which has no GPU expert matmul", name,
+                              quant_info(t->type)->name);
+        return t;
     }
 
     // Every tensor not bound must belong to an ignored MTP block.
@@ -130,7 +142,7 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
             b.dense(g.qkv_gate, name("attn_qkv_gate.weight"), Role::Matrix, {n_embd, conv_dim + value_dim}, kUnfused));
         AM_CHECK(
             b.dense(g.beta_alpha, name("ssm_beta_alpha.weight"), Role::Matrix, {n_embd, 2 * c.ssm_n_v_head}, kUnfused));
-        AM_CHECK(b.dense(g.conv1d, name("ssm_conv1d.weight"), Role::Matrix, {c.ssm_conv_kernel, conv_dim}));
+        AM_CHECK(b.dense(g.conv1d, name("ssm_conv1d.weight"), Role::Conv, {c.ssm_conv_kernel, conv_dim}));
         AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), Role::F32, {c.ssm_n_v_head}));
         AM_CHECK(b.dense(g.a, name("ssm_a"), Role::F32, {c.ssm_n_v_head}));
         AM_CHECK(b.dense(g.norm, name("ssm_norm.weight"), Role::F32, {c.ssm_state}));
@@ -160,7 +172,7 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
         AM_CHECK(b.dense(p.norm_key, name("ple_norm_key.weight"), Role::F32, {hc_dim}));
         AM_CHECK(b.dense(p.norm_query, name("ple_norm_query.weight"), Role::F32, {hc_dim}));
         AM_CHECK(b.dense(p.norm_conv, name("ple_norm_conv.weight"), Role::F32, {hc_dim}));
-        AM_CHECK(b.dense(p.conv1d, name("ple_conv1d.weight"), Role::Matrix, {c.ple_conv_kernel, hc_dim}));
+        AM_CHECK(b.dense(p.conv1d, name("ple_conv1d.weight"), Role::Conv, {c.ple_conv_kernel, hc_dim}));
     }
 
     // Load rejects dense FFNs before binding, so every layer here is MoE.
@@ -177,9 +189,9 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
     d.layer = il;
     d.n_expert = c.n_expert;
     d.top_k = c.n_expert_used;
-    AM_TRY(d.gate, b.take(name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
-    AM_TRY(d.up, b.take(name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
-    AM_TRY(d.down, b.take(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
+    AM_TRY(d.gate, b.bank(name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+    AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+    AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
     moe.push_back(d);
     return {};
 }

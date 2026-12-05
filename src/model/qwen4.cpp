@@ -43,6 +43,18 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device) {
         total += w->tensor->bytes;
         tensor_bytes += w->tensor->bytes;
     }
+    // The arena keeps binding order and the router is a whole number of alignment units, so each layer's shared scale
+    // directly follows its router; checked before anything is allocated.
+    const auto offset_of = [&](const DenseWeight& w) {
+        return offsets[size_t(std::ranges::find(dense, &w) - dense.begin())];
+    };
+    for (const LayerWeights& l : impl->weights.layers) {
+        const FfnWeights& f = l.ffn;
+        if (offset_of(f.shared_scale) != offset_of(f.router) + f.router.tensor->bytes)
+            return make_error("'{}' does not directly follow '{}' in VRAM, so they can't be one matmul",
+                              f.shared_scale.tensor->name, f.router.tensor->name);
+    }
+
     auto arena = gpu::DeviceBuffer::create(device, total);
     if (!arena)
         return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(total), device,
@@ -59,16 +71,6 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device) {
     }
     stream.sync();
     const double upload_ms = upload.elapsed_ms();
-
-    // The arena keeps binding order and the router is a whole number of alignment units, so each layer's shared scale
-    // directly follows its router.
-    for (const LayerWeights& l : impl->weights.layers) {
-        const FfnWeights& f = l.ffn;
-        if (static_cast<const std::byte*>(f.shared_scale.data) !=
-            static_cast<const std::byte*>(f.router.data) + f.router.tensor->bytes)
-            return make_error("'{}' does not directly follow '{}' in VRAM, so they can't be one matmul",
-                              f.shared_scale.tensor->name, f.router.tensor->name);
-    }
 
     const auto n_qsa = std::ranges::count(c.layers, MixerKind::Qsa, &LayerConfig::mixer);
     const auto n_ple = std::ranges::count(c.layers, true, &LayerConfig::ple);

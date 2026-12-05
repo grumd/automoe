@@ -4,6 +4,7 @@
 // samples is shown.
 
 #include "../kernels/matmul_test_util.h"
+#include "../support/bf16.h"
 #include "ggml_oracle.h"
 #include "gpu/device.h"
 #include "kernels/float/gemm.cuh"
@@ -11,10 +12,8 @@
 #include "kernels/float/mmvf.cuh"
 #include "kernels/quant/quant_types.h"
 
-#include <bit>
 #include <chrono>
 #include <cstdio>
-#include <cuda_bf16.h>
 #include <doctest.h>
 
 using namespace am;
@@ -83,11 +82,8 @@ struct FloatWeights {
     FloatWeights(const FloatShape& s, const gpu::Stream& stream)
         : f32(test::random_floats(size_t(s.n_in * s.n_out), 5)),
           device(must(gpu::DeviceBuffer::create(0, size_t(s.n_in * s.n_out) * (s.type == QuantType::F32 ? 4 : 2)))) {
-        if (s.type == QuantType::BF16) {
-            bf16.resize(f32.size());
-            for (size_t i = 0; i < f32.size(); ++i)
-                bf16[i] = std::bit_cast<uint16_t>(__float2bfloat16_rn(f32[i]));
-        }
+        if (s.type == QuantType::BF16)
+            bf16 = test::to_bf16(f32);
         gpu::copy_async(device.data(), host(), device.bytes(), stream);
         view = {device.data(), s.type, s.n_in, s.n_out, device.bytes() / size_t(s.n_out)};
     }
@@ -171,7 +167,7 @@ TEST_CASE("float matmul speed vs ggml") {
     std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
     for (const FloatShape& s : kFloatShapes) {
         const FloatWeights w(s, stream);
-        for (const int64_t n_tokens : {1, 2, 4, 8, 16, 64, 512, 4096}) {
+        for (const int64_t n_tokens : {1, 2, 4, 8, 16, 24, 32, 64, 512, 4096}) {
             const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), 2);
             const oracle::Input in[] = {{ggml_of(s.type), {s.n_in, s.n_out, 1, 1}, w.host()},
                                         {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
@@ -189,40 +185,43 @@ TEST_CASE("float matmul speed vs ggml") {
 }
 
 // The crossover between the small-batch float kernels and the tiled GEMM: each timed at every token count up to past
-// the small kernels' limits, on every float shape (0 where a kernel doesn't take the shape).
+// the small kernels' limits, on every float shape (0 where a kernel doesn't take the shape). The GEMM runs as matmul
+// would run it (BF16 on tensor cores on Ampere+).
 TEST_CASE("float matmul crossover") {
     gpu::set_device(0);
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
-    std::printf("%-5s %11s %5s %10s %10s %10s %10s\n", "type", "shape", "tok", "mmvf us", "mmvf4 us", "mmf us",
-                "gemm us");
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    const bool ampere = info.cc_major >= 8;
+    std::printf("%-5s %11s %5s %10s %10s %10s\n", "type", "shape", "tok", "mmvf us", "mmf us", "gemm us");
     for (const FloatShape& s : kFloatShapes) {
         const FloatWeights w(s, stream);
-        for (int64_t n_tokens = 1; n_tokens <= MMF_MAX_COLS + 8; ++n_tokens) {
+        for (int64_t n_tokens = 1; n_tokens <= MMVF_MAX_BATCH_SIZE + 8; ++n_tokens) {
             const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), 2);
             test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * s.n_out), 0, 0);
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             const float* xd = as<float>(b.x.data());
             float* yd = as<float>(b.y.data());
             const auto us = [&](auto enqueue) { return time_ours(stream, enqueue) * 1e6; };
-            double vf = 0, vf4 = 0, f = 0;
-            for (const bool multi_row : {false, true}) {
-                if (n_tokens <= (multi_row ? MMVF_MULTI_MAX_BATCH_SIZE : MMVF_MAX_BATCH_SIZE))
-                    (multi_row ? vf4 : vf) = us([&] {
-                        kernels::mul_mat_vec_f({s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in,
-                                                s.n_in, s.n_out, multi_row},
-                                               stream.get());
-                    });
-            }
-            if (s.type == QuantType::BF16 && kernels::mmf_fits(s.n_in, s.n_out, n_tokens))
+            double vf = 0, f = 0;
+            if (n_tokens <= MMVF_MAX_BATCH_SIZE)
+                vf = us([&] {
+                    kernels::mul_mat_vec_f(
+                        {s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in, s.n_out},
+                        stream.get());
+                });
+            if (s.type == QuantType::BF16 && ampere && kernels::mmf_fits(s.n_in, s.n_out, n_tokens))
                 f = us([&] {
                     kernels::mul_mat_f({w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in, s.n_out},
                                        stream.get());
                 });
-            const double gm = us(
-                [&] { kernels::gemm({s.type, w.view.data, xd, yd, s.n_in, s.n_out, n_tokens, s.n_in}, stream.get()); });
-            std::printf("%-5s %5lld->%-5lld %5lld %10.1f %10.1f %10.1f %10.1f\n", quant_info(s.type)->name.data(),
-                        (long long)s.n_in, (long long)s.n_out, (long long)n_tokens, vf, vf4, f, gm);
+            const double gm = us([&] {
+                kernels::gemm({s.type, w.view.data, xd, yd, s.n_in, s.n_out, n_tokens, s.n_in,
+                               s.type == QuantType::BF16 && ampere},
+                              stream.get());
+            });
+            std::printf("%-5s %5lld->%-5lld %5lld %10.1f %10.1f %10.1f\n", quant_info(s.type)->name.data(),
+                        (long long)s.n_in, (long long)s.n_out, (long long)n_tokens, vf, f, gm);
             std::fflush(stdout);
         }
     }

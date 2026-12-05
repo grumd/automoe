@@ -2,20 +2,20 @@
 // CUDA backend.
 
 #include "../gpu/gpu_test.h"
+#include "../support/bf16.h"
 #include "ggml_oracle.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/float/mmvf.cuh"
 #include "kernels/kernels.h"
 #include "kernels/quant/quant_types.h"
 #include "matmul_test_util.h"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cuda_bf16.h>
 #include <doctest.h>
 #include <random>
 #include <string>
@@ -66,7 +66,7 @@ constexpr FloatCase kFloatCases[] = {{QuantType::F32, {2048, 257}},
                                      {QuantType::BF16, {2048, 128}},
                                      {QuantType::BF16, {2048, 8192}},
                                      {QuantType::BF16, {2048, 2048}}};
-constexpr int64_t kFloatTokens[] = {1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 64, 512, 4096};
+constexpr int64_t kFloatTokens[] = {1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 24, 32, 33, 64, 512, 4096};
 
 // Where ggml runs mmvf or mmf (ggml_cuda_should_use_mmvf / ggml_cuda_should_use_mmf on Ampere+ for these shapes) and
 // automoe runs the same kernel. Past that ggml calls cuBLAS: BF16 with fp32 accumulation, F32 with TF32 tensor cores
@@ -75,18 +75,20 @@ bool ggml_runs_same_kernel(QuantType type, int64_t n_tokens) {
     return type == QuantType::F32 ? n_tokens <= 3 : n_tokens <= 16;
 }
 
-// Bounds where ggml calls cuBLAS: BF16 differs only in fp32 accumulation order; F32 against
-// ggml's TF32 result is bounded by TF32 rounding, and against an fp64 reference by fp32 accumulation order.
+// BF16 past mmf's 16 tokens runs the multi-row mmvf (x in fp32) where its blocks fit in one wave of the SMs, else the
+// GEMM (x rounded to bf16, as ggml's cuBLAS path does): the rule of float_path in matmul.cu.
+bool bf16_keeps_x_fp32(Shape s, int64_t n_tokens) {
+    return n_tokens > 16 && n_tokens <= MMVF_MAX_BATCH_SIZE &&
+           kernels::mul_mat_vec_f_blocks(s.n_out, int(n_tokens)) <= gpu::current_device_info().sm_count;
+}
+
+// Bounds where ggml calls cuBLAS: BF16 differs only in fp32 accumulation order, or by ggml's bf16
+// rounding of x where ours keeps x in fp32; F32 against ggml's TF32 result is bounded by TF32 rounding. Against an
+// fp64 reference, ours is bounded by fp32 accumulation order.
 constexpr double kBf16MaxRelRms = 1e-5;
+constexpr double kBf16XMaxRelRms = 5e-3;
 constexpr double kF32Tf32MaxRelRms = 2e-3;
 constexpr double kF32Fp64MaxRelRms = 2e-6;
-
-std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
-    std::vector<uint16_t> r(v.size());
-    for (size_t i = 0; i < v.size(); ++i)
-        r[i] = std::bit_cast<uint16_t>(__float2bfloat16_rn(v[i]));
-    return r;
-}
 
 // y[t, o] in fp64 for the first n_ref tokens.
 std::vector<float> reference_f32(const std::vector<float>& w, const std::vector<float>& x, Shape s, int64_t n_ref) {
@@ -263,7 +265,7 @@ TEST_CASE("float matmul matches ggml mul_mat") {
     for (const FloatCase c : kFloatCases) {
         const Shape s = c.shape;
         const std::vector<float> wf = test::random_floats(size_t(s.n_in * s.n_out), seed++);
-        const std::vector<uint16_t> wb = to_bf16(wf);
+        const std::vector<uint16_t> wb = test::to_bf16(wf);
         const bool f32 = c.type == QuantType::F32;
         const void* host = f32 ? static_cast<const void*>(wf.data()) : static_cast<const void*>(wb.data());
         const size_t row_bytes = size_t(s.n_in) * (f32 ? 4 : 2);
@@ -284,9 +286,24 @@ TEST_CASE("float matmul matches ggml mul_mat") {
                 summary.add("matmul same", c.type, e);
                 CHECK(e.rel_rms == 0);
                 CHECK(e.max_abs == 0);
-            } else if (!f32) {
+            } else if (!f32 && !bf16_keeps_x_fp32(s, n_tokens)) {
                 summary.add("matmul cuBLAS", c.type, e);
                 CHECK(e.rel_rms <= kBf16MaxRelRms);
+            } else if (!f32) {
+                // Ours keeps x in fp32 (the multi-row mmvf), ggml's cuBLAS path rounds it to bf16: ours must be the
+                // more accurate of the two against fp64.
+                summary.add("matmul bf16 x", c.type, e);
+                CHECK(e.rel_rms <= kBf16XMaxRelRms);
+                std::vector<float> wv(wb.size());
+                for (size_t i = 0; i < wb.size(); ++i)
+                    wv[i] = test::from_bf16(wb[i]);
+                const std::vector<float> ref = reference_f32(wv, x, s, n_tokens);
+                const Err e_ours = compare(got, ref);
+                const Err e_ggml = compare(want, ref);
+                summary.add("ours-fp64", c.type, e_ours);
+                summary.add("ggml-fp64", c.type, e_ggml);
+                CHECK(e_ours.rel_rms <= kF32Fp64MaxRelRms);
+                CHECK(e_ours.rel_rms < e_ggml.rel_rms);
             } else {
                 summary.add("matmul TF32", c.type, e);
                 CHECK(e.rel_rms <= kF32Tf32MaxRelRms);

@@ -1,7 +1,8 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvf.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to NVIDIA, F32 and BF16 weights with fp32 activations, one matrix and no ids. Changes: no fusion, no PDL,
-// no F16 or FP8 weights, no BF16 activations; a multi-row variant (rows > 1, below) is automoe's own.
+// no F16 or FP8 weights, no BF16 activations; the multi-row variant (rows > 1, past ggml's 8 tokens) is automoe's
+// own.
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -14,15 +15,50 @@ namespace am::kernels {
 
 namespace {
 
-// One block per `rows` rows. With rows == 1 this is ggml's kernel, reduction included. With more rows, the rows share
-// each load of y, which is what limits the one-row kernel past a few tokens; the warps' partial sums then meet in
-// shared memory in one step.
+__host__ __device__ constexpr int pow2_ceil(int n) {
+    return n <= 1 ? 1 : 2 * pow2_ceil((n + 1) / 2);
+}
+
+// Sums S values over the lanes of a warp, S a power of two: each step, a lane keeps half of its values and adds its
+// partner's copy of that half (once a lane holds one value, the remaining steps are plain shuffles). Afterwards a lane
+// holds max(S / 32, 1) consecutive sums, from index `first`: about S shuffles, where reducing each value takes 5 S.
+template <int S, int offset>
+__device__ __forceinline__ void warp_reduce_halving(float* v, int lane, int& first) {
+    if constexpr (offset > 0) {
+        if constexpr (S > 1) {
+            constexpr int H = S / 2;
+            const bool upper = lane & offset;
+#pragma unroll
+            for (int i = 0; i < H; ++i) {
+                const float keep = upper ? v[H + i] : v[i];
+                const float give = upper ? v[i] : v[H + i];
+                v[i] = keep + ggml_cuda_shfl_xor(give, offset);
+            }
+            if (upper)
+                first += H;
+            warp_reduce_halving<H, offset / 2>(v, lane, first);
+        } else {
+            v[0] += ggml_cuda_shfl_xor(v[0], offset);
+            warp_reduce_halving<1, offset / 2>(v, lane, first);
+        }
+    }
+}
+
+// One block per `rows` rows and ncols_dst tokens (blockIdx.y picks the chunk of tokens; the last chunk may hold fewer,
+// ncols_total in all). With rows == 1 this is ggml's kernel, reduction included, and takes all tokens in one chunk.
+// With more rows, the rows share each load of y, which is what limits the one-row kernel past a few tokens; the
+// partial sums then meet with a halving reduction in each warp and across the warps in shared memory.
 template <typename T, int ncols_dst, int block_size, int rows>
-__global__ void mul_mat_vec_f_kernel(const T* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst,
-                                     const int ncols2, const int64_t stride_row, const int64_t stride_col_y2,
-                                     const int64_t stride_col_dst, const int nrows) {
+__device__ __forceinline__ void mul_mat_vec_f_body(const T* __restrict__ x, const float* __restrict__ y,
+                                                   float* __restrict__ dst, const int ncols2, const int64_t stride_row,
+                                                   const int64_t stride_col_y2, const int64_t stride_col_dst,
+                                                   const int nrows, const int ncols_total) {
     const int row0 = blockIdx.x * rows;
     const int tid = threadIdx.x;
+    // This chunk's tokens; past its last one, y's columns repeat the last and are not written.
+    const int ncols = min(ncols_dst, ncols_total - int(blockIdx.y) * ncols_dst);
+    y += int64_t(blockIdx.y) * ncols_dst * stride_col_y2 * 2;
+    dst += int64_t(blockIdx.y) * ncols_dst * stride_col_dst;
     constexpr int warp_size = WARP_SIZE;
 
     extern __shared__ char data_mmv[];
@@ -57,7 +93,7 @@ __global__ void mul_mat_vec_f_kernel(const T* __restrict__ x, const float* __res
         }
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
-            const float2 tmpy = y2[j * stride_col_y2 + col2];
+            const float2 tmpy = y2[(rows == 1 ? j : min(j, ncols - 1)) * stride_col_y2 + col2];
 #pragma unroll
             for (int r = 0; r < rows; ++r) {
                 sumf[r][j] += tmpx[r].x * tmpy.x;
@@ -91,18 +127,23 @@ __global__ void mul_mat_vec_f_kernel(const T* __restrict__ x, const float* __res
         dst[tid * stride_col_dst + row0] = sumf[0][tid];
     } else {
         constexpr int n_sums = rows * ncols_dst;
-        const int warp = tid / warp_size;
-        float (&sums)[n_sums] = reinterpret_cast<float (&)[n_sums]>(sumf);
-        // Step-major, so that the shuffles of all sums overlap.
+        constexpr int n_pad = pow2_ceil(n_sums);
+        const int warp = tid / warp_size, lane = tid % warp_size;
+        const float (&sums)[n_sums] = reinterpret_cast<const float (&)[n_sums]>(sumf);
+        float v[n_pad];
 #pragma unroll
-        for (int offset = warp_size / 2; offset > 0; offset >>= 1)
+        for (int k = 0; k < n_pad; ++k)
+            v[k] = k < n_sums ? sums[k] : 0.0f;
+        int first = 0;
+        warp_reduce_halving<n_pad, warp_size / 2>(v, lane, first);
+        // With fewer than 32 sums, the lanes that differ only in the low bits hold the same ones: the lowest writes.
+        constexpr int held = n_pad >= warp_size ? n_pad / warp_size : 1;
+        constexpr int copies = n_pad >= warp_size ? 1 : warp_size / n_pad;
+        if (lane % copies == 0) {
 #pragma unroll
-            for (int k = 0; k < n_sums; ++k)
-                sums[k] += ggml_cuda_shfl_xor(sums[k], offset);
-        if (tid % warp_size == 0) {
-#pragma unroll
-            for (int k = 0; k < n_sums; ++k)
-                buf_iw[warp * n_sums + k] = sums[k];
+            for (int k = 0; k < held; ++k)
+                if (first + k < n_sums)
+                    buf_iw[warp * n_sums + first + k] = v[k];
         }
         __syncthreads();
         for (int k = tid; k < n_sums; k += block_size) {
@@ -111,14 +152,34 @@ __global__ void mul_mat_vec_f_kernel(const T* __restrict__ x, const float* __res
             for (int w = 0; w < block_size / warp_size; ++w)
                 s += buf_iw[w * n_sums + k];
             const int r = k / ncols_dst, j = k % ncols_dst;
-            if (row0 + r < nrows)
+            if (row0 + r < nrows && j < ncols)
                 dst[j * stride_col_dst + row0 + r] = s;
         }
     }
 }
 
+template <typename T, int ncols_dst, int block_size>
+__global__ void mul_mat_vec_f_kernel(const T* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst,
+                                     const int ncols2, const int64_t stride_row, const int64_t stride_col_y2,
+                                     const int64_t stride_col_dst, const int nrows, const int ncols_total) {
+    mul_mat_vec_f_body<T, ncols_dst, block_size, 1>(x, y, dst, ncols2, stride_row, stride_col_y2, stride_col_dst, nrows,
+                                                    ncols_total);
+}
+
+// __launch_bounds__ lets the compiler spend the registers to issue all of an iteration's loads before the products:
+// otherwise it waits on each load of y in turn for some token counts, at up to 1.5x the time. (The one-row kernel is
+// slower with it.)
+template <typename T, int ncols_dst, int block_size, int rows>
+__launch_bounds__(block_size, 1) __global__
+    void mul_mat_vec_f_multi_kernel(const T* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst,
+                                    const int ncols2, const int64_t stride_row, const int64_t stride_col_y2,
+                                    const int64_t stride_col_dst, const int nrows, const int ncols_total) {
+    mul_mat_vec_f_body<T, ncols_dst, block_size, rows>(x, y, dst, ncols2, stride_row, stride_col_y2, stride_col_dst,
+                                                       nrows, ncols_total);
+}
+
 template <typename T, int ncols_dst, int rows>
-void launch(const MmvfArgs& a, cudaStream_t stream) {
+void launch(const MmvfArgs& a, int n_chunks, cudaStream_t stream) {
     // The block size with the fewest iterations over a row, smallest first (ggml's choice for NVIDIA).
     constexpr int warp_size = WARP_SIZE;
     int64_t block_size_best = warp_size;
@@ -132,13 +193,19 @@ void launch(const MmvfArgs& a, cudaStream_t stream) {
     }
 
     const int nbytes_shared = int(std::max<int64_t>(warp_size, block_size_best / warp_size * rows * ncols_dst)) * 4;
-    const dim3 block_nums(unsigned((a.nrows_x + rows - 1) / rows), 1, 1);
+    const dim3 block_nums(unsigned((a.nrows_x + rows - 1) / rows), unsigned(n_chunks), 1);
     const dim3 block_dims(unsigned(block_size_best), 1, 1);
     const T* x = static_cast<const T*>(a.x);
     const int ncols2 = int(a.ncols_x / 2);
     const auto go = [&]<int block_size>() {
-        mul_mat_vec_f_kernel<T, ncols_dst, block_size, rows><<<block_nums, block_dims, nbytes_shared, stream>>>(
-            x, a.y, a.dst, ncols2, a.stride_row_x, a.stride_col_y / 2, a.stride_col_dst, int(a.nrows_x));
+        const auto kernel = [] {
+            if constexpr (rows == 1)
+                return mul_mat_vec_f_kernel<T, ncols_dst, block_size>;
+            else
+                return mul_mat_vec_f_multi_kernel<T, ncols_dst, block_size, rows>;
+        }();
+        kernel<<<block_nums, block_dims, nbytes_shared, stream>>>(
+            x, a.y, a.dst, ncols2, a.stride_row_x, a.stride_col_y / 2, a.stride_col_dst, int(a.nrows_x), a.ncols_dst);
     };
     switch (block_size_best) {
     case 32:
@@ -170,24 +237,56 @@ void launch(const MmvfArgs& a, cudaStream_t stream) {
     }
 }
 
-template <typename T, int rows, int... cols>
-void switch_ncols(const MmvfArgs& a, cudaStream_t stream, std::integer_sequence<int, cols...>) {
-    const bool found = ((a.ncols_dst == cols + 1 ? (launch<T, cols + 1, rows>(a, stream), true) : false) || ...);
+// Calls launch<T, first + i, rows> for the i with first + i == ncols.
+template <typename T, int rows, int first, int... i>
+void switch_ncols(const MmvfArgs& a, int ncols, int n_chunks, cudaStream_t stream, std::integer_sequence<int, i...>) {
+    const bool found = ((ncols == first + i ? (launch<T, first + i, rows>(a, n_chunks, stream), true) : false) || ...);
     if (!found)
         fatal("mul_mat_vec_f: {} tokens", a.ncols_dst);
 }
 
+// Past ggml's limit, blocks of kMultiRows rows and chunks of at most kMultiMaxCols tokens, as even as they can be:
+// kernels_matmul_bench measured these the fastest on the reference GPU.
+constexpr int kMultiRows = 8;
+constexpr int kMultiMaxCols = 16;
+
+// A call's tokens split into multi_chunks(ncols) chunks of multi_cols(ncols) tokens (the last may hold fewer).
+constexpr int multi_chunks(int ncols) {
+    return (ncols + kMultiMaxCols - 1) / kMultiMaxCols;
+}
+constexpr int multi_cols(int ncols) {
+    return (ncols + multi_chunks(ncols) - 1) / multi_chunks(ncols);
+}
+constexpr int min_multi_cols() {
+    int m = kMultiMaxCols;
+    for (int n = MMVF_ONE_ROW_MAX_BATCH_SIZE + 1; n <= MMVF_MAX_BATCH_SIZE; ++n)
+        m = std::min(m, multi_cols(n));
+    return m;
+}
+constexpr int kMultiMinCols = min_multi_cols();
+
 template <typename T>
 void switch_rows(const MmvfArgs& a, cudaStream_t stream) {
-    if (a.multi_row)
-        switch_ncols<T, MMVF_MULTI_ROWS>(a, stream, std::make_integer_sequence<int, MMVF_MULTI_MAX_BATCH_SIZE>{});
-    else
-        switch_ncols<T, 1>(a, stream, std::make_integer_sequence<int, MMVF_MAX_BATCH_SIZE>{});
+    if (a.ncols_dst <= MMVF_ONE_ROW_MAX_BATCH_SIZE) {
+        switch_ncols<T, 1, 1>(a, a.ncols_dst, 1, stream,
+                              std::make_integer_sequence<int, MMVF_ONE_ROW_MAX_BATCH_SIZE>{});
+        return;
+    }
+    switch_ncols<T, kMultiRows, kMultiMinCols>(a, multi_cols(a.ncols_dst), multi_chunks(a.ncols_dst), stream,
+                                               std::make_integer_sequence<int, kMultiMaxCols - kMultiMinCols + 1>{});
 }
 
 } // namespace
 
+int64_t mul_mat_vec_f_blocks(int64_t nrows_x, int ncols_dst) {
+    if (ncols_dst <= MMVF_ONE_ROW_MAX_BATCH_SIZE)
+        return nrows_x;
+    return (nrows_x + kMultiRows - 1) / kMultiRows * multi_chunks(ncols_dst);
+}
+
 void mul_mat_vec_f(const MmvfArgs& a, cudaStream_t stream) {
+    if (a.ncols_dst < 1 || a.ncols_dst > MMVF_MAX_BATCH_SIZE)
+        fatal("mul_mat_vec_f: {} tokens", a.ncols_dst);
     switch (a.type) {
     case QuantType::F32:
         switch_rows<float>(a, stream);

@@ -228,32 +228,39 @@ bool is_float(QuantType type) {
     return type == QuantType::F32 || type == QuantType::BF16;
 }
 
-enum class FloatPath { mmvf, mmvf_multi, mmf, gemm };
+enum class FloatPath { mmvf, mmf, gemm };
 
-// The GEMM takes over where the small-batch kernels end (16 tokens for every type): kernels_matmul_bench measured
-// it slower than them at every token count up to there on the reference GPU (Outcome).
-constexpr int64_t kFloatSmallMaxTokens = MMF_MAX_COLS;
-static_assert(MMVF_MULTI_MAX_BATCH_SIZE == kFloatSmallMaxTokens);
-
-bool ampere_mma(int cc) {
+// BF16 on tensor cores (mmf and the GEMM's mma kernel); F32, and BF16 before Ampere, stay on the SIMT cores.
+bool bf16_tensor_cores(int cc) {
     return highest_compiled_arch(cc) >= CC_AMPERE;
 }
 
+// The crossover to the GEMM (kernels_matmul_bench "float matmul crossover"): it was slower than the
+// small-batch kernels at every token count they take, except for BF16 on tensor cores past mmf's 16 tokens, where it
+// beat the multi-row mmvf whenever that launched more blocks than one wave of the SMs. So: the GEMM past mmvf's 32
+// tokens, and for BF16 on tensor cores past 16 tokens unless mmvf's blocks fit in one wave.
+constexpr int64_t kFloatTcSmallMaxTokens = MMF_MAX_COLS;
+constexpr int64_t kFloatSmallMaxTokens = MMVF_MAX_BATCH_SIZE;
+
 FloatPath float_path(const WeightView& w, int64_t n_tokens) {
+    const int cc = device_cc();
+    const bool tensor_cores = w.type == QuantType::BF16 && bf16_tensor_cores(cc);
     if (n_tokens > kFloatSmallMaxTokens)
         return FloatPath::gemm;
-    const int cc = device_cc();
-    if (w.type == QuantType::BF16 && ampere_mma(cc) && mmf_fits(w.n_in, w.n_out, n_tokens)) {
+    if (tensor_cores && n_tokens > kFloatTcSmallMaxTokens)
+        return mul_mat_vec_f_blocks(w.n_out, int(n_tokens)) <= gpu::current_device_info().sm_count ? FloatPath::mmvf
+                                                                                                   : FloatPath::gemm;
+    if (tensor_cores && mmf_fits(w.n_in, w.n_out, n_tokens)) {
         // mmf tiles 32 rows per block, so with few rows and a long row mmvf (a block per row) wins at small batches.
         const bool blackwell = cc >= CC_BLACKWELL;
-        const int64_t max_tokens = blackwell ? MMVF_MAX_BATCH_SIZE : 5;
+        const int64_t max_tokens = blackwell ? MMVF_ONE_ROW_MAX_BATCH_SIZE : 5;
         const int64_t max_k = blackwell ? 6144 : 4096;
         if (w.n_in >= 1024 && n_tokens <= max_tokens &&
             w.n_out * n_tokens * 256 <= gpu::current_device_info().sm_count * std::min(w.n_in, max_k))
             return FloatPath::mmvf;
         return n_tokens == 1 ? FloatPath::mmvf : FloatPath::mmf;
     }
-    return n_tokens <= MMVF_MAX_BATCH_SIZE ? FloatPath::mmvf : FloatPath::mmvf_multi;
+    return FloatPath::mmvf;
 }
 
 void check_float_call(const WeightView& w, const float* x, const Workspace& ws) {
@@ -274,16 +281,15 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
     const FloatPath path = float_path(w, n_tokens);
     switch (path) {
     case FloatPath::mmvf:
-    case FloatPath::mmvf_multi:
-        mul_mat_vec_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out,
-                       path == FloatPath::mmvf_multi},
-                      stream);
+        mul_mat_vec_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::mmf:
         mul_mat_f({w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::gemm:
-        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row}, stream);
+        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
+              w.type == QuantType::BF16 && bf16_tensor_cores(device_cc())},
+             stream);
         return;
     }
 }
@@ -302,9 +308,9 @@ Status init() {
     mm_ids_helper_init();
     static std::once_flag logged;
     std::call_once(logged, [] {
-        log_info("kernels: float matmuls take the tiled GEMM above {} tokens (F32 and BF16): the small-batch kernels' "
-                 "limit, below which they measured faster on the reference GPU",
-                 kFloatSmallMaxTokens);
+        log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
+                 "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
+                 kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
     });
     return {};
 }
@@ -320,6 +326,10 @@ bool gpu_supports(QuantType type) {
     default:
         return false;
     }
+}
+
+bool gpu_supports_ids(QuantType type) {
+    return gpu_supports(type) && !is_float(type);
 }
 
 bool cpu_supports(QuantType /*type*/) {

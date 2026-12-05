@@ -59,8 +59,8 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
         for (const auto& [t, view] : parts) {
             if (t == nullptr)
                 continue;
-            if (!kernels::gpu_supports(t->type))
-                return make_error("expert bank '{}' has type {}, which has no GPU matmul", t->name,
+            if (!kernels::gpu_supports_ids(t->type))
+                return make_error("expert bank '{}' has type {}, which has no GPU expert matmul", t->name,
                                   quant_info(t->type)->name);
             if (t->ne[2] != d.n_expert || t->ne[3] != 1)
                 return make_error("expert bank '{}' holds {} x {} matrices, expected {}", t->name, t->ne[2], t->ne[3],

@@ -1,14 +1,14 @@
 // The matmuls' contract apart from numerics (those are checked against ggml in matmul_oracle_test.cpp).
 
+#include "../support/bf16.h"
 #include "gpu/device.h"
 #include "matmul_test_util.h"
 
-#include <bit>
 #include <cmath>
 #include <cstring>
-#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <doctest.h>
+#include <tuple>
 
 using namespace am;
 using am::test::as;
@@ -108,17 +108,6 @@ TEST_CASE("workspace sizes cover every smaller token count") {
 
 namespace {
 
-std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
-    std::vector<uint16_t> r(v.size());
-    for (size_t i = 0; i < v.size(); ++i)
-        r[i] = std::bit_cast<uint16_t>(__float2bfloat16_rn(v[i]));
-    return r;
-}
-
-float from_bf16(uint16_t b) {
-    return std::bit_cast<float>(uint32_t(b) << 16);
-}
-
 // Float weights in VRAM, and the values the kernels see (bf16-rounded for BF16).
 struct FloatMatrix {
     gpu::DeviceBuffer device;
@@ -131,9 +120,9 @@ struct FloatMatrix {
         if (type == QuantType::F32) {
             gpu::copy_async(device.data(), values.data(), device.bytes(), stream);
         } else {
-            const std::vector<uint16_t> b = to_bf16(values);
+            const std::vector<uint16_t> b = test::to_bf16(values);
             for (size_t i = 0; i < b.size(); ++i)
-                values[i] = from_bf16(b[i]);
+                values[i] = test::from_bf16(b[i]);
             gpu::copy_async(device.data(), b.data(), device.bytes(), stream);
             stream.sync();
         }
@@ -143,34 +132,44 @@ struct FloatMatrix {
 
 } // namespace
 
-// Every float path (mmvf, multi-row mmvf, mmf, the GEMM's three tile sizes) on row counts down to 1, against an fp64
-// reference. mmf and the BF16 GEMM round x to bf16, which bounds the BF16 error.
+// Every float path (mmvf, the multi-row mmvf with one and two token chunks, mmf, the GEMM's tile sizes) on row counts
+// down to 1, against an fp64 reference, and the large GEMM tiles with partial row and token tiles (BF16 257 rows x
+// 4097 tokens on 128 x 128 tiles, 1000 x 300 on 64 x 64; F32 257 x 1000 on 64 x 64). mmf and the BF16 GEMM round x
+// to bf16, which bounds the BF16 error.
 TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
     gpu::set_device(0);
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 512;
     uint64_t seed = 50;
+    const auto check = [&](const FloatMatrix& w, int64_t n_tokens) {
+        const QuantType type = w.view.type;
+        const int64_t n_out = w.view.n_out;
+        INFO(quant_info(type)->name, " n_out ", n_out, ", tokens ", n_tokens);
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+        const std::vector<float> got = test::run_matmul(w.view, x, n_tokens, stream);
+        double num = 0, den = 0;
+        for (int64_t t = 0; t < n_tokens; ++t)
+            for (int64_t o = 0; o < n_out; ++o) {
+                double ref = 0;
+                for (int64_t i = 0; i < n_in; ++i)
+                    ref += double(w.values[size_t(o * n_in + i)]) * double(x[size_t(t * n_in + i)]);
+                const double d = double(got[size_t(t * n_out + o)]) - ref;
+                num += d * d;
+                den += ref * ref;
+            }
+        CHECK(std::sqrt(num / den) <= (type == QuantType::BF16 ? 5e-3 : 2e-6));
+    };
     for (const QuantType type : {QuantType::F32, QuantType::BF16})
         for (const int64_t n_out : {int64_t(1), int64_t(3), int64_t(33), int64_t(257), int64_t(384)}) {
-            const int64_t n_in = 512;
             const FloatMatrix w(type, n_in, n_out, seed++, stream);
-            for (const int64_t n_tokens : {1, 2, 7, 12, 16, 17, 100, 300}) {
-                INFO(quant_info(type)->name, " n_out ", n_out, ", tokens ", n_tokens);
-                const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
-                const std::vector<float> got = test::run_matmul(w.view, x, n_tokens, stream);
-                double num = 0, den = 0;
-                for (int64_t t = 0; t < n_tokens; ++t)
-                    for (int64_t o = 0; o < n_out; ++o) {
-                        double ref = 0;
-                        for (int64_t i = 0; i < n_in; ++i)
-                            ref += double(w.values[size_t(o * n_in + i)]) * double(x[size_t(t * n_in + i)]);
-                        const double d = double(got[size_t(t * n_out + o)]) - ref;
-                        num += d * d;
-                        den += ref * ref;
-                    }
-                CHECK(std::sqrt(num / den) <= (type == QuantType::BF16 ? 5e-3 : 2e-6));
-            }
+            for (const int64_t n_tokens : {1, 2, 7, 12, 16, 17, 24, 31, 32, 33, 100, 300})
+                check(w, n_tokens);
         }
+    for (const auto [type, n_out, n_tokens] : {std::tuple{QuantType::BF16, int64_t(257), int64_t(4097)},
+                                               std::tuple{QuantType::BF16, int64_t(1000), int64_t(300)},
+                                               std::tuple{QuantType::F32, int64_t(257), int64_t(1000)}})
+        check(FloatMatrix(type, n_in, n_out, seed++, stream), n_tokens);
 }
 
 TEST_CASE("float matmul and get_rows give the same result when captured in a graph") {

@@ -202,6 +202,7 @@ __launch_bounds__(C::threads) __global__
 #else
     (void)w, (void)x, (void)y, (void)n_in, (void)n_out, (void)n_tokens, (void)stride_w, (void)n_o_tiles,
         (void)n_t_tiles;
+    (void)C::warps_m, (void)C::warps_n, (void)C::ksplit; // used only by the Ampere+ body
     NO_DEVICE_CODE;
 #endif
 }
@@ -246,8 +247,7 @@ __launch_bounds__(C::threads) __global__
     static_assert(TM % 4 == 0 && TN % 4 == 0);
 
     extern __shared__ __align__(16) char smem_raw[];
-    const int tid = int(threadIdx.y) * WARP_SIZE +
-                    int(threadIdx.x); // blocks are (32, warps): the mma tiles index lanes by threadIdx.x
+    const int tid = int(threadIdx.y) * WARP_SIZE + int(threadIdx.x); // blocks are (32, warps), as for the TC kernel
     const int group = tid / GT;
     const int gtid = tid % GT;
     const int tm = gtid / (BN / TN), tn = gtid % (BN / TN);
@@ -402,11 +402,10 @@ void gemm(const GemmArgs& a, cudaStream_t stream) {
     if (a.n_tokens <= 0)
         return;
     const gpu::DeviceInfo& info = gpu::current_device_info();
-    const int cc = info.cc_major * 100 + info.cc_minor * 10;
     switch (a.type) {
     case QuantType::BF16: {
         const auto* w = static_cast<const nv_bfloat16*>(a.w);
-        if (highest_compiled_arch(cc) >= CC_AMPERE) {
+        if (a.tensor_cores) {
             pick(Configs<TcLarge, TcMedium, TcSmall>{}, a, info.sm_count,
                  [&]<class C>() { launch<C>(gemm_bf16_tc<C>, w, a, stream); });
         } else {
