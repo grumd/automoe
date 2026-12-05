@@ -20,6 +20,7 @@ endfunction()
 
 add_executable(header_check header_check.cpp)
 target_include_directories(header_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(header_check SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/nlohmann)
 target_link_libraries(header_check PRIVATE CUDA::cudart)
 automoe_warnings(header_check)
 add_test(NAME header_check COMMAND header_check)
@@ -39,6 +40,9 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp DEPS kernels LABELS gp
 automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
+automoe_test(text_unit SOURCES text/text_unit_test.cpp DEPS text LABELS unit)
+automoe_test(text_parity SOURCES text/text_parity_test.cpp DEPS text LABELS parity)
+target_compile_definitions(text_parity PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
 if(AUTOMOE_BUILD_ORACLE)

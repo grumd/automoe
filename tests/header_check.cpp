@@ -17,6 +17,8 @@
 #include "model/qwen4_weights.h"
 #include "runtime/moe.h"
 #include "runtime/state.h"
+#include "text/chat_template.h"
+#include "text/tokenizer.h"
 
 int main() {
     return 0;
