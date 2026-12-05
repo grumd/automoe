@@ -1,0 +1,8 @@
+{
+  "chat_template_kwargs": {"enable_thinking": true},
+  "messages": [
+    {"role": "user", "content": "What is 17 * 23?"},
+    {"role": "assistant", "reasoning_content": "17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.", "content": "17 * 23 = 391."},
+    {"role": "user", "content": "And 391 divided by 17?"}
+  ]
+}

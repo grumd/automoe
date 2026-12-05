@@ -1,0 +1,6 @@
+{
+  "messages": [
+    {"role": "developer", "content": "Reply in English. Ünïcödé, 日本語 and emoji 🚀 must survive."},
+    {"role": "user", "content": [{"type": "text", "text": "Translate: "}, {"type": "text", "text": "Guten Morgen, wie geht's?"}]}
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "chat_template_kwargs": {"reasoning_effort": "low"},
+  "messages": [
+    {"role": "user", "content": "Write a haiku about GPUs."}
+  ]
+}

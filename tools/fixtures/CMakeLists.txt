@@ -1,0 +1,18 @@
+# Fixture tools, built against an existing llama.cpp build. Never part of the main build.
+#   cmake -S tools/fixtures -B build/fixtures -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/fixtures
+cmake_minimum_required(VERSION 3.28)
+project(automoe_fixtures LANGUAGES CXX)
+
+set(LLAMA_CPP_DIR "$ENV{AUTOMOE_TEST_LLAMA_CPP}" CACHE PATH "llama.cpp source tree (pinned commit)")
+set(LLAMA_CPP_BUILD "${LLAMA_CPP_DIR}/build" CACHE PATH "llama.cpp build directory")
+set(LLAMA_LIB_DIR "${LLAMA_CPP_BUILD}/bin")
+
+add_executable(llama_dump llama_dump.cpp)
+target_compile_features(llama_dump PRIVATE cxx_std_20)
+target_compile_options(llama_dump PRIVATE -Wall -Wextra)
+target_include_directories(llama_dump SYSTEM PRIVATE
+    "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/common" "${LLAMA_CPP_DIR}/vendor")
+target_link_libraries(llama_dump PRIVATE
+    "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
+    "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
+set_target_properties(llama_dump PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")

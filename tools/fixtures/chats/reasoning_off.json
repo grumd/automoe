@@ -1,0 +1,7 @@
+{
+  "chat_template_kwargs": {"enable_thinking": false},
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "List three prime numbers greater than 100."}
+  ]
+}

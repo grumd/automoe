@@ -1,0 +1,291 @@
+The quick brown fox jumps over the lazy dog.
+Hello, world!
+hello world
+HELLO WORLD
+Hello World
+It was the best of times, it was the worst of times.
+A mixture-of-experts model routes each token to a few experts.
+She said: "Don't do that!" and left.
+Is this the real life? Is this just fantasy?
+Mr. and Mrs. Dursley, of number four, Privet Drive, were proud to say that they were perfectly normal.
+e.g. i.e. etc. vs. a.m. p.m. U.S.A. Ph.D.
+What's up? I'm fine, you're welcome, they've gone, we'll see, he'd know.
+WHAT'S UP? I'M FINE, YOU'RE WELCOME, THEY'VE GONE, WE'LL SEE, HE'D KNOW.
+O'Neill's cat's toy isn't there; 'tis the season, rock 'n' roll.
+a
+I
+ a
+a 
+.
+...
+?!
+!!!???...
+--- *** ___ ~~~
+(parentheses) [brackets] {braces} <angles>
+semi;colon:colon,comma.period
+back`tick and 'single' and "double" quotes
+slash/back\slash|pipe
+@#$%^&*()_+-=
+tab-separated	values	here
+under_score and kebab-case and camelCase and PascalCase and SCREAMING_SNAKE_CASE
+Supercalifragilisticexpialidocious
+Pneumonoultramicroscopicsilicovolcanoconiosis
+antidisestablishmentarianism
+The year 2024 had 366 days.
+Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
+0
+1
+12
+123
+1234
+12345
+123456
+1234567
+12345678901234567890
+3.14159265358979
+-42
++7
+1e10
+6.022e23
+1,234,567.89
+1.234.567,89
+0x1F
+0xDEADBEEF
+0b101010
+0o755
+007
+v1.2.3
+2026-12-05
+12:34:56
+2026-12-05T01:40:27Z
++1 (555) 123-4567
+192.168.0.1
+50%
+$1,000,000
+1/2 3/4
+100000000000000000000000000000000
+9999999999
+3rd 21st 42nd 100th
+Ⅳ Ⅻ ½ ¾ ² ³ ⁴
+١٢٣٤٥٦٧٨٩٠
+一二三四五六七八九十
+１２３４５
+  two leading spaces
+two trailing spaces  
+   
+ 
+	
+			three leading tabs
+trailing tab	
+multiple    spaces    between    words
+mixed 	 	 whitespace
+no break space
+ideographic　space
+em space and en space and thin space
+zero​width​space
+zero‌width‍non-joiner and joiner
+word﻿joiner bom in the middle
+formfeed
+verticaltab
+line separator and paragraph separator
+carriagereturn inside a line
+
+ 	   　 
+a	b	c	d
+                                                                
+								
+def main():
+	return 0
+    return x * 2 + y
+int main(int argc, char ** argv) { return 0; }
+for (int i = 0; i < n; ++i) {
+	for (size_t j = 0; j < m; j++) sum += a[i * m + j];
+#include <vector>
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+template <typename T> struct Foo { T value; };
+std::vector<std::pair<int, float>> v;
+auto x = std::make_unique<Bar>(1, 2.0f, "three");
+if (x != nullptr && *x >= 0x10) { x->y <<= 2; }
+const char * s = "escaped \"quote\" and \\backslash\n";
+__global__ void kernel(float * __restrict__ out) { out[threadIdx.x] = 0.0f; }
+kernel<<<grid, block, 0, stream>>>(out);
+import numpy as np; x = np.zeros((3, 4), dtype=np.float32)
+print(f"{name!r:>10} = {value:.3f}")
+lambda x: x ** 2 if x > 0 else -x
+class Foo(Bar, metaclass=Meta):
+    @property
+async def fetch(url: str) -> bytes:
+const add = (a, b) => a + b;
+let obj = { key: 'value', 'quoted-key': [1, 2, 3], nested: { deep: true } };
+document.querySelector('#id > .class:nth-child(2n+1)').addEventListener('click', e => e.preventDefault());
+fn main() { let v: Vec<u8> = vec![0; 16]; println!("{:?}", v); }
+impl<'a, T: Clone + Send> Iterator for Iter<'a, T> {
+match x { Some(ref y) if *y > 0 => y, _ => &0 }
+func (s *Server) Handle(w http.ResponseWriter, r *http.Request) error {
+SELECT id, name FROM users WHERE age >= 18 ORDER BY name DESC LIMIT 10;
+for f in *.txt; do echo "$f"; done 2>&1 | tee log.txt
+if [[ -n "${VAR:-}" && $# -gt 0 ]]; then exit 1; fi
+{"key": "value", "num": 42, "arr": [true, false, null], "obj": {}}
+<div class="container"><p id='x'>Hello &amp; welcome</p></div>
+<?xml version="1.0" encoding="UTF-8"?>
+x = a[i][j] + b[i, j] - c[..., None]
+// TODO(user): fix this -> it's broken
+/* block comment */ int x; /** doc comment */
+    	  mixed indentation with tabs and spaces
+		if (a) {	// tab before comment
+a=b+c;d=e*f;g=h/i;j=k%l;m=n^o;p=q|r;s=t&u;v=~w;
+x+=1;y-=2;z*=3;w/=4;v%=5;u<<=6;t>>=7;s&=8;r|=9;q^=10;
+==!====<=>=&&||!!->=>::..=...
+\begin{equation} E = mc^2 \end{equation}
+$\frac{a}{b} + \sum_{i=0}^{n} x_i^2 = \int_0^\infty e^{-x} dx$
+# Markdown heading
+- [ ] task item with `inline code` and **bold** and _italic_
+| col1 | col2 |
+|------|:----:|
+```python
+https://example.com/path/to/page?query=1&other=two#fragment
+user.name+tag@example.co.uk
+/home/user/.config/app/settings.json
+C:\Users\Name\Documents\file.txt
+你好，世界！
+我爱自然语言处理。
+混合专家模型在单个GPU上运行得很快。
+今天天气很好，我们去公园散步吧。
+中华人民共和国
+繁體中文與簡體中文
+こんにちは、世界！
+日本語のテキストを処理します。
+ひらがなとカタカナと漢字
+カタカナ　ハンカク ｶﾀｶﾅ
+東京都渋谷区
+안녕하세요, 세계!
+한국어 텍스트 처리
+대한민국 서울특별시
+Hello你好こんにちは안녕하세요
+GPU加速的Transformer模型
+版本v2.0发布于2026年12月5日
+「引用」『二重引用』【括弧】
+，。！？；：（）
+ＡＢＣ　ａｂｃ　全角
+𠀀𠀁𠀂 rare CJK extension B
+龘靐齉
+一
+的的的的的的
+中文English混合Text测试
+日本語と English の mixed テキスト
+😀
+😀😃😄😁😆
+I love 🍕 and 🍣!
+👍🏻👍🏼👍🏽👍🏾👍🏿
+👨‍👩‍👧‍👦 family
+👩‍💻 technologist
+🏳️‍🌈 🏴‍☠️
+🇺🇸🇯🇵🇩🇪🇫🇷
+1️⃣2️⃣3️⃣#️⃣*️⃣
+❤️ ❤ ♥️
+🚀🔥💯✨🎉
+☃ ☀ ★ ☆ ✓ ✗ ✔ ✘
+😀text😀text😀
+🧑🏽‍🚀 astronaut
+🫠🫡🫢 newer emoji
+:-) :) ;-) :D XD <3
+(╯°□°）╯︵ ┻━┻
+¯\_(ツ)_/¯
+café
+café
+naïve résumé coöperate
+naïve résumé
+Ångström
+Ångström
+Tiếng Việt có dấu
+Tiếng Việt
+Z̤͔ͧ̑̓ä͖̭̈̇lͮ̒ͫǧ̗͚̚o̙̔ͮ̇͐̇
+é̂̃̄̅ stacked marks
+ﬁ ﬂ ligatures
+straße STRASSE
+İstanbul ıi
+हिन्दी भाषा
+नमस्ते दुनिया
+ภาษาไทย สวัสดีชาวโลก
+தமிழ் மொழி
+বাংলা ভাষা
+ქართული ენა
+Հայերեն լեզու
+Ελληνικά: Γειά σου κόσμε
+Русский язык: Привет, мир!
+Українська мова: Привіт, світе!
+Ё ё Й й ъ ь
+Ꭰ Ꭱ Ꭲ Cherokee
+ᚠᚢᚦᚨᚱᚲ runes
+ℕ ℤ ℚ ℝ ℂ ∀x∃y: x ≤ y ⇒ f(x) ≠ ∞
+→ ← ↑ ↓ ⇒ ⇔ ∑ ∏ √ ∫ ∂ ∇
+© ® ™ § ¶ † ‡ • … ‰
+€ £ ¥ ₹ ₽ ₿ ¢
+� replacement char
+ private use
+ control chars
+مرحبا بالعالم
+اللغة العربية جميلة
+بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ
+שלום עולם
+עִבְרִית עם ניקוד
+فارسی: سلام دنیا
+اردو زبان
+Arabic مرحبا mixed with English
+Hebrew שלום and numbers 123
+السعر 250 دولار
+‏right-to-left mark‎ left-to-right mark
+‮override reversed‬
+ـــــ tatweel ـــ
+٣٫١٤ arabic decimal
+<|im_start|>user
+<|im_start|>user Hello<|im_end|>
+<|im_start|>assistant<think>reasoning</think>answer<|im_end|>
+<|im_end|><|im_end|>
+<|endoftext|>
+text<|endoftext|>more text
+<think></think>
+<tool_call><function=get_weather><parameter=city>Berlin</parameter></function></tool_call>
+<|im_start
+im_start|>
+< |im_start| >
+<|IM_START|>
+<|vision_start|><|image_pad|><|vision_end|>
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc abc 
+============================================================================================================================================================================================================================================================================================================
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+................................................................................................................................................................................................................................................................
+                                                                                                                                                                                                        x
+																																																																x
+111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
+123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890
+hahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahahaha
+😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀
+的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的的
+مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا مرحبا 
+the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the 
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+xyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyzxyz
+éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé
+aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb aaaa bbbb 
+<|im_end|><|im_end|><|im_end|><|im_end|><|im_end|><|im_end|><|im_end|><|im_end|><|im_end|><|im_end|>
+The price is $5.99 (≈ €5.50 or ¥900) — a 10% discount!
+Email: test@example.com, phone: +44 20 7946 0958, ID: A1B2-C3D4
+Version 3.10.12 vs 3.9.7: which is newer?
+2^10 = 1024; 2**20 = 1048576; 1 << 30 == 1073741824
+"Quotes" 'single' «guillemets» „German“ “curly” ‘single curly’
+Em—dash en–dash hyphen-minus minus−sign
+x86_64-linux-gnu gcc-16 libstdc++.so.6
+The model has 35B parameters, 3B active (A3B), 256 experts, top-8.
+Q4_K_M Q5_K_S IQ4_NL UD-Q4_K_XL BF16 F32
+naïve 日本 😀 مرحبا   tab	here
+aaa😀bbb日本ccc مرحبا ddd
+line with trailing tab and space 	 
+HTTP/1.1 200 OK	Content-Type: application/json
+0.000001 0.1 .5 5. 1_000_000
+#hashtag @mention $cashtag
+CamelCaseWordsLikeThisOne and HTTPServerError and getHTTPResponseCode
+don't DON'T Don't dON'T
+you'll YOU'LL we'd WE'D they're THEY'RE
