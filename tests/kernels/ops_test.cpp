@@ -61,7 +61,7 @@ TEST_CASE("small ops handle zero tokens cleanly") {
     stream.sync();
 }
 
-TEST_CASE("router_topk breaks ties to lower expert id and clamps tiny weight sums") {
+TEST_CASE("router_topk breaks ties to lower expert id and supports non-power-of-2 experts") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));

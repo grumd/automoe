@@ -63,6 +63,11 @@ public:
             if (!(iss >> info.name >> type_str >> info.ne[0] >> info.ne[1] >> info.ne[2] >> info.ne[3] >> info.offset >>
                   info.rows))
                 return make_error("malformed index line in {}: {}", index_path.string(), line);
+            for (int d = 0; d < 4; ++d) {
+                if (info.ne[d] <= 0)
+                    return make_error("invalid dim ne[{}]={} for {} in {}", d, info.ne[d], info.name,
+                                      index_path.string());
+            }
             if (type_str == "f32")
                 info.type = DumpType::F32;
             else if (type_str == "i32")

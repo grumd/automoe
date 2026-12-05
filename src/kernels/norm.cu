@@ -14,9 +14,8 @@ namespace am::kernels {
 namespace {
 
 template <int block_size, int vpt, bool do_vec, bool do_gamma, bool do_gate>
-__global__ void k_rms_norm(const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ gate,
-                           float* __restrict__ dst, int ncols, int64_t x_stride, uint3 gamma_rows_fd, float eps,
-                           float scale_out) {
+__global__ void k_rms_norm(const float* x, const float* __restrict__ gamma, const float* __restrict__ gate, float* dst,
+                           int ncols, int64_t x_stride, uint3 gamma_rows_fd, float eps, float scale_out) {
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
 

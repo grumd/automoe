@@ -22,6 +22,7 @@ static __device__ __forceinline__ float block_reduce_sum(float val, float* smem)
             smem[warp_id] = val;
         __syncthreads();
         val = lane_id < (block_size / WARP_SIZE) ? smem[lane_id] : 0.0f;
+        __syncthreads();
         val = warp_reduce_sum(val);
     }
     return val;

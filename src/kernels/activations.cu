@@ -26,16 +26,15 @@ __global__ void k_swiglu(const float* __restrict__ gate, const float* __restrict
     out[i] = (g / (1.0f + expf(-g))) * u;
 }
 
-__global__ void k_sigmoid_mul_flat(const float* __restrict__ x, const float* __restrict__ gate, float* __restrict__ out,
-                                   int64_t n) {
+__global__ void k_sigmoid_mul_flat(const float* x, const float* __restrict__ gate, float* out, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
     out[i] = x[i] * (1.0f / (1.0f + expf(-gate[i])));
 }
 
-__global__ void k_sigmoid_mul_strided(const float* __restrict__ x, const float* __restrict__ gate,
-                                      float* __restrict__ out, int64_t n_total, int64_t row_size, int64_t gate_stride) {
+__global__ void k_sigmoid_mul_strided(const float* x, const float* __restrict__ gate, float* out, int64_t n_total,
+                                      int64_t row_size, int64_t gate_stride) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_total)
         return;
@@ -63,6 +62,8 @@ void swiglu(const float* gate, const float* up, float* out, int64_t n_rows, int6
 }
 
 void swiglu(const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream) {
+    if (n_rows <= 0)
+        return;
     launch_swiglu(gate_up, gate_up + row_size, out, n_rows, row_size, 2 * row_size, 2 * row_size, stream);
 }
 

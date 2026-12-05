@@ -17,8 +17,8 @@ namespace {
 constexpr int kRopeBlockSize = 256;
 
 template <bool inplace>
-__global__ void k_rope_neox(const float* __restrict__ x, const int32_t* __restrict__ positions, float* __restrict__ out,
-                            int n_heads, int head_dim, int half_rope, float theta_scale) {
+__global__ void k_rope_neox(const float* x, const int32_t* __restrict__ positions, float* out, int n_heads,
+                            int head_dim, int half_rope, float theta_scale) {
     const int p = int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x);
     const int half_dim = head_dim / 2;
     if (p >= half_dim)
