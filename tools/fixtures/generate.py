@@ -3,13 +3,12 @@
 
 Usage: python3 -I tools/fixtures/generate.py [step ...]
 
-Steps, in order (default: all of them): build chat tokenizer short code long kld manifest
+Steps, in order (default: all of them): build chat tokenizer short code long manifest
   build      configure and build llama_dump against the llama.cpp build
   chat       chat template goldens from llama-server (/apply-template, /tokenize); also renders the short prompt
   tokenizer  llama-tokenize ids for every line of tokenizer_corpus.txt
   short code long
              activation dumps with llama_dump (GPU 0, under flock /tmp/automoe-gpu.lock)
-  kld        llama-perplexity --kl-divergence-base over the wikitext-2 test set (GPU 0, under the lock)
   manifest   rewrites this model's entries in manifest.sha256
 Only the manifest step touches manifest.sha256, so `generate.py short` followed by
 `cd $AUTOMOE_TEST_DATA && sha256sum -c --ignore-missing <repo>/tools/fixtures/manifest.sha256` is a reproducibility check.
@@ -26,7 +25,6 @@ import subprocess
 import sys
 import time
 import urllib.request
-import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -41,9 +39,6 @@ ENGRAM = AUTOMOE_TEST_MODEL_DIR / 'engram' / 'Qwen4-35B-A3B-engram-Q8_0.gguf_fil
 
 FIX = 'fixtures/qwen4-35b-a3b-ud-q4_k_xl'
 OUT = DATA / FIX
-CORPUS = DATA / 'fixtures' / 'corpus' / 'wiki.test.raw'
-WIKITEXT_URL = 'https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip'
-WIKITEXT_ZIP_SHA256 = 'ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11'
 DUMPER = REPO / 'build' / 'fixtures' / 'llama_dump'
 GPU_LOCK = '/tmp/automoe-gpu.lock'
 
@@ -162,34 +157,6 @@ def step_dump(name):
     log(f'dump {name}: {time.time() - t0:.1f} s')
 
 
-def corpus():
-    if CORPUS.exists():
-        return
-    zpath = DATA / 'downloads' / 'wikitext-2-raw-v1' / 'wikitext-2-raw-v1.zip'
-    if not zpath.exists():
-        zpath.parent.mkdir(parents=True, exist_ok=True)
-        log(f'downloading {WIKITEXT_URL}')
-        urllib.request.urlretrieve(WIKITEXT_URL, zpath)
-    if sha256(zpath) != WIKITEXT_ZIP_SHA256:
-        sys.exit(f'{zpath}: unexpected SHA-256')
-    CORPUS.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zpath) as z:
-        CORPUS.write_bytes(z.read('wikitext-2-raw/wiki.test.raw'))
-
-
-def step_kld():
-    corpus()
-    out = OUT / 'kld'
-    out.mkdir(parents=True, exist_ok=True)
-    cmd = ['flock', GPU_LOCK, BIN / 'llama-perplexity', *MODEL_ARGS, '-c', '512', '-b', '512', '-ub', '512',
-           '--chunks', '100', '-f', CORPUS, '--kl-divergence-base', out / 'wiki-test-100x512.kld']
-    t0 = time.time()
-    with open(out / 'perplexity.log', 'w') as logf:
-        run(cmd, env=GPU_ENV, stdout=logf, stderr=subprocess.STDOUT)
-    log(f'kld: {time.time() - t0:.1f} s')
-    (out / 'run.txt').write_text('command: CUDA_VISIBLE_DEVICES=0 ' + ' '.join(str(c) for c in cmd) + '\n')
-
-
 def sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -200,15 +167,15 @@ def sha256(path):
 
 def step_manifest():
     manifest = HERE / 'manifest.sha256'
-    own = (FIX + '/', 'fixtures/corpus/')
+    own = FIX + '/'
     keep = [l for l in manifest.read_text().splitlines() if not l.split('  ', 1)[1].startswith(own)]
-    files = [p for p in sorted(OUT.rglob('*')) if p.is_file() and p.suffix != '.log'] + [CORPUS]
+    files = [p for p in sorted(OUT.rglob('*')) if p.is_file() and p.suffix != '.log']
     new = [f'{sha256(p)}  {p.relative_to(DATA)}' for p in files]
     manifest.write_text('\n'.join(keep + sorted(new, key=lambda l: l.split('  ', 1)[1])) + '\n')
-    log(f'manifest: {len(new)} entries for {FIX} and the corpus')
+    log(f'manifest: {len(new)} entries for {FIX}')
 
 
-STEPS = ['build', 'chat', 'tokenizer', 'short', 'code', 'long', 'kld', 'manifest']
+STEPS = ['build', 'chat', 'tokenizer', 'short', 'code', 'long', 'manifest']
 
 
 def main():

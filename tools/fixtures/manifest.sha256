@@ -1,7 +1,6 @@
 750a039e67f3e0f326657e452a32b3b4e5062691f06e770714e409bfbe7c8ae3  fixtures/gguf/qwen3.8-27b-ud-q6_k.txt
 d53e63e7a721216f9f0e9c300c5355b33ac5c29e78d5d786ce4dd06b4de0b813  fixtures/gguf/qwen3.8-27b-ud-q6_k-with-qwen4-engram.txt
 7e991e80a4753e4133d0f2d60b831abef53a528320f464e90bd86a568b2c3b09  fixtures/gguf/swift-1.5-flash-next-iq3_s-split.txt
-173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08  fixtures/corpus/wiki.test.raw
 82acb33b843dad6c6a253e502175df42c50988c8a62320fb75c967df12d10457  fixtures/qwen4-35b-a3b-ud-q4_k_xl/chat/content_parts.prompt.txt
 412324cce283333c96c15c5d45d70d90ac82e3ebb8ba291277863ef761acdb30  fixtures/qwen4-35b-a3b-ud-q4_k_xl/chat/content_parts.tokens.txt
 e750d8fc314ad09de31a97405b974c0074939c6adbf557cb69012cfdc540cf26  fixtures/qwen4-35b-a3b-ud-q4_k_xl/chat/empty_system.prompt.txt
@@ -31,7 +30,5 @@ b04b2743697b248ec69dd1fb84203464b7613f782f054993e527b21a0839125b  fixtures/qwen4
 f843ab6a0b01b5263d0fcfd9da641a2023e313533b71ea81ba4eed6baf1698e5  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/run.txt
 53c8b0d1ae7fd7282a94ca1959e9f282dff55eadd311a2696a49c739b9396a93  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/tensors.bin
 0284fd0adf100333779f78679a46023841c50eb092036abeba74ef4679186b42  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/tokens.txt
-e08cbf92d53869699b477e90a642a32684c92ea776beb2a448be033db537f45c  fixtures/qwen4-35b-a3b-ud-q4_k_xl/kld/run.txt
-45e41c4f666e2a5926b49afc585c9dfdd265b9001b8133770302e7624cb41a55  fixtures/qwen4-35b-a3b-ud-q4_k_xl/kld/wiki-test-100x512.kld
 a3b68af659632da7ec5cb7fc29f6ee6345635d96364d217eff53ca0b83a98593  fixtures/qwen4-35b-a3b-ud-q4_k_xl/tokenizer/tokens_plain.txt
 047edd1b63f042bf7df892deba63832523839ad2b76174cae9754201d3835039  fixtures/qwen4-35b-a3b-ud-q4_k_xl/tokenizer/tokens_special.txt
