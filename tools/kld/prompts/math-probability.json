@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "You roll a fair six-sided die until the running total is at least 100. What is the most likely final total, and what is its probability, to four decimal places? Explain the method."
+  }
+ ]
+}

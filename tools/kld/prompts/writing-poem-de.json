@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Schreibe ein Gedicht mit vier Strophen über den Herbst in einer Großstadt, im Stil von Rainer Maria Rilke, mit Kreuzreim."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

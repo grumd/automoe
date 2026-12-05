@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Let A be a real 3x3 matrix with A^3 = A and trace(A) = 1, det(A) = 0. List all possible Jordan forms of A and, for each, the possible ranks of A and A^2."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

@@ -1,0 +1,19 @@
+{
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ },
+ "messages": [
+  {
+   "role": "user",
+   "content": "我想做红烧肉，需要准备什么材料？"
+  },
+  {
+   "role": "assistant",
+   "content": "需要五花肉、冰糖、生抽、老抽、料酒、姜、葱和八角。"
+  },
+  {
+   "role": "user",
+   "content": "我没有冰糖，可以用白糖代替吗？请告诉我详细的做法。"
+  }
+ ]
+}

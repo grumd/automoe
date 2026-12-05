@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Why is the sky blue but sunsets red? Explain with Rayleigh scattering, including the wavelength dependence, and say why the sky is not violet."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

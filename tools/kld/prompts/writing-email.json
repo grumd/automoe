@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a polite but firm email to a contractor who is three weeks late on a kitchen renovation, asking for a new schedule in writing and mentioning the penalty clause in the contract."
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

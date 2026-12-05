@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a small recursive-descent parser in Rust for arithmetic expressions with +, -, *, /, unary minus and parentheses, producing an AST enum, plus an evaluator. No external crates. Handle errors with a Result type and good messages."
+  }
+ ]
+}

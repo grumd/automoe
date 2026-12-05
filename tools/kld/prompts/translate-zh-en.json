@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "请把下面这段话翻译成英文，并解释其中的成语：\n\n\"他做事总是半途而废，这次却破釜沉舟，终于在最后一刻力挽狂澜，让所有人刮目相看。\""
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

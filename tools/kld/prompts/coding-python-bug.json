@@ -1,0 +1,11 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "This Python function is supposed to merge overlapping intervals, but it returns wrong results for some inputs. Find the bug, explain it, and give a fixed version with tests.\n\n```python\ndef merge(intervals):\n    intervals.sort()\n    out = [intervals[0]]\n    for start, end in intervals[1:]:\n        if start < out[-1][1]:\n            out[-1][1] = end\n        else:\n            out.append([start, end])\n    return out\n```"
+  }
+ ],
+ "chat_template_kwargs": {
+  "reasoning_effort": "low"
+ }
+}

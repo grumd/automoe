@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a POSIX sh script that makes rotating daily backups of a directory with tar and zstd, keeps the last 7 daily and 4 weekly archives, logs to syslog, and exits non-zero with a clear message on any failure. Explain the tricky parts."
+  }
+ ]
+}

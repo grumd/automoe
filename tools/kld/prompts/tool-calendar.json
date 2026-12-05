@@ -1,0 +1,75 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "Today is Monday, 2026-03-02. You manage the user's calendar."
+  },
+  {
+   "role": "user",
+   "content": "Set up a one-hour design review next Tuesday with Ana, Bilal and Chen, preferably in the morning."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "find_free_slots",
+    "description": "Find free calendar slots for a list of people.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "people": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "date": {
+       "type": "string"
+      },
+      "duration_minutes": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "people",
+      "date",
+      "duration_minutes"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_event",
+    "description": "Create a calendar event.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string"
+      },
+      "start": {
+       "type": "string"
+      },
+      "duration_minutes": {
+       "type": "integer"
+      },
+      "people": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "title",
+      "start",
+      "duration_minutes"
+     ]
+    }
+   }
+  }
+ ]
+}

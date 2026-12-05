@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a Go program that downloads a list of URLs concurrently with at most 8 workers, retries failed requests up to 3 times with exponential backoff, respects a context cancellation, and prints a summary table at the end."
+  }
+ ]
+}
