@@ -220,13 +220,15 @@ struct StepScratch {
     bool host_staging_pending = false;
 };
 
+// A step's launch configuration (from its StepShape) and its metadata on the device.
 struct StepMeta {
     int64_t T = 0;
     int64_t n_seqs = 0;
     int64_t n_seq_tokens = 0;
-    int64_t max_context = 0;
+    int64_t max_context = 0; // the shape's bound, not the staged step's context
     int64_t page_table_stride = 1;
     int64_t n_out = 0;
+    bool all_logits = false;
 
     const int32_t* d_tokens = nullptr;
     const int32_t* d_positions = nullptr;
@@ -445,22 +447,41 @@ struct Qwen4::Impl {
     std::optional<gpu::DeviceBuffer> arena;
     StepScratch scratch;
 
-    Status validate_and_prepare(const StepPlan& plan, const ModelRuntime* rt, bool need_rt, bool need_logits,
-                                StepMeta& meta, cudaStream_t stream);
-    Status run_ple(int il, int ple_idx, const StepPlan& plan, const ModelRuntime& rt, const StepMeta& meta,
-                   float* residual, cudaStream_t stream, ActivationDumper* dumper);
+    Status check_shape(const StepShape& shape, bool need_logits) const;
+    Result<StepShape> stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits);
+    StepMeta upload_meta(const StepShape& shape, cudaStream_t stream);
+    void run_ple(int il, int ple_idx, const ModelRuntime& rt, const StepMeta& meta, float* residual,
+                 cudaStream_t stream, ActivationDumper* dumper);
     void run_layer(int il, int gdn_idx, int qsa_idx, const ModelRuntime& rt, const StepMeta& meta, float* residual,
                    bool have_pre_norm, const float* next_norm_gamma, cudaStream_t stream, ActivationDumper* dumper,
                    int32_t* router_ids_out, float* router_weights_out);
-    const float* run_head(const StepPlan& plan, const StepMeta& meta, const float* residual, bool have_pre_norm,
-                          cudaStream_t stream, ActivationDumper* dumper);
+    const float* run_head(const StepMeta& meta, const float* residual, bool have_pre_norm, cudaStream_t stream,
+                          ActivationDumper* dumper);
 };
 
-Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntime* rt, bool need_rt, bool need_logits,
-                                         StepMeta& meta, cudaStream_t stream) {
-    const Qwen4Config& c = config;
+Status Qwen4::Impl::check_shape(const StepShape& shape, bool need_logits) const {
     const StepLimits& lim = scratch.limits;
     if (lim.max_tokens == 0)
+        return make_error("Qwen4::forward: reserve() was not called");
+    const int64_t T = int64_t(shape.n_seqs) * shape.n_seq_tokens;
+    const int64_t n_out = shape.all_logits ? T : shape.n_seqs;
+    if (shape.n_seqs <= 0 || shape.n_seq_tokens <= 0 || shape.max_context <= 0)
+        return make_error("Qwen4::forward: a step needs sequences, tokens and context ({}, {}, {})", shape.n_seqs,
+                          shape.n_seq_tokens, shape.max_context);
+    if (T > lim.max_tokens || shape.n_seqs > lim.max_seqs || shape.max_context > lim.max_context ||
+        (need_logits && n_out > lim.max_logit_rows))
+        return make_error("Qwen4::forward: the step ({} tokens, {} sequences, context {}, {} logit rows) exceeds the "
+                          "reserved limits ({}, {}, {}, {})",
+                          T, shape.n_seqs, shape.max_context, need_logits ? n_out : 0, lim.max_tokens, lim.max_seqs,
+                          lim.max_context, lim.max_logit_rows);
+    return {};
+}
+
+// Validates `plan` (and, with `rt`, its runtime), waits for the previous step's staging fence, then writes the
+// metadata and, with `rt`, the PLE rows into the pinned staging.
+Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits) {
+    const Qwen4Config& c = config;
+    if (scratch.limits.max_tokens == 0)
         return make_error("Qwen4::forward: reserve() was not called");
     if (plan.tokens.empty())
         return make_error("Qwen4::forward: plan.tokens is empty");
@@ -497,6 +518,7 @@ Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntim
     if (n_seqs * n_seq_tokens != T)
         return make_error("Qwen4::forward: sum of seq n_tokens ({}) != plan.tokens.size() ({})", n_seqs * n_seq_tokens,
                           T);
+    const StepLimits& lim = scratch.limits;
     const int64_t n_out = plan.all_logits ? T : n_seqs;
     if (T > lim.max_tokens || n_seqs > lim.max_seqs || max_context > lim.max_context ||
         page_table_stride > scratch.max_pages || (need_logits && n_out > lim.max_logit_rows))
@@ -504,9 +526,15 @@ Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntim
                           "exceeds the reserved limits ({}, {}, {}, {}, {})",
                           T, n_seqs, max_context, page_table_stride, need_logits ? n_out : 0, lim.max_tokens,
                           lim.max_seqs, lim.max_context, scratch.max_pages, lim.max_logit_rows);
+    // Within the int limits now.
+    const StepShape shape{.n_seqs = int(n_seqs),
+                          .n_seq_tokens = int(n_seq_tokens),
+                          .max_context = max_context,
+                          .all_logits = plan.all_logits};
 
-    if (need_rt) {
-        if (rt == nullptr || rt->moe == nullptr || rt->kv == nullptr || rt->states == nullptr)
+    const bool has_ple = std::ranges::any_of(c.layers, &LayerConfig::ple);
+    if (rt != nullptr) {
+        if (rt->moe == nullptr || rt->kv == nullptr || rt->states == nullptr)
             return make_error("Qwen4::forward: ModelRuntime requires non-null moe, kv, and states");
         if (T > rt->moe->max_tokens())
             return make_error("Qwen4::forward: n_tokens ({}) exceeds MoeExecutor::max_tokens ({})", T,
@@ -525,7 +553,6 @@ Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntim
         if (rt->states->layout() != c.state_layout())
             return make_error("Qwen4::forward: StateSlots layout does not match Qwen4Config");
 
-        const bool has_ple = std::ranges::any_of(c.layers, &LayerConfig::ple);
         if (has_ple && rt->ple_rows == nullptr)
             return make_error("Qwen4::forward: model has PLE layers but rt.ple_rows is null");
         if (has_ple && rt->ple_rows->row_bytes() != scratch.ple_row_bytes)
@@ -556,12 +583,13 @@ Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntim
         scratch.host_staging_pending = false;
     }
 
-    // Stage metadata (tokens, positions, seq_ids, slot_ids, page_table) into pinned host buffer and copy to device.
+    // The metadata (tokens, positions, seq ids, slot ids, page table) in the layout of its shape, with the reserved
+    // page table width so that layout depends on the shape only.
     int32_t *h_tok = nullptr, *h_pos = nullptr, *h_seq = nullptr, *h_slot = nullptr, *h_pt = nullptr;
-    const size_t meta_bytes =
-        layout_meta(scratch.b.meta_host, T, n_seqs, page_table_stride, &h_tok, &h_pos, &h_seq, &h_slot, &h_pt);
+    const int64_t pt_stride = scratch.max_pages;
+    layout_meta(scratch.b.meta_host, T, n_seqs, pt_stride, &h_tok, &h_pos, &h_seq, &h_slot, &h_pt);
     std::memcpy(h_tok, plan.tokens.data(), size_t(T) * sizeof(int32_t));
-    std::fill_n(h_pt, size_t(n_seqs * page_table_stride), int32_t(0));
+    std::fill_n(h_pt, size_t(n_seqs * pt_stride), int32_t(0));
     for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
         h_slot[s_idx] = sl.state_slot;
@@ -571,29 +599,56 @@ Status Qwen4::Impl::validate_and_prepare(const StepPlan& plan, const ModelRuntim
             h_seq[t] = int32_t(s_idx);
         }
         if (!sl.kv_pages.empty())
-            std::memcpy(h_pt + s_idx * page_table_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
+            std::memcpy(h_pt + s_idx * pt_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
     }
-    gpu::copy_async(scratch.b.meta_dev, scratch.b.meta_host, meta_bytes, stream);
 
-    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_seq = nullptr, *d_slot = nullptr, *d_pt = nullptr;
-    layout_meta(scratch.b.meta_dev, T, n_seqs, page_table_stride, &d_tok, &d_pos, &d_seq, &d_slot, &d_pt);
-
-    meta.T = T;
-    meta.n_seqs = n_seqs;
-    meta.n_seq_tokens = n_seq_tokens;
-    meta.max_context = max_context;
-    meta.page_table_stride = page_table_stride;
-    meta.n_out = n_out;
-    meta.d_tokens = d_tok;
-    meta.d_positions = d_pos;
-    meta.d_seq_ids = d_seq;
-    meta.d_slot_ids = d_slot;
-    meta.d_page_table = d_pt;
-    return {};
+    // The PLE rows of every token, read from disk; PLE layers read them from the pinned staging.
+    if (rt != nullptr && has_ple) {
+        const PleHashConfig hcfg{
+            .ngram_size = c.ple_ngram,
+            .heads_per_ngram = c.ple_heads_per_ngram,
+            .eos_token_id = c.ple_eos_token,
+            .multipliers = c.ple_multipliers,
+            .head_vocab_sizes = c.ple_head_vocab,
+            .head_offsets = c.ple_head_offsets,
+        };
+        const int64_t n_heads = c.ple_n_heads();
+        scratch.ple_row_ids.resize(size_t(T * n_heads));
+        for (const SeqSlice& sl : plan.seqs) {
+            const auto tok_span = plan.tokens.subspan(size_t(sl.first_token), size_t(sl.n_tokens));
+            const auto row_span =
+                std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
+            AM_CHECK(ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
+        }
+        AM_CHECK(rt->ple_rows->gather(scratch.ple_row_ids, scratch.b.ple_raw));
+    }
+    return shape;
 }
 
-Status Qwen4::Impl::run_ple(int il, int ple_idx, const StepPlan& plan, const ModelRuntime& rt, const StepMeta& meta,
-                            float* residual, cudaStream_t stream, ActivationDumper* dumper) {
+// Enqueues the copy of the staged metadata; its layout follows from the shape alone.
+StepMeta Qwen4::Impl::upload_meta(const StepShape& shape, cudaStream_t stream) {
+    StepMeta meta;
+    meta.n_seqs = shape.n_seqs;
+    meta.n_seq_tokens = shape.n_seq_tokens;
+    meta.T = meta.n_seqs * meta.n_seq_tokens;
+    meta.max_context = shape.max_context;
+    meta.page_table_stride = scratch.max_pages;
+    meta.n_out = shape.all_logits ? meta.T : meta.n_seqs;
+    meta.all_logits = shape.all_logits;
+    int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
+    const size_t bytes =
+        layout_meta(scratch.b.meta_dev, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &pos, &seq, &slot, &pt);
+    gpu::copy_async(scratch.b.meta_dev, scratch.b.meta_host, bytes, stream);
+    meta.d_tokens = tok;
+    meta.d_positions = pos;
+    meta.d_seq_ids = seq;
+    meta.d_slot_ids = slot;
+    meta.d_page_table = pt;
+    return meta;
+}
+
+void Qwen4::Impl::run_ple(int il, int ple_idx, const ModelRuntime& rt, const StepMeta& meta, float* residual,
+                          cudaStream_t stream, ActivationDumper* dumper) {
     const StepBuffers& b = scratch.b;
     const Qwen4Config& c = config;
     const PleWeights& pw = weights.layers[size_t(il)].ple;
@@ -602,24 +657,7 @@ Status Qwen4::Impl::run_ple(int il, int ple_idx, const StepPlan& plan, const Mod
     const int64_t hc_dim = hc * c.n_embd;
     const int n_heads = c.ple_n_heads();
 
-    const PleHashConfig hcfg{
-        .ngram_size = c.ple_ngram,
-        .heads_per_ngram = c.ple_heads_per_ngram,
-        .eos_token_id = c.ple_eos_token,
-        .multipliers = c.ple_multipliers,
-        .head_vocab_sizes = c.ple_head_vocab,
-        .head_offsets = c.ple_head_offsets,
-    };
-    scratch.ple_row_ids.resize(size_t(T * n_heads));
-    for (const SeqSlice& sl : plan.seqs) {
-        const auto tok_span = plan.tokens.subspan(size_t(sl.first_token), size_t(sl.n_tokens));
-        const auto row_span =
-            std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
-        AM_CHECK(ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
-    }
-    AM_CHECK(rt.ple_rows->gather(scratch.ple_row_ids, b.ple_raw));
-
-    kernels::get_rows(weights.global.ple_table->type, b.ple_raw, rt.ple_rows->row_bytes(), c.ple_head_dim, b.ple_iota,
+    kernels::get_rows(weights.global.ple_table->type, b.ple_raw, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
                       T * n_heads, b.ple_embd, stream);
     if (dumper != nullptr)
         dumper->write_f32("ple_embd", b.ple_embd, {int64_t(n_heads) * c.ple_head_dim, T, 1, 1}, stream);
@@ -635,7 +673,6 @@ Status Qwen4::Impl::run_ple(int il, int ple_idx, const StepPlan& plan, const Mod
                            rt.states->ple_conv_base(ple_idx), rt.states->ple_conv_slot_stride(), meta.d_slot_ids,
                            nullptr, b.ple_gated, residual, nullptr, 0, 0, meta.n_seqs, meta.n_seq_tokens, hc_dim,
                            c.ple_conv_kernel, c.ple_ngram, stream);
-    return {};
 }
 
 void Qwen4::Impl::run_layer(int il, int gdn_idx, int qsa_idx, const ModelRuntime& rt, const StepMeta& meta,
@@ -808,8 +845,8 @@ void Qwen4::Impl::run_layer(int il, int gdn_idx, int qsa_idx, const ModelRuntime
         dumper->write_f32(std::format("l_last-{}", il), residual, {c.n_embd, hc, T, 1}, stream);
 }
 
-const float* Qwen4::Impl::run_head(const StepPlan& plan, const StepMeta& meta, const float* residual,
-                                   bool have_pre_norm, cudaStream_t stream, ActivationDumper* dumper) {
+const float* Qwen4::Impl::run_head(const StepMeta& meta, const float* residual, bool have_pre_norm, cudaStream_t stream,
+                                   ActivationDumper* dumper) {
     const StepBuffers& b = scratch.b;
     const Qwen4Config& c = config;
     const GlobalWeights& gw = weights.global;
@@ -828,13 +865,12 @@ const float* Qwen4::Impl::run_head(const StepPlan& plan, const StepMeta& meta, c
         dumper->write_f32("result_norm", b.x, {c.n_embd, T, 1, 1}, stream);
 
     const float* lm_in = b.x;
-    if (!plan.all_logits) {
+    if (!meta.all_logits) {
         if (meta.n_seqs == 1) {
             lm_in = b.x + (T - 1) * c.n_embd;
         } else {
             for (int64_t s_idx = 0; s_idx < meta.n_seqs; ++s_idx) {
-                const SeqSlice& sl = plan.seqs[size_t(s_idx)];
-                const int64_t last_t = sl.first_token + sl.n_tokens - 1;
+                const int64_t last_t = (s_idx + 1) * meta.n_seq_tokens - 1;
                 gpu::copy_async(b.lm_in + s_idx * c.n_embd, b.x + last_t * c.n_embd, size_t(c.n_embd) * sizeof(float),
                                 stream);
             }
@@ -996,13 +1032,30 @@ Status Qwen4::reserve(const StepLimits& limits) {
 
 Result<const float*> Qwen4::forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                     const char* dump_dir) {
+    AM_TRY(const StepShape shape, prepare(plan, rt));
+    auto logits = enqueue(shape, rt, stream, dump_dir);
+    fence_staging(stream); // even after a failed enqueue: what it did enqueue may read the staging
+    return logits;
+}
+
+Result<StepShape> Qwen4::prepare(const StepPlan& plan, const ModelRuntime& rt) {
+    return impl_->stage(plan, &rt, /*need_logits=*/true);
+}
+
+Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
+                                    const char* dump_dir) {
+    AM_CHECK(impl_->check_shape(shape, /*need_logits=*/true));
+    if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
+        return make_error("Qwen4::forward: ModelRuntime requires non-null moe, kv, and states");
     gpu::set_device(impl_->device);
-    StepMeta meta{};
-    AM_CHECK(impl_->validate_and_prepare(plan, &rt, /*need_rt=*/true, /*need_logits=*/true, meta, stream));
+    const StepMeta meta = impl_->upload_meta(shape, stream);
 
     std::optional<ActivationDumper> dumper;
     if (dump_dir != nullptr) {
-        AM_TRY(ActivationDumper d, ActivationDumper::open(dump_dir, meta.T, plan.tokens));
+        int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
+        layout_meta(impl_->scratch.b.meta_host, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &pos, &seq, &slot,
+                    &pt);
+        AM_TRY(ActivationDumper d, ActivationDumper::open(dump_dir, meta.T, std::span(tok, size_t(meta.T))));
         dumper.emplace(std::move(d));
     }
     ActivationDumper* dump_ptr = dumper ? &*dumper : nullptr;
@@ -1030,7 +1083,7 @@ Result<const float*> Qwen4::forward(const StepPlan& plan, const ModelRuntime& rt
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerConfig& lc = c.layers[size_t(il)];
         if (lc.ple) {
-            AM_CHECK(impl_->run_ple(il, ple_idx, plan, rt, meta, s.residual, stream, dump_ptr));
+            impl_->run_ple(il, ple_idx, rt, meta, s.residual, stream, dump_ptr);
             ++ple_idx;
             have_pre_norm = false;
         }
@@ -1053,16 +1106,15 @@ Result<const float*> Qwen4::forward(const StepPlan& plan, const ModelRuntime& rt
     }
 
     // 3. Final HC mix + LM head
-    const float* logits = impl_->run_head(plan, meta, s.residual, have_pre_norm, stream, dump_ptr);
+    return impl_->run_head(meta, s.residual, have_pre_norm, stream, dump_ptr);
+}
 
-    if (dump_ptr != nullptr) {
-        gpu::sync_stream(stream);
-        impl_->scratch.host_staging_pending = false;
-    } else {
-        impl_->scratch.host_staging_done->record(stream);
-        impl_->scratch.host_staging_pending = true;
-    }
-    return logits;
+void Qwen4::fence_staging(cudaStream_t stream) {
+    StepScratch& s = impl_->scratch;
+    if (!s.host_staging_done) // never reserved, so nothing was staged
+        return;
+    s.host_staging_done->record(stream);
+    s.host_staging_pending = true;
 }
 
 Status Qwen4::forward_layer_for_test(int layer, const StepPlan& plan, const ModelRuntime& rt, float* residual_dev,
@@ -1073,9 +1125,9 @@ Status Qwen4::forward_layer_for_test(int layer, const StepPlan& plan, const Mode
     if (residual_dev == nullptr)
         return make_error("Qwen4::forward_layer_for_test: residual_dev is null");
 
+    AM_TRY(const StepShape shape, impl_->stage(plan, &rt, /*need_logits=*/false));
     gpu::set_device(impl_->device);
-    StepMeta meta{};
-    AM_CHECK(impl_->validate_and_prepare(plan, &rt, /*need_rt=*/true, /*need_logits=*/false, meta, stream));
+    const StepMeta meta = impl_->upload_meta(shape, stream);
 
     int gdn_idx = 0;
     int qsa_idx = 0;
@@ -1090,12 +1142,11 @@ Status Qwen4::forward_layer_for_test(int layer, const StepPlan& plan, const Mode
     }
 
     if (c.layers[size_t(layer)].ple)
-        AM_CHECK(impl_->run_ple(layer, ple_idx, plan, rt, meta, residual_dev, stream, nullptr));
+        impl_->run_ple(layer, ple_idx, rt, meta, residual_dev, stream, nullptr);
 
     impl_->run_layer(layer, gdn_idx, qsa_idx, rt, meta, residual_dev, /*have_pre_norm=*/false,
                      /*next_norm_gamma=*/nullptr, stream, nullptr, router_ids_out, router_weights_out);
-    impl_->scratch.host_staging_done->record(stream);
-    impl_->scratch.host_staging_pending = true;
+    fence_staging(stream);
     return {};
 }
 
@@ -1103,12 +1154,11 @@ Result<const float*> Qwen4::forward_head_for_test(const StepPlan& plan, const fl
                                                   cudaStream_t stream) {
     if (residual_dev == nullptr)
         return make_error("Qwen4::forward_head_for_test: residual_dev is null");
+    AM_TRY(const StepShape shape, impl_->stage(plan, nullptr, /*need_logits=*/true));
     gpu::set_device(impl_->device);
-    StepMeta meta{};
-    AM_CHECK(impl_->validate_and_prepare(plan, nullptr, /*need_rt=*/false, /*need_logits=*/true, meta, stream));
-    const float* logits = impl_->run_head(plan, meta, residual_dev, /*have_pre_norm=*/false, stream, nullptr);
-    impl_->scratch.host_staging_done->record(stream);
-    impl_->scratch.host_staging_pending = true;
+    const StepMeta meta = impl_->upload_meta(shape, stream);
+    const float* logits = impl_->run_head(meta, residual_dev, /*have_pre_norm=*/false, stream, nullptr);
+    fence_staging(stream);
     return logits;
 }
 

@@ -339,3 +339,115 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     const double rel_rms_4 = sr4 > 0.0 ? std::sqrt(sd4 / sr4) : std::sqrt(sd4);
     CHECK(rel_rms_4 < 1e-5);
 }
+
+TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state slots") {
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir);
+    std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+    am::Qwen4 q = must(am::Qwen4::load(gguf, /*device=*/0));
+    const am::Qwen4Config& c = q.config();
+
+    const int64_t max_context = 128;
+    const int64_t page_tokens = 16;
+    const am::StepLimits lim{
+        .max_tokens = 16, .max_seqs = 2, .max_context = max_context, .max_logit_rows = 16, .page_tokens = page_tokens};
+    am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    must(q.reserve(lim));
+
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+    am::MoeExecutor moe =
+        must(am::MoeExecutor::create(store, 0, lim.max_tokens, am::MoeExecutor::cache_floor_bytes(store)));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(page_tokens), /*n_pages=*/32));
+    am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), /*n_slots=*/4));
+    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, path, /*io_threads=*/2));
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+
+    // Two sequences with distinct tokens, crossing a KV page boundary (page_tokens = 16).
+    const int n_steps = 20;
+    std::vector<int32_t> seq_a(n_steps);
+    std::vector<int32_t> seq_b(n_steps);
+    for (int i = 0; i < n_steps; ++i) {
+        seq_a[size_t(i)] = (i * 5 + 3) % c.n_vocab;
+        seq_b[size_t(i)] = (i * 7 + 11) % c.n_vocab;
+    }
+    const std::vector<int32_t> pages_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int32_t> pages_b = {8, 9, 10, 11, 12, 13, 14, 15};
+    const int prev_k = c.ple_ngram - 1;
+    std::vector<int32_t> prev_buf(size_t(prev_k), 0);
+
+    const auto make_plan = [&](int slot, const std::vector<int32_t>& seq, const std::vector<int32_t>& pages, int pos) {
+        std::span<const int32_t> prev;
+        if (pos > 0) {
+            for (int k = 0; k < prev_k; ++k) {
+                const int idx_p = pos - prev_k + k;
+                prev_buf[size_t(k)] = idx_p >= 0 ? seq[size_t(idx_p)] : c.ple_eos_token;
+            }
+            prev = prev_buf;
+        }
+        am::StepPlan p;
+        p.tokens = std::span(seq).subspan(size_t(pos), 1);
+        p.seqs = {{
+            .state_slot = slot,
+            .first_token = 0,
+            .n_tokens = 1,
+            .start_pos = pos,
+            .kv_pages = pages,
+            .ple_prev_tokens = prev,
+        }};
+        p.all_logits = false;
+        return p;
+    };
+
+    // 1. Eager reference: interleave slot 0 (seq_a) and slot 1 (seq_b) across all n_steps positions.
+    states.reset(0, stream);
+    states.reset(1, stream);
+    std::vector<std::vector<float>> eager_logits;
+    for (int pos = 0; pos < n_steps; ++pos) {
+        for (int s = 0; s < 2; ++s) {
+            const am::StepPlan p = make_plan(s, s == 0 ? seq_a : seq_b, s == 0 ? pages_a : pages_b, pos);
+            const float* d_out = must(q.forward(p, rt, stream.get()));
+            std::vector<float> host(size_t(c.n_vocab));
+            am::gpu::copy_async(host.data(), d_out, host.size() * sizeof(float), stream);
+            stream.sync();
+            eager_logits.push_back(std::move(host));
+        }
+    }
+
+    // 2. Capture one decode graph (shape bound = max_context) and replay it for every (pos, slot) step.
+    states.reset(2, stream);
+    states.reset(3, stream);
+    const std::vector<int32_t> pages_ga = {16, 17, 18, 19, 20, 21, 22, 23};
+    const std::vector<int32_t> pages_gb = {24, 25, 26, 27, 28, 29, 30, 31};
+    const am::StepShape shape{.n_seqs = 1, .n_seq_tokens = 1, .max_context = max_context, .all_logits = false};
+    am::gpu::DeviceBuffer logits_dev = must(am::gpu::DeviceBuffer::create(0, size_t(c.n_vocab) * sizeof(float)));
+
+    am::gpu::Graph::begin_capture(stream);
+    const float* d_graph_out = must(q.enqueue(shape, rt, stream.get()));
+    am::gpu::copy_async(logits_dev.data(), d_graph_out, size_t(c.n_vocab) * sizeof(float), stream);
+    am::gpu::Graph graph = must(am::gpu::Graph::end_capture(stream));
+    stream.sync();
+
+    const uint64_t captures_after = am::gpu::Graph::capture_count();
+    size_t idx = 0;
+    for (int pos = 0; pos < n_steps; ++pos) {
+        for (int s = 0; s < 2; ++s) {
+            const am::StepPlan p = make_plan(2 + s, s == 0 ? seq_a : seq_b, s == 0 ? pages_ga : pages_gb, pos);
+            must(q.prepare(p, rt));
+            graph.launch(stream, uint64_t(idx));
+            q.fence_staging(stream.get());
+            std::vector<float> host(size_t(c.n_vocab));
+            am::gpu::copy_async(host.data(), logits_dev.data(), host.size() * sizeof(float), stream);
+            stream.sync();
+            CAPTURE(pos);
+            CAPTURE(s);
+            CHECK(host == eager_logits[idx]);
+            ++idx;
+        }
+    }
+    CHECK(am::gpu::Graph::capture_count() == captures_after);
+}

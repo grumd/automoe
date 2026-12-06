@@ -380,14 +380,15 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         CHECK(plan.context < (uint64_t(1) << 30));
         CHECK(plan.budget == std::min(total, plan.context + plan.vram_allocatable));
         CHECK(plan.cache >= plan.cache_floor);
-        CHECK(int64_t(plan.context + plan.dense + plan.kv + plan.states + plan.workspace + plan.cache) +
+        CHECK(int64_t(plan.context + plan.dense + plan.kv + plan.states + plan.workspace + plan.graphs + plan.cache) +
                   plan.unaccounted + plan.left ==
               int64_t(plan.budget));
         CHECK(plan.left >= 0);
 
-        // After create, nothing a step can do allocates: long and short prefills, a prefill-only request, greedy
-        // and sampled decode, several sequences decoding at once (the warm-up launched every kernel).
+        // After create, nothing a step can do allocates or captures a graph: long and short prefills, a prefill-only
+        // request, greedy and sampled decode, several sequences decoding at once (the warm-up launched every kernel).
         const size_t before = am::gpu::vram_free(0);
+        const uint64_t captures_before = am::gpu::Graph::capture_count();
         const Output out = collect(*r.submit(greedy(prompt_of(3000), 300)));
         CHECK(out.finish.reason == am::FinishReason::Length);
         CHECK(out.tokens.size() == 300);
@@ -408,6 +409,7 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         for (const auto& ch : many)
             CHECK(collect(*ch).tokens.size() == 30);
         CHECK(am::gpu::vram_free(0) == before);
+        CHECK(am::gpu::Graph::capture_count() == captures_before);
     }
 
     // A binding --keep-free-vram-mib keeps that much free with the engine up: the context counts in the budget.
@@ -433,13 +435,45 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         CHECK(e.error().message.find("--debug cache-mib") != std::string::npos);
     }
 
-    // A reserve that leaves less than the regions without the cache plus its floor fails, naming the reserve.
-    const int64_t without_cache = int64_t(plan.budget) - plan.left - int64_t(plan.cache);
+    // A reserve that leaves less than the regions without the cache plus its floor fails, naming the reserve. The
+    // driver keeps a destroyed graph's memory, which moves a later engine's free-VRAM baseline, so this exact
+    // boundary is measured and probed without graphs.
+    const am::MemoryPlan eager = fx.create({.decode_graphs = false}).memory_plan();
+    const int64_t without_cache = int64_t(eager.budget) - eager.left - int64_t(eager.cache);
     const uint64_t short_budget = uint64_t(without_cache) + plan.cache_floor - (uint64_t(1) << 20);
     for (const uint64_t keep_free : {total - short_budget, total - (uint64_t(1) << 20), total}) {
         CAPTURE(keep_free);
-        const auto r = am::Engine::create(*fx.model, {.keep_free_vram_bytes = keep_free});
+        const auto r = am::Engine::create(*fx.model, {.keep_free_vram_bytes = keep_free, .decode_graphs = false});
         REQUIRE(!r);
         CHECK(r.error().message.find("--keep-free-vram-mib") != std::string::npos);
+    }
+}
+
+TEST_CASE("engine: graph decode is bit-identical to eager across changing batches, pages, and indexer cutoff") {
+    TinyFixture fx;
+    // Prompts cross KV page boundaries (64) and the tiny model's QSA indexer cutoff (n_sel_max = 19), while
+    // staggered max_tokens vary the active decode batch size as sequences join and finish.
+    const auto run = [&](bool graphs) {
+        Running r(fx.create({.decode_graphs = graphs}));
+        const uint64_t captures_after = am::gpu::Graph::capture_count();
+        std::vector<std::shared_ptr<am::Channel>> chs;
+        chs.push_back(r.submit(greedy(prompt_of(12, 0), 80)));  // crosses page 0 -> 1 and indexer cutoff
+        chs.push_back(r.submit(greedy(prompt_of(60, 1), 24)));  // crosses page 0 -> 1, finishes early
+        chs.push_back(r.submit(greedy(prompt_of(5, 2), 45)));   // medium length
+        chs.push_back(r.submit(greedy(prompt_of(125, 3), 16))); // crosses page 1 -> 2, finishes earliest
+        std::vector<Output> outs;
+        for (const auto& ch : chs)
+            outs.push_back(collect(*ch));
+        CHECK(am::gpu::Graph::capture_count() == captures_after);
+        return outs;
+    };
+
+    const std::vector<Output> eager = run(/*graphs=*/false);
+    const std::vector<Output> graphed = run(/*graphs=*/true);
+    REQUIRE(eager.size() == graphed.size());
+    for (size_t i = 0; i < eager.size(); ++i) {
+        CAPTURE(i);
+        CHECK(graphed[i].finish.reason == eager[i].finish.reason);
+        CHECK(graphed[i].tokens == eager[i].tokens);
     }
 }

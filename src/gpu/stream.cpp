@@ -2,6 +2,7 @@
 
 #include "gpu/cuda_check.h"
 
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -106,6 +107,8 @@ struct MemopNode {
     std::vector<CUstreamBatchMemOpParams> ops;
 };
 
+std::atomic<uint64_t> g_captures{0};
+
 } // namespace
 
 struct Graph::Impl {
@@ -128,6 +131,11 @@ Graph::~Graph() = default;
 
 void Graph::begin_capture(const Stream& stream) {
     AM_CUDA(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+    g_captures.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t Graph::capture_count() {
+    return g_captures.load(std::memory_order_relaxed);
 }
 
 Result<Graph> Graph::end_capture(const Stream& stream) {
@@ -152,6 +160,7 @@ Result<Graph> Graph::end_capture(const Stream& stream) {
     }
 
     AM_CUDA_TRY(cudaGraphInstantiate(&impl->exec, impl->graph, 0));
+    AM_CUDA_TRY(cudaGraphUpload(impl->exec, stream.get()));
     return Graph(std::move(impl));
 }
 

@@ -69,7 +69,8 @@ struct EngineOptions {
     int kv_tokens = 65536;             // KV budget shared by all sequences
     int max_chunk = 2048;              // prefill chunk: Lowtide's standing prefill reserve
     uint64_t cache_bytes = 0;          // --debug cache-mib: this expert cache instead of the rest of the budget
-    std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir)
+    std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
+    bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
 };
 
 // The memory plan of the engine's GPU, split once at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the
@@ -84,6 +85,7 @@ struct MemoryPlan {
     uint64_t kv = 0;
     uint64_t states = 0;
     uint64_t workspace = 0; // step buffers, expert tables and scratch, sampler buffers
+    uint64_t graphs = 0;    // the decode graphs (measured: free VRAM before and after their first capture)
     uint64_t cache = 0;     // expert cache slots
     uint64_t cache_floor = 0;
     int64_t unaccounted = 0; // measured use minus the regions: kernel local memory, allocation rounding
@@ -94,7 +96,8 @@ struct MemoryPlan {
 };
 
 // Serves requests on one GPU: a scheduler and step loop over the model (ARCHITECTURE.md 2, 5). Requests come in
-// through submit() from any thread; one engine thread calls run(). Steps run eagerly.
+// through submit() from any thread; one engine thread calls run(). A decode step of n sequences replays the CUDA graph
+// captured for n in create(); prefill chunks run eagerly.
 class Engine {
 public:
     // Loads the model on options.device, pins the experts, builds the memory plan (measured with a warm-up step)
