@@ -174,7 +174,7 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     CHECK(streamed.events.back()["usage"] == usage);
     CHECK(streamed.events.front()["id"] == streamed.events.back()["id"]);
 
-    // The prefix cache: a prompt asked twice reuses its pages up to the last page boundary before its last token.
+    // The prefix cache: a prompt asked twice resumes from the first one's tip, its turn edge.
     {
         std::string text;
         for (int i = 0; i < 40; ++i)
@@ -183,10 +183,16 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         const size_t n = tok.encode(must(tmpl.apply(note, true)), true).size();
         const Reply first = post(cli, note);
         const Reply second = post(cli, note);
+        REQUIRE(first.status == 200);
         REQUIRE(second.status == 200);
         CHECK(first.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
-        CHECK(second.body["usage"]["prompt_tokens_details"]["cached_tokens"] == (n - 1) / 64 * 64);
-        CHECK(second.body["choices"][0]["message"]["content"] == first.body["choices"][0]["message"]["content"]);
+        // The first request's tip: its turn edge.
+        CHECK(second.body["usage"]["prompt_tokens_details"]["cached_tokens"] == (n - 16) / 64 * 64);
+        // Not the same content: the hit runs another step schedule, which can flip a near-tie.
+        CHECK(second.body["usage"]["prompt_tokens"] == n);
+        CHECK(second.body["usage"]["completion_tokens"].get<int>() > 0);
+        CHECK(second.body["choices"][0]["message"]["role"] == "assistant");
+        CHECK(second.body["choices"][0]["finish_reason"].is_string());
     }
 
     // A stop string ends the reply before it; max_tokens ends it with "length"; ignore_eos runs to max_tokens.

@@ -1,19 +1,23 @@
-// PrefixCache without a GPU: matching, page and slot ownership on insert, coupled eviction, locks,
-// keep_requests, the snapshot cap and branching prompts. Pages hold 4 tokens here to keep the token lists short.
+// PrefixCache without a GPU: matching across the VRAM and RAM tiers, the turn edge, the older
+// snapshot spacing, spilling tips to RAM and dropping RAM entries, locks, coupled eviction. Pages hold 4 tokens and
+// older snapshots are 16 tokens apart here to keep the token lists short, except where the real values are checked.
 #include "engine/prefix_cache.h"
 
 #include <algorithm>
 #include <doctest.h>
-#include <map>
 #include <random>
 #include <set>
 #include <vector>
 
+using am::PageLocation;
 using am::PrefixCache;
 
 namespace {
 
 constexpr int kPage = 4;
+constexpr int kSpacing = 16;
+constexpr PageLocation kVram = PageLocation::Vram;
+constexpr PageLocation kHost = PageLocation::Host;
 
 // Tokens base, base + 1, ... with token `i` replaced by `diff` when diff_at == i.
 std::vector<int32_t> toks(int n, int base = 100, int diff_at = -1, int32_t diff = -1) {
@@ -30,344 +34,410 @@ std::vector<int32_t> ids(int first, int n) {
     return v;
 }
 
-std::vector<int32_t> sorted(std::vector<int32_t> v) {
+template <class T>
+std::vector<T> sorted(std::vector<T> v) {
     std::ranges::sort(v);
     return v;
 }
 
-// Inserts without keeping a lock.
-PrefixCache::Inserted put(PrefixCache& c, const std::vector<int32_t>& t, const std::vector<int32_t>& pages, int slot,
-                          PrefixCache::Evicted* released = nullptr) {
+// Inserts a tip without keeping a lock.
+PrefixCache::Inserted tip(PrefixCache& c, const std::vector<int32_t>& t, const std::vector<int32_t>& pages, int slot) {
     PrefixCache::Node* lock = nullptr;
-    PrefixCache::Inserted r = c.insert(t, pages, slot, lock);
-    PrefixCache::Evicted e = c.release(lock);
-    if (released != nullptr)
-        *released = e;
+    PrefixCache::Inserted r = c.insert_tip(t, pages, slot, lock);
+    c.release(lock);
     c.check();
     return r;
 }
 
+// Moves the least recently used tip to RAM with RAM ids from `next_host`; returns the VRAM ids freed.
+PrefixCache::Freed spill(PrefixCache& c, int& next_host) {
+    const PrefixCache::Spill s = c.spill_lru_tip();
+    REQUIRE(s.node != nullptr);
+    std::vector<int32_t> host;
+    for (size_t i = 0; i < s.pages.size(); ++i)
+        host.push_back(next_host++);
+    const PrefixCache::Freed f = c.spilled(s, host, s.slot >= 0 ? next_host++ : -1);
+    c.check();
+    return f;
+}
+
 } // namespace
 
-TEST_CASE("prefix cache: match finds the deepest snapshot at a page boundary before the last prompt token") {
-    PrefixCache c(kPage, 8, 4);
+TEST_CASE("prefix cache: the turn edge is the last page boundary at least 16 tokens before the prompt end") {
+    CHECK(PrefixCache::turn_edge(0, 64) == 0);
+    CHECK(PrefixCache::turn_edge(16, 64) == 0);
+    CHECK(PrefixCache::turn_edge(79, 64) == 0);
+    CHECK(PrefixCache::turn_edge(80, 64) == 64);
+    CHECK(PrefixCache::turn_edge(143, 64) == 64);
+    CHECK(PrefixCache::turn_edge(144, 64) == 128);
+    CHECK(PrefixCache::turn_edge(22675, 64) == 22656);
+}
+
+TEST_CASE("prefix cache: match finds the deepest snapshot before the last prompt token, in either tier") {
+    PrefixCache c(kPage, kSpacing);
     SUBCASE("no hit in an empty tree") {
         const PrefixCache::Match m = c.match(toks(20));
         CHECK(m.tokens == 0);
         CHECK(m.lock == nullptr);
-        CHECK(m.snapshot_slot == -1);
         CHECK(m.pages.empty());
+        CHECK(m.host_pages.empty());
     }
-    put(c, toks(8), ids(10, 2), 0);  // snapshot at 8
-    put(c, toks(16), ids(20, 4), 1); // and at 16: the tree takes pages 22, 23
+    tip(c, toks(8), ids(10, 2), 0);  // a tip at 8
+    tip(c, toks(16), ids(10, 4), 1); // and at 16: the tree takes pages 12, 13
 
-    SUBCASE("the n_prompt - 1 rule") {
-        PrefixCache::Match m = c.match(toks(8)); // the snapshot at 8 would leave nothing to prefill
-        CHECK(m.tokens == 0);
-        m = c.match(toks(9));
+    SUBCASE("the n_prompt - 1 rule and partial pages") {
+        CHECK(c.match(toks(8)).tokens == 0); // the snapshot at 8 would leave nothing to prefill
+        PrefixCache::Match m = c.match(toks(9));
         CHECK(m.tokens == 8);
         CHECK(m.snapshot_slot == 0);
+        CHECK(m.snapshot_at == kVram);
         CHECK(m.pages == ids(10, 2));
         c.release(m.lock);
         m = c.match(toks(16));
         CHECK(m.tokens == 8);
         c.release(m.lock);
-        m = c.match(toks(17));
-        CHECK(m.tokens == 16);
-        CHECK(m.snapshot_slot == 1);
-        CHECK(m.pages == std::vector<int32_t>{10, 11, 22, 23});
-        c.release(m.lock);
-    }
-    SUBCASE("a partial page or a different token stops the match at the last whole node") {
-        CHECK(c.match(toks(3)).tokens == 0);
-        CHECK(c.match(toks(20, 100, 1, 7)).tokens == 0);     // differs inside the first page
-        PrefixCache::Match m = c.match(toks(20, 100, 9, 7)); // differs inside page 3: back to 8
-        CHECK(m.tokens == 8);
-        c.release(m.lock);
         m = c.match(toks(14)); // stops inside the node [8, 16)
         CHECK(m.tokens == 8);
         c.release(m.lock);
-    }
-    SUBCASE("an exact page boundary of the prompt") {
-        PrefixCache::Match m = c.match(toks(12));
+        m = c.match(toks(20, 100, 9, 7)); // differs inside page 3
         CHECK(m.tokens == 8);
         c.release(m.lock);
+        CHECK(c.match(toks(20, 100, 1, 7)).tokens == 0); // differs inside the first page
+        m = c.match(toks(17));
+        CHECK(m.tokens == 16);
+        CHECK(m.pages == ids(10, 4));
+        c.release(m.lock);
+    }
+    SUBCASE("a tip spilled to RAM stays the resume point, and restoring brings its path back to VRAM") {
+        c.release(c.match(toks(9)).lock); // uses the tip at 8 last
+        int next_host = 500;
+        const PrefixCache::Freed f = spill(c, next_host); // the tip at 16 is the least recently used...
+        CHECK(sorted(f.pages) == ids(12, 2));            // ...its own pages go, [0, 8) stays for the tip at 8
+        CHECK(f.slots == std::vector<int>{1});
+        CHECK(c.pages(kHost) == 2);
+        CHECK(c.snapshots(kHost) == 1);
+        PrefixCache::Match m = c.match(toks(20));
+        CHECK(m.tokens == 16);
+        CHECK(m.snapshot_at == kHost);
+        CHECK(m.snapshot_slot == 502);
+        CHECK(m.pages == ids(10, 2));
+        CHECK(m.host_pages == std::vector<int32_t>{500, 501});
+        const PrefixCache::Freed back = c.restored(m.lock, std::vector<int32_t>{40, 41});
+        CHECK(sorted(back.host_pages) == std::vector<int32_t>{500, 501});
+        c.check();
+        CHECK(c.pages(kHost) == 0);
+        CHECK(c.snapshot(m.lock).at == kHost); // the snapshot stays in RAM until a newer tip retires it
+        c.release(m.lock);
+        m = c.match(toks(20));
+        CHECK(m.pages == std::vector<int32_t>{10, 11, 40, 41});
+        CHECK(m.host_pages.empty());
+        c.release(m.lock);
     }
     c.check();
 }
 
-TEST_CASE("prefix cache: insert takes only the pages and the snapshot the tree doesn't have") {
-    PrefixCache c(kPage, 8, 4);
-    PrefixCache::Inserted r = put(c, toks(8), ids(10, 2), 0);
+TEST_CASE("prefix cache: insert_tip takes the pages and the snapshot the tree doesn't have") {
+    PrefixCache c(kPage, kSpacing);
+    PrefixCache::Inserted r = tip(c, toks(8), ids(10, 2), 0);
     CHECK(r.shared_tokens == 0);
     CHECK(r.took_slot);
-    CHECK(c.pages() == 2);
-    CHECK(c.snapshots() == 1);
+    CHECK(r.dups.empty());
 
     // A request computed [0, 12) on its own pages 20..22: pages 20 and 21 duplicate the tree's and stay the caller's.
-    r = put(c, toks(12), ids(20, 3), 1);
+    r = tip(c, toks(12), ids(20, 3), 1);
     CHECK(r.shared_tokens == 8);
     CHECK(r.took_slot);
-    CHECK(c.pages() == 3);
+    CHECK(r.dups == ids(20, 2));
+    CHECK(c.pages(kVram) == 3);
     CHECK(c.max_page() == 22);
 
-    // Dedup: a snapshot at 12 exists, so the caller keeps its slot (and every page).
-    r = put(c, toks(12), ids(30, 3), 2);
-    CHECK(r.shared_tokens == 12);
+    // A VRAM snapshot exists at 12: the caller keeps its slot and every page.
+    r = tip(c, toks(12), ids(30, 3), 2);
     CHECK(!r.took_slot);
-    CHECK(c.snapshots() == 2);
+    CHECK(r.dups == ids(30, 3));
+    CHECK(c.snapshots(kVram) == 2);
     CHECK(c.max_slot() == 1);
 
-    // An insert ending inside a node splits it and puts its snapshot at the split.
-    PrefixCache c2(kPage, 8, 4);
-    put(c2, toks(16), ids(0, 4), 0);
-    r = put(c2, toks(8), ids(10, 2), 1);
-    CHECK(r.shared_tokens == 8);
-    CHECK(r.took_slot);
-    CHECK(c2.pages() == 4);
-    PrefixCache::Match m = c2.match(toks(9));
-    CHECK(m.tokens == 8);
-    CHECK(m.snapshot_slot == 1);
-    CHECK(m.pages == ids(0, 2));
-    c2.release(m.lock);
-
-    // The caller's lock moves to the inserted node, deeper down the same path.
-    PrefixCache c3(kPage, 8, 4);
-    m = c3.match(toks(30));
+    // The caller resumed through the tree's own pages: those aren't duplicates.
+    PrefixCache::Match m = c.match(toks(13));
+    REQUIRE(m.tokens == 12);
     PrefixCache::Node* lock = m.lock;
-    CHECK(lock == nullptr);
-    c3.insert(toks(8), ids(0, 2), 0, lock);
+    std::vector<int32_t> pages = m.pages;
+    pages.push_back(40);
+    r = c.insert_tip(toks(16), pages, 3, lock);
+    CHECK(r.dups.empty());
+    CHECK(r.shared_tokens == 12);
+    c.release(lock);
+    c.check();
+
+    SUBCASE("RAM nodes on the path take the caller's VRAM pages") {
+        int next_host = 500;
+        while (c.spill_lru_tip().node != nullptr)
+            spill(c, next_host);
+        CHECK(c.pages(kVram) == 0);
+        CHECK(c.snapshots(kVram) == 0);
+        r = tip(c, toks(20), ids(60, 5), 4);
+        CHECK(r.dups.empty());
+        CHECK(r.freed.host_pages.size() == 4);
+        CHECK(c.pages(kVram) == 5);
+        CHECK(c.pages(kHost) == 0);
+    }
+    SUBCASE("an insert ending inside a node splits it and puts its snapshot at the split") {
+        PrefixCache c2(kPage, kSpacing);
+        tip(c2, toks(16), ids(0, 4), 0);
+        r = tip(c2, toks(8), ids(10, 2), 1);
+        CHECK(r.shared_tokens == 8);
+        CHECK(r.took_slot);
+        CHECK(c2.pages(kVram) == 4);
+        PrefixCache::Match hit = c2.match(toks(9));
+        CHECK(hit.tokens == 8);
+        CHECK(hit.snapshot_slot == 1);
+        CHECK(hit.pages == ids(0, 2));
+        c2.release(hit.lock);
+    }
+}
+
+TEST_CASE("prefix cache: retire keeps an older snapshot in RAM only 8192 tokens past the previous one") {
+    // Pages of one token, so every position is a boundary.
+    PrefixCache c(1, 8192);
+    const std::vector<int32_t> all = toks(40000);
+    int next_slot = 0;
+    const auto turn = [&](PrefixCache::Node*& lock, int n) {
+        return c.insert_tip(std::span(all).first(size_t(n)), ids(0, n), next_slot++, lock); // page i holds token i
+    };
+    // A conversation's tips at 8191, then 8192 + ...: a tip retires when the next one is written.
+    PrefixCache::Node* lock = nullptr;
+    turn(lock, 8191);
     PrefixCache::Node* first = lock;
-    c3.insert(toks(16), ids(0, 4), 1, lock);
-    CHECK(lock != first);
-    CHECK(c3.evict_lru().empty()); // the whole path is locked
-    c3.check();
-    c3.release(lock);
-    c3.check();
+    CHECK(!c.keeps(first)); // 8191 past the start: discarded
+    turn(lock, 8192);
+    CHECK(c.keeps(lock) == false); // 1 past the snapshot at 8191, which still exists
+    PrefixCache::Freed f = c.retire(first, -1);
+    CHECK(f.slots == std::vector<int>{0});
+    CHECK(c.snapshot(first).slot == -1);
+    PrefixCache::Node* second = lock;
+    CHECK(c.keeps(second)); // 8192 past the start, now the previous one is gone: kept
+    turn(lock, 16383);
+    f = c.retire(second, 900); // the caller copied it to RAM slot 900
+    CHECK(f.slots == std::vector<int>{1});
+    CHECK(c.snapshot(second).at == PageLocation::Host);
+    CHECK(!c.snapshot(second).tip);
+    PrefixCache::Node* third = lock;
+    CHECK(!c.keeps(third)); // 8191 past the kept one at 8192
+    turn(lock, 16384);
+    CHECK(c.retire(third, -1).slots == std::vector<int>{2});
+    CHECK(c.keeps(lock)); // 8192 past the kept one
+    c.release(lock);
+    c.check();
+    CHECK(c.snapshots(PageLocation::Host) == 1);
+    CHECK(c.snapshots(PageLocation::Vram) == 1);
+    // A rewind to 10000 resumes from the older snapshot at 8192, in RAM.
+    PrefixCache::Match m = c.match(std::span(all).first(10000));
+    CHECK(m.tokens == 8192);
+    CHECK(m.snapshot_at == PageLocation::Host);
+    c.release(m.lock);
+    // A retire is a no-op on a node without a tip.
+    CHECK(c.retire(second, -1).empty());
 }
 
-TEST_CASE("prefix cache: coupled eviction leaves no leaf without a snapshot and returns every id once") {
-    PrefixCache c(kPage, 8, 4);
-    put(c, toks(8), ids(0, 2), 0);
-    put(c, toks(16), ids(0, 4), 1);
-    put(c, toks(16, 100, 9, 7), ids(10, 4), 2); // branch at 8: pages 12, 13
-    CHECK(c.pages() == 6);
-
-    std::vector<int32_t> pages;
-    std::vector<int> slots;
-    for (;;) {
-        const PrefixCache::Evicted e = c.evict_lru();
-        c.check();
-        if (e.empty())
-            break;
-        pages.insert(pages.end(), e.pages.begin(), e.pages.end());
-        slots.insert(slots.end(), e.slots.begin(), e.slots.end());
-    }
-    CHECK(sorted(pages) == std::vector<int32_t>{0, 1, 2, 3, 12, 13});
-    std::ranges::sort(slots);
-    CHECK(slots == std::vector<int>{0, 1, 2});
-    CHECK(c.pages() == 0);
-    CHECK(c.snapshots() == 0);
-
-    SUBCASE("an internal snapshot dropped by the cap goes alone, and its KV with the last leaf below it") {
-        PrefixCache t(kPage, 1, 4);
-        PrefixCache::Evicted e;
-        put(t, toks(8), ids(0, 2), 0);
-        put(t, toks(16), ids(0, 4), 1, &e);
-        CHECK(t.snapshots() == 1);
-        CHECK(t.pages() == 4);
-        e = t.evict_lru();
-        CHECK(sorted(e.pages) == ids(0, 4));
-        CHECK(e.slots == std::vector<int>{1});
-        t.check();
-    }
-}
-
-TEST_CASE("prefix cache: locked paths are never evicted") {
-    PrefixCache c(kPage, 8, 4);
-    put(c, toks(8), ids(0, 2), 0);
-    put(c, toks(16), ids(0, 4), 1);
-    PrefixCache::Match m = c.match(toks(10)); // locks the node at 8, not its child
+TEST_CASE("prefix cache: spill and RAM drop go least recently used first and never touch locked nodes") {
+    PrefixCache c(kPage, kSpacing);
+    tip(c, toks(8, 100), ids(0, 2), 0);
+    tip(c, toks(8, 200), ids(2, 2), 1);
+    tip(c, toks(8, 300), ids(4, 2), 2);
+    PrefixCache::Match m = c.match(toks(9, 100)); // touches and locks the first
     REQUIRE(m.tokens == 8);
-    c.admitted(m.lock);
-    PrefixCache::Evicted e = c.evict_lru();
-    CHECK(sorted(e.pages) == ids(2, 2)); // the child [8, 16)
-    CHECK(c.evict_lru().empty());
-    CHECK(c.evict_cold().empty());
-    c.check();
+    int next_host = 100;
+    PrefixCache::Freed f = spill(c, next_host);
+    CHECK(f.slots == std::vector<int>{1}); // the second: least recently used and unlocked
+    f = spill(c, next_host);
+    CHECK(f.slots == std::vector<int>{2});
+    CHECK(c.spill_lru_tip().node == nullptr); // only the locked one is left in VRAM
+    CHECK(c.snapshots(kHost) == 2);
+
+    m = c.match(toks(9, 300)); // touches the third (in RAM) after the second
+    REQUIRE(m.tokens == 8);
     c.release(m.lock);
-    e = c.evict_lru();
-    CHECK(sorted(e.pages) == ids(0, 2));
+    f = c.drop_lru_ram();
+    CHECK(f.host_slots == std::vector<int>{102});
+    CHECK(sorted(f.host_pages) == std::vector<int32_t>{100, 101});
+    f = c.drop_lru_ram();
+    CHECK(f.host_slots == std::vector<int>{105});
+    CHECK(c.drop_lru_ram().empty());
     c.check();
+    CHECK(c.snapshots(kVram) == 1);
+    CHECK(c.pages(kHost) == 0);
 }
 
-TEST_CASE("prefix cache: keep_requests, LRU order and the snapshot cap") {
-    SUBCASE("leaves outside the last keep_requests admissions go first, then least recently used") {
-        PrefixCache c(kPage, 8, 2);
-        for (int i = 0; i < 3; ++i) { // X, Y, Z, one admission each
-            c.admitted(nullptr);
-            put(c, toks(8, 100 * (i + 1)), ids(10 * i, 2), i);
-        }
-        // Use X again without an admission: it is the most recently used, but still cold.
-        PrefixCache::Match m = c.match(toks(9, 100));
-        REQUIRE(m.tokens == 8);
-        c.release(m.lock);
-        PrefixCache::Evicted e = c.evict_lru();
-        CHECK(e.slots == std::vector<int>{0});
-        e = c.evict_lru();
-        CHECK(e.slots == std::vector<int>{1}); // Y is warm now, but used before Z
-        e = c.evict_lru();
-        CHECK(e.slots == std::vector<int>{2});
-    }
-    SUBCASE("evict_cold drops exactly what none of the last keep_requests admissions touched") {
-        PrefixCache c(kPage, 8, 2);
-        for (int i = 0; i < 3; ++i) {
-            c.admitted(nullptr);
-            put(c, toks(8, 100 * (i + 1)), ids(10 * i, 2), i);
-        }
-        // An admission matching X makes it warm again; Y falls out of the window.
-        PrefixCache::Match m = c.match(toks(9, 100));
-        c.admitted(m.lock);
-        c.release(m.lock);
-        const PrefixCache::Evicted e = c.evict_cold();
-        CHECK(e.slots == std::vector<int>{1});
-        CHECK(sorted(e.pages) == ids(10, 2));
-        CHECK(c.snapshots() == 2);
-        c.check();
-    }
-    SUBCASE("past the cap the least recently used snapshot goes") {
-        PrefixCache c(kPage, 2, 4);
-        PrefixCache::Evicted e;
-        put(c, toks(8, 100), ids(0, 2), 0, &e);
-        put(c, toks(8, 200), ids(10, 2), 1, &e);
-        PrefixCache::Node* lock = nullptr;
-        PrefixCache::Inserted r = c.insert(toks(8, 300), ids(20, 2), 2, lock);
-        CHECK(r.evicted.slots == std::vector<int>{0});
-        CHECK(sorted(r.evicted.pages) == ids(0, 2));
-        CHECK(c.snapshots() == 2);
-        c.release(lock);
-        c.check();
-    }
-    SUBCASE("a lock keeps its snapshot past the cap until it is released") {
-        PrefixCache c(kPage, 1, 4);
-        PrefixCache::Node* a = nullptr;
-        PrefixCache::Node* b = nullptr;
-        c.insert(toks(8, 100), ids(0, 2), 0, a);
-        const PrefixCache::Inserted r = c.insert(toks(8, 200), ids(10, 2), 1, b);
-        CHECK(r.evicted.empty());
-        CHECK(c.snapshots() == 2);
-        c.check();
-        PrefixCache::Evicted e = c.release(a); // a is now the least recently used unlocked snapshot
-        CHECK(e.slots == std::vector<int>{0});
-        CHECK(c.snapshots() == 1);
-        e = c.release(b);
-        CHECK(e.empty());
-        c.check();
-    }
-}
-
-TEST_CASE("prefix cache: branching prompts share their common prefix") {
-    PrefixCache c(kPage, 8, 4);
-    const std::vector<int32_t> a = toks(12);             // P + X
-    const std::vector<int32_t> b = toks(12, 100, 9, 7);  // P + Y: differs in page 3
-    const std::vector<int32_t> z = toks(20, 100, 10, 5); // P + Z, longer
-    put(c, a, ids(0, 3), 0);
-    const PrefixCache::Inserted r = put(c, b, ids(10, 3), 1);
-    CHECK(r.shared_tokens == 8);
-    CHECK(c.pages() == 4); // 0, 1, 2 and 12
-
-    std::vector<int32_t> b_long = b;
-    b_long.push_back(1);
-    PrefixCache::Match m = c.match(b_long);
-    CHECK(m.tokens == 12);
-    CHECK(m.snapshot_slot == 1);
-    CHECK(m.pages == std::vector<int32_t>{0, 1, 12});
-    c.release(m.lock);
-    CHECK(c.match(z).tokens == 0); // no snapshot at the branch point yet
-
-    // A snapshot at the branch point (8) makes P reusable for any continuation.
-    put(c, toks(8), ids(20, 2), 2);
-    m = c.match(z);
-    CHECK(m.tokens == 8);
-    CHECK(m.snapshot_slot == 2);
-    CHECK(m.pages == ids(0, 2));
-    c.release(m.lock);
-
-    // A branch inside the first page is a sibling at the root.
-    put(c, toks(8, 100, 1, 9), ids(30, 2), 3);
-    CHECK(c.pages() == 6);
+TEST_CASE("prefix cache: coupled eviction in both tiers leaves no leaf without a snapshot") {
+    PrefixCache c(kPage, kSpacing);
+    // A conversation: an older snapshot in RAM at 16, a VRAM tip at 24; a branch at 8 with its own tip.
+    PrefixCache::Node* lock = nullptr;
+    c.insert_tip(toks(16), ids(0, 4), 0, lock);
+    PrefixCache::Node* old = lock;
+    c.insert_tip(toks(24), ids(0, 6), 1, lock);
+    REQUIRE(c.keeps(old));
+    c.retire(old, 50);
+    c.release(lock);
+    tip(c, toks(12, 100, 9, 7), ids(10, 3), 2);
     c.check();
+
+    int next_host = 100;
+    // The tip at 24 was used before the branch: it goes first, with [8, 24) (the older snapshot at 16 is in RAM
+    // already); [0, 8) stays for the branch, which goes next, and takes it.
+    PrefixCache::Freed f = spill(c, next_host);
+    CHECK(sorted(f.pages) == ids(2, 4));
+    CHECK(f.slots == std::vector<int>{1});
+    f = spill(c, next_host);
+    CHECK(sorted(f.pages) == std::vector<int32_t>{0, 1, 12});
+    CHECK(f.slots == std::vector<int>{2});
+    CHECK(c.pages(kVram) == 0);
+    CHECK(c.pages(kHost) == 7);
+    // RAM leaves go first, least recently used: the tip at 24 (its parent keeps its older snapshot), then that older
+    // snapshot at 16 with [8, 16), then the branch with the rest of the path.
+    f = c.drop_lru_ram();
+    CHECK(f.host_pages.size() == 2);
+    f = c.drop_lru_ram();
+    CHECK(f.host_pages.size() == 2);
+    CHECK(f.host_slots == std::vector<int>{50});
+    f = c.drop_lru_ram();
+    CHECK(f.host_pages.size() == 3);
+    c.check();
+    CHECK(c.pages(kHost) == 0);
+
+    SUBCASE("a tip the RAM tier can't take is dropped with its KV") {
+        PrefixCache d(kPage, kSpacing);
+        tip(d, toks(8), ids(0, 2), 0);
+        const PrefixCache::Spill s = d.spill_lru_tip();
+        f = d.drop(s);
+        CHECK(sorted(f.pages) == ids(0, 2));
+        CHECK(f.slots == std::vector<int>{0});
+        d.check();
+    }
 }
 
 TEST_CASE("prefix cache: random requests keep the invariants and give back every id exactly once") {
     std::mt19937 rng(7);
-    PrefixCache c(kPage, 5, 3);
-    int next_page = 0;
-    int next_slot = 0;
-    std::set<int32_t> tree_pages; // pages the tree took and hasn't given back
-    std::set<int> tree_slots;
-    const auto give_back = [&](const PrefixCache::Evicted& e) {
-        for (int32_t p : e.pages)
-            REQUIRE(tree_pages.erase(p) == 1);
-        for (int s : e.slots)
-            REQUIRE(tree_slots.erase(s) == 1);
+    PrefixCache c(kPage, kSpacing);
+    int next_id[4] = {0, 0, 0, 0};      // VRAM pages, RAM pages, VRAM slots, RAM slots
+    std::set<int32_t> held[4];          // ids the tree holds
+    const auto take = [&](int kind) {
+        const int id = next_id[kind]++;
+        return id;
+    };
+    const auto give_back = [&](const PrefixCache::Freed& f) {
+        for (int32_t p : f.pages)
+            REQUIRE(held[0].erase(p) == 1);
+        for (int32_t p : f.host_pages)
+            REQUIRE(held[1].erase(p) == 1);
+        for (int s : f.slots)
+            REQUIRE(held[2].erase(s) == 1);
+        for (int s : f.host_slots)
+            REQUIRE(held[3].erase(s) == 1);
     };
     struct Open {
         std::vector<int32_t> tokens, pages;
         PrefixCache::Node* lock = nullptr;
+        PrefixCache::Node* resumed = nullptr;
         int cached = 0;
     };
     std::vector<Open> open;
-    for (int step = 0; step < 3000; ++step) {
+    for (int step = 0; step < 4000; ++step) {
         const int op = int(rng() % 10);
         if (op < 3 && open.size() < 3) {
-            // A request: one of 3 prefixes, then random tokens.
+            // A request: one of 3 prefixes, then random tokens. RAM pages on its path come back to VRAM.
             Open o;
             const int base = int(rng() % 3) * 1000;
-            const int len = 4 + int(rng() % 40);
+            const int len = 4 + int(rng() % 60);
             const int shared = int(rng() % size_t(len));
             for (int i = 0; i < len; ++i)
                 o.tokens.push_back(i < shared ? int32_t(base + i) : int32_t(rng() % 4));
             PrefixCache::Match m = c.match(o.tokens);
-            c.admitted(m.lock);
-            o.lock = m.lock;
+            if (!m.host_pages.empty()) {
+                std::vector<int32_t> fresh;
+                for (size_t i = 0; i < m.host_pages.size(); ++i)
+                    fresh.push_back(take(0));
+                give_back(c.restored(m.lock, fresh));
+                for (int32_t p : fresh)
+                    held[0].insert(p);
+                m.pages.insert(m.pages.end(), fresh.begin(), fresh.end());
+            }
+            o.lock = o.resumed = m.lock;
             o.cached = m.tokens;
             o.pages = m.pages;
             open.push_back(std::move(o));
         } else if (op < 6 && !open.empty()) {
-            // The request computes up to a later page boundary and inserts it with a snapshot.
-            Open& o = open[rng() % open.size()];
-            const int top = int(o.tokens.size()) / kPage * kPage;
-            if (top > o.cached) {
-                const int L = o.cached + kPage * (1 + int(rng() % size_t((top - o.cached) / kPage)));
-                while (int(o.pages.size()) * kPage < L)
-                    o.pages.push_back(next_page++);
-                const int slot = next_slot++;
-                const PrefixCache::Inserted r = c.insert(std::span(o.tokens).first(size_t(L)),
-                                                         std::span(o.pages).first(size_t(L / kPage)), slot, o.lock);
-                for (int i = r.shared_tokens / kPage; i < L / kPage; ++i)
-                    REQUIRE(tree_pages.insert(o.pages[size_t(i)]).second);
-                if (r.took_slot)
-                    tree_slots.insert(slot);
-                give_back(r.evicted);
-                o.cached = L;
-            }
-        } else if (op < 8 && !open.empty()) {
+            // The request finishes: a tip at its turn edge, and the tip it resumed from retires.
             const size_t i = rng() % open.size();
-            give_back(c.release(open[i].lock));
+            Open& o = open[i];
+            const int edge = int(PrefixCache::turn_edge(int64_t(o.tokens.size()), kPage));
+            if (edge > o.cached) {
+                while (int(o.pages.size()) * kPage < edge)
+                    o.pages.push_back(take(0));
+                const int slot = take(2);
+                const PrefixCache::Inserted r = c.insert_tip(std::span(o.tokens).first(size_t(edge)),
+                                                             std::span(o.pages).first(size_t(edge / kPage)), slot,
+                                                             o.lock);
+                give_back(r.freed);
+                const std::set<int32_t> dups(r.dups.begin(), r.dups.end());
+                for (int k = 0; k < edge / kPage; ++k) {
+                    const int32_t p = o.pages[size_t(k)];
+                    if (!dups.contains(p))
+                        held[0].insert(p);
+                }
+                if (r.took_slot)
+                    held[2].insert(slot);
+                if (o.resumed != nullptr) {
+                    int host = -1;
+                    if (c.keeps(o.resumed) && c.snapshot(o.resumed).at == kVram && rng() % 4 != 0)
+                        host = take(3);
+                    if (host >= 0)
+                        held[3].insert(host);
+                    give_back(c.retire(o.resumed, host));
+                }
+            }
+            c.release(o.lock);
             open.erase(open.begin() + long(i));
+        } else if (op < 8) {
+            const PrefixCache::Spill s = c.spill_lru_tip();
+            if (s.node != nullptr) {
+                if (rng() % 5 == 0) {
+                    give_back(c.drop(s));
+                } else {
+                    std::vector<int32_t> host;
+                    for (size_t k = 0; k < s.pages.size(); ++k)
+                        host.push_back(take(1));
+                    const int hs = s.slot >= 0 ? take(3) : -1;
+                    held[1].insert(host.begin(), host.end());
+                    if (hs >= 0)
+                        held[3].insert(hs);
+                    give_back(c.spilled(s, host, hs));
+                }
+            }
         } else {
-            give_back(op == 8 ? c.evict_lru() : c.evict_cold());
+            give_back(c.drop_lru_ram());
         }
         c.check();
-        CHECK(int(tree_pages.size()) == c.pages());
-        CHECK(int(tree_slots.size()) == c.snapshots());
+        CHECK(int(held[0].size()) == c.pages(kVram));
+        CHECK(int(held[1].size()) == c.pages(kHost));
+        CHECK(int(held[2].size()) == c.snapshots(kVram));
+        CHECK(int(held[3].size()) == c.snapshots(kHost));
     }
     for (Open& o : open)
-        give_back(c.release(o.lock));
-    for (PrefixCache::Evicted e = c.evict_lru(); !e.empty(); e = c.evict_lru())
-        give_back(e);
+        c.release(o.lock);
+    // RAM first: then every spill candidate is a VRAM tip, and dropping one always frees something.
+    for (bool more = true; more;) {
+        more = false;
+        for (PrefixCache::Freed f = c.drop_lru_ram(); !f.empty(); f = c.drop_lru_ram(), more = true)
+            give_back(f);
+        if (const PrefixCache::Spill s = c.spill_lru_tip(); s.node != nullptr) {
+            const PrefixCache::Freed f = c.drop(s);
+            REQUIRE(!f.empty());
+            give_back(f);
+            more = true;
+        }
+    }
     c.check();
-    CHECK(tree_pages.empty());
-    CHECK(tree_slots.empty());
+    for (const auto& h : held)
+        CHECK(h.empty());
 }

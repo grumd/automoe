@@ -40,6 +40,7 @@ public:
     struct Events {
         std::vector<int32_t> tokens;  // pushed since the last read, in order
         std::optional<Finish> finish; // with the last tokens, and on every read after
+        int cached_tokens = 0;        // the prompt tokens the prefix cache gave, set at admission (before any token)
     };
 
     // Waits until a token or the finish event is pending or `timeout` passes, then takes what is pending.
@@ -49,6 +50,7 @@ public:
     bool cancelled() const;
 
     // Engine side. Calls fatal() on a push or a second finish after the finish event (an engine bug).
+    void admitted(int cached_tokens);
     void push(int32_t token);
     void finish(Finish finish);
 
@@ -57,6 +59,7 @@ private:
     std::condition_variable cv_;
     std::vector<int32_t> tokens_;
     std::optional<Finish> finish_;
+    int cached_tokens_ = 0;
     std::atomic<bool> cancelled_{false};
 };
 
@@ -80,8 +83,9 @@ struct EngineOptions {
     std::optional<int> stream_cutoff = std::nullopt;        // --debug stream-cutoff=N: nullopt = auto
     int cpu_threads = 0;                                    // --debug cpu-threads=N: 0 = auto (physical cores - 1)
     double probe_min_h2d_s = 0.4; // H2D probe minimum duration (tests may pass 0.0 for fast startup)
-    bool prefix_cache = true;     // --debug prefix-cache=off: no prefix matching or inserting, for A/B
-    int max_cached_snapshots = 8; // the prefix cache's snapshot cap: a policy value (re-picks it)
+    bool prefix_cache = true;            // --debug prefix-cache=off: no prefix matching or inserting, for A/B
+    int older_snapshot_spacing = 8192;   // older snapshots in RAM are this many tokens apart (tests lower it)
+    uint64_t max_pool_bytes = 0;         // caps the elastic VRAM pool (tests: pressure on a tiny model); 0 = no cap
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions
@@ -108,6 +112,11 @@ struct MemoryPlan {
     int max_context = 0;       // whole pages: VA capacity of KvPool and max prompt/context length
     int initial_kv_tokens = 0; // whole pages: initially mapped KV (also the idle hysteresis floor)
     int max_chunk = 0;
+    // RAM: the budget is total RAM minus --keep-free-ram-mib; the prefix cache's RAM tier gets
+    // what the pinned experts leave of it, capped by what was available at startup (0 with the cache off).
+    uint64_t ram_budget = 0;
+    uint64_t ram_pinned = 0;
+    uint64_t ram_tier = 0;
 };
 
 // Live elastic VRAM residency snapshot, updated on the engine thread after every resize (thread-safe to read).
@@ -120,8 +129,12 @@ struct ElasticSnapshot {
     uint64_t mapped_cache_bytes = 0;
     uint64_t mapped_prefill_bytes = 0;
     uint64_t free_chunks = 0;
-    int cached_pages = 0; // KV pages and GDN snapshots the prefix cache holds
+    // What the prefix cache holds: VRAM tips' pages and snapshots, then the RAM tier's.
+    int cached_pages = 0;
     int cached_snapshots = 0;
+    int ram_pages = 0;
+    int ram_snapshots = 0;
+    uint64_t ram_pinned_bytes = 0; // the RAM tier's pinned blocks (they stay pinned once used)
 };
 
 // Serves requests on one GPU: a scheduler and step loop over the model (ARCHITECTURE.md 2, 5). Requests come in

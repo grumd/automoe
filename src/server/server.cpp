@@ -43,6 +43,7 @@ struct Reply {
     int64_t created = 0;
     int prompt_tokens = 0;
     int tokens_read = 0;
+    int cached_tokens = 0; // from the engine at admission, with the first event
     std::atomic<bool> done{false};
 
     Reply(std::shared_ptr<Channel> ch, const Tokenizer& tok, ReplyStream s)
@@ -54,6 +55,7 @@ struct Reply {
     std::optional<Finish> drive(Send&& send, Alive&& alive) {
         for (;;) {
             Channel::Events ev = channel->read(100ms);
+            cached_tokens = ev.cached_tokens;
             for (int32_t token : ev.tokens) {
                 if (stream.stopped())
                     break;
@@ -68,15 +70,12 @@ struct Reply {
                     return std::nullopt;
                 }
             }
-            if (stream.stopped()) {
-                // The engine finishes the cancelled request before its next step; its finish holds cached_tokens.
-                Finish f = ev.finish ? *ev.finish : wait_finish();
+            if (stream.stopped())
                 return Finish{.reason = FinishReason::Stop,
                               .error = {},
                               .prompt_tokens = prompt_tokens,
                               .completion_tokens = tokens_read,
-                              .cached_tokens = f.cached_tokens};
-            }
+                              .cached_tokens = cached_tokens};
             if (ev.finish)
                 return ev.finish;
             if (!alive()) {
@@ -84,12 +83,6 @@ struct Reply {
                 return std::nullopt;
             }
         }
-    }
-
-    Finish wait_finish() {
-        for (;;)
-            if (Channel::Events ev = channel->read(100ms); ev.finish)
-                return *ev.finish;
     }
 
     // The text held back at the end (an unfinished character, a possible stop string, a forming tag).
