@@ -17,14 +17,20 @@ automoe_module(runtime SOURCES runtime/expert_store.cpp runtime/moe_executor.cpp
 automoe_module(model SOURCES model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
   DEPS base gguf gpu kernels runtime)
 automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp DEPS base gguf gpu kernels runtime model)
-automoe_module(text SOURCES text/chat_template.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
+automoe_module(text
+  SOURCES text/chat_template.cpp text/qwen_output.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.
 # nlohmann/json is in the public interface (ChatTemplate::apply); minja stays inside the module.
 target_include_directories(automoe_text SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party/nlohmann
   PRIVATE ${PROJECT_SOURCE_DIR}/third_party/minja)
+automoe_module(server SOURCES server/api.cpp server/server.cpp DEPS base gguf gpu kernels runtime model engine text)
+# cpp-httplib stays inside the module; the end-to-end test adds it for its client.
+target_include_directories(automoe_server SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+find_package(Threads REQUIRED)
+target_link_libraries(automoe_server PUBLIC Threads::Threads)
 
 add_executable(automoe app/main.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(automoe PRIVATE automoe_base)
+target_link_libraries(automoe PRIVATE automoe_server)

@@ -1,0 +1,11 @@
+{
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Name three primary colors, one per line."
+    }
+  ]
+}

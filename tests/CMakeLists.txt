@@ -51,6 +51,11 @@ automoe_test(engine_parity SOURCES engine/engine_parity_test.cpp DEPS engine tex
 automoe_test(text_unit SOURCES text/text_unit_test.cpp DEPS text LABELS unit)
 automoe_test(text_parity SOURCES text/text_parity_test.cpp DEPS text LABELS parity)
 target_compile_definitions(text_parity PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+automoe_test(server_unit SOURCES server/server_unit_test.cpp DEPS server LABELS unit)
+automoe_test(server_e2e SOURCES server/server_e2e_test.cpp DEPS server LABELS gpu e2e)
+target_compile_definitions(server_e2e PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# The test talks to the server with cpp-httplib's client.
+target_include_directories(server_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 
 # End-to-end KLD evaluation runner: standalone binary, never adds flags to automoe.
 add_executable(automoe_kld kld/automoe_kld.cpp)

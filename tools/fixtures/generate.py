@@ -3,10 +3,11 @@
 
 Usage: python3 -I tools/fixtures/generate.py [step ...]
 
-Steps, in order (default: all of them): build chat tokenizer short code long manifest
-  build      configure and build llama_dump against the llama.cpp build
+Steps, in order (default: all of them): build chat tokenizer parser short code long manifest
+  build      configure and build llama_dump and parse_oracle against the llama.cpp build
   chat       chat template goldens from llama-server (/apply-template, /tokenize); also renders the short prompt
   tokenizer  llama-tokenize ids for every line of tokenizer_corpus.txt
+  parser     output parser oracle: llama-server's raw and parsed replies to parser_chats/ (GPU 0, under the lock)
   short code long
              activation dumps with llama_dump (GPU 0, under flock /tmp/automoe-gpu.lock)
   manifest   rewrites this model's entries in manifest.sha256
@@ -17,6 +18,7 @@ Environment: AUTOMOE_TEST_DATA (default $AUTOMOE_TEST_DATA), AUTOMOE_TEST_LLAMA_
 AUTOMOE_TEST_MODEL_DIR (the UD-Q4_K_XL snapshot directory of the HF cache).
 """
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -123,6 +125,68 @@ def step_chat():
         '          POST /tokenize {"content": prompt, "add_special": true, "parse_special": true} -> <name>.tokens.txt\n')
 
 
+def start_server(cmd, env, log_path):
+    log(' '.join(str(c) for c in cmd))
+    server = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.DEVNULL, stderr=open(log_path, 'w'),
+                              env={**os.environ, **env})
+    for _ in range(1200):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health') as r:
+                if r.status == 200:
+                    return server
+        except OSError:
+            pass
+        if server.poll() is not None:
+            sys.exit(f'llama-server exited during startup, see {log_path}')
+        time.sleep(0.5)
+    server.terminate()
+    sys.exit(f'llama-server not healthy on port {SERVER_PORT} after 600 s')
+
+
+PARSER_MAX_TOKENS = 1024
+
+
+def step_parser():
+    """The output parser oracle: each chat of parser_chats/ at temperature 0, non-streaming, on the GPU.
+    The raw generated text comes from the response's __verbose block (-lv 10), so it is the same generation as the
+    parsed message. A second request with reasoning_format none checks that the generation repeats."""
+    out = OUT / 'parser'
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    cmd = [BIN / 'llama-server', *MODEL_ARGS[:4], '-c', '16384', '-fa', 'on', '-t', '8', '-np', '1',
+           '-fit', 'off', '-ngl', '99', '-cmoe', '--moe-cache-mib', '9000', '-ub', '1024', '-lv', '10',
+           '--host', '127.0.0.1', '--port', str(SERVER_PORT)]
+    # the lock is held here, not by a flock child: terminating flock would leave the server running
+    lock = open(GPU_LOCK, 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    server = start_server(cmd, GPU_ENV, out / 'server.log')
+    runs = []
+    try:
+        for chat in sorted((HERE / 'parser_chats').glob('*.json')):
+            body = json.loads(chat.read_text(encoding='utf-8'))
+            body.update({'temperature': 0, 'max_tokens': PARSER_MAX_TOKENS, 'stream': False})
+            parsed = post('/v1/chat/completions', body)
+            raw = parsed['__verbose']['content']
+            none = post('/v1/chat/completions', {**body, 'reasoning_format': 'none'})
+            record = {'request': body, 'raw': raw, 'message': parsed['choices'][0]['message'],
+                      'finish_reason': parsed['choices'][0]['finish_reason'], 'usage': parsed['usage'],
+                      'repeat_raw_equal': none['__verbose']['content'] == raw,
+                      'none_message': none['choices'][0]['message']}
+            (out / f'{chat.stem}.json').write_text(json.dumps(record, indent=2, ensure_ascii=False) + '\n')
+            runs.append(f'{chat.stem}: {parsed["usage"]["completion_tokens"]} tokens, '
+                        f'finish {record["finish_reason"]}, repeat equal {record["repeat_raw_equal"]}')
+            log('parser ' + runs[-1])
+    finally:
+        server.terminate()
+        server.wait()
+        lock.close()
+    (out / 'run.txt').write_text(
+        'command: flock /tmp/automoe-gpu.lock, CUDA_VISIBLE_DEVICES=0 ' + ' '.join(str(c) for c in cmd) + '\n'
+        f'requests: POST /v1/chat/completions with parser_chats/<name>.json plus temperature 0, max_tokens '
+        f'{PARSER_MAX_TOKENS}, stream false; raw = __verbose.content, message = choices[0].message; then the same '
+        'with reasoning_format none (none_message, repeat_raw_equal)\n' + ''.join(r + '\n' for r in runs))
+
+
 def tokenize(line, special):
     flags = [] if special else ['--no-bos', '--no-parse-special']
     r = subprocess.run([str(BIN / 'llama-tokenize'), '-m', str(MODEL), '--stdin', '--no-escape', '--ids', '--log-disable',
@@ -175,7 +239,7 @@ def step_manifest():
     log(f'manifest: {len(new)} entries for {FIX}')
 
 
-STEPS = ['build', 'chat', 'tokenizer', 'short', 'code', 'long', 'manifest']
+STEPS = ['build', 'chat', 'tokenizer', 'parser', 'short', 'code', 'long', 'manifest']
 
 
 def main():

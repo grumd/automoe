@@ -50,8 +50,13 @@ const DeviceInfo& current_device_info();
 size_t vram_free(int device);
 
 // The largest single allocation the driver grants on `device` now, found by trying, in whole granularity units.
-// The driver keeps part of what vram_free() reports for itself. Slow (large trial allocations): startup only.
+// The driver keeps part of what vram_free() reports for itself. Slow (large trial allocations): startup only. Any
+// CUDA error other than running out of memory is fatal.
 size_t vram_allocatable(int device);
+
+// The VRAM one CUDA context takes on `device`, measured as the drop in free VRAM when a second context is created and
+// initialized there; the primary context then holds about as much. Startup only.
+size_t context_bytes(int device);
 
 // Checks the last CUDA error and calls fatal() on any: CUDA errors are unrecoverable (ARCHITECTURE.md section 9).
 void check_last_error(const char* what);

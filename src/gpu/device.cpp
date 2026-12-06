@@ -212,10 +212,12 @@ size_t vram_allocatable(int device) {
     const size_t unit = current_device_info().vram_granularity;
     const auto fits = [&](size_t units) {
         void* p = nullptr;
-        if (cudaMalloc(&p, units * unit) != cudaSuccess) {
+        const cudaError_t err = cudaMalloc(&p, units * unit);
+        if (err == cudaErrorMemoryAllocation) {
             cudaGetLastError();
             return false;
         }
+        AM_CUDA(err); // anything but "out of memory" is a real error
         AM_CUDA(cudaFree(p));
         return true;
     };
@@ -235,6 +237,23 @@ size_t vram_allocatable(int device) {
         (fits(mid) ? lo : hi) = mid;
     }
     return lo * unit;
+}
+
+size_t context_bytes(int device) {
+    const size_t before = vram_free(device);
+    detail::DeviceGuard guard(device);
+    CUdevice dev = 0;
+    AM_CUDA(cuDeviceGet(&dev, device));
+    CUcontext ctx = nullptr;
+    AM_CUDA(cuCtxCreate(&ctx, nullptr, 0, dev));
+    // The runtime binds to the current context: initializing it there loads the modules, as in the primary one.
+    AM_CUDA(cudaFree(nullptr));
+    size_t after = 0;
+    size_t total = 0;
+    AM_CUDA(cuMemGetInfo(&after, &total));
+    AM_CUDA(cuCtxDestroy(ctx));
+    AM_CUDA(cudaSetDevice(device));
+    return before > after ? before - after : 0;
 }
 
 void check_last_error(const char* what) {

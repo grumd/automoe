@@ -8,11 +8,12 @@ The data lives in `$AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/` (defau
 
 ```
 python3 -I tools/fixtures/generate.py            # every step, then rewrites this model's manifest entries
-python3 -I tools/fixtures/generate.py short      # one step; steps: build chat tokenizer short code long manifest
+python3 -I tools/fixtures/generate.py short      # one step; steps: build chat tokenizer parser short code long manifest
 ```
 
-- `build` compiles `llama_dump.cpp` with `CMakeLists.txt` in this directory into `build/fixtures/` (git-ignored). It links the `.so` files of the llama.cpp build and is never part of the main build.
-- The GPU steps (`short`, `code`, `long`) run on GPU 0 (`CUDA_VISIBLE_DEVICES=0`) under `flock /tmp/automoe-gpu.lock`.
+- `build` compiles `llama_dump.cpp` and `parse_oracle.cpp` with `CMakeLists.txt` in this directory into `build/fixtures/` (git-ignored). They link the `.so` files of the llama.cpp build and are never part of the main build.
+- `parse_oracle MODEL.gguf < requests.jsonl` runs llama.cpp's chat output parser (as llama-server sets it up for the model's template, vocabulary only) on arbitrary text: one `{"text", "enable_thinking", "partial", "tools", "tool_choice"}` object per line in, one `{"message"}` or `{"error"}` per line out. It checked the hand-written parser cases of `text_unit` and the prefix and fuzz comparisons of ; it writes no fixture.
+- The GPU steps (`parser`, `short`, `code`, `long`) run on GPU 0 (`CUDA_VISIBLE_DEVICES=0`) under `flock /tmp/automoe-gpu.lock`.
 - Only `manifest` writes `manifest.sha256`. To check that a step reproduces its files, run the step, then `sha256sum -c --ignore-missing`.
 - Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory).
 - The `run.txt` files hold the absolute paths of `$AUTOMOE_TEST_DATA` and the model files, so they reproduce byte for byte only with the same locations.
@@ -24,6 +25,7 @@ Model settings of the dumps: `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` (dense 
 | file | what |
 |---|---|
 | `chats/*.json` | 8 OpenAI-style request bodies (messages, optional `tools` and `chat_template_kwargs`) for the chat template goldens. `system_user.json` is also the `short` dump prompt. |
+| `parser_chats/*.json` | 8 request bodies for the parser oracle: reasoning on, off and low effort; a single tool call, two parallel calls, a call after reasoning, typed parameters (integer, boolean, object) and a multi-line string parameter. |
 | `prompts/code.txt` | a frozen copy of `src/gpu/device.cpp` (our own code), 1,835 tokens |
 | `prompts/long.txt` | the start of *The Adventures of Sherlock Holmes* by Arthur Conan Doyle (public domain), Project Gutenberg eBook #1661 (`https://www.gutenberg.org/cache/epub/1661/pg1661.txt`, SHA-256 `922e2a12ccb43a4c9544c260b2166c6ad2097aeb5957faeee113f173bb857cd0` when fetched on 2026-12-05). The Project Gutenberg header and licence are removed, line ends are LF, and it is cut at a paragraph end: 16,029 tokens. |
 | `tokenizer_corpus.txt` | 291 lines: ASCII prose, contractions, numbers, whitespace (tabs, NBSP, ideographic and zero-width spaces, `\r`, `\v`, `\f`, U+2028 inside lines, an empty line), code, CJK, emoji (ZWJ, flags, skin tones, keycaps), combining marks, other scripts, RTL with bidi controls, control characters, special tokens and near misses, long repeats. Lines are split on `\n` only. |
@@ -74,3 +76,12 @@ Settings:
 - `<name>.tokens.txt`: `POST /tokenize` of that prompt with `add_special: true, parse_special: true`, the way the server tokenizes a chat prompt; ids space separated on one line.
 
 The template's switches (`enable_thinking`, `reasoning_effort`) are set through `chat_template_kwargs` in the request body. Coverage: system and user (`system_user`), multi-turn (`multi_turn`), a tool call and tool result (`tool_call`), reasoning on with a reasoning trace in history (`reasoning_on`), reasoning off (`reasoning_off`), a reasoning effort (`reasoning_low`), an empty system prompt (`empty_system`), and a developer role with text content parts and non-ASCII text (`content_parts`).
+
+### Parser oracle: `parser/`
+
+`llama-server` on the GPU (`-c 16384 -fa on -t 8 -np 1 -fit off -ngl 99 -cmoe --moe-cache-mib 9000 -ub 1024 -lv 10`, the lock held by the script itself so no server outlives it). For each `parser_chats/<name>.json`, `POST /v1/chat/completions` with `temperature: 0`, `max_tokens: 1024`, `stream: false`, then the same with `reasoning_format: "none"`. `<name>.json` holds:
+
+- `request`: the body sent; `raw`: the generated text before parsing (`__verbose.content`, which `-lv 10` adds); `message`, `finish_reason`, `usage`: llama-server's parsed reply.
+- `repeat_raw_equal`: whether the second request generated the same text (it did for all eight); `none_message`: its message. `reasoning_format: "none"` still extracts tool calls in this llama.cpp, so the raw text comes from `__verbose`, not from that message's `content`.
+
+`text_parity` parses each `raw` with `parse_qwen_output` and compares reasoning, content, tool names and arguments (as JSON values; ids are random per run, so these files never reproduce byte for byte). `server.log` is the server's log and is not in the manifest.

@@ -1,10 +1,276 @@
+// automoe: the CLI, the startup sequence and its report, and shutdown on SIGINT/SIGTERM.
 #include "base/cpu.h"
 #include "base/log.h"
+#include "base/time.h"
+#include "engine/engine.h"
+#include "gguf/gguf.h"
+#include "gpu/device.h"
+#include "server/api.h"
+#include "server/server.h"
+#include "text/chat_template.h"
+#include "text/tokenizer.h"
 
-int main() {
+#include <charconv>
+#include <csignal>
+#include <cstdio>
+#include <filesystem>
+#include <optional>
+#include <pthread.h>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...] [options]
+
+  --model PATH               the GGUF model; more paths are its split parts or companion files (the engram PLE table)
+  --host HOST                address to listen on (default 127.0.0.1)
+  --port N                   port to listen on (default 8080)
+  --gpus LIST                CUDA device ordinals, comma separated (default 0; this version runs on one GPU)
+  --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
+  --keep-free-ram-mib N      RAM to leave free (default 2048)
+  --help                     this text
+)";
+
+// MiB counts are shifted to bytes; 16 TiB is more memory than any host or GPU has, and far from wrapping.
+constexpr uint64_t kMaxMib = uint64_t(1) << 24;
+
+struct Reserve {
+    uint64_t mib = 0;
+    bool from_flag = false;
+};
+
+struct Cli {
+    std::vector<std::string> models;
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    std::vector<int> gpus = {0};
+    Reserve keep_free_vram{.mib = 0, .from_flag = false};
+    Reserve keep_free_ram{.mib = 2048, .from_flag = false};
+    uint64_t debug_cache_mib = 0;
+    std::string debug_dump;
+    bool help = false;
+};
+
+template <class T>
+std::optional<T> to_number(std::string_view s) {
+    T v{};
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc() || end != s.data() + s.size())
+        return std::nullopt;
+    return v;
+}
+
+// --debug key=value,...: the one place for debug switches. Unknown keys fail.
+am::Status parse_debug(std::string_view list, Cli& cli) {
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        const std::string_view item = list.substr(0, comma);
+        list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
+        const size_t eq = item.find('=');
+        const std::string_view key = item.substr(0, eq);
+        const std::string_view value = eq == std::string_view::npos ? std::string_view() : item.substr(eq + 1);
+        if (key == "cache-mib") {
+            const std::optional<uint64_t> mib = to_number<uint64_t>(value);
+            // The same bound as the reserves, so the byte count can't wrap.
+            if (!mib || *mib == 0 || *mib > kMaxMib)
+                return am::make_error("--debug cache-mib={}: expected a positive number of MiB", value);
+            cli.debug_cache_mib = *mib;
+        } else if (key == "dump") {
+            if (value.empty())
+                return am::make_error("--debug dump=DIR: the directory is missing");
+            cli.debug_dump = value;
+        } else {
+            return am::make_error("--debug: unknown key '{}' (known: cache-mib=N, dump=DIR)", key);
+        }
+    }
+    return {};
+}
+
+am::Result<Cli> parse_cli(int argc, char** argv) {
+    Cli cli;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            cli.help = true;
+            continue;
+        }
+        std::string_view value;
+        if (const size_t eq = arg.find('='); arg.starts_with("--") && eq != std::string_view::npos) {
+            value = arg.substr(eq + 1);
+            arg = arg.substr(0, eq);
+        } else if (i + 1 < argc) {
+            value = argv[++i];
+        } else {
+            return am::make_error("{} needs a value (see --help)", arg);
+        }
+        const auto mib = [&](Reserve& r) -> am::Status {
+            const std::optional<uint64_t> v = to_number<uint64_t>(value);
+            if (!v || *v > kMaxMib)
+                return am::make_error("{} {}: expected a number of MiB", arg, value);
+            r = {.mib = *v, .from_flag = true};
+            return {};
+        };
+        if (arg == "--model") {
+            cli.models.emplace_back(value);
+        } else if (arg == "--host") {
+            cli.host = value;
+        } else if (arg == "--port") {
+            const std::optional<int> port = to_number<int>(value);
+            if (!port || *port < 1 || *port > 65535)
+                return am::make_error("--port {}: expected a port from 1 to 65535", value);
+            cli.port = *port;
+        } else if (arg == "--gpus") {
+            cli.gpus.clear();
+            for (std::string_view list = value; !list.empty();) {
+                const size_t comma = list.find(',');
+                const std::optional<int> ordinal = to_number<int>(list.substr(0, comma));
+                if (!ordinal || *ordinal < 0)
+                    return am::make_error("--gpus {}: expected device ordinals such as 0 or 0,1", value);
+                cli.gpus.push_back(*ordinal);
+                list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
+            }
+            if (cli.gpus.empty())
+                return am::make_error("--gpus: the list is empty");
+        } else if (arg == "--keep-free-vram-mib") {
+            AM_CHECK(mib(cli.keep_free_vram));
+        } else if (arg == "--keep-free-ram-mib") {
+            AM_CHECK(mib(cli.keep_free_ram));
+        } else if (arg == "--debug") {
+            AM_CHECK(parse_debug(value, cli));
+        } else {
+            return am::make_error("unknown option {} (see --help)", arg);
+        }
+    }
+    if (!cli.help && cli.models.empty())
+        return am::make_error("--model is required (see --help)");
+    if (cli.gpus.size() > 1)
+        return am::make_error("--gpus {}: this version runs on one GPU; two GPUs are not supported yet",
+                              cli.gpus.size());
+    return cli;
+}
+
+std::string link(const am::gpu::PcieLink& l) {
+    return l.gen > 0 ? std::format("PCIe {}.0 x{}", l.gen, l.width) : std::string("PCIe link unknown");
+}
+
+std::string source(const Reserve& r) {
+    return r.from_flag ? "from the flag" : "the default";
+}
+
+int run(int argc, char** argv) {
+    // Every thread started from here on inherits the mask; a dedicated thread takes the signals with sigwait.
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+    am::Result<Cli> parsed = parse_cli(argc, argv);
+    if (!parsed) {
+        am::log_error("{}", parsed.error().message);
+        return 2;
+    }
+    const Cli& cli = parsed.value();
+    if (cli.help) {
+        std::fputs(kUsage, stdout);
+        return 0;
+    }
+    const am::Stopwatch startup;
+
     am::log_info("automoe {}", AUTOMOE_VERSION);
     const am::CpuInfo cpu = am::detect_cpu();
-    am::log_info("cpu: {}, isa {}, {} logical cpus, {} physical cores, L3 {} MiB", cpu.name, am::cpu_isa_name(cpu.isa),
-                 cpu.logical_cpus, cpu.physical_core_cpus.size(), cpu.l3_bytes >> 20);
+    am::log_info("cpu: {}, isa {} (detected at run time), {} logical cpus, {} physical cores, L3 {} MiB", cpu.name,
+                 am::cpu_isa_name(cpu.isa), cpu.logical_cpus, cpu.physical_core_cpus.size(), cpu.l3_bytes >> 20);
+    am::Result<std::vector<am::gpu::DeviceInfo>> devices = am::gpu::list_devices();
+    if (!devices) {
+        am::log_error("{}", devices.error().message);
+        return 1;
+    }
+    const int device = cli.gpus.front();
+    if (device >= int(devices.value().size())) {
+        am::log_error("--gpus {}: there is no such CUDA device ({} visible)", device, devices.value().size());
+        return 1;
+    }
+    for (int g : cli.gpus) {
+        const am::gpu::DeviceInfo& d = devices.value()[size_t(g)];
+        am::log_info("gpu {}: {}, SM {}.{}, {} SMs, {} MiB VRAM, {} now (idle links train down), {} max, bus {}", g,
+                     d.name, d.cc_major, d.cc_minor, d.sm_count, d.vram_total >> 20,
+                     link(am::gpu::read_link_now(d.pci_bus_id)), link(d.link_max), d.pci_bus_id);
+    }
+    am::log_info("budgets: --keep-free-vram-mib {} ({}), --keep-free-ram-mib {} ({})", cli.keep_free_vram.mib,
+                 source(cli.keep_free_vram), cli.keep_free_ram.mib, source(cli.keep_free_ram));
+
+    const am::Stopwatch open_timer;
+    am::Result<am::GgufModel> model = am::GgufModel::open(cli.models);
+    if (!model) {
+        am::log_error("{}", model.error().message);
+        return 1;
+    }
+    const double open_ms = open_timer.elapsed_ms();
+    const am::Stopwatch text_timer;
+    am::Result<am::Tokenizer> tokenizer = am::Tokenizer::from_gguf(model.value());
+    if (!tokenizer) {
+        am::log_error("{}", tokenizer.error().message);
+        return 1;
+    }
+    am::Result<am::ChatTemplate> chat_template = am::ChatTemplate::from_gguf(model.value(), tokenizer.value());
+    if (!chat_template) {
+        am::log_error("{}", chat_template.error().message);
+        return 1;
+    }
+    const double text_ms = text_timer.elapsed_ms();
+
+    const am::Stopwatch engine_timer;
+    am::Result<am::Engine> engine =
+        am::Engine::create(model.value(), {.device = device,
+                                           .keep_free_vram_bytes = cli.keep_free_vram.mib << 20,
+                                           .keep_free_ram_bytes = cli.keep_free_ram.mib << 20,
+                                           .cache_bytes = cli.debug_cache_mib << 20,
+                                           .dump_dir = cli.debug_dump});
+    if (!engine) {
+        am::log_error("{}", engine.error().message);
+        return 1;
+    }
+    const double engine_ms = engine_timer.elapsed_ms();
+
+    am::ServeOptions options{.host = cli.host,
+                             .port = cli.port,
+                             .model_id = std::filesystem::path(cli.models.front()).filename().string(),
+                             .sampling = am::sampling_defaults(model.value())};
+    const am::kernels::SamplingParams& s = options.sampling;
+    am::log_info("sampling defaults for fields a request leaves out: temperature {}, top_k {}, top_p {}, min_p {} "
+                 "(the GGUF's general.sampling.* where set, else llama.cpp's defaults)",
+                 s.temperature, s.top_k, s.top_p, s.min_p);
+    am::Result<std::unique_ptr<am::Server>> server =
+        am::Server::bind(engine.value(), tokenizer.value(), chat_template.value(), std::move(options));
+    if (!server) {
+        am::log_error("{}", server.error().message);
+        return 1;
+    }
+    am::log_info("startup: {:.0f} ms (GGUF open {:.0f} ms, tokenizer and chat template {:.0f} ms, engine {:.0f} ms)",
+                 startup.elapsed_ms(), open_ms, text_ms, engine_ms);
+    am::log_info("listening on http://{}:{}", cli.host, server.value()->port());
+
+    am::Server& srv = *server.value();
+    std::thread waiter([&] {
+        int sig = 0;
+        sigwait(&signals, &sig);
+        am::log_info("{}: shutting down", sig == SIGINT ? "SIGINT" : "SIGTERM");
+        srv.stop();
+    });
+    srv.run();
+    // run() returns only after stop(), or when listening failed; then wake the waiter.
+    pthread_kill(waiter.native_handle(), SIGTERM);
+    waiter.join();
+    am::log_info("stopped");
     return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    return run(argc, argv);
 }

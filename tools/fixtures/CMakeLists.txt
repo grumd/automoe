@@ -16,3 +16,14 @@ target_link_libraries(llama_dump PRIVATE
     "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
     "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
 set_target_properties(llama_dump PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")
+
+# The parser oracle: llama.cpp's chat parser on arbitrary text, for checking hand-written cases.
+add_executable(parse_oracle parse_oracle.cpp)
+target_compile_features(parse_oracle PRIVATE cxx_std_20)
+target_compile_options(parse_oracle PRIVATE -Wall -Wextra)
+target_include_directories(parse_oracle SYSTEM PRIVATE
+    "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/common" "${LLAMA_CPP_DIR}/vendor")
+target_link_libraries(parse_oracle PRIVATE
+    "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
+    "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
+set_target_properties(parse_oracle PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")

@@ -78,6 +78,7 @@ struct Engine::Impl {
     int64_t n_vocab = 0;
     int n_prev = 0; // PLE n-gram predecessors per token
     int max_step_tokens = 0;
+    std::string dump_dir; // --debug dump: served steps only, not the warm-up
     std::optional<Qwen4> model;
     std::optional<ExpertStore> store;
     std::optional<RowStore> ple_rows;
@@ -119,7 +120,8 @@ struct Engine::Impl {
                 .page_tokens = kPageTokens};
     }
     Status carve_sampler(int max_seqs);
-    Result<std::span<const int32_t>> launch_step(const StepPlan& step, std::span<const kernels::SamplingParams> params);
+    Result<std::span<const int32_t>> launch_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
+                                                 bool served = true);
     Status warm_up();
 
     std::span<const int32_t> predecessors(const Sequence& s, int64_t start, int32_t* out) const;
@@ -154,9 +156,10 @@ Status Engine::Impl::carve_sampler(int max_seqs) {
 
 // One forward on the engine's stream and, with params, one sampled token per sequence. Waits for the step: decode
 // graphs and overlapping the next step's host work come with .
-Result<std::span<const int32_t>> Engine::Impl::launch_step(const StepPlan& step,
-                                                           std::span<const kernels::SamplingParams> params) {
-    AM_TRY(const float* logits, model->forward(step, runtime(), stream->get()));
+Result<std::span<const int32_t>>
+Engine::Impl::launch_step(const StepPlan& step, std::span<const kernels::SamplingParams> params, bool served) {
+    const char* dump = served && !dump_dir.empty() ? dump_dir.c_str() : nullptr;
+    AM_TRY(const float* logits, model->forward(step, runtime(), stream->get(), dump));
     if (!params.empty()) {
         std::copy(params.begin(), params.end(), params_host);
         gpu::copy_async(params_dev, params_host, params.size_bytes(), *stream);
@@ -168,8 +171,9 @@ Result<std::span<const int32_t>> Engine::Impl::launch_step(const StepPlan& step,
     return std::span<const int32_t>(sampled_ids, params.size());
 }
 
-// The largest prefill chunk at position 0, then a decode step over every state slot at the deepest positions, so
-// every step buffer exists and the kernels' local memory has been reserved before the plan is measured.
+// The largest prefill chunk at position 0, then a decode step over every state slot at the deepest positions, with
+// greedy and stochastic sampling rows, so every step buffer exists and the kernels' local memory has been reserved
+// before the plan is measured: the plan leaves no headroom for a lazy allocation later.
 Status Engine::Impl::warm_up() {
     const int n_seqs = plan.max_seqs;
     const int n_pages = kv->n_pages();
@@ -181,7 +185,10 @@ Status Engine::Impl::warm_up() {
     const int n = std::min(plan.max_chunk, plan.kv_tokens);
     std::vector<int32_t> tokens(size_t(std::max(n, n_seqs)), 0);
     const std::vector<int32_t> prev(size_t(n_prev), 0);
-    const std::vector<kernels::SamplingParams> greedy(static_cast<size_t>(n_seqs));
+    // Every filter of the stochastic path on, in every other row.
+    std::vector<kernels::SamplingParams> sampling(static_cast<size_t>(n_seqs));
+    for (size_t i = 0; i < sampling.size(); i += 2)
+        sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
 
     StepPlan p;
     p.tokens = std::span(tokens).first(size_t(n));
@@ -191,7 +198,7 @@ Status Engine::Impl::warm_up() {
                .start_pos = 0,
                .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
                .ple_prev_tokens = {}}};
-    if (auto r = launch_step(p, std::span(greedy).first(1)); !r)
+    if (auto r = launch_step(p, std::span(sampling).first(1), false); !r)
         return r.error();
 
     // Distinct positions, so no two sequences write the same KV row.
@@ -204,7 +211,7 @@ Status Engine::Impl::warm_up() {
                           .start_pos = plan.kv_tokens - 1 - i,
                           .kv_pages = pages,
                           .ple_prev_tokens = prev});
-    if (auto r = launch_step(p, greedy); !r)
+    if (auto r = launch_step(p, sampling, false); !r)
         return r.error();
     return {};
 }
@@ -393,29 +400,36 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     Impl& m = *impl;
     MemoryPlan& plan = m.plan;
     m.device = o.device;
+    m.dump_dir = o.dump_dir;
 
-    // 1. Budgets. The first query creates the CUDA context, so free VRAM is measured with it. The driver
-    // keeps part of the free VRAM back, so "what is free" is the largest allocation it grants.
+    // 1. Budgets. The first query creates the CUDA context, so free VRAM is measured with it, and the
+    // context counts inside the budget. The driver keeps part of the free VRAM back, so "what is free" is the largest
+    // allocation it grants.
     plan.vram_total = devices[size_t(o.device)].vram_total;
     plan.vram_free = gpu::vram_free(o.device);
+    plan.context = gpu::context_bytes(o.device);
     plan.vram_allocatable = gpu::vram_allocatable(o.device);
     if (o.keep_free_vram_bytes >= plan.vram_total)
         return make_error("too little memory for the minimum configuration: --keep-free-vram-mib {} keeps all of "
                           "device {}'s {:.0f} MiB free",
                           o.keep_free_vram_bytes >> 20, o.device, mib(int64_t(plan.vram_total)));
     const uint64_t vram_by_reserve = plan.vram_total - o.keep_free_vram_bytes;
-    plan.budget = std::min(vram_by_reserve, plan.vram_allocatable);
+    const uint64_t vram_by_free = plan.context + plan.vram_allocatable;
+    plan.budget = std::min(vram_by_reserve, vram_by_free);
     log_info("memory plan: VRAM budget {:.2f} GiB on device {}: total {:.2f} GiB minus --keep-free-vram-mib {} is "
-             "{:.2f} GiB; {:.2f} GiB was free, of which the driver grants {:.2f} GiB (measured, it keeps {:.0f} MiB); "
-             "{}",
+             "{:.2f} GiB; the CUDA context takes {:.0f} MiB (measured: the free VRAM a second context takes); "
+             "{:.2f} GiB was free after it, of which the driver grants {:.2f} GiB (measured, it keeps {:.0f} MiB); {}",
              gib(int64_t(plan.budget)), o.device, gib(int64_t(plan.vram_total)), o.keep_free_vram_bytes >> 20,
-             gib(int64_t(vram_by_reserve)), gib(int64_t(plan.vram_free)), gib(int64_t(plan.vram_allocatable)),
-             mib(int64_t(plan.vram_free - plan.vram_allocatable)),
-             vram_by_reserve <= plan.vram_allocatable
+             gib(int64_t(vram_by_reserve)), mib(int64_t(plan.context)), gib(int64_t(plan.vram_free)),
+             gib(int64_t(plan.vram_allocatable)), mib(int64_t(plan.vram_free - plan.vram_allocatable)),
+             vram_by_reserve <= vram_by_free
                  ? "the reserve bounds it"
-                 : std::format("free VRAM bounds it, {:.2f} GiB short (the CUDA context, the driver, other processes)",
-                               gib(int64_t(vram_by_reserve - plan.vram_allocatable))));
+                 : std::format("free VRAM bounds it (context plus what the driver grants), {:.2f} GiB short (the "
+                               "driver, other processes)",
+                               gib(int64_t(vram_by_reserve - vram_by_free))));
+    // The engine's own allocations: free VRAM at startup minus free VRAM now. The context is already in use then.
     const auto used = [&] { return int64_t(plan.vram_free) - int64_t(gpu::vram_free(o.device)); };
+    const int64_t engine_budget = int64_t(plan.budget) - int64_t(plan.context);
 
     AM_TRY(const uint64_t ram_total, total_ram_bytes());
     if (o.keep_free_ram_bytes >= ram_total)
@@ -464,7 +478,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
 
     // 5. The sequence cap: the default, lowered until its state slots and step buffers fit what is left.
     const size_t state_bytes = c.state_bytes_per_slot();
-    const int64_t left_for_seqs = int64_t(plan.budget) - used();
+    const int64_t left_for_seqs = engine_budget - used();
     const auto seq_bytes = [&](int n) -> int64_t {
         const size_t steps = m.model->step_bytes(m.limits(n));
         size_t total = 0;
@@ -516,7 +530,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const int64_t floor_cache = int64_t(m.moe->cache_bytes());
     m.moe.reset();
     const int64_t unit = int64_t(devices[size_t(o.device)].vram_granularity);
-    const int64_t room = std::max<int64_t>(0, int64_t(plan.budget) - used()) / unit * unit;
+    const int64_t room = std::max<int64_t>(0, engine_budget - used()) / unit * unit;
     const auto fits = [&](size_t cache) {
         return MoeExecutor::device_bytes(*m.store, m.max_step_tokens, cache) <= size_t(room);
     };
@@ -532,6 +546,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         const size_t mid = lo + (hi - lo) / 2;
         (fits(mid) ? lo : hi) = mid;
     }
+    if (o.cache_bytes > 0) {
+        if (o.cache_bytes < plan.cache_floor || !fits(o.cache_bytes))
+            return make_error("--debug cache-mib {}: the expert cache must be between its floor {:.0f} MiB and the "
+                              "{:.0f} MiB that fit the budget",
+                              o.cache_bytes >> 20, mib(int64_t(plan.cache_floor)), mib(int64_t(lo)));
+        lo = o.cache_bytes;
+    }
     AM_TRY(MoeExecutor moe, MoeExecutor::create(*m.store, o.device, m.max_step_tokens, lo));
     m.moe.emplace(std::move(moe));
 
@@ -541,7 +562,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.cache = m.moe->cache_bytes();
     const int64_t used_final = used();
     plan.unaccounted = used_final - int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.cache);
-    plan.left = int64_t(plan.budget) - used_final;
+    plan.left = engine_budget - used_final;
+    log_info("memory plan: CUDA context {:.2f} GiB (measured, see the budget)", gib(int64_t(plan.context)));
     log_info("memory plan: dense weights {:.2f} GiB (the model's dense tensors)", gib(int64_t(plan.dense)));
     log_info("memory plan: KV {:.2f} GiB ({} tokens x {} QSA layers, the fixed budget)", gib(int64_t(plan.kv)),
              plan.kv_tokens, kvg.n_attn_layers);
@@ -552,9 +574,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              gib(int64_t(plan.workspace)), m.max_step_tokens, cap, plan.kv_tokens,
              mib(int64_t(m.model->step_bytes(m.limits(cap)))), mib(int64_t(m.moe->scratch_bytes())),
              mib(int64_t(m.sampler_dev->bytes())));
-    log_info("memory plan: expert cache {:.2f} GiB (the rest of the budget: {:.2f} GiB was in use after a {:.0f} ms "
-             "warm-up with the cache at its {:.2f} GiB floor; floor {:.2f} GiB)",
-             gib(int64_t(plan.cache)), gib(used_warm), warm_ms, gib(floor_cache), gib(int64_t(plan.cache_floor)));
+    log_info("memory plan: expert cache {:.2f} GiB ({}: {:.2f} GiB was in use after a {:.0f} ms warm-up with the cache "
+             "at its {:.2f} GiB floor; floor {:.2f} GiB)",
+             gib(int64_t(plan.cache)), o.cache_bytes > 0 ? "set by --debug cache-mib" : "the rest of the budget",
+             gib(used_warm), warm_ms, gib(floor_cache), gib(int64_t(plan.cache_floor)));
     log_info("memory plan: unaccounted {:.0f} MiB (measured use minus the regions: kernel local memory, allocation "
              "rounding); {:.0f} MiB of the budget left free",
              mib(plan.unaccounted), mib(plan.left));

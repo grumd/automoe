@@ -352,7 +352,7 @@ TEST_CASE("MoeExecutor counts hits and misses through eviction at and above the 
     }
 }
 
-TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails below the floor") {
+TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails below the floor; the RAM budget") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -392,6 +392,11 @@ TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails bel
     CAPTURE(below.error().message);
     CHECK(below.error().message.find("pool Q5_K/Q5_K/Q6_K (layers 3)") != std::string::npos);
     CHECK(below.error().message.find(std::to_string(floor) + " B") != std::string::npos);
+
+    // Banks larger than the RAM budget fail before pinning, naming the reserve to lower.
+    const auto no_ram = ExpertStore::load(banks.descs, detect_cpu(), 4096);
+    REQUIRE(!no_ram.ok());
+    CHECK(no_ram.error().message.find("--keep-free-ram-mib") != std::string::npos);
 }
 
 TEST_CASE("MoeExecutor run replays from a CUDA graph like eager runs, through hits, misses and evictions") {

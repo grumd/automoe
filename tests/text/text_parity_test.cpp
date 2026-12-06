@@ -1,8 +1,9 @@
-// Tokenizer and chat template parity with llama.cpp on the reference GGUF, through the goldens in
+// Tokenizer, chat template and output parser parity with llama.cpp on the reference GGUF, through the goldens in
 // $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl (tools/fixtures/README.md). The model comes from $AUTOMOE_TEST_MODEL_DIR.
 #include "../gpu/gpu_test.h"
 #include "base/time.h"
 #include "text/chat_template.h"
+#include "text/qwen_output.h"
 #include "text/tokenizer.h"
 
 #include <cstdlib>
@@ -166,4 +167,39 @@ TEST_CASE("the dump prompts tokenize to the dumped tokens") {
     }
     MESSAGE("encode long.txt: ", long_ids.size(), " tokens in ", best, " ms (", best * 1000.0 / double(long_ids.size()),
             " ms per 1k tokens)");
+}
+
+TEST_CASE("the recorded replies parse to llama-server's messages") {
+    using Json = nlohmann::ordered_json;
+    const Reference& ref = reference();
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(ref.model, ref.tokenizer));
+    CHECK(ref.tokenizer.end_of_generation() == std::vector<int32_t>{248044, 248046, 248063, 248064, 248065});
+    for (const char* name : {"reasoning_on", "reasoning_off", "reasoning_low", "tool_single", "tool_parallel",
+                             "tool_after_reasoning", "tool_typed", "tool_multiline"}) {
+        CAPTURE(name);
+        const Json golden = Json::parse(slurp(fixture_dir() / "parser" / (std::string(name) + ".json")));
+        const Json& request = golden.at("request");
+        const Json tools = request.value("tools", Json());
+        Json kwargs = request.value("chat_template_kwargs", Json::object());
+        if (request.contains("reasoning_effort"))
+            kwargs["reasoning_effort"] = request["reasoning_effort"];
+        Json body = {{"messages", request.at("messages")}, {"chat_template_kwargs", kwargs}};
+        if (!tools.is_null())
+            body["tools"] = tools;
+        // The server's rule: the prompt ends inside <think> when thinking is on.
+        const bool open = must(tmpl.apply(body, true)).ends_with("<think>");
+        CHECK(open == kwargs.value("enable_thinking", true));
+
+        const am::ParsedMessage m = am::parse_qwen_output(golden.at("raw").get<std::string>(), open, tools, true);
+        const Json& want = golden.at("message");
+        CHECK(m.reasoning == want.value("reasoning_content", std::string()));
+        CHECK(m.content == (want["content"].is_null() ? std::string() : want["content"].get<std::string>()));
+        const Json calls = want.value("tool_calls", Json::array());
+        REQUIRE(m.tool_calls.size() == calls.size());
+        for (size_t i = 0; i < calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == calls[i]["function"]["name"].get<std::string>());
+            CHECK(Json::parse(m.tool_calls[i].arguments_json) ==
+                  Json::parse(calls[i]["function"]["arguments"].get<std::string>()));
+        }
+    }
 }

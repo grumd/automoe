@@ -1,0 +1,301 @@
+#include "server/server.h"
+
+#include "base/log.h"
+#include "server/api.h"
+#include "text/qwen_output.h"
+
+#include <atomic>
+#include <chrono>
+#include <ctime>
+#include <format>
+#include <httplib.h>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <thread>
+
+namespace am {
+
+namespace {
+
+using Json = nlohmann::ordered_json;
+using namespace std::chrono_literals;
+
+// Requests waiting for a sequence of the cap, /v1/models and /health get these threads beyond one per sequence.
+constexpr int kExtraHttpThreads = 4;
+
+// Messages can quote the request's raw bytes (a JSON parse error does), so invalid UTF-8 is replaced, not thrown on.
+void send_error(httplib::Response& res, int status, std::string_view message) {
+    res.status = status;
+    res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error")
+                        .dump(-1, ' ', false, Json::error_handler_t::replace),
+                    "application/json");
+}
+
+// One reply as it streams from the engine: the token channel, detokenization and the reply parser. HTTP thread.
+struct Reply {
+    std::shared_ptr<Channel> channel;
+    const Tokenizer& tokenizer;
+    Detokenizer detok;
+    ReplyStream stream;
+    std::string id;
+    std::string model;
+    int64_t created = 0;
+    int prompt_tokens = 0;
+    int tokens_read = 0;
+    std::atomic<bool> done{false};
+
+    Reply(std::shared_ptr<Channel> ch, const Tokenizer& tok, ReplyStream s)
+        : channel(std::move(ch)), tokenizer(tok), detok(tok), stream(std::move(s)) {}
+
+    // Reads the channel to the end of the reply, calling send(delta) once per token that adds text. Returns the
+    // finish, or nothing when the client went away (send returned false or alive() did): the request is cancelled.
+    template <class Send, class Alive>
+    std::optional<Finish> drive(Send&& send, Alive&& alive) {
+        for (;;) {
+            Channel::Events ev = channel->read(100ms);
+            for (int32_t token : ev.tokens) {
+                if (stream.stopped())
+                    break;
+                ++tokens_read;
+                // llama-server renders only the special tokens the parser reads (<think>, <tool_call>, ...).
+                const bool shown = !tokenizer.is_special(token) || is_qwen_output_tag(tokenizer.token_to_piece(token));
+                const MessageDelta d = stream.push(shown ? detok.push(token) : std::string());
+                if (stream.stopped())
+                    channel->cancel();
+                if (!d.empty() && !send(d)) {
+                    channel->cancel();
+                    return std::nullopt;
+                }
+            }
+            if (stream.stopped())
+                return Finish{.reason = FinishReason::Stop,
+                              .error = {},
+                              .prompt_tokens = prompt_tokens,
+                              .completion_tokens = tokens_read};
+            if (ev.finish)
+                return ev.finish;
+            if (!alive()) {
+                channel->cancel();
+                return std::nullopt;
+            }
+        }
+    }
+
+    // The text held back at the end (an unfinished character, a possible stop string, a forming tag).
+    MessageDelta tail() {
+        MessageDelta d = stream.push(detok.flush());
+        MessageDelta rest = stream.finish();
+        d.reasoning += rest.reasoning;
+        d.content += rest.content;
+        d.calls.insert(d.calls.end(), rest.calls.begin(), rest.calls.end());
+        return d;
+    }
+
+    std::string finish_reason(const Finish& f) const {
+        if (f.reason == FinishReason::Length)
+            return "length";
+        return stream.message().tool_calls.empty() ? "stop" : "tool_calls";
+    }
+};
+
+} // namespace
+
+struct Server::Impl {
+    Engine& engine;
+    const Tokenizer& tokenizer;
+    const ChatTemplate& chat_template;
+    ServeOptions options;
+    httplib::Server http;
+    int port = 0;
+    int threads = 0;
+    int64_t created = 0;
+    std::mutex rng_mu;
+    std::mt19937_64 rng{std::random_device{}()};
+    std::once_flag stopped;
+
+    Impl(Engine& e, const Tokenizer& t, const ChatTemplate& c, ServeOptions o)
+        : engine(e), tokenizer(t), chat_template(c), options(std::move(o)) {}
+
+    void chat(const httplib::Request& req, httplib::Response& res);
+};
+
+void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
+    Json body;
+    try {
+        body = Json::parse(req.body);
+    } catch (const Json::exception& e) {
+        return send_error(res, 400, std::string("invalid JSON: ") + e.what());
+    }
+    uint64_t seed = 0;
+    uint64_t id_seed = 0;
+    std::string id;
+    {
+        std::lock_guard lock(rng_mu);
+        seed = rng();
+        id_seed = rng();
+        id = "chatcmpl-" + random_id(rng, 24);
+    }
+    Result<ChatRequest> parsed = parse_chat_request(body, options.sampling, seed);
+    if (!parsed)
+        return send_error(res, 400, parsed.error().message);
+    const ChatRequest& cr = parsed.value();
+    const Result<std::string> prompt = chat_template.apply(cr.template_body, true);
+    if (!prompt)
+        return send_error(res, 400, prompt.error().message);
+    std::vector<int32_t> ids = tokenizer.encode(prompt.value(), true);
+    const int context = engine.memory_plan().kv_tokens;
+    if (ids.size() > size_t(context))
+        return send_error(res, 400,
+                          std::format("the prompt has {} tokens, more than the {}-token context", ids.size(), context));
+    const int prompt_tokens = int(ids.size());
+    Request request{.prompt = std::move(ids),
+                    .sampling = cr.sampling,
+                    .max_tokens = cr.max_tokens.value_or(std::max(1, context - prompt_tokens)),
+                    .stop_tokens = cr.ignore_eos ? std::vector<int32_t>{} : tokenizer.end_of_generation()};
+    // The Qwen4 generation prompt ends inside <think> when thinking is on.
+    const bool reasoning_open = prompt.value().ends_with("<think>");
+    auto reply = std::make_shared<Reply>(engine.submit(std::move(request)), tokenizer,
+                                         ReplyStream(cr.stop, reasoning_open, cr.tools, id_seed));
+    reply->id = std::move(id);
+    reply->model = cr.model.empty() ? options.model_id : cr.model;
+    reply->created = int64_t(std::time(nullptr));
+    reply->prompt_tokens = prompt_tokens;
+
+    if (!cr.stream) {
+        const std::optional<Finish> f =
+            reply->drive([](const MessageDelta&) { return true; }, [&] { return !req.is_connection_closed(); });
+        reply->done = true;
+        if (!f)
+            return; // the client is gone
+        if (f->reason == FinishReason::Error)
+            return send_error(res, 500, f->error);
+        reply->tail();
+        const Usage usage{.prompt_tokens = prompt_tokens,
+                          .completion_tokens = reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+        res.set_content(chat_completion(reply->id, reply->created, reply->model, reply->stream.message(),
+                                        reply->finish_reason(*f), usage)
+                            .dump(-1, ' ', false, Json::error_handler_t::replace),
+                        "application/json");
+        return;
+    }
+
+    const bool include_usage = cr.include_usage;
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [reply, include_usage](size_t /*offset*/, httplib::DataSink& sink) {
+            const auto write = [&](const Json& event) {
+                const std::string s = sse_event(event);
+                return sink.write(s.data(), s.size());
+            };
+            const auto chunk = [&](const Json& delta, const Json& finish) {
+                return chat_chunk(reply->id, reply->created, reply->model, delta, finish);
+            };
+            // OpenAI clients expect the role first.
+            if (!write(chunk({{"role", "assistant"}, {"content", nullptr}}, nullptr))) {
+                reply->channel->cancel();
+                return false;
+            }
+            const std::optional<Finish> f =
+                reply->drive([&](const MessageDelta& d) { return write(chunk(delta_json(d), nullptr)); },
+                             [&] { return sink.is_writable(); });
+            reply->done = true;
+            if (!f)
+                return false;
+            if (f->reason == FinishReason::Error) {
+                write(error_json(f->error, "server_error"));
+                sink.done();
+                return true;
+            }
+            if (const MessageDelta d = reply->tail(); !d.empty())
+                write(chunk(delta_json(d), nullptr));
+            write(chunk(Json::object(), reply->finish_reason(*f)));
+            if (include_usage) {
+                const Usage usage{.prompt_tokens = reply->prompt_tokens,
+                                  .completion_tokens =
+                                      reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+                Json last = chunk(Json::object(), nullptr);
+                last["choices"] = Json::array();
+                last["usage"] = usage_json(usage);
+                write(last);
+            }
+            const std::string done = "data: [DONE]\n\n";
+            sink.write(done.data(), done.size());
+            sink.done();
+            return true;
+        },
+        // Also runs when the client goes away before the provider does.
+        [reply](bool /*success*/) {
+            if (!reply->done)
+                reply->channel->cancel();
+        });
+}
+
+Server::Server(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Server::~Server() = default;
+
+Result<std::unique_ptr<Server>> Server::bind(Engine& engine, const Tokenizer& tokenizer,
+                                             const ChatTemplate& chat_template, ServeOptions options) {
+    auto impl = std::make_unique<Impl>(engine, tokenizer, chat_template, std::move(options));
+    Impl& m = *impl;
+    m.created = int64_t(std::time(nullptr));
+    m.threads = engine.memory_plan().max_seqs + kExtraHttpThreads;
+    const size_t threads = size_t(m.threads);
+    m.http.new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
+    m.http.Post("/v1/chat/completions",
+                [&m](const httplib::Request& req, httplib::Response& res) { m.chat(req, res); });
+    m.http.Get("/v1/models", [&m](const httplib::Request&, httplib::Response& res) {
+        const Json models = {{"object", "list"},
+                             {"data", Json::array({{{"id", m.options.model_id},
+                                                    {"object", "model"},
+                                                    {"created", m.created},
+                                                    {"owned_by", "automoe"}}})}};
+        res.set_content(models.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json");
+    });
+    // The server exists only once the engine is up.
+    m.http.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(R"({"status":"ok"})", "application/json");
+    });
+
+    const std::string& host = m.options.host;
+    if (m.options.port == 0) {
+        m.port = m.http.bind_to_any_port(host);
+        if (m.port < 0)
+            return make_error("server: can't bind {} to any port", host);
+    } else {
+        if (!m.http.bind_to_port(host, m.options.port))
+            return make_error("server: can't bind {}:{} (in use, or not an address of this host?)", host,
+                              m.options.port);
+        m.port = m.options.port;
+    }
+    log_info("http: {} worker threads (the sequence cap {} plus {} for queued requests, /v1/models and /health)",
+             m.threads, engine.memory_plan().max_seqs, kExtraHttpThreads);
+    return std::unique_ptr<Server>(new Server(std::move(impl)));
+}
+
+int Server::port() const {
+    return impl_->port;
+}
+
+int Server::http_threads() const {
+    return impl_->threads;
+}
+
+void Server::run() {
+    Impl& m = *impl_;
+    std::thread engine_thread([&m] { m.engine.run(); });
+    m.http.listen_after_bind();
+    stop();
+    engine_thread.join();
+}
+
+void Server::stop() {
+    // The engine first: it finishes every request, so the HTTP threads can drain before the pool joins them.
+    std::call_once(impl_->stopped, [this] {
+        impl_->engine.stop();
+        impl_->http.stop();
+    });
+}
+
+} // namespace am

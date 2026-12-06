@@ -225,21 +225,30 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
 
 TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and the pages") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 1, .kv_tokens = 2048, .max_chunk = 8}));
-
-    // 2000 prompt tokens are 250 chunks: the cancel lands while it prefills, before its first token.
-    auto long_prefill = r.submit(greedy(prompt_of(2000), 4));
-    std::this_thread::sleep_for(50ms);
-    long_prefill->cancel();
-    const Output cancelled = collect(*long_prefill);
-    CHECK(cancelled.finish.reason == am::FinishReason::Cancelled);
-    CHECK(cancelled.finish.completion_tokens == 0);
-    // The only slot and the pages of its 2000 tokens are free again.
-    const Output after = collect(*r.submit(greedy(prompt_of(2040, 2), 2)));
-    CHECK(after.finish.reason == am::FinishReason::Length);
-    CHECK(after.tokens.size() == 2);
+    {
+        Running r(fx.create({.max_seqs = 2, .kv_tokens = 4096, .max_chunk = 8}));
+        auto decoding = r.submit(greedy(prompt_of(5), 100000));
+        read_at_least(*decoding, 1);
+        decoding->read(0ms); // drain
+        // 2000 prompt tokens are 250 chunks, each followed by a decode step of the running sequence: three of its
+        // tokens mean the prefill has started, and it is far from done.
+        auto long_prefill = r.submit(greedy(prompt_of(2000), 4));
+        read_at_least(*decoding, 3);
+        long_prefill->cancel();
+        const Output cancelled = collect(*long_prefill);
+        CHECK(cancelled.finish.reason == am::FinishReason::Cancelled);
+        CHECK(cancelled.finish.completion_tokens == 0);
+        CHECK(cancelled.tokens.empty());
+        decoding->cancel();
+        CHECK(collect(*decoding).finish.reason == am::FinishReason::Cancelled);
+        // Both slots and every page are free again.
+        const Output after = collect(*r.submit(greedy(prompt_of(4090, 2), 2)));
+        CHECK(after.finish.reason == am::FinishReason::Length);
+        CHECK(after.tokens.size() == 2);
+    }
 
     // With a cap of 1, a second request queues until the first is cancelled mid-decode.
+    Running r(fx.create({.max_seqs = 1, .kv_tokens = 2048, .max_chunk = 8}));
     auto a = r.submit(greedy(prompt_of(10), 100000));
     auto b = r.submit(greedy(prompt_of(12, 3), 6));
     const std::vector<int32_t> first = read_at_least(*a, 3);
@@ -366,19 +375,62 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         plan = r.engine.memory_plan();
         CHECK(plan.max_seqs == 8);
         CHECK(plan.kv_tokens == 65536);
-        CHECK(plan.budget <= plan.vram_free);
+        // The context is in the budget; no CUDA context is below 64 MiB or above 1 GiB.
+        CHECK(plan.context > (uint64_t(64) << 20));
+        CHECK(plan.context < (uint64_t(1) << 30));
+        CHECK(plan.budget == std::min(total, plan.context + plan.vram_allocatable));
         CHECK(plan.cache >= plan.cache_floor);
-        CHECK(int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.cache) + plan.unaccounted +
-                  plan.left ==
+        CHECK(int64_t(plan.context + plan.dense + plan.kv + plan.states + plan.workspace + plan.cache) +
+                  plan.unaccounted + plan.left ==
               int64_t(plan.budget));
         CHECK(plan.left >= 0);
 
-        // After create, a request with two full prefill chunks and decode steps at growing depth allocates nothing.
+        // After create, nothing a step can do allocates: long and short prefills, a prefill-only request, greedy
+        // and sampled decode, several sequences decoding at once (the warm-up launched every kernel).
         const size_t before = am::gpu::vram_free(0);
         const Output out = collect(*r.submit(greedy(prompt_of(3000), 300)));
         CHECK(out.finish.reason == am::FinishReason::Length);
         CHECK(out.tokens.size() == 300);
         CHECK(am::gpu::vram_free(0) == before);
+        CHECK(collect(*r.submit(greedy(prompt_of(3), 1))).tokens.size() == 1);
+        CHECK(am::gpu::vram_free(0) == before);
+        am::Request sampled = greedy(prompt_of(7, 1), 40);
+        sampled.sampling = {.temperature = 0.7f, .top_k = 5, .top_p = 0.9f, .min_p = 0.02f, .seed = 3};
+        CHECK(collect(*r.submit(sampled)).tokens.size() == 40);
+        CHECK(am::gpu::vram_free(0) == before);
+        std::vector<std::shared_ptr<am::Channel>> many;
+        for (int i = 0; i < 8; ++i) {
+            am::Request req = greedy(prompt_of(5 + i, i), 30);
+            if (i % 2 == 1)
+                req.sampling = {.temperature = 1.0f, .top_p = 0.95f, .seed = uint64_t(i)};
+            many.push_back(r.submit(std::move(req)));
+        }
+        for (const auto& ch : many)
+            CHECK(collect(*ch).tokens.size() == 30);
+        CHECK(am::gpu::vram_free(0) == before);
+    }
+
+    // A binding --keep-free-vram-mib keeps that much free with the engine up: the context counts in the budget.
+    {
+        const uint64_t keep_free = total - (plan.context + plan.vram_allocatable) + (uint64_t(512) << 20);
+        Running r(fx.create({.keep_free_vram_bytes = keep_free}));
+        const am::MemoryPlan& p = r.engine.memory_plan();
+        CHECK(p.budget == total - keep_free);
+        // Free now = free at startup + the context - (budget - left): what the budget left, plus what other
+        // processes don't use of the reserve.
+        const int64_t other = int64_t(total) - int64_t(p.vram_free) - int64_t(p.context);
+        CHECK(int64_t(am::gpu::vram_free(0)) == int64_t(keep_free) + p.left - other);
+    }
+
+    // --debug cache-mib sets the expert cache; below its floor it fails. (The tiny model's experts all fit in any
+    // budget, so the upper bound is not reachable here.)
+    {
+        const uint64_t floor = plan.cache_floor;
+        Running r(fx.create({.cache_bytes = floor}));
+        CHECK(r.engine.memory_plan().cache == floor);
+        const auto e = am::Engine::create(*fx.model, {.cache_bytes = floor - 1});
+        REQUIRE(!e);
+        CHECK(e.error().message.find("--debug cache-mib") != std::string::npos);
     }
 
     // A reserve that leaves less than the regions without the cache plus its floor fails, naming the reserve.
