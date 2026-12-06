@@ -36,10 +36,15 @@ void gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride, c
 // - Verify mode (stash_conv_out != nullptr): leaves conv_state untouched and writes the post-step
 //   (d_conv - 1) history after each token w in [0, n_seq_tokens) into
 //   stash_conv_out + (seq * stash_max_width + w) * stash_entry_stride.
+// - Optional snapshot (prefix cache): when snapshot_pos is in (0, n_seq_tokens], writes the (d_conv - 1) history
+//   at snapshot_pos tokens into each seq's chunk (the inputs before it, older ones from the slot's history before the
+//   chunk) into snapshot_out + seq * snapshot_slot_stride, as gdn_chunked's snapshot. Pass snapshot_pos = -1 when
+//   unused.
 void gdn_conv_silu(const float* qkv_in, int64_t qkv_in_stride, const float* weight, float* conv_state,
                    int64_t conv_state_slot_stride, const int32_t* slot_ids, float* qkv_out, float* stash_conv_out,
-                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens,
-                   int64_t conv_dim, int64_t d_conv, cudaStream_t stream);
+                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
+                   int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t conv_dim, int64_t d_conv,
+                   cudaStream_t stream);
 
 // Recurrent gated delta rule for n_seqs sequences x n_seq_tokens tokens.
 // - q, k: [n_seqs, n_seq_tokens, n_k_heads, head_dim] with token stride q_tok_stride / k_tok_stride

@@ -579,7 +579,8 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
 
             kernels::gdn_conv_silu(as<float>(d_qkvz.data()), qkvz_stride, as<float>(d_w.data()),
                                    as<float>(d_cstate.data()), (d_conv - 1) * conv_dim, as<int32_t>(d_slot0.data()),
-                                   as<float>(d_out.data()), nullptr, 0, 0, 1, T, conv_dim, d_conv, stream.get());
+                                   as<float>(d_out.data()), nullptr, 0, 0, -1, nullptr, 0, 1, T, conv_dim, d_conv,
+                                   stream.get());
             const auto got = download<float>(d_out, ref_conv.size(), stream);
             const Metrics m = compare_f32(got, ref_conv);
             std::printf("[parity] L%02d gdn_conv_silu   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, m.rel_rms,
@@ -1021,7 +1022,8 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
 
     kernels::ple_conv_silu(as<float>(d_normed.data()), as<uint16_t>(d_w_conv.data()), slots.ple_conv_base(0),
                            slots.ple_conv_slot_stride(), as<int32_t>(d_slot_ids.data()), as<float>(d_conv_out.data()),
-                           nullptr, nullptr, nullptr, 0, 0, 1, T, hc_dim, conv_kernel, ngram, stream.get());
+                           nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, T, hc_dim, conv_kernel, ngram,
+                           stream.get());
 
     const auto ref_conv = dump.read_f32("ple_conv_out-1");
     const auto got_conv = download<float>(d_conv_out, ref_conv.size(), stream);

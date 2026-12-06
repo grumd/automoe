@@ -446,7 +446,8 @@ std::string random_id(std::mt19937_64& rng, size_t n) {
 nlohmann::ordered_json usage_json(const Usage& usage) {
     return {{"prompt_tokens", usage.prompt_tokens},
             {"completion_tokens", usage.completion_tokens},
-            {"total_tokens", usage.prompt_tokens + usage.completion_tokens}};
+            {"total_tokens", usage.prompt_tokens + usage.completion_tokens},
+            {"prompt_tokens_details", {{"cached_tokens", usage.cached_tokens}}}};
 }
 
 nlohmann::ordered_json chat_completion(const std::string& id, int64_t created, const std::string& model,

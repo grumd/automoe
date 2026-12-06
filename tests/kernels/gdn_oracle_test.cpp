@@ -203,8 +203,8 @@ TEST_CASE("gdn_conv_silu matches ggml_ssm_conv + ggml_silu at conv_dim=8192, d_c
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * conv_dim) * sizeof(float)));
 
         kernels::gdn_conv_silu(as<float>(d_qkvz.data()), qkvz_stride, as<float>(d_w.data()), as<float>(d_state.data()),
-                               slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, 0, 0, n_seqs,
-                               T, conv_dim, d_conv, stream.get());
+                               slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, 0, 0, -1,
+                               nullptr, 0, n_seqs, T, conv_dim, d_conv, stream.get());
         const auto got = download<float>(d_out, size_t(n_seqs * T * conv_dim), stream);
         const auto got_state = download<float>(d_state, state_buf.size(), stream);
 

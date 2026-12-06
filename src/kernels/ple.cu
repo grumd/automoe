@@ -4,6 +4,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/conv_history.cuh"
 #include "kernels/ple.h"
 #include "kernels/quant/common.cuh"
 
@@ -309,8 +310,9 @@ void ple_gate(const float* key, const float* query, const float* value, float* g
 
 void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, int64_t conv_state_slot_stride,
                    const int32_t* slot_ids, float* conv_out, const float* gated, float* residual, float* stash_conv_out,
-                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens,
-                   int64_t channels, int64_t kernel_size, int64_t dilation, cudaStream_t stream) {
+                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
+                   int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t channels,
+                   int64_t kernel_size, int64_t dilation, cudaStream_t stream) {
     if (n_seqs < 0 || n_seq_tokens < 0)
         fatal("ple_conv_silu: negative n_seqs ({}) or n_seq_tokens ({})", n_seqs, n_seq_tokens);
     if (n_seqs == 0 || n_seq_tokens == 0)
@@ -330,6 +332,12 @@ void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, in
         fatal("ple_conv_silu: conv_state and slot_ids must be non-null when hist_len > 0");
     if (stash_conv_out != nullptr && n_seq_tokens > stash_max_width)
         fatal("ple_conv_silu: n_seq_tokens ({}) > stash_max_width ({})", n_seq_tokens, stash_max_width);
+
+    // Before the conv kernels below, which overwrite the slot's history.
+    if (snapshot_pos != -1)
+        conv_history_snapshot("ple_conv_silu snapshot", x, channels, conv_state, conv_state_slot_stride, slot_ids,
+                              snapshot_out, snapshot_slot_stride, n_seqs, n_seq_tokens, snapshot_pos, channels,
+                              hist_len, stream);
 
     const auto* w_half = reinterpret_cast<const __half*>(weight);
     const unsigned ch_blocks = unsigned((channels + kConvBlockSize - 1) / kConvBlockSize);

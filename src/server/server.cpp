@@ -43,6 +43,7 @@ struct Reply {
     int64_t created = 0;
     int prompt_tokens = 0;
     int tokens_read = 0;
+    int cached_tokens = 0; // from the engine at admission, with the first event
     std::atomic<bool> done{false};
 
     Reply(std::shared_ptr<Channel> ch, const Tokenizer& tok, ReplyStream s)
@@ -54,6 +55,7 @@ struct Reply {
     std::optional<Finish> drive(Send&& send, Alive&& alive) {
         for (;;) {
             Channel::Events ev = channel->read(100ms);
+            cached_tokens = ev.cached_tokens;
             for (int32_t token : ev.tokens) {
                 if (stream.stopped())
                     break;
@@ -72,7 +74,8 @@ struct Reply {
                 return Finish{.reason = FinishReason::Stop,
                               .error = {},
                               .prompt_tokens = prompt_tokens,
-                              .completion_tokens = tokens_read};
+                              .completion_tokens = tokens_read,
+                              .cached_tokens = cached_tokens};
             if (ev.finish)
                 return ev.finish;
             if (!alive()) {
@@ -173,7 +176,8 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
             return send_error(res, 500, f->error);
         reply->tail();
         const Usage usage{.prompt_tokens = prompt_tokens,
-                          .completion_tokens = reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+                          .completion_tokens = reply->stream.stopped() ? reply->tokens_read : f->completion_tokens,
+                          .cached_tokens = f->cached_tokens};
         res.set_content(chat_completion(reply->id, reply->created, reply->model, reply->stream.message(),
                                         reply->finish_reason(*f), usage)
                             .dump(-1, ' ', false, Json::error_handler_t::replace),
@@ -215,7 +219,8 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
             if (include_usage) {
                 const Usage usage{.prompt_tokens = reply->prompt_tokens,
                                   .completion_tokens =
-                                      reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+                                      reply->stream.stopped() ? reply->tokens_read : f->completion_tokens,
+                                  .cached_tokens = f->cached_tokens};
                 Json last = chunk(Json::object(), nullptr);
                 last["choices"] = Json::array();
                 last["usage"] = usage_json(usage);

@@ -294,13 +294,15 @@ TEST_CASE("responses, chunks and SSE events have the OpenAI shapes") {
     am::ParsedMessage m{.reasoning = "r",
                         .content = "c",
                         .tool_calls = {{.id = "call_1", .name = "f", .arguments_json = R"({"a":1})"}}};
-    CHECK(am::chat_completion("chatcmpl-1", 5, "m", m, "tool_calls", {.prompt_tokens = 3, .completion_tokens = 4}) ==
+    CHECK(am::chat_completion("chatcmpl-1", 5, "m", m, "tool_calls",
+                              {.prompt_tokens = 3, .completion_tokens = 4, .cached_tokens = 2}) ==
           Json::parse(R"({"id": "chatcmpl-1", "object": "chat.completion", "created": 5, "model": "m",
               "choices": [{"index": 0, "message": {"role": "assistant", "content": "c", "reasoning_content": "r",
                   "tool_calls": [{"id": "call_1", "type": "function",
                                   "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
                   "finish_reason": "tool_calls"}],
-              "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}})"));
+              "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7,
+                        "prompt_tokens_details": {"cached_tokens": 2}}})"));
 
     am::MessageDelta d;
     d.content = "x";

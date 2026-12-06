@@ -4,6 +4,7 @@
 #include "base/host_memory.h"
 #include "base/log.h"
 #include "base/time.h"
+#include "engine/prefix_cache.h"
 #include "gpu/device.h"
 #include "gpu/doorbell.h"
 #include "gpu/memory.h"
@@ -59,6 +60,10 @@ size_t ceil_div(size_t a, size_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
 }
 
+int pages_for(int64_t tokens) {
+    return int((tokens + kPageTokens - 1) / kPageTokens);
+}
+
 // The sampler's device buffers for up to n_seqs sequences: their parameters, then its workspace.
 size_t sampler_bytes(int n_seqs, int64_t n_vocab) {
     return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) +
@@ -79,8 +84,16 @@ struct Sequence {
     int64_t n_done = 0; // tokens whose KV and state are written
     int n_generated = 0;
     int slot = -1;
-    std::vector<int32_t> pages;
+    std::vector<int32_t> pages; // the page table: [0, cached_tokens) the cache's, then the sequence's own
     bool done = false;
+    // Prefix cache (ARCHITECTURE.md 4). The sequence locks the node it resumed from (the cache's pages it
+    // reads); at finish its tip goes to the cache and the node it resumed from retires.
+    PrefixCache::Node* lock = nullptr;
+    PrefixCache::Node* resumed = nullptr;
+    int cached_tokens = 0;  // P, reused at admission (Finish::cached_tokens)
+    int64_t tip = 0;        // the turn edge T; a snapshot there when T > P
+    int tip_slot = -1;      // the snapshot at T, from the prefill chunk containing T until finish
+    bool tip_written = false;
 
     bool prefilling() const { return n_done < n_prompt; }
 };
@@ -125,9 +138,11 @@ struct Engine::Impl {
     std::optional<gpu::Doorbell> ple_ready;
     std::array<std::optional<gpu::PinnedBuffer>, 2> ple_ahead_buf;
     std::optional<RowStore> ple_rows;
+    std::optional<HostTier> host_tier; // the prefix cache's RAM tier; before the pools attached to it
     std::optional<KvPool> kv;
     std::optional<StateSlots> states;
-    std::optional<MoeExecutor> moe; // after store, cpu_pool, and chunk_pool
+    std::optional<PrefixCache> cache; // nullopt with --debug prefix-cache=off
+    std::optional<MoeExecutor> moe;   // after store, cpu_pool, and chunk_pool
     std::optional<gpu::Stream> stream;
     std::optional<gpu::Event> step_done;
     std::optional<gpu::DeviceBuffer> sampler_dev;  // [max_seqs] params, then the sampler workspace
@@ -221,11 +236,18 @@ struct Engine::Impl {
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed) const;
-    int choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed, bool allow_probe = false);
+    int choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
+                             bool allow_probe = false);
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed);
     void return_prefill_workspace();
     void record_snapshot();
     bool ensure_elastic_capacity(int needed_pages, int needed_slots);
+    bool make_room(int pages, int slots);
+    bool spill_one();
+    bool take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot);
+    void shrink_states_to_held();
+    int take_slot();
+    void give_back(const PrefixCache::Freed& f);
     void shrink_at_idle();
 
     std::span<const int32_t> predecessors(const Sequence& s, int64_t start, int32_t* out) const;
@@ -233,8 +255,8 @@ struct Engine::Impl {
     void finish(Sequence& s, FinishReason reason, std::string error = {});
     void take_token(Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const Sequence& s) const;
-    int reserved_pages_running() const;
-    void admit(Pending p);
+    void admit(Pending p, PrefixCache::Match hit);
+    int64_t chunk_limit(const Sequence& s, int64_t start) const;
     void prefill_step(Sequence& s);
     void decode_step();
     void step();
@@ -555,9 +577,11 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed) c
     return mc + ec;
 }
 
-// Chooses the largest prefill chunk up to min(remaining, cap) that fits free chunks plus borrowable expert cache
-// chunks above the cache floor. Picks exact `remaining` when it fits so we never over-borrow.
-int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed, bool allow_probe) {
+// Chooses the largest prefill chunk of [start, end) up to min(remaining, cap) that fits free chunks plus borrowable
+// expert cache chunks above the cache floor. Picks exact `remaining` when it fits so we never over-borrow.
+int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
+                                       bool allow_probe) {
+    const int64_t remaining = end - start;
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
     const int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
 
@@ -673,6 +697,11 @@ void Engine::Impl::record_snapshot() {
         .mapped_cache_bytes = moe->mapped_cache_bytes(),
         .mapped_prefill_bytes = model->mapped_prefill_bytes() + moe->mapped_prefill_bytes(),
         .free_chunks = chunk_pool->free_chunks(),
+        .cached_pages = cache ? cache->pages(PageLocation::Vram) : 0,
+        .cached_snapshots = cache ? cache->snapshots(PageLocation::Vram) : 0,
+        .ram_pages = cache ? cache->pages(PageLocation::Host) : 0,
+        .ram_snapshots = cache ? cache->snapshots(PageLocation::Host) : 0,
+        .ram_pinned_bytes = host_tier ? host_tier->pinned_bytes() : 0,
     };
     // When elastic VRAM resizes the resting expert cache by >10% (not a temporary prefill borrow), notify tuners.
     if (cur_prefill_tokens == 0 && last_tuned_cache_bytes > 0) {
@@ -760,22 +789,151 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
     return true;
 }
 
-// Shrinks KV and StateSlots back to their idle hysteresis floors and reclaims freed chunks into MoeExecutor.
+// Makes `pages` KV pages and `slots` state slots free: unlocked cached tips move to RAM first, least
+// recently used first; then StateSlots shrink to the highest slot held; only then do KV and StateSlots grow into the
+// expert cache. Cached data never takes expert cache memory from a request, so a prompt of max_context fits.
+bool Engine::Impl::make_room(int pages, int slots) {
+    const auto fits = [&] {
+        return kv->n_pages() - kv->used_pages() >= pages && states->n_slots() - states->used_slots() >= slots;
+    };
+    if (fits())
+        return true;
+    if (cache) {
+        while (spill_one())
+            if (fits())
+                return true;
+        shrink_states_to_held();
+    }
+    const int need_pages = std::max(kv->n_pages(), kv->used_pages() + pages);
+    const int need_slots = std::max(states->n_slots(), states->used_slots() + slots);
+    // KV grows by whole steps (hysteresis), with a page to spare for the first decode step.
+    const int stepped = need_pages == kv->n_pages()
+                            ? need_pages
+                            : std::min(kv->max_pages(), (need_pages + kv_step_pages) / kv_step_pages * kv_step_pages);
+    return need_pages <= kv->max_pages() && need_slots <= states->max_slots() &&
+           (ensure_elastic_capacity(stepped, need_slots) || ensure_elastic_capacity(need_pages, need_slots)) && fits();
+}
+
+// Moves the least recently used unlocked tip to RAM (its snapshot and the VRAM pages only it needs), dropping the
+// least recently used RAM entries while the tier is full; drops the tip itself when even that can't make room.
+// False when nothing was freed.
+bool Engine::Impl::spill_one() {
+    for (;;) {
+        const PrefixCache::Spill sp = cache->spill_lru_tip();
+        if (sp.node == nullptr)
+            return false;
+        std::vector<int32_t> host_pages;
+        int host_slot = -1;
+        if (take_ram(int(sp.pages.size()), sp.slot >= 0 ? 1 : 0, host_pages, host_slot)) {
+            kv->copy_to_host(sp.pages, host_pages, *stream);
+            if (sp.slot >= 0)
+                states->copy_to_host(sp.slot, host_slot, *stream);
+            give_back(cache->spilled(sp, host_pages, host_slot)); // stream order fences the VRAM ids' reuse
+            return true;
+        }
+        if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty()) {
+            give_back(f);
+            continue; // the drop may have changed what moves
+        }
+        const PrefixCache::Freed f = cache->drop(sp);
+        give_back(f);
+        return !f.empty();
+    }
+}
+
+// RAM tier ids for `pages` pages and `slots` (0 or 1) slots, all or none.
+bool Engine::Impl::take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot) {
+    host_pages.clear();
+    host_slot = -1;
+    for (int i = 0; i < pages; ++i) {
+        const int h = kv->allocate_host();
+        if (h < 0)
+            break;
+        host_pages.push_back(h);
+    }
+    if (int(host_pages.size()) == pages && slots > 0)
+        host_slot = states->allocate_host();
+    if (int(host_pages.size()) == pages && (slots == 0 || host_slot >= 0))
+        return true;
+    for (int32_t h : host_pages)
+        kv->release_host(h);
+    host_pages.clear();
+    host_slot = -1;
+    return false;
+}
+
+// Running sequences' slots move down to the lowest free ids (a device copy each), then StateSlots shrink to just above
+// the highest slot held (behind the host fence).
+void Engine::Impl::shrink_states_to_held() {
+    const auto move_down = [&](int& slot) {
+        if (slot < 0)
+            return;
+        const int low = states->allocate();
+        if (low >= 0 && low < slot) {
+            states->copy(low, slot, *stream);
+            states->release(slot);
+            slot = low;
+        } else if (low >= 0) {
+            states->release(low);
+        }
+    };
+    int top = cache->max_slot();
+    for (Sequence& s : running) {
+        if (s.done)
+            continue;
+        move_down(s.slot);
+        move_down(s.tip_slot);
+        top = std::max({top, s.slot, s.tip_slot});
+    }
+    const int n_slots = std::max(1, top + 1);
+    if (states->n_slots() <= n_slots)
+        return;
+    const int old_slots = states->n_slots();
+    stream->sync(); // the copies above read slots past n_slots
+    if (Status st = states->resize(n_slots); !st)
+        fatal("elastic: StateSlots shrink failed: {}", st.error().message);
+    record_snapshot();
+    log_info("elastic: states {} -> {} slots (the highest held, cached tips moved to RAM)", old_slots, n_slots);
+}
+
+// A state slot for a snapshot, or -1 when none can be had: snapshots are best effort.
+int Engine::Impl::take_slot() {
+    return make_room(0, 1) ? states->allocate() : -1;
+}
+
+void Engine::Impl::give_back(const PrefixCache::Freed& f) {
+    for (int32_t page : f.pages)
+        kv->release(page);
+    for (int32_t page : f.host_pages)
+        kv->release_host(page);
+    for (int slot : f.slots)
+        states->release(slot);
+    for (int slot : f.host_slots)
+        states->release_host(slot);
+}
+
+// Shrinks KV and StateSlots back to their idle hysteresis floors, or to just above the highest page and slot the
+// prefix cache holds (cached prefixes survive idle: that is the time between agent turns), and reclaims freed chunks
+// into MoeExecutor.
 void Engine::Impl::shrink_at_idle() {
     return_prefill_workspace();
-    if (kv->n_pages() <= initial_kv_pages && states->n_slots() <= 1)
+    const int kv_floor = std::max(initial_kv_pages, cache ? cache->max_page() + 1 : 0);
+    const int st_floor = std::max(1, cache ? cache->max_slot() + 1 : 0);
+    if (kv->n_pages() <= kv_floor && states->n_slots() <= st_floor) {
+        record_snapshot();
         return;
+    }
     const int old_pages = kv->n_pages();
     const int old_slots = states->n_slots();
     const uint64_t old_cache = moe->cache_bytes();
 
     stream->sync();
-    if (kv->n_pages() > initial_kv_pages) {
-        if (Status st = kv->resize(initial_kv_pages); !st)
+    if (kv->n_pages() > kv_floor) {
+        if (Status st = kv->resize(kv_floor); !st)
             fatal("elastic: idle KV shrink failed: {}", st.error().message);
     }
-    if (states->n_slots() > 1) {
-        if (Status st = states->resize(1); !st)
+    if (states->n_slots() > st_floor) {
+        if (Status st = states->resize(st_floor); !st)
             fatal("elastic: idle StateSlots shrink failed: {}", st.error().message);
     }
 
@@ -808,31 +966,68 @@ std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t s
 bool Engine::Impl::grow_pages(Sequence& s, int64_t end_pos) {
     if (end_pos > plan.max_context)
         return false;
-    while (int64_t(s.pages.size()) * kPageTokens < end_pos) {
-        int page = kv->allocate();
-        if (page < 0 && kv->n_pages() < kv->max_pages()) {
-            const int need = kv->used_pages() + 1;
-            const int stepped = std::min(kv->max_pages(), ((need + kv_step_pages - 1) / kv_step_pages) * kv_step_pages);
-            if (!ensure_elastic_capacity(stepped, states->n_slots()))
-                (void)ensure_elastic_capacity(need, states->n_slots());
-            page = kv->allocate();
-        }
-        if (page < 0)
-            return false;
-        s.pages.push_back(page);
-    }
+    const int need = pages_for(end_pos) - int(s.pages.size());
+    if (need > 0 && !make_room(need, 0))
+        return false;
+    while (int64_t(s.pages.size()) * kPageTokens < end_pos)
+        s.pages.push_back(kv->allocate());
     return true;
 }
 
+// Stop, Length and Cancelled give the cache the request's tip, if prefill wrote it: its tokens and pages up
+// to T and the snapshot there, as a VRAM tip. The tip the request resumed from becomes an older snapshot: into RAM
+// when it is far enough past the previous one, else discarded. Then everything the cache didn't take is freed.
 void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     if (ple_ahead.valid && ple_ahead.seq_id == s.id)
         cancel_ple_ahead();
-    s.channel->finish(
-        {.reason = reason, .error = std::move(error), .prompt_tokens = s.n_prompt, .completion_tokens = s.n_generated});
-    for (int page : s.pages)
+    s.channel->finish({.reason = reason,
+                       .error = std::move(error),
+                       .prompt_tokens = s.n_prompt,
+                       .completion_tokens = s.n_generated,
+                       .cached_tokens = s.cached_tokens});
+    // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
+    size_t own_from = size_t(s.cached_tokens / kPageTokens);
+    std::vector<int32_t> dups;
+    if (cache && reason != FinishReason::Error && s.tip_written) {
+        const size_t n_tip = size_t(s.tip / kPageTokens);
+        PrefixCache::Inserted r = cache->insert_tip(std::span(s.tokens).first(size_t(s.tip)),
+                                                    std::span(s.pages).first(n_tip), s.tip_slot, s.lock);
+        give_back(r.freed);
+        if (r.took_slot)
+            s.tip_slot = -1;
+        dups = std::move(r.dups);
+        own_from = n_tip;
+        if (cache->keeps(s.resumed)) {
+            const PrefixCache::Snapshot old = cache->snapshot(s.resumed);
+            int host_slot = -1;
+            if (old.at == PageLocation::Vram) {
+                // The node is on this sequence's locked path, so dropping RAM entries for room never touches it.
+                std::vector<int32_t> none;
+                while (!take_ram(0, 1, none, host_slot))
+                    if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty())
+                        give_back(f);
+                    else
+                        break;
+                if (host_slot >= 0)
+                    states->copy_to_host(old.slot, host_slot, *stream);
+            }
+            give_back(cache->retire(s.resumed, host_slot));
+        } else if (cache->snapshot(s.resumed).tip) {
+            give_back(cache->retire(s.resumed, -1));
+        }
+    }
+    if (cache)
+        cache->release(s.lock);
+    s.lock = nullptr;
+    s.resumed = nullptr;
+    for (size_t i = own_from; i < s.pages.size(); ++i)
+        kv->release(s.pages[i]);
+    for (int32_t page : dups)
         kv->release(page);
     s.pages.clear();
-    states->release(s.slot);
+    for (int slot : {s.slot, s.tip_slot})
+        if (slot >= 0)
+            states->release(slot);
     s.done = true;
 }
 
@@ -855,18 +1050,10 @@ kernels::SamplingParams Engine::Impl::sampling_of(const Sequence& s) const {
     return p;
 }
 
-int Engine::Impl::reserved_pages_running() const {
-    int sum = 0;
-    for (const Sequence& s : running) {
-        if (s.done)
-            continue;
-        const int prompt_pages = (s.n_prompt + kPageTokens - 1) / kPageTokens;
-        sum += std::max(int(s.pages.size()), prompt_pages);
-    }
-    return sum;
-}
-
-void Engine::Impl::admit(Pending p) {
+// A hit restores the cached snapshot into the live slot with a copy and starts the page table with the cached pages,
+// so prefill starts at P (ARCHITECTURE.md 4). Pages and a snapshot in RAM are copied back first (make_room made room
+// for the pages).
+void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     Sequence s;
     s.id = ++next_seq_id;
     s.channel = std::move(p.channel);
@@ -876,10 +1063,50 @@ void Engine::Impl::admit(Pending p) {
     s.slot = states->allocate();
     if (s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
-    states->reset(s.slot, *stream);
+    if (hit.tokens > 0) {
+        const bool from_ram = !hit.host_pages.empty() || hit.snapshot_at == PageLocation::Host;
+        const Stopwatch restore;
+        if (!hit.host_pages.empty()) {
+            std::vector<int32_t> pages;
+            for (size_t i = 0; i < hit.host_pages.size(); ++i) {
+                pages.push_back(kv->allocate());
+                if (pages.back() < 0)
+                    fatal("Engine: no free KV page to restore a cached prefix into");
+            }
+            kv->copy_to_vram(hit.host_pages, pages, *stream);
+            give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
+            hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
+        }
+        if (hit.snapshot_at == PageLocation::Host)
+            states->copy_to_vram(hit.snapshot_slot, s.slot, *stream);
+        else
+            states->copy(s.slot, hit.snapshot_slot, *stream);
+        if (from_ram) {
+            stream->sync(); // to time it: the prefill waits for these copies anyway
+            log_info("prefix cache: restored {} tokens from RAM ({} pages{}) in {:.1f} ms", hit.tokens,
+                     hit.host_pages.size(), hit.snapshot_at == PageLocation::Host ? " and the snapshot" : "",
+                     restore.elapsed_ms());
+        }
+    } else {
+        states->reset(s.slot, *stream);
+    }
+    s.pages = std::move(hit.pages);
+    s.n_done = hit.tokens;
+    s.cached_tokens = hit.tokens;
+    s.channel->admitted(hit.tokens);
+    s.lock = s.resumed = hit.lock;
+    if (cache)
+        s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     running.push_back(std::move(s));
+}
+
+// Where a prefill chunk from `start` may end: the prompt end, or the tip T when the chunk starts off a page boundary
+// (gdn_chunked's in-chunk snapshot lands on multiples of 64 from the chunk start, so there the state at T is copied
+// after a chunk that ends at T).
+int64_t Engine::Impl::chunk_limit(const Sequence& s, int64_t start) const {
+    return cache && !s.tip_written && s.tip > start && start % kPageTokens != 0 ? s.tip : s.n_prompt;
 }
 
 void Engine::Impl::prefill_step(Sequence& s) {
@@ -892,11 +1119,18 @@ void Engine::Impl::prefill_step(Sequence& s) {
         }
     }
     bool streamed = false;
-    const int n = choose_prefill_chunk(s.n_prompt - start, others_decoding, streamed, /*allow_probe=*/true);
+    const int n = choose_prefill_chunk(start, chunk_limit(s, start), others_decoding, streamed, /*allow_probe=*/true);
     if (!grow_pages(s, start + n)) {
         finish(s, FinishReason::Length);
         return;
     }
+    // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
+    // prefill workspace borrows from the expert cache).
+    const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
+    if (tip_here && s.tip_slot < 0)
+        s.tip_slot = take_slot();
+    const bool hook = tip_here && s.tip_slot >= 0 && start % kPageTokens == 0;
+    const bool copy_after = tip_here && s.tip_slot >= 0 && !hook && s.tip == start + n;
     if (Status st = prepare_prefill_workspace(n, streamed); !st) {
         log_error("engine: prefill workspace resize failed: {}", st.error().message);
         finish(s, FinishReason::Error, st.error().message);
@@ -925,7 +1159,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const int64_t end_pos = start + n;
     if (ple_rows && end_pos < s.n_prompt) {
         bool next_streamed = false;
-        const int next_n = choose_prefill_chunk(s.n_prompt - end_pos, others_decoding, next_streamed);
+        const int next_n = choose_prefill_chunk(end_pos, chunk_limit(s, end_pos), others_decoding, next_streamed);
         if (next_n > 0) {
             next_ahead = {.seq = &s,
                           .start_pos = end_pos,
@@ -942,7 +1176,9 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .n_tokens = n,
                        .start_pos = start,
                        .kv_pages = s.pages,
-                       .ple_prev_tokens = predecessors(s, start, step_prev.data())}};
+                       .ple_prev_tokens = predecessors(s, start, step_prev.data()),
+                       .snapshot_slot = hook ? s.tip_slot : -1,
+                       .snapshot_pos = hook ? s.tip : -1}};
     const bool last = end_pos == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
     auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, prefetched_raw,
@@ -953,6 +1189,9 @@ void Engine::Impl::prefill_step(Sequence& s) {
         return;
     }
     s.n_done += n;
+    if (copy_after)
+        states->copy(s.tip_slot, s.slot, *stream);
+    s.tip_written = s.tip_written || hook || copy_after;
     if (last)
         take_token(s, ids.value()[0]);
 }
@@ -1040,7 +1279,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const Stopwatch timer;
     const EngineOptions& o = options;
     if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
-        o.max_context > std::numeric_limits<int>::max() - kPageTokens)
+        o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
         return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
                           o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
@@ -1092,6 +1331,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           "{:.0f} MiB of RAM free",
                           o.keep_free_ram_bytes >> 20, mib(int64_t(ram_total)));
     const uint64_t ram_budget = ram_total - o.keep_free_ram_bytes;
+    plan.ram_budget = ram_budget;
     log_info("memory plan: RAM budget {:.2f} GiB: total {:.2f} GiB minus --keep-free-ram-mib {}, capped by what is "
              "available when the experts are pinned",
              gib(int64_t(ram_budget)), gib(int64_t(ram_total)), o.keep_free_ram_bytes >> 20);
@@ -1106,6 +1346,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const CpuInfo cpu = detect_cpu();
     AM_TRY(ExpertStore store, ExpertStore::load(m.model->moe_layers(), cpu, ram_budget));
     m.store.emplace(std::move(store));
+    plan.ram_pinned = m.store->bytes(); // the other pinned buffers (staging, PLE rows) are a few MiB
     if (const TensorInfo* table = m.model->weights().global.ple_table) {
         AM_CHECK(gpu::probe_memops(o.device));
         AM_TRY(gpu::Doorbell db, gpu::Doorbell::create());
@@ -1186,6 +1427,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
                           mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
+    // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
+    const int seq_slots = o.prefix_cache ? 2 : 1;
     const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.store, cap, max_cache_req);
     if (moe_scratch == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
@@ -1284,17 +1527,20 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                                      ? 0
                                      : max_pf_model_chunks + max_pf_moe_chunks;
     const size_t max_useful_chunks = ceil_div(size_t(est_max_pages) * kv_page_bytes, unit) +
-                                     ceil_div(size_t(cap) * state_bytes, unit) +
+                                     ceil_div(size_t(cap * seq_slots) * state_bytes, unit) +
                                      MoeExecutor::cache_chunks_for(*m.store, max_cache_req, unit) + max_pf_chunks;
     size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
-    const size_t one_state_chunks = ceil_div(state_bytes, unit);
+    if (o.max_pool_bytes > 0)
+        pool_chunks = std::min(pool_chunks, size_t(o.max_pool_bytes / unit));
+    // One sequence at max_context holds its state slots next to its KV (cached tips move to RAM first).
+    const size_t one_state_chunks = ceil_div(size_t(seq_slots) * state_bytes, unit);
     const size_t min_kv_chunks = ceil_div(kv_page_bytes, unit);
     const size_t min_pool_chunks = floor_chunks + one_state_chunks + min_kv_chunks;
     if (pool_chunks < min_pool_chunks)
         return make_error("too little memory for the minimum configuration: the elastic pool needs at least {:.0f} MiB "
-                          "(expert cache floor + 1 state slot + 1 KV page), but {:.0f} MiB of the {:.0f} MiB budget "
+                          "(expert cache floor + {} state slots + 1 KV page), but {:.0f} MiB of the {:.0f} MiB budget "
                           "is left after dense weights, step buffers and warm-up; lower --keep-free-vram-mib",
-                          mib(int64_t(min_pool_chunks * unit)), mib(int64_t(pool_chunks * unit)),
+                          mib(int64_t(min_pool_chunks * unit)), seq_slots, mib(int64_t(pool_chunks * unit)),
                           mib(int64_t(plan.budget)));
 
     // cuMemCreate of thousands of 2 MiB chunks carries small driver page-table overhead; if the full budget OOMs or
@@ -1333,10 +1579,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         const size_t req_kv_chunks = ceil_div(size_t(req_pages) * kv_page_bytes, unit);
         if (floor_chunks + one_state_chunks + req_kv_chunks > pool_chunks)
             return make_error("--max-context {} ({} pages, {:.2f} GiB KV) does not fit in the {:.2f} GiB elastic "
-                              "VRAM pool alongside the {:.2f} GiB expert cache floor and 1 state slot (max fitting "
+                              "VRAM pool alongside the {:.2f} GiB expert cache floor and {} state slots (max fitting "
                               "context: {} tokens); lower --max-context or --keep-free-vram-mib",
                               o.max_context, req_pages, gib(int64_t(req_kv_chunks * unit)),
-                              gib(int64_t(plan.elastic_pool)), gib(int64_t(floor_chunks * unit)),
+                              gib(int64_t(plan.elastic_pool)), gib(int64_t(floor_chunks * unit)), seq_slots,
                               max_kv_pages_by_vram * kPageTokens);
         max_pages = req_pages;
     } else {
@@ -1357,8 +1603,24 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                                       m.prefill_limits(std::max(m.prefill_max_tokens, cap), plan.max_context)));
     AM_TRY(KvPool kv, KvPool::create(*m.chunk_pool, kvg, max_pages, m.initial_kv_pages));
     m.kv.emplace(std::move(kv));
-    AM_TRY(StateSlots states, StateSlots::create(*m.chunk_pool, c.state_layout(), cap, /*initial_slots=*/1));
+    // Slot VA: the running sequences' slots, and with the prefix cache as many tips as the whole pool could hold.
+    const int max_slots =
+        o.prefix_cache ? std::max(cap * seq_slots, int(std::min<size_t>(pool_chunks * unit / state_bytes, 1 << 20)))
+                       : cap;
+    AM_TRY(StateSlots states, StateSlots::create(*m.chunk_pool, c.state_layout(), max_slots, /*initial_slots=*/1));
     m.states.emplace(std::move(states));
+    if (o.prefix_cache) {
+        // The RAM tier: what the pinned experts leave of the RAM budget, capped by what is available now. Blocks hold
+        // one snapshot or whole KV pages.
+        AM_TRY(const uint64_t available, available_ram_bytes());
+        plan.ram_tier = std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
+        const size_t page_bytes = m.kv->page_stride_bytes();
+        const size_t block = std::max<size_t>(1, ceil_div(m.states->bytes_per_slot(), page_bytes)) * page_bytes;
+        m.host_tier.emplace(plan.ram_tier, block);
+        m.kv->attach_host(*m.host_tier);
+        m.states->attach_host(*m.host_tier);
+        m.cache.emplace(kPageTokens, o.older_snapshot_spacing);
+    }
 
     const size_t free_for_cache = m.chunk_pool->free_chunks();
     if (MoeExecutor::cache_chunks_for(*m.store, plan.cache_floor, unit) > free_for_cache)
@@ -1524,8 +1786,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     log_info("memory plan:   KV {:.2f} GiB mapped ({} / {} tokens, {} / {} pages x {} QSA layers)",
              gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, m.initial_kv_pages, max_pages,
              kvg.n_attn_layers);
-    log_info("memory plan:   states {:.2f} GiB mapped (1 / {} slots x {:.1f} MiB)", gib(int64_t(plan.states)), cap,
-             mib(int64_t(m.states->bytes_per_slot())));
+    log_info("memory plan:   states {:.2f} GiB mapped (1 / {} slots x {:.1f} MiB)", gib(int64_t(plan.states)),
+             max_slots, mib(int64_t(m.states->bytes_per_slot())));
     log_info("memory plan:   expert cache {:.2f} GiB logical, {:.2f} GiB mapped ({}; floor {:.2f} GiB); {} chunks free",
              gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
              o.cache_bytes > 0 ? "capped by --debug cache-mib" : "reclaims all remaining chunks",
@@ -1533,6 +1795,26 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     log_info("memory plan: unaccounted {:.0f} MiB (measured use minus the regions: kernel local memory, allocation "
              "rounding); {:.0f} MiB of the budget left free",
              mib(plan.unaccounted), mib(plan.left));
+    if (m.cache) {
+        const MoeCacheStats stats = m.moe->stats(m.stream->get());
+        int expert_slots = 0;
+        for (const MoeCacheStats::Pool& pool : stats.pools)
+            expert_slots += pool.slots;
+        const double slot_bytes = expert_slots > 0 ? double(m.moe->cache_bytes()) / expert_slots : 0.0;
+        log_info("prefix cache: one snapshot per request at its turn edge (the last page boundary {} "
+                 "tokens or more before the prompt end), {} B ({:.1f} MiB) = {:.1f} expert slots of {:.2f} MiB (the "
+                 "cache's mean); conversation tips stay in VRAM until a request needs the memory, older snapshots "
+                 "live in RAM at least {} tokens apart",
+                 PrefixCache::kTurnEdgeMargin, m.states->bytes_per_slot(), mib(int64_t(m.states->bytes_per_slot())),
+                 slot_bytes > 0.0 ? double(m.states->bytes_per_slot()) / slot_bytes : 0.0,
+                 slot_bytes / double(1 << 20), o.older_snapshot_spacing);
+        log_info("prefix cache: RAM tier {:.2f} GiB (the RAM budget {:.2f} GiB minus {:.2f} GiB of pinned experts, "
+                 "capped by available RAM), pinned memory in blocks of {:.1f} MiB pinned on first use",
+                 gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)), gib(int64_t(plan.ram_pinned)),
+                 mib(int64_t(m.host_tier->block_bytes())));
+    } else {
+        log_info("prefix cache: off (--debug prefix-cache=off)");
+    }
     log_info("engine: ready in {:.0f} ms", timer.elapsed_ms());
     return Engine(std::move(impl));
 }
@@ -1643,17 +1925,17 @@ void Engine::run() {
                                       .completion_tokens = 0});
                 continue;
             }
-            const int prompt_pages = (int(cand.request.prompt.size()) + kPageTokens - 1) / kPageTokens;
-            const int min_pages = m.reserved_pages_running() + prompt_pages;
-            const int needed_slots = int(m.running.size()) + 1;
-            bool fits = false;
-            if (min_pages <= m.kv->max_pages()) {
-                const int want_pages = std::min(
-                    m.kv->max_pages(), ((min_pages + 1 + m.kv_step_pages - 1) / m.kv_step_pages) * m.kv_step_pages);
-                fits = m.ensure_elastic_capacity(want_pages, needed_slots) ||
-                       m.ensure_elastic_capacity(min_pages, needed_slots);
-            }
-            if (!fits) {
+            // KV for the prompt past the cached prefix and for the running prompts' pages not allocated yet, and the
+            // live state slot. The hit stays locked while room is made, so it can't be evicted for it.
+            PrefixCache::Match hit = m.cache ? m.cache->match(cand.request.prompt) : PrefixCache::Match{};
+            // A hit's pages in RAM come back into VRAM pages.
+            int pages = pages_for(int64_t(cand.request.prompt.size())) - int(hit.pages.size());
+            for (const Sequence& s : m.running)
+                if (!s.done)
+                    pages += std::max(0, pages_for(s.n_prompt) - int(s.pages.size()));
+            if (!m.make_room(pages, 1)) {
+                if (m.cache)
+                    m.cache->release(hit.lock);
                 if (m.running.empty()) {
                     cand.channel->finish({.reason = FinishReason::Error,
                                           .error = "prompt does not fit in elastic VRAM",
@@ -1666,7 +1948,7 @@ void Engine::run() {
                 m.queue.push_front(std::move(cand));
                 break;
             }
-            m.admit(std::move(cand));
+            m.admit(std::move(cand), std::move(hit));
         }
 
         for (Sequence& s : m.running)

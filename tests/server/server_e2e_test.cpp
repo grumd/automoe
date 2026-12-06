@@ -159,6 +159,7 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     CHECK(usage["prompt_tokens"] == prompt_tokens);
     CHECK(usage["completion_tokens"].get<int>() > 0);
     CHECK(usage["total_tokens"] == usage["prompt_tokens"].get<int>() + usage["completion_tokens"].get<int>());
+    CHECK(usage["prompt_tokens_details"]["cached_tokens"] == 0); // shorter than a KV page: nothing to reuse
 
     Json with_usage = france;
     with_usage["stream_options"] = {{"include_usage", true}};
@@ -172,6 +173,27 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     CHECK(streamed.events.back()["choices"].empty());
     CHECK(streamed.events.back()["usage"] == usage);
     CHECK(streamed.events.front()["id"] == streamed.events.back()["id"]);
+
+    // The prefix cache: a prompt asked twice resumes from the first one's tip, its turn edge.
+    {
+        std::string text;
+        for (int i = 0; i < 40; ++i)
+            text += "Line " + std::to_string(i) + " of a long note about the prefix cache. ";
+        const Json note = ask((text + "How many lines were there? Answer with a number.").c_str());
+        const size_t n = tok.encode(must(tmpl.apply(note, true)), true).size();
+        const Reply first = post(cli, note);
+        const Reply second = post(cli, note);
+        REQUIRE(first.status == 200);
+        REQUIRE(second.status == 200);
+        CHECK(first.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+        // The first request's tip: its turn edge.
+        CHECK(second.body["usage"]["prompt_tokens_details"]["cached_tokens"] == (n - 16) / 64 * 64);
+        // Not the same content: the hit runs another step schedule, which can flip a near-tie.
+        CHECK(second.body["usage"]["prompt_tokens"] == n);
+        CHECK(second.body["usage"]["completion_tokens"].get<int>() > 0);
+        CHECK(second.body["choices"][0]["message"]["role"] == "assistant");
+        CHECK(second.body["choices"][0]["finish_reason"].is_string());
+    }
 
     // A stop string ends the reply before it; max_tokens ends it with "length"; ignore_eos runs to max_tokens.
     Json stop = france;

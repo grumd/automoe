@@ -18,7 +18,7 @@ namespace am {
 
 // Paged KV storage for QSA attention layers (all K, V, raw indexer K, and pooled indexer K are F16).
 // A page holds `page_tokens` positions of every attention layer, so one page id serves all layers.
-// Pages carry a location so a RAM tier can be added later without changing callers.
+// Pages live in VRAM or, moved out by the prefix cache, in the RAM tier, with ids of their own there.
 struct KvGeometry {
     int n_attn_layers = 0;
     int page_tokens = 0; // must be positive and a multiple of compress_ratio
@@ -32,6 +32,32 @@ struct KvGeometry {
 };
 
 enum class PageLocation : uint8_t { Vram, Host };
+
+// The RAM tier: pinned host memory for KV pages and snapshot slots moved out of VRAM. Blocks of one size
+// are pinned on first use, up to a byte budget, and stay pinned (freeing pinned memory can synchronize the device).
+// KvPool and StateSlots carve their RAM pages and slots from free blocks. Pinned, not pageable: copies are then
+// asynchronous on the stream (has the measurement). It must outlive the pools attached to it.
+class HostTier {
+public:
+    HostTier(uint64_t budget_bytes, size_t block_bytes);
+    HostTier(HostTier&&) noexcept;
+    HostTier& operator=(HostTier&&) noexcept;
+    ~HostTier();
+
+    uint64_t budget_bytes() const;
+    size_t block_bytes() const;
+    uint64_t pinned_bytes() const; // blocks pinned so far
+    uint64_t used_bytes() const;   // blocks holding pages or slots
+
+    // The lowest free block, pinning a new one within the budget; -1 when the budget is used up or pinning fails.
+    int acquire();
+    void release(int block);
+    char* block(int id) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 class KvPool {
 public:
@@ -68,9 +94,19 @@ public:
     uint16_t* idx_pool_base(int attn_layer) const;
     int64_t idx_pool_page_stride() const;
 
-    int allocate(); // -1 when full
+    int allocate(); // the lowest free page, -1 when full
     void release(int page);
-    PageLocation location(int page) const;
+
+    // RAM tier (PageLocation::Host): pages in `tier`'s blocks, with ids of their own. Attach once before use.
+    void attach_host(HostTier& tier);
+    int allocate_host(); // -1 when the tier is full
+    void release_host(int host_page);
+    int used_host_pages() const;
+    // Copies whole pages pairwise on `stream`; stream order fences the reuse of the ids either side frees after.
+    void copy_to_host(std::span<const int32_t> pages, std::span<const int32_t> host_pages,
+                      const gpu::Stream& stream) const;
+    void copy_to_vram(std::span<const int32_t> host_pages, std::span<const int32_t> pages,
+                      const gpu::Stream& stream) const;
 
 private:
     struct Impl;
@@ -138,7 +174,7 @@ public:
     // >= n_slots is currently allocated.
     Status resize(int n_slots);
 
-    int allocate(); // -1 when full
+    int allocate(); // the lowest free slot, -1 when full
     void release(int slot);
 
     // Typed per-layer base pointers; slot s is at base(l) + s * *_slot_stride().
@@ -151,6 +187,14 @@ public:
 
     void reset(int slot, const gpu::Stream& stream) const;
     void copy(int dst_slot, int src_slot, const gpu::Stream& stream) const;
+
+    // RAM tier (as KvPool's): slots in `tier`'s blocks, with ids of their own.
+    void attach_host(HostTier& tier);
+    int allocate_host(); // -1 when the tier is full
+    void release_host(int host_slot);
+    int used_host_slots() const;
+    void copy_to_host(int slot, int host_slot, const gpu::Stream& stream) const;
+    void copy_to_vram(int host_slot, int slot, const gpu::Stream& stream) const;
 
     // On-device commit: for each seq in [0, n_seqs), when L = n_accepted_dev[seq] > 0, copies the
     // (L - 1)-th stashed entry from `scratch` into slot_ids_dev[seq] for all GDN states, GDN conv

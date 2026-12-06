@@ -2,6 +2,7 @@
 // - ple_gate vs CPU fp64 reference (s == 0, |s| < 1e-6, negative s, T = 0, 1, 7, 512, scalar & float4 paths)
 // - ple_conv_silu vs CPU fp64 reference: single-shot vs multi-chunk prefill, multi-seq, fused residual add,
 //   general fallback, non-mutating verify (W = 4) + commit(L = 0, 2, 4), and CUDA graph capture/replay.
+// - ple_conv_silu's snapshot is bit-identical to the history after a chunk ending at the snapshot.
 
 #include "../gpu/gpu_test.h"
 #include "gpu/device.h"
@@ -269,8 +270,8 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // T == 0 is a no-op.
-    kernels::ple_conv_silu(nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 1, 0, 256,
-                           4, 3, stream.get());
+    kernels::ple_conv_silu(nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, -1, nullptr,
+                           0, 1, 0, 256, 4, 3, stream.get());
     stream.sync();
 
     // 1. Single-shot vs multi-chunk prefill equivalence (T = 64 -> exercises long prefill path vs chunks 1,3,7,13,40).
@@ -305,7 +306,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
 
         kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state_single.data()),
                                slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out_single.data()), nullptr,
-                               nullptr, nullptr, 0, 0, n_seqs, T, C, K, D, stream.get());
+                               nullptr, nullptr, 0, 0, -1, nullptr, 0, n_seqs, T, C, K, D, stream.get());
         const auto got_single = download<float>(d_out_single, ref_out.size(), stream);
         const auto state_single = download<float>(d_state_single, init_state.size(), stream);
         CHECK(rel_rms(got_single, ref_out) < 1e-6);
@@ -325,7 +326,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
             auto d_oc = must(gpu::DeviceBuffer::create(0, xc.size() * sizeof(float)));
             kernels::ple_conv_silu(as<float>(d_xc.data()), as<uint16_t>(d_w.data()), as<float>(d_state_chunked.data()),
                                    slot_stride, as<int32_t>(d_slots.data()), as<float>(d_oc.data()), nullptr, nullptr,
-                                   nullptr, 0, 0, n_seqs, chunk, C, K, D, stream.get());
+                                   nullptr, 0, 0, -1, nullptr, 0, n_seqs, chunk, C, K, D, stream.get());
             const auto oc = download<float>(d_oc, xc.size(), stream);
             for (int64_t s = 0; s < n_seqs; ++s) {
                 std::memcpy(got_chunked.data() + size_t((s * T + pos) * C), oc.data() + size_t(s * chunk * C),
@@ -345,7 +346,8 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
         auto d_state_fused = upload(init_state, stream);
         kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state_fused.data()),
                                slot_stride, as<int32_t>(d_slots.data()), nullptr, as<float>(d_gated.data()),
-                               as<float>(d_res.data()), nullptr, 0, 0, n_seqs, T, C, K, D, stream.get());
+                               as<float>(d_res.data()), nullptr, 0, 0, -1, nullptr, 0, n_seqs, T, C, K, D,
+                               stream.get());
         const auto got_res = download<float>(d_res, ref_out.size(), stream);
         std::vector<float> exp_res(ref_out.size());
         for (size_t i = 0; i < ref_out.size(); ++i)
@@ -376,7 +378,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
         auto d_out = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
         kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state.data()), slot_stride,
                                as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, nullptr, nullptr, 0, 0,
-                               n_seqs, T, C, K, D, stream.get());
+                               -1, nullptr, 0, n_seqs, T, C, K, D, stream.get());
         CHECK(rel_rms(download<float>(d_out, ref_out.size(), stream), ref_out) < 1e-6);
         CHECK(max_abs(download<float>(d_state, init_state.size(), stream), ref_state) < 1e-6);
     }
@@ -407,7 +409,8 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
         // Capture verify + commit in a CUDA graph? First verify alone to assert state is untouched.
         kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state.data()), slot_stride,
                                as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, nullptr,
-                               as<float>(d_stash.data()), stash_stride, W, n_seqs, W, C, K, D, stream.get());
+                               as<float>(d_stash.data()), stash_stride, W, -1, nullptr, 0, n_seqs, W, C, K, D,
+                               stream.get());
 
         // Committed state must be bit-identical to init_state before commit!
         CHECK(download<float>(d_state, init_state.size(), stream) == init_state);
@@ -466,7 +469,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
                           as<float>(d_gated.data()), nullptr, n_seqs, gHc, gD, stream.get());
         kernels::ple_conv_silu(as<float>(d_gated.data()), as<uint16_t>(d_w.data()), as<float>(d_st_e.data()),
                                slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out_e.data()), nullptr, nullptr,
-                               nullptr, 0, 0, n_seqs, 1, C, K, D, stream.get());
+                               nullptr, 0, 0, -1, nullptr, 0, n_seqs, 1, C, K, D, stream.get());
 
         // Captured graph replay.
         gpu::Graph::begin_capture(stream);
@@ -474,11 +477,83 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
                           as<float>(d_gated.data()), nullptr, n_seqs, gHc, gD, stream.get());
         kernels::ple_conv_silu(as<float>(d_gated.data()), as<uint16_t>(d_w.data()), as<float>(d_st_g.data()),
                                slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out_g.data()), nullptr, nullptr,
-                               nullptr, 0, 0, n_seqs, 1, C, K, D, stream.get());
+                               nullptr, 0, 0, -1, nullptr, 0, n_seqs, 1, C, K, D, stream.get());
         gpu::Graph ple_graph = must(gpu::Graph::end_capture(stream));
         ple_graph.launch(stream, 1);
         CHECK(download<float>(d_out_g, size_t(n_seqs * C), stream) ==
               download<float>(d_out_e, size_t(n_seqs * C), stream));
         CHECK(download<float>(d_st_g, init_state.size(), stream) == download<float>(d_st_e, init_state.size(), stream));
+    }
+}
+
+TEST_CASE("ple_conv_silu snapshot at P is bit-identical to the history after a chunk ending at P") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_seqs = 2;
+    constexpr int64_t C = 256;
+    const std::vector<int32_t> slot_ids{1, 2};
+    auto d_slots = upload(slot_ids, stream);
+
+    struct Shape {
+        int64_t T, K, D;
+    };
+    // Kernel 4 / dilation 3 (hist 9): T > 32 runs the long kernels, T <= 32 the short one; kernel 3 / dilation 2 runs
+    // the general kernel.
+    for (const Shape sh : {Shape{80, 4, 3}, Shape{24, 4, 3}, Shape{40, 3, 2}}) {
+        const int64_t hist = (sh.K - 1) * sh.D;
+        const int64_t slot_stride = hist * C + 64;
+        const auto x = random_floats(size_t(n_seqs * sh.T * C), 501 + uint64_t(sh.T));
+        const auto w_f32 = random_floats(size_t(C * sh.K), 502);
+        std::vector<uint16_t> w(w_f32.size());
+        for (size_t i = 0; i < w.size(); ++i)
+            w[i] = f32_to_fp16_bits(w_f32[i]);
+        const auto init_state = random_floats(size_t(3 * slot_stride), 503);
+        auto d_x = upload(x, stream);
+        auto d_w = upload(w, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+
+        // The chunk without a snapshot: its outputs and final history must not change when one is taken.
+        auto d_state_plain = upload(init_state, stream);
+        kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state_plain.data()),
+                               slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, nullptr,
+                               nullptr, 0, 0, -1, nullptr, 0, n_seqs, sh.T, C, sh.K, sh.D, stream.get());
+        const auto out_plain = download<float>(d_out, x.size(), stream);
+        const auto state_plain = download<float>(d_state_plain, init_state.size(), stream);
+
+        // At the chunk end, deep inside it, and closer to the chunk start than the history (old history mixed in).
+        for (const int64_t P : {sh.T, sh.T / 2 + 1, int64_t(1), hist - 2}) {
+            CAPTURE(sh.T);
+            CAPTURE(sh.K);
+            CAPTURE(P);
+            const int64_t snap_stride = hist * C + 128;
+            auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * snap_stride) * sizeof(float)));
+            auto d_state = upload(init_state, stream);
+            kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), as<float>(d_state.data()),
+                                   slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, nullptr,
+                                   nullptr, 0, 0, P, as<float>(d_snap.data()), snap_stride, n_seqs, sh.T, C, sh.K, sh.D,
+                                   stream.get());
+            CHECK(download<float>(d_out, x.size(), stream) == out_plain);
+            CHECK(download<float>(d_state, init_state.size(), stream) == state_plain);
+            const auto snap = download<float>(d_snap, size_t(n_seqs * snap_stride), stream);
+
+            // The reference: a chunk of the first P tokens, then the slot's history.
+            std::vector<float> x_p(size_t(n_seqs * P * C));
+            for (int64_t s = 0; s < n_seqs; ++s)
+                std::memcpy(x_p.data() + s * P * C, x.data() + s * sh.T * C, size_t(P * C) * sizeof(float));
+            auto d_xp = upload(x_p, stream);
+            auto d_op = must(gpu::DeviceBuffer::create(0, x_p.size() * sizeof(float)));
+            auto d_ref = upload(init_state, stream);
+            kernels::ple_conv_silu(as<float>(d_xp.data()), as<uint16_t>(d_w.data()), as<float>(d_ref.data()),
+                                   slot_stride, as<int32_t>(d_slots.data()), as<float>(d_op.data()), nullptr, nullptr,
+                                   nullptr, 0, 0, -1, nullptr, 0, n_seqs, P, C, sh.K, sh.D, stream.get());
+            const auto ref = download<float>(d_ref, init_state.size(), stream);
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const auto* got = snap.data() + s * snap_stride;
+                const auto* want = ref.data() + slot_ids[size_t(s)] * slot_stride;
+                CHECK(std::equal(got, got + hist * C, want));
+            }
+        }
     }
 }

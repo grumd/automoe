@@ -11,6 +11,7 @@ Channel::Events Channel::read(std::chrono::milliseconds timeout) {
     Events events;
     events.tokens.swap(tokens_);
     events.finish = finish_;
+    events.cached_tokens = cached_tokens_;
     return events;
 }
 
@@ -20,6 +21,11 @@ void Channel::cancel() {
 
 bool Channel::cancelled() const {
     return cancelled_.load(std::memory_order_relaxed);
+}
+
+void Channel::admitted(int cached_tokens) {
+    std::lock_guard lock(mu_);
+    cached_tokens_ = cached_tokens;
 }
 
 void Channel::push(int32_t token) {
