@@ -74,10 +74,13 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
 // y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
 // are left untouched), which lets one launch cover only the routes resident in a given bank. Other ids must be
-// below bank.n_matrices.
-size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes);
-void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes, float* y,
-                Workspace ws, cudaStream_t stream);
+// below bank.n_matrices. One call routes to at most max_used distinct matrices (n_matrices for an expert bank, the
+// layer's expert count for a cache with more slots): tile shapes and per-matrix work follow it, not n_matrices, and
+// the result depends only on which routes share a matrix, not on the ids themselves.
+size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
+                                  int n_routes);
+void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
+                int n_routes, float* y, Workspace ws, cudaStream_t stream);
 
 // Whether get_rows dequantizes `type` (Q8_0, IQ4_NL).
 bool gpu_gathers(QuantType type);

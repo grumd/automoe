@@ -66,9 +66,9 @@ TEST_CASE("matmul and matmul_ids give the same result when captured in a graph")
         const std::vector<float> eager_ids = test::run_matmul_ids(bank, x, ids, n_tokens, n_routes, stream);
 
         const size_t y_floats = size_t(n_tokens * n_out), y_ids_floats = y_floats * n_routes;
-        const size_t ws_bytes =
-            std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
-                     kernels::matmul_ids_workspace_bytes(QuantType::Q8_0, n_in, n_matrices, n_tokens, n_routes));
+        const size_t ws_bytes = std::max(
+            kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
+            kernels::matmul_ids_workspace_bytes(QuantType::Q8_0, n_in, n_matrices, n_matrices, n_tokens, n_routes));
         test::MatmulBuffers b = test::matmul_buffers(x.size(), y_floats + y_ids_floats, ids.size(), ws_bytes);
         gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
         gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
@@ -78,8 +78,8 @@ TEST_CASE("matmul and matmul_ids give the same result when captured in a graph")
 
         gpu::Graph::begin_capture(stream);
         kernels::matmul(w, as<float>(b.x.data()), y, n_tokens, ws, stream.get());
-        kernels::matmul_ids(bank, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes, y + y_floats,
-                            ws, stream.get());
+        kernels::matmul_ids(bank, bank.n_matrices, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes,
+                            y + y_floats, ws, stream.get());
         gpu::Graph graph = must(gpu::Graph::end_capture(stream));
         graph.launch(stream, 1);
 
@@ -97,7 +97,7 @@ TEST_CASE("workspace sizes cover every smaller token count") {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
-            const size_t ws_ids = kernels::matmul_ids_workspace_bytes(type, 2048, 256, n_tokens, 8);
+            const size_t ws_ids = kernels::matmul_ids_workspace_bytes(type, 2048, 256, 256, n_tokens, 8);
             CHECK(ws >= prev);
             CHECK(ws_ids >= prev_ids);
             prev = ws;

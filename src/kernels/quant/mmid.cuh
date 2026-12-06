@@ -1,9 +1,10 @@
 #pragma once
 
-// Route compaction for routed MMQ, ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit
-// c59af87cb91392d754ec61674829e3cd2644682c, files ggml/src/ggml-cuda/mmid.cu and mmid.cuh. MIT license,
-// Copyright (c) 2023-2026 The ggml authors.
+// Route compaction for routed MMQ. The output layout is ggml's mm_ids_helper (llama.cpp mmid.cu at commit
+// c59af87cb91392d754ec61674829e3cd2644682c, MIT license); the sort is a counting sort, so its cost doesn't grow with
+// the matrices a bank holds, only with the ones a call uses.
 
+#include <cstddef>
 #include <cstdint>
 #include <driver_types.h>
 
@@ -18,16 +19,17 @@ struct MmidTileSpec {
 };
 static_assert(sizeof(MmidTileSpec) == 16);
 
-// Sorts the n_tokens * n_routes routes in ids by matrix into compact columns:
-//   ids_src1_inv[t * n_routes + j]: the compact column of route (t, j)
-//   ids_dst[c]: the dst row t * n_routes + j of compact column c
-//   tile_spec: the first ceil(n_tokens * n_routes / tile_width) entries describe the tiles at the columns that are
-//     multiples of tile_width, the next n_experts entries hold at most one extra tile per matrix between them.
-// Routes with a negative id sort after all others into empty tiles, so MMQ skips them.
-void launch_mm_ids_helper(const int32_t* ids, int32_t* ids_src1_inv, int32_t* ids_dst, MmidTileSpec* tile_spec,
-                          int n_experts, int n_tokens, int n_routes, int tile_width, cudaStream_t stream);
-
-// Lets the helper use all of the device's shared memory; once per device at startup.
-void mm_ids_helper_init();
+// Sorts the n_rows = n_tokens * n_routes routes in ids into compact columns, matrix by matrix in the order of each
+// matrix's first route, and each matrix's routes in route order:
+//   ids_src1_inv[r]: the compact column of route r
+//   ids_dst[c]: the route of compact column c
+//   tile_spec: the first ceil(n_rows / tile_width) entries describe the tiles at the columns that are multiples of
+//     tile_width, the next max_used entries hold at most one extra tile per used matrix, in the same order.
+// The layout depends only on which routes share a matrix, not on the matrix ids. Routes with an id < 0 or
+// >= n_matrices sort after all others into empty tiles, so MMQ skips them. A call routing to more than max_used
+// matrices traps. One block; `ws` holds route_sort_workspace_bytes().
+size_t route_sort_workspace_bytes(int64_t n_matrices, int64_t max_used);
+void route_sort(const int32_t* ids, int32_t* ids_src1_inv, int32_t* ids_dst, MmidTileSpec* tile_spec, void* ws,
+                int n_matrices, int max_used, int n_rows, int tile_width, cudaStream_t stream);
 
 } // namespace am::kernels

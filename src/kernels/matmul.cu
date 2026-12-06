@@ -179,25 +179,33 @@ DenseParts carve_dense(Carver& c, Path path, int64_t n_in, int64_t n_tokens) {
     return {y, c.take<float>(mmq_fixup_bytes())};
 }
 
-// Routed MMQ adds the route sort of mm_ids_helper. Sizes cover every tile width (ids_dst is padded by J - 1,
-// tile_spec has one tile per J columns plus one per matrix).
+// Routed MMQ adds the route sort. Sizes cover every tile width (ids_dst is padded by J - 1, tile_spec has one tile
+// per J columns plus one per used matrix).
 struct RoutedParts {
     void* y;
     float* fixup;
     int32_t* ids_src1_inv;
     int32_t* ids_dst;
     MmidTileSpec* tile_spec;
+    void* sort;
     int* pairs;
 };
 
-RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices, int64_t n_tokens, int n_routes) {
+// The most matrices a call can route to: what the tile shapes and the per-matrix work are sized by.
+int64_t used_matrices(int64_t n_matrices, int64_t max_used, int64_t n_rows) {
+    return std::max<int64_t>(1, std::min({n_matrices, max_used, n_rows}));
+}
+
+RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
+                         int n_routes) {
     RoutedParts p{};
+    const int64_t n_used = used_matrices(n_matrices, max_used, n_tokens * n_routes);
     switch (path) {
     case Path::mmvq:
         p.y = c.take<void>(mmvq_y_bytes(n_in, n_tokens));
         return p;
     case Path::few: {
-        const int npairs_max = mmq_few_npairs_max(n_matrices, n_tokens, n_routes);
+        const int npairs_max = mmq_few_npairs_max(n_used, n_tokens, n_routes);
         p.y = c.take<void>(mmq_few_id_y_bytes(n_in, npairs_max));
         p.pairs = c.take<int>(size_t(npairs_max) * MMQ_FEW_PAIR_INTS * sizeof(int));
         return p;
@@ -210,7 +218,8 @@ RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices,
     p.fixup = c.take<float>(mmq_fixup_bytes());
     p.ids_src1_inv = c.take<int32_t>(size_t(n_rows) * sizeof(int32_t));
     p.ids_dst = c.take<int32_t>(size_t(n_rows + 127) * sizeof(int32_t));
-    p.tile_spec = c.take<MmidTileSpec>(size_t((n_rows + 7) / 8 + n_matrices) * sizeof(MmidTileSpec));
+    p.tile_spec = c.take<MmidTileSpec>(size_t((n_rows + 7) / 8 + n_used) * sizeof(MmidTileSpec));
+    p.sort = c.take<void>(route_sort_workspace_bytes(n_matrices, n_used));
     return p;
 }
 
@@ -305,7 +314,6 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
-    mm_ids_helper_init();
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
@@ -429,12 +437,12 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
     mul_mat_q(a, stream);
 }
 
-size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t n_tokens,
-                                  int n_routes) {
+size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t max_used,
+                                  int64_t n_tokens, int n_routes) {
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
-        carve_routed(c, path, n_in, n_matrices, n, n_routes);
+        carve_routed(c, path, n_in, n_matrices, max_used, n, n_routes);
         bytes = std::max(bytes, c.used());
     };
     const int64_t mmvq_max = kMmvqMaxTokensRouted;
@@ -446,15 +454,16 @@ size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_ma
     return bytes;
 }
 
-void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes, float* y,
-                Workspace ws, cudaStream_t stream) {
+void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
+                int n_routes, float* y, Workspace ws, cudaStream_t stream) {
     const QuantInfo& q = checked_info(bank.type, bank.n_in, "matmul_ids");
     if (n_tokens <= 0 || n_routes <= 0)
         return;
     check_call(x, ws, bank.n_out, "matmul_ids");
     const Path path = routed_path(bank, n_tokens);
     Carver c(ws.data);
-    const RoutedParts parts = carve_routed(c, path, bank.n_in, bank.n_matrices, n_tokens, n_routes);
+    const RoutedParts parts = carve_routed(c, path, bank.n_in, bank.n_matrices, max_used, n_tokens, n_routes);
+    const int64_t n_used = used_matrices(bank.n_matrices, max_used, n_tokens * n_routes);
     check_workspace(c, ws, "matmul_ids");
     const int64_t stride_row = blocks(q, bank.row_bytes, "matmul_ids");
     const int64_t stride_matrix = blocks(q, bank.matrix_bytes, "matmul_ids");
@@ -482,7 +491,7 @@ void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_
         return;
     }
     case Path::few: {
-        const int npairs_max = mmq_few_npairs_max(bank.n_matrices, n_tokens, n_routes);
+        const int npairs_max = mmq_few_npairs_max(n_used, n_tokens, n_routes);
         quantize_mmq_few_id_q8_1(x, ids, parts.y, parts.pairs, ds_layout(bank.type), bank.n_in, bank.n_in,
                                  int(bank.n_matrices), n_routes, int(n_tokens), npairs_max, stream);
         MmqFewArgs a{};
@@ -506,12 +515,12 @@ void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_
         break;
     }
 
-    // Each matrix sees n_tokens * n_routes / n_matrices columns on average.
+    // Each used matrix sees n_tokens * n_routes / n_used columns on average.
     const int64_t n_rows = n_tokens * n_routes;
     const bool fallback = mmq_needs_fallback(bank.n_out);
-    const int J = mmq_tile_width(bank.type, (n_rows + bank.n_matrices - 1) / bank.n_matrices, fallback);
-    launch_mm_ids_helper(ids, parts.ids_src1_inv, parts.ids_dst, parts.tile_spec, int(bank.n_matrices), int(n_tokens),
-                         n_routes, J, stream);
+    const int J = mmq_tile_width(bank.type, (n_rows + n_used - 1) / n_used, fallback);
+    route_sort(ids, parts.ids_src1_inv, parts.ids_dst, parts.tile_spec, parts.sort, int(bank.n_matrices), int(n_used),
+               int(n_rows), J, stream);
     quantize_scatter_mmq_q8_1(x, parts.ids_src1_inv, parts.y, ds_layout(bank.type), bank.n_in, bank.n_in,
                               padded(bank.n_in), n_tokens, n_rows, n_routes, stream);
     MmqArgs a{};
@@ -529,7 +538,7 @@ void matmul_ids(const BankView& bank, const float* x, const int32_t* ids, int64_
     a.ncols_y = n_rows;
     a.stride_col_dst = bank.n_out;
     a.stride_channel_x = stride_matrix;
-    a.ntj = (n_rows + J - 1) / J + bank.n_matrices;
+    a.ntj = (n_rows + J - 1) / J + n_used;
     a.J = J;
     mul_mat_q(a, stream);
 }

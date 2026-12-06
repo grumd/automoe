@@ -304,11 +304,11 @@ Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_
         max_expert = std::max(max_expert, size_t(pool.n_expert));
         for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
             if (v->data != nullptr)
-                ws_bytes = std::max(
-                    ws_bytes, kernels::matmul_ids_workspace_bytes(v->type, v->n_in, pool.n_slots, max_tokens, b.top_k));
+                ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(v->type, v->n_in, pool.n_slots,
+                                                                                  pool.n_expert, max_tokens, b.top_k));
         }
-        ws_bytes = std::max(
-            ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, pool.n_slots, int64_t(n_rows), 1));
+        ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, pool.n_slots,
+                                                                          pool.n_expert, int64_t(n_rows), 1));
     }
     if (max_routes > size_t(std::numeric_limits<int32_t>::max()))
         return make_error("MoeExecutor::create: {} routes per call exceed int32", max_routes);
@@ -393,14 +393,14 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
 
     if (gate_up.data != nullptr) {
-        kernels::matmul_ids(gate_up, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
+        kernels::matmul_ids(gate_up, pool.n_expert, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
         kernels::swiglu(impl_->gate_buf, impl_->act_buf, n_rows, n_ff, stream);
     } else {
-        kernels::matmul_ids(gate, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
-        kernels::matmul_ids(up, x, ids, n_tokens, top_k, impl_->up_buf, ws, stream);
+        kernels::matmul_ids(gate, pool.n_expert, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
+        kernels::matmul_ids(up, pool.n_expert, x, ids, n_tokens, top_k, impl_->up_buf, ws, stream);
         kernels::swiglu(impl_->gate_buf, impl_->up_buf, impl_->act_buf, n_rows, n_ff, stream);
     }
-    kernels::matmul_ids(down, impl_->act_buf, ids, n_rows, 1, impl_->routed_buf, ws, stream);
+    kernels::matmul_ids(down, pool.n_expert, impl_->act_buf, ids, n_rows, 1, impl_->routed_buf, ws, stream);
     kernels::moe_combine(impl_->routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                          out, n_tokens, top_k, n_embd, stream);
 }

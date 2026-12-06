@@ -626,6 +626,9 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
             floor_evicted = floor_evicted || mf[pi] > uint64_t(floor1.pools[pi].slots);
             CHECK(mb[pi] <= uint64_t(big1.pools[pi].slots));
         }
+        // Pigeonhole: a pool that missed more often than it has slots in one run must have reused a slot. The floor
+        // gives a pool only 28-34 slots per layer, fewer than the experts these 12 tokens route to in a layer that the
+        // earlier sections left uncached (measured: 470 misses on 453 slots in the Q5_K/Q5_K/Q6_K pool).
         CHECK(floor_evicted);
         CHECK(std::memcmp(at_floor.data(), never.data(), at_floor.size() * sizeof(float)) == 0);
     }

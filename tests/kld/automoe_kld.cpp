@@ -574,7 +574,8 @@ int main(int argc, char** argv) {
         j["k"] = kf;
         j["model"] = model_path;
         j["command"] = cmd;
-        j["engine"] = "automoe-m1";
+        j["engine"] = "automoe";
+        j["expert_cache_bytes"] = cache_bytes;
 
         std::vector<const Score*> all, prompt, gen;
         bool long_seqs = false;

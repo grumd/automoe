@@ -67,13 +67,14 @@ inline std::vector<float> run_matmul(const kernels::WeightView& w, const std::ve
 inline std::vector<float> run_matmul_ids(const kernels::BankView& bank, const std::vector<float>& x,
                                          const std::vector<int32_t>& ids, int64_t n_tokens, int n_routes,
                                          const gpu::Stream& stream, float fill = 0.0f) {
-    const size_t ws = kernels::matmul_ids_workspace_bytes(bank.type, bank.n_in, bank.n_matrices, n_tokens, n_routes);
+    const size_t ws =
+        kernels::matmul_ids_workspace_bytes(bank.type, bank.n_in, bank.n_matrices, bank.n_matrices, n_tokens, n_routes);
     std::vector<float> y(size_t(n_tokens * n_routes * bank.n_out), fill);
     MatmulBuffers b = matmul_buffers(x.size(), y.size(), ids.size(), ws);
     gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
     gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
     gpu::copy_async(b.y.data(), y.data(), y.size() * sizeof(float), stream);
-    kernels::matmul_ids(bank, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes,
+    kernels::matmul_ids(bank, bank.n_matrices, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes,
                         as<float>(b.y.data()), {b.ws.data(), b.ws.bytes()}, stream.get());
     gpu::copy_async(y.data(), b.y.data(), y.size() * sizeof(float), stream);
     stream.sync();
