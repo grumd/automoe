@@ -1,13 +1,249 @@
 #include "server/api.h"
 
 #include <algorithm>
+#include <climits>
 #include <format>
+#include <nlohmann/json-schema.hpp>
 
 namespace am {
 
 namespace {
 
 using Json = nlohmann::ordered_json;
+
+// Draft-07 schema for POST /v1/chat/completions. Optional fields accept null (clients send explicit nulls);
+// fields supported only at their default value are constrained with const/enum; unknown top-level fields are allowed.
+constexpr std::string_view kChatRequestSchema = R"json({
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["messages"],
+  "properties": {
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["role"],
+        "anyOf": [
+          {"required": ["content"]},
+          {"required": ["tool_calls"]}
+        ],
+        "properties": {
+          "role": {"enum": ["system", "developer", "user", "assistant", "tool"]},
+          "content": {
+            "anyOf": [
+              {"type": ["string", "null"]},
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["type", "text"],
+                  "properties": {
+                    "type": {"const": "text"},
+                    "text": {"type": "string"}
+                  }
+                }
+              }
+            ]
+          },
+          "reasoning_content": {"type": ["string", "null"]},
+          "name": {"type": ["string", "null"]},
+          "tool_call_id": {"type": ["string", "null"]},
+          "tool_calls": {
+            "anyOf": [
+              {"type": "null"},
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["type", "function"],
+                  "properties": {
+                    "id": {"type": ["string", "null"]},
+                    "type": {"const": "function"},
+                    "function": {
+                      "type": "object",
+                      "required": ["name", "arguments"],
+                      "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": ["string", "object"]}
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "tools": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type", "function"],
+            "properties": {
+              "type": {"const": "function"},
+              "function": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": {"type": "string"},
+                  "description": {"type": ["string", "null"]},
+                  "parameters": {"type": ["object", "null"]}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "tool_choice": {"enum": ["auto", "none", null]},
+    "chat_template_kwargs": {"type": ["object", "null"]},
+    "reasoning_effort": {"type": ["string", "null"]},
+    "model": {"type": ["string", "null"]},
+    "stream": {"type": ["boolean", "null"]},
+    "ignore_eos": {"type": ["boolean", "null"]},
+    "stream_options": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "properties": {
+            "include_usage": {"type": ["boolean", "null"]}
+          }
+        }
+      ]
+    },
+    "max_tokens": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "integer", "minimum": 1, "maximum": 2147483647}
+      ]
+    },
+    "max_completion_tokens": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "integer", "minimum": 1, "maximum": 2147483647}
+      ]
+    },
+    "temperature": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "minimum": 0, "maximum": 1000000000}
+      ]
+    },
+    "top_p": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "minimum": 0, "maximum": 1}
+      ]
+    },
+    "min_p": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "minimum": 0, "maximum": 1}
+      ]
+    },
+    "top_k": {"type": ["integer", "null"]},
+    "seed": {"type": ["integer", "null"]},
+    "stop": {
+      "anyOf": [
+        {"type": ["string", "null"]},
+        {"type": "array", "items": {"type": "string"}}
+      ]
+    },
+    "n": {"enum": [1, null]},
+    "logprobs": {"enum": [false, null]},
+    "frequency_penalty": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "const": 0}
+      ]
+    },
+    "presence_penalty": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "const": 0}
+      ]
+    },
+    "repeat_penalty": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "number", "const": 1}
+      ]
+    },
+    "response_format": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "properties": {
+            "type": {"const": "text"}
+          }
+        }
+      ]
+    }
+  }
+})json";
+
+const nlohmann::json_schema::json_validator& chat_request_validator() {
+    static const nlohmann::json_schema::json_validator validator = [] {
+        nlohmann::json_schema::json_validator v;
+        v.set_root_schema(nlohmann::json::parse(kChatRequestSchema));
+        return v;
+    }();
+    return validator;
+}
+
+// Convert ordered_json to nlohmann::json for the validator only; the template keeps the ordered body.
+nlohmann::json to_unordered(const Json& j) {
+    if (j.is_object()) {
+        nlohmann::json out = nlohmann::json::object();
+        for (const auto& [k, v] : j.items())
+            out.emplace(k, to_unordered(v));
+        return out;
+    }
+    if (j.is_array()) {
+        nlohmann::json out = nlohmann::json::array();
+        for (const Json& v : j)
+            out.push_back(to_unordered(v));
+        return out;
+    }
+    if (j.is_string())
+        return j.get<std::string>();
+    if (j.is_boolean())
+        return j.get<bool>();
+    if (j.is_number_unsigned())
+        return j.get<uint64_t>();
+    if (j.is_number_integer())
+        return j.get<int64_t>();
+    if (j.is_number_float())
+        return j.get<double>();
+    return nullptr;
+}
+
+class FirstErrorHandler : public nlohmann::json_schema::error_handler {
+public:
+    void error(const nlohmann::json::json_pointer& ptr, const nlohmann::json& /*instance*/,
+               const std::string& message) override {
+        if (failed_)
+            return;
+        failed_ = true;
+        pointer_ = ptr.to_string();
+        message_ = message;
+    }
+
+    bool failed() const { return failed_; }
+    const std::string& pointer() const { return pointer_; }
+    const std::string& message() const { return message_; }
+
+private:
+    bool failed_ = false;
+    std::string pointer_;
+    std::string message_;
+};
 
 // A field that is present and not null.
 const Json* field(const Json& body, const char* key) {
@@ -16,6 +252,10 @@ const Json* field(const Json& body, const char* key) {
 }
 
 } // namespace
+
+void init_chat_request_schema() {
+    (void)chat_request_validator();
+}
 
 kernels::SamplingParams sampling_defaults(const GgufModel& model) {
     // llama.cpp's common_params_sampling defaults, overridden by the GGUF's general.sampling.* keys.
@@ -34,48 +274,41 @@ kernels::SamplingParams sampling_defaults(const GgufModel& model) {
     return p;
 }
 
-namespace {
+Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
+                                       uint64_t random_seed, std::string* error_param) {
+    FirstErrorHandler err;
+    chat_request_validator().validate(to_unordered(body), err);
+    if (err.failed()) {
+        if (error_param)
+            *error_param = err.pointer();
+        if (err.pointer().empty())
+            return Error{err.message()};
+        return make_error("{}: {}", err.pointer(), err.message());
+    }
 
-Result<ChatRequest> parse_request(const Json& body, const kernels::SamplingParams& defaults, uint64_t random_seed) {
-    if (!body.is_object())
-        return make_error("the request body must be a JSON object");
+    const Json& messages = body.at("messages");
+    if (!messages.empty() && messages.back().at("role") == "assistant") {
+        const std::string ptr = std::format("/messages/{}/role", messages.size() - 1);
+        if (error_param)
+            *error_param = ptr;
+        return make_error("{}: a final assistant message (continuing a reply) is not supported", ptr);
+    }
+
     ChatRequest r;
     r.sampling = defaults;
     r.sampling.seed = random_seed;
 
-    const Json* messages = field(body, "messages");
-    if (messages == nullptr || !messages->is_array())
-        return make_error("'messages' must be an array");
-    if (!messages->empty() && messages->back().is_object() && messages->back().value("role", Json()) == "assistant")
-        return make_error("a final assistant message (continuing a reply) is not supported");
-
-    std::string tool_choice = "auto";
-    if (const Json* tc = field(body, "tool_choice")) {
-        if (!tc->is_string() || (*tc != "auto" && *tc != "none"))
-            return make_error("tool_choice {} is not supported: only \"auto\" and \"none\"", tc->dump());
-        tool_choice = tc->get<std::string>();
-    }
-    r.template_body = {{"messages", *messages}};
-    if (const Json* tools = field(body, "tools")) {
-        if (!tools->is_array())
-            return make_error("'tools' must be an array");
-        // tool_choice "none" renders without tools, so the model is not offered any.
-        if (tool_choice == "auto") {
-            r.template_body["tools"] = *tools;
-            r.tools = *tools;
-        }
+    const std::string tool_choice =
+        field(body, "tool_choice") ? body.at("tool_choice").get<std::string>() : std::string("auto");
+    r.template_body = {{"messages", messages}};
+    if (const Json* tools = field(body, "tools"); tools != nullptr && tool_choice == "auto") {
+        r.template_body["tools"] = *tools;
+        r.tools = *tools;
     }
 
-    Json kwargs = Json::object();
-    if (const Json* k = field(body, "chat_template_kwargs")) {
-        if (!k->is_object())
-            return make_error("'chat_template_kwargs' must be an object");
-        kwargs = *k;
-    }
+    Json kwargs = field(body, "chat_template_kwargs") ? body.at("chat_template_kwargs") : Json::object();
     // As llama-server: "none" and "off" turn thinking off, other levels go to the template, which checks them.
     if (const Json* effort = field(body, "reasoning_effort")) {
-        if (!effort->is_string())
-            return make_error("'reasoning_effort' must be a string");
         const std::string e = effort->get<std::string>();
         if (e == "none" || e == "off") {
             kwargs["enable_thinking"] = false;
@@ -87,99 +320,47 @@ Result<ChatRequest> parse_request(const Json& body, const kernels::SamplingParam
     if (!kwargs.empty())
         r.template_body["chat_template_kwargs"] = std::move(kwargs);
 
-    if (const Json* m = field(body, "model"); m != nullptr && m->is_string())
+    if (const Json* m = field(body, "model"))
         r.model = m->get<std::string>();
-
-    const auto boolean = [&](const Json& obj, const char* key, bool& dst) -> Status {
-        if (const Json* v = field(obj, key)) {
-            if (!v->is_boolean())
-                return make_error("'{}' must be a boolean", key);
-            dst = v->get<bool>();
-        }
-        return {};
-    };
-    AM_CHECK(boolean(body, "stream", r.stream));
-    AM_CHECK(boolean(body, "ignore_eos", r.ignore_eos));
-    if (const Json* so = field(body, "stream_options")) {
-        if (!so->is_object())
-            return make_error("'stream_options' must be an object");
-        AM_CHECK(boolean(*so, "include_usage", r.include_usage));
-    }
+    if (const Json* v = field(body, "stream"))
+        r.stream = v->get<bool>();
+    if (const Json* v = field(body, "ignore_eos"))
+        r.ignore_eos = v->get<bool>();
+    if (const Json* so = field(body, "stream_options"))
+        if (const Json* v = field(*so, "include_usage"))
+            r.include_usage = v->get<bool>();
 
     for (const char* key : {"max_completion_tokens", "max_tokens"}) {
-        const Json* v = field(body, key);
-        if (v == nullptr)
-            continue;
-        if (!v->is_number_integer() || v->get<int64_t>() < 1 || v->get<int64_t>() > INT32_MAX)
-            return make_error("'{}' must be a positive integer", key);
-        r.max_tokens = int(v->get<int64_t>());
-        break;
+        if (const Json* v = field(body, key)) {
+            r.max_tokens = int(v->get<int64_t>());
+            break;
+        }
     }
 
-    const auto number = [&](const char* key, float& dst, double lo, double hi) -> Status {
-        if (const Json* v = field(body, key)) {
-            if (!v->is_number() || v->get<double>() < lo || v->get<double>() > hi)
-                return make_error("'{}' must be a number from {} to {}", key, lo, hi);
-            dst = float(v->get<double>());
-        }
-        return {};
-    };
-    AM_CHECK(number("temperature", r.sampling.temperature, 0.0, 1e9));
-    AM_CHECK(number("top_p", r.sampling.top_p, 0.0, 1.0));
-    AM_CHECK(number("min_p", r.sampling.min_p, 0.0, 1.0));
-    if (const Json* v = field(body, "top_k")) {
-        if (!v->is_number_integer())
-            return make_error("'top_k' must be an integer");
+    if (const Json* v = field(body, "temperature"))
+        r.sampling.temperature = float(v->get<double>());
+    if (const Json* v = field(body, "top_p"))
+        r.sampling.top_p = float(v->get<double>());
+    if (const Json* v = field(body, "min_p"))
+        r.sampling.min_p = float(v->get<double>());
+    if (const Json* v = field(body, "top_k"))
         r.sampling.top_k = int32_t(std::clamp<int64_t>(v->get<int64_t>(), 0, INT32_MAX));
-    }
     // A negative seed is llama.cpp's "random".
-    if (const Json* v = field(body, "seed")) {
-        if (!v->is_number_integer())
-            return make_error("'seed' must be an integer");
+    if (const Json* v = field(body, "seed"))
         if (v->is_number_unsigned() || v->get<int64_t>() >= 0)
             r.sampling.seed = v->get<uint64_t>();
-    }
 
     if (const Json* v = field(body, "stop")) {
-        const Json list = v->is_string() ? Json::array({*v}) : *v;
-        if (!list.is_array())
-            return make_error("'stop' must be a string or an array of strings");
-        for (const Json& s : list) {
-            if (!s.is_string())
-                return make_error("'stop' must be a string or an array of strings");
-            if (!s.get_ref<const std::string&>().empty())
-                r.stop.push_back(s.get<std::string>());
+        if (v->is_string()) {
+            if (!v->get_ref<const std::string&>().empty())
+                r.stop.push_back(v->get<std::string>());
+        } else {
+            for (const Json& s : *v)
+                if (!s.get_ref<const std::string&>().empty())
+                    r.stop.push_back(s.get<std::string>());
         }
     }
-
-    // Supported only at their default values.
-    const auto reject = [&](const char* key, const Json& default_value) -> Status {
-        if (const Json* v = field(body, key); v != nullptr && *v != default_value)
-            return make_error("'{}' = {} is not supported (only {})", key, v->dump(), default_value.dump());
-        return {};
-    };
-    AM_CHECK(reject("n", 1));
-    AM_CHECK(reject("logprobs", false));
-    AM_CHECK(reject("frequency_penalty", 0));
-    AM_CHECK(reject("presence_penalty", 0));
-    AM_CHECK(reject("repeat_penalty", 1));
-    if (const Json* rf = field(body, "response_format")) {
-        if (!rf->is_object() || rf->value("type", Json("text")) != "text")
-            return make_error("'response_format' {} is not supported (only type \"text\")", rf->dump());
-    }
     return r;
-}
-
-} // namespace
-
-Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
-                                       uint64_t random_seed) {
-    // The checks above test each type before reading it; a JSON access they missed is still a 400, not a crash.
-    try {
-        return parse_request(body, defaults, random_seed);
-    } catch (const Json::exception& e) {
-        return make_error("invalid request: {}", e.what());
-    }
 }
 
 ReplyStream::ReplyStream(std::vector<std::string> stop, bool reasoning_open, nlohmann::ordered_json tools,
@@ -326,8 +507,11 @@ nlohmann::ordered_json delta_json(const MessageDelta& delta) {
     return d;
 }
 
-nlohmann::ordered_json error_json(std::string_view message, std::string_view type) {
-    return {{"error", {{"message", message}, {"type", type}}}};
+nlohmann::ordered_json error_json(std::string_view message, std::string_view type, std::string_view param) {
+    Json err = {{"message", message}, {"type", type}};
+    if (!param.empty())
+        err["param"] = param;
+    return {{"error", std::move(err)}};
 }
 
 std::string sse_event(const nlohmann::ordered_json& data) {

@@ -277,7 +277,8 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         n2["n"] = 2;
         const Reply rejected = post(cli, n2);
         CHECK(rejected.status == 400);
-        CHECK(rejected.body["error"]["message"].get<std::string>().find("'n'") != std::string::npos);
+        CHECK(rejected.body["error"]["param"] == "/n");
+        CHECK(rejected.body["error"]["message"].get<std::string>().find("/n") != std::string::npos);
         std::string huge;
         for (int i = 0; i < engine.memory_plan().kv_tokens + 100; ++i)
             huge += " hello";

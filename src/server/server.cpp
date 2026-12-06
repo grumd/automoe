@@ -25,9 +25,9 @@ using namespace std::chrono_literals;
 constexpr int kExtraHttpThreads = 4;
 
 // Messages can quote the request's raw bytes (a JSON parse error does), so invalid UTF-8 is replaced, not thrown on.
-void send_error(httplib::Response& res, int status, std::string_view message) {
+void send_error(httplib::Response& res, int status, std::string_view message, std::string_view param = {}) {
     res.status = status;
-    res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error")
+    res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error", param)
                         .dump(-1, ' ', false, Json::error_handler_t::replace),
                     "application/json");
 }
@@ -136,9 +136,10 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
         id_seed = rng();
         id = "chatcmpl-" + random_id(rng, 24);
     }
-    Result<ChatRequest> parsed = parse_chat_request(body, options.sampling, seed);
+    std::string error_param;
+    Result<ChatRequest> parsed = parse_chat_request(body, options.sampling, seed, &error_param);
     if (!parsed)
-        return send_error(res, 400, parsed.error().message);
+        return send_error(res, 400, parsed.error().message, error_param);
     const ChatRequest& cr = parsed.value();
     const Result<std::string> prompt = chat_template.apply(cr.template_body, true);
     if (!prompt)
@@ -237,6 +238,7 @@ Server::~Server() = default;
 
 Result<std::unique_ptr<Server>> Server::bind(Engine& engine, const Tokenizer& tokenizer,
                                              const ChatTemplate& chat_template, ServeOptions options) {
+    init_chat_request_schema();
     auto impl = std::make_unique<Impl>(engine, tokenizer, chat_template, std::move(options));
     Impl& m = *impl;
     m.created = int64_t(std::time(nullptr));

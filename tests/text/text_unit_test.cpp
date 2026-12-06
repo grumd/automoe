@@ -257,15 +257,12 @@ TEST_CASE("chat template errors come back as errors") {
         tmpl.apply(nlohmann::ordered_json::parse(R"({"messages": [{"role": "user", "content": ""}]})"), true);
     REQUIRE_FALSE(raised.ok());
     CHECK(raised.error().message.find("no user") != std::string::npos);
-    for (const char* bad :
-         {R"({})", R"({"messages": {}})", R"({"messages": [{"content": "x"}]})", R"({"messages": [{"role": "user"}]})",
-          R"({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]})",
-          R"({"messages": [{"role": "assistant", "tool_calls": [{"type": "function",
-                                "function": {"name": "f", "arguments": "{oops"}}]}]})",
-          R"({"messages": [], "tools": [{"type": "web"}]})", R"({"messages": [], "chat_template_kwargs": []})"}) {
-        CAPTURE(bad);
-        CHECK_FALSE(tmpl.apply(nlohmann::ordered_json::parse(bad), true).ok());
-    }
+    // Schema-valid body whose stringified tool-call arguments are not valid JSON still returns an Error.
+    CHECK_FALSE(tmpl.apply(nlohmann::ordered_json::parse(
+                               R"({"messages": [{"role": "assistant", "tool_calls": [{"type": "function",
+                                    "function": {"name": "f", "arguments": "{oops"}}]}]})"),
+                           true)
+                    .ok());
 
     am::test::TempDir dir2;
     const am::GgufModel broken = vocab_model(dir2, with_template("{% if %}"));

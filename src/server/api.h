@@ -34,11 +34,14 @@ struct ChatRequest {
     bool ignore_eos = false;
 };
 
-// Validates the fields this server takes and rejects the ones it doesn't support when they are set to a non-default
-// value (n, logprobs, penalties, response_format other than text, tool_choice other than auto or none); other
-// fields are ignored. The error message is for a 400 response.
+// Compiles the chat request JSON Schema once at server start.
+void init_chat_request_schema();
+
+// Validates the request body against the chat request JSON Schema and maps it to a ChatRequest. On
+// failure, the error message names the failing JSON pointer and rule; when error_param is non-null, it receives
+// the pointer (for the OpenAI error body's "param" field).
 Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
-                                       uint64_t random_seed);
+                                       uint64_t random_seed, std::string* error_param = nullptr);
 
 // What one generated piece of text changed in the message.
 struct MessageDelta {
@@ -91,7 +94,7 @@ nlohmann::ordered_json chat_chunk(const std::string& id, int64_t created, const 
                                   const nlohmann::ordered_json& delta, const nlohmann::ordered_json& finish_reason);
 nlohmann::ordered_json delta_json(const MessageDelta& delta);
 nlohmann::ordered_json usage_json(const Usage& usage);
-nlohmann::ordered_json error_json(std::string_view message, std::string_view type);
+nlohmann::ordered_json error_json(std::string_view message, std::string_view type, std::string_view param = {});
 std::string sse_event(const nlohmann::ordered_json& data);
 
 // A random id of `n` letters and digits.
