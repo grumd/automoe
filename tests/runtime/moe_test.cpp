@@ -723,3 +723,52 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUD
         CHECK(rel_rms(got, ref) <= (split ? 0.08 : 1e-6));
     }
 }
+
+TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cache preservation") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 2, max_tokens = 64;
+
+    Banks banks(4);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 950);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, 4)); // starts small, grows lazily to 64
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    MoeExecutor exec = must(MoeExecutor::create(store, 0, max_tokens, floor));
+    must(exec.attach_cpu_pool(&cpu_pool));
+    exec.set_stream_cutoff(128); // force T=32 to take routed prefill path (n_rows=64 >= n_expert=16)
+
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    std::mt19937 rng(555);
+    uint64_t seed = 9000;
+    uint64_t seq = 0;
+
+    auto rel_rms = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = double(got[i]) - double(ref[i]);
+            d2 += d * d;
+            r2 += double(ref[i]) * double(ref[i]);
+        }
+        return r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+    };
+
+    for (float rshare : {0.0f, 0.35f, 1.0f}) {
+        CAPTURE(rshare);
+        exec.set_routed_fetch_share(rshare, stream.get());
+        exec.set_routed_use_cpu(true);
+        stream.sync();
+
+        constexpr int64_t T = 32;
+        const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+        upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+        exec.begin_decode_step(++seq, /*use_cpu=*/true);
+        const auto got = run(exec, 0, in, T, true, n_embd, stream);
+        exec.end_decode_step();
+        const auto ref = oracle(store.host_banks(0), in, T, true, stream);
+        CHECK(rel_rms(got, ref) <= 0.08);
+    }
+}

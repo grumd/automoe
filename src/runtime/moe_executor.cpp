@@ -294,6 +294,7 @@ struct ScratchLayout {
     std::vector<Pool> pools;
     size_t stats = 0;
     size_t fetch_share_q16 = 0;
+    size_t routed_fetch_share_q16 = 0;
     size_t tables_end = 0; // everything before this is zeroed at init
     size_t fetch_slots = 0, fetch_experts = 0, fetch_count = 0;
     size_t decode_base = 0;
@@ -328,6 +329,7 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_deco
     }
     lay.stats = carve.take(checked_mul(size_t(store.layer_end()), 3 * sizeof(uint64_t), "the counters"));
     lay.fetch_share_q16 = carve.take(sizeof(uint32_t));
+    lay.routed_fetch_share_q16 = carve.take(sizeof(uint32_t));
     lay.tables_end = carve.total;
 
     // Fetch list holds up to n_expert entries (covers both decode and routed prefill).
@@ -401,20 +403,68 @@ struct MoeExecutor::Impl {
     int stream_prefetched_buf = 0;
     std::array<bool, 2> buf_done_recorded = {false, false};
 
-    // Hybrid CPU decode offload state (optional, attached via attach_cpu_pool).
+    // Hybrid CPU offload state (optional, attached via attach_cpu_pool).
     CpuMoePool* cpu_pool = nullptr;
     std::optional<gpu::PinnedBuffer> cpu_io_buf;
     kernels::ExpertCpuMailbox* mailbox = nullptr;
+    std::optional<gpu::PinnedBuffer> prefill_cpu_io_buf;
+    kernels::ExpertCpuMailbox* prefill_mailbox = nullptr;
+    int prefill_cpu_tokens = 0;
     std::vector<std::optional<gpu::Doorbell>> done_dbs;
     uint32_t* fetch_share_q16 = nullptr;
+    uint32_t* routed_fetch_share_q16 = nullptr;
     bool decode_use_cpu = false;
+    bool routed_use_cpu = true;
     uint64_t decode_step_seq = 1;
 
     ~Impl() {
-        if (cpu_pool != nullptr)
+        if (cpu_pool != nullptr) {
+            cpu_pool->bind_prefill_mailbox(nullptr);
             cpu_pool->bind_mailbox(nullptr, {});
+        }
         if (copy_stream)
             copy_stream->sync();
+    }
+
+    Status ensure_prefill_mailbox(int n_tokens) {
+        if (n_tokens <= prefill_cpu_tokens && prefill_mailbox != nullptr)
+            return {};
+        int max_top_k = 1;
+        int64_t max_embd = 0;
+        for (int l : moe_layers) {
+            const ExpertStore::LayerBanks& b = store->host_banks(l);
+            max_top_k = std::max(max_top_k, b.top_k);
+            max_embd = std::max(max_embd, b.down.n_out);
+        }
+        const int cap = std::max(n_tokens, prefill_cpu_tokens);
+        const size_t max_routes = size_t(cap) * size_t(max_top_k);
+        const size_t max_act = size_t(cap) * size_t(max_embd);
+
+        Carver c;
+        const size_t mb_off = c.take(sizeof(kernels::ExpertCpuMailbox));
+        const size_t ids_off = c.take(max_routes * sizeof(int32_t));
+        const size_t w_off = c.take(max_routes * sizeof(float));
+        const size_t x_off = c.take(max_act * sizeof(float));
+        const size_t out_off = c.take(max_act * sizeof(float));
+
+        AM_TRY(auto buf, gpu::PinnedBuffer::create(c.total));
+        std::memset(buf.host(), 0, c.total);
+        auto* base = static_cast<std::byte*>(buf.host());
+        auto* mb = new (base + mb_off) kernels::ExpertCpuMailbox{};
+        mb->cpu_ids = reinterpret_cast<int32_t*>(base + ids_off);
+        mb->cpu_weights = reinterpret_cast<float*>(base + w_off);
+        mb->x_pinned = reinterpret_cast<float*>(base + x_off);
+        mb->cpu_out = reinterpret_cast<float*>(base + out_off);
+        mb->step_seq = decode_step_seq;
+
+        if (cpu_pool != nullptr)
+            cpu_pool->bind_prefill_mailbox(nullptr);
+        prefill_cpu_io_buf.emplace(std::move(buf));
+        prefill_mailbox = mb;
+        prefill_cpu_tokens = cap;
+        if (cpu_pool != nullptr)
+            cpu_pool->bind_prefill_mailbox(prefill_mailbox);
+        return {};
     }
 
     std::vector<int> max_slots_vec() const {
@@ -598,9 +648,12 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
     impl->update_cache_bytes();
     impl->stats = reinterpret_cast<uint64_t*>(base + lay.stats);
     impl->fetch_share_q16 = reinterpret_cast<uint32_t*>(base + lay.fetch_share_q16);
+    impl->routed_fetch_share_q16 = reinterpret_cast<uint32_t*>(base + lay.routed_fetch_share_q16);
     {
         const uint32_t default_q16 = 16384u; // 0.25 default decode fetch share
+        const uint32_t routed_q16 = 22938u;  // 0.35 default routed prefill fetch share (Lowtide docs/cli.md:124)
         gpu::copy_async(impl->fetch_share_q16, &default_q16, sizeof(default_q16), init);
+        gpu::copy_async(impl->routed_fetch_share_q16, &routed_q16, sizeof(routed_q16), init);
         init.sync();
     }
     impl->fetch = {reinterpret_cast<int32_t*>(base + lay.fetch_slots),
@@ -993,11 +1046,13 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
 
 Status MoeExecutor::attach_cpu_pool(CpuMoePool* pool) {
     if (impl_->cpu_pool != nullptr) {
+        impl_->cpu_pool->bind_prefill_mailbox(nullptr);
         impl_->cpu_pool->bind_mailbox(nullptr, {});
         impl_->cpu_pool = nullptr;
     }
     if (pool == nullptr) {
         impl_->decode_use_cpu = false;
+        impl_->routed_use_cpu = false;
         return {};
     }
 
@@ -1044,6 +1099,8 @@ Status MoeExecutor::attach_cpu_pool(CpuMoePool* pool) {
             db_ptrs[l] = &*impl_->done_dbs[l];
     }
     pool->bind_mailbox(impl_->mailbox, db_ptrs);
+    if (impl_->prefill_mailbox != nullptr)
+        pool->bind_prefill_mailbox(impl_->prefill_mailbox);
     impl_->cpu_pool = pool;
     return {};
 }
@@ -1054,6 +1111,24 @@ void MoeExecutor::set_decode_fetch_share(float share, cudaStream_t stream) {
     gpu::copy_async(impl_->fetch_share_q16, &q16, sizeof(q16), stream);
 }
 
+void MoeExecutor::set_routed_fetch_share(float share, cudaStream_t stream) {
+    const float clamped = std::clamp(share, 0.0f, 1.0f);
+    const uint32_t q16 = uint32_t(std::lround(double(clamped) * 65536.0));
+    gpu::copy_async(impl_->routed_fetch_share_q16, &q16, sizeof(q16), stream);
+}
+
+void MoeExecutor::set_routed_use_cpu(bool use_cpu) {
+    impl_->routed_use_cpu = use_cpu;
+}
+
+void MoeExecutor::set_stream_cutoff(int cutoff) {
+    impl_->stream_cutoff = std::max(1, cutoff);
+}
+
+int MoeExecutor::stream_cutoff() const {
+    return impl_->stream_cutoff;
+}
+
 void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
     impl_->decode_use_cpu = use_cpu && impl_->cpu_pool != nullptr;
 }
@@ -1062,6 +1137,8 @@ void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
     impl_->decode_step_seq = step_seq;
     if (impl_->mailbox != nullptr)
         impl_->mailbox->step_seq = step_seq;
+    if (impl_->prefill_mailbox != nullptr)
+        impl_->prefill_mailbox->step_seq = step_seq;
     if (use_cpu && impl_->cpu_pool != nullptr)
         impl_->cpu_pool->begin_step(step_seq);
 }
@@ -1177,23 +1254,36 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
 
     // Path 1 (on-demand: n_rows < n_expert, demote=false) and Path 2 (routed prefill: n_rows >= n_expert, demote=true).
     const bool demote = n_rows >= pool.n_expert;
-    const bool use_cpu = !demote && impl_->decode_use_cpu && impl_->cpu_pool != nullptr &&
-                         n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr &&
-                         size_t(layer) < impl_->done_dbs.size() && impl_->done_dbs[size_t(layer)].has_value();
+    const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
+                        impl_->done_dbs[size_t(layer)].has_value();
+    const bool decode_cpu =
+        !demote && impl_->decode_use_cpu && has_db && n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr;
+    const bool routed_cpu = demote && impl_->routed_use_cpu && has_db;
+    const bool use_cpu = decode_cpu || routed_cpu;
+    kernels::ExpertCpuMailbox* active_mb = nullptr;
+    if (decode_cpu) {
+        active_mb = impl_->mailbox;
+    } else if (routed_cpu) {
+        if (Status st = impl_->ensure_prefill_mailbox(int(n_tokens)); !st)
+            fatal("MoeExecutor::run: failed to allocate prefill CPU mailbox: {}", st.error().message);
+        impl_->prefill_mailbox->step_seq = impl_->decode_step_seq;
+        active_mb = impl_->prefill_mailbox;
+    }
     const auto& [gate, up, gate_up, down] = pool.slots;
     const int32_t* ids = sc.slot_ids;
 
     kernels::ExpertSplitParams split{};
     if (use_cpu) {
         split = {
-            .fetch_share_q16 = impl_->fetch_share_q16,
-            .mailbox = impl_->mailbox,
+            .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
+            .mailbox = active_mb,
             .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
             .x = x,
             .topk_weights = topk_weights,
             .n_tokens = int(n_tokens),
             .n_embd = int(n_embd),
             .layer = layer,
+            .rank_by_frequency = routed_cpu,
         };
     }
 
@@ -1214,7 +1304,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     if (use_cpu) {
         impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
         kernels::moe_combine(sc.routed_buf, topk_weights, ids, shared_out, shared_gate_logits, shared_gate_stride, out,
-                             n_tokens, top_k, n_embd, stream, impl_->mailbox->cpu_out, &impl_->mailbox->cpu_count);
+                             n_tokens, top_k, n_embd, stream, active_mb->cpu_out, &active_mb->cpu_count);
     } else {
         kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                              out, n_tokens, top_k, n_embd, stream);

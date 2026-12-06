@@ -141,6 +141,7 @@ struct Engine::Impl {
     std::vector<gpu::Graph> decode_split_graphs; // CPU-split arm: [bucket * max_seqs + (n - 1)]
     std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share
     float applied_decode_share = -1.0f;          // last share uploaded to device (engine thread only)
+    bool routed_use_cpu = true;                  // whether routed prefill splits least-routed misses to CPU
 
     // Shared with submit(), stop(), and elastic_snapshot(), under mu.
     mutable std::mutex mu;
@@ -380,12 +381,13 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
     const float cfg_share = decode_share_cfg.load(std::memory_order_acquire);
     const bool use_cpu = decode && cpu_pool.has_value() && cfg_share >= 0.0f && dump == nullptr;
+    const bool prefill_routed_cpu = !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr &&
+                                    int(step.tokens.size()) <= moe->stream_cutoff();
     if (use_cpu && cfg_share != applied_decode_share) {
         moe->set_decode_fetch_share(cfg_share, stream->get());
         applied_decode_share = cfg_share;
     }
-    if (decode)
-        moe->begin_decode_step(seq, use_cpu);
+    moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
 
     Status enqueued;
     if (decode && use_graphs) {
@@ -411,8 +413,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     if (enqueued.ok() && ple_io.ok() && next_ahead != nullptr)
         start_ple_ahead(*next_ahead);
     step_done->sync();
-    if (decode)
-        moe->end_decode_step();
+    moe->end_decode_step();
     AM_CHECK(enqueued);
     AM_CHECK(ple_io);
     return std::span<const int32_t>(sampled_ids, params.size());
@@ -526,12 +527,13 @@ int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, 
 
     const auto try_size = [&](int t, bool streamed) { return prefill_workspace_chunks(t, streamed) <= avail; };
 
+    const int cutoff = moe->stream_cutoff();
     // Exact remaining tokens (or cap) first.
-    if (want > MoeExecutor::kDefaultStreamCutoff && try_size(want, true)) {
+    if (want > cutoff && try_size(want, true)) {
         out_streamed = true;
         return want;
     }
-    if (want <= MoeExecutor::kDefaultStreamCutoff && try_size(want, false)) {
+    if (want <= cutoff && try_size(want, false)) {
         out_streamed = false;
         return want;
     }
@@ -541,14 +543,14 @@ int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, 
     for (int c : kCandidates) {
         if (c >= want)
             continue;
-        const bool streamed = c > MoeExecutor::kDefaultStreamCutoff;
+        const bool streamed = c > cutoff;
         if (try_size(c, streamed)) {
             out_streamed = streamed;
             return c;
         }
     }
     // If double-buffered streaming didn't fit, try routed without double buffer up to want.
-    if (want > MoeExecutor::kDefaultStreamCutoff && try_size(want, false)) {
+    if (want > cutoff && try_size(want, false)) {
         out_streamed = false;
         return want;
     }
@@ -1136,6 +1138,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
     m.decode_share_cfg.store(o.decode_fetch_share, std::memory_order_release);
+    m.routed_use_cpu = o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
     if (m.store->layer_end() > 0) {
         if (auto pool = CpuMoePool::create(*m.store, cpu, o.cpu_threads, cap))
             m.cpu_pool.emplace(std::move(pool).value());
@@ -1178,6 +1181,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         AM_TRY(MoeExecutor temp_moe,
                MoeExecutor::create(*m.store, *m.chunk_pool, cap, plan.cache_floor, plan.cache_floor, warm_prefill));
         m.moe.emplace(std::move(temp_moe));
+        m.moe->set_stream_cutoff(o.stream_cutoff);
+        m.moe->set_routed_use_cpu(false); // warm-up exercises GPU kernels cleanly without allocating prefill CPU IO
         if (m.cpu_pool)
             AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
         AM_CHECK(m.warm_up(est_max_context, warm_prefill, warm_stream));
@@ -1312,14 +1317,18 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     AM_TRY(MoeExecutor moe,
            MoeExecutor::create(*m.store, *m.chunk_pool, cap, max_cache_req, init_cache_lo, m.prefill_max_tokens));
     m.moe.emplace(std::move(moe));
+    m.moe->set_stream_cutoff(o.stream_cutoff);
+    m.moe->set_routed_use_cpu(m.routed_use_cpu);
 
     if (m.cpu_pool) {
         AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
         if (o.decode_fetch_share >= 0.0f) {
             m.moe->set_decode_fetch_share(o.decode_fetch_share, m.stream->get());
             m.applied_decode_share = o.decode_fetch_share;
-            m.stream->sync();
         }
+        if (o.routed_fetch_share >= 0.0f)
+            m.moe->set_routed_fetch_share(o.routed_fetch_share, m.stream->get());
+        m.stream->sync();
     }
 
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.

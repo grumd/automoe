@@ -44,6 +44,10 @@ struct ExpertSplitParams {
     int n_tokens = 0;
     int n_embd = 0;
     int layer = 0; // model layer id packed into mailbox->req
+    // false (decode): carried Q16 fetch credit, misses ranked by recency (last_seen_step desc).
+    // true (routed prefill): rounded share of this call's misses, ranked by route frequency desc (does not touch
+    // credit).
+    bool rank_by_frequency = false;
 };
 
 // What a classify call leaves for the fetch: experts[i] (a row of the layer's banks) goes into slots[i], i < *count.
