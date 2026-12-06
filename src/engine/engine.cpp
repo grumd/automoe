@@ -583,7 +583,7 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
                                        bool allow_probe) {
     const int64_t remaining = end - start;
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
-    int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
+    const int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
 
     const size_t chunk = chunk_pool->chunk_bytes();
     const size_t cur_pf = (model->mapped_prefill_bytes() + moe->mapped_prefill_bytes()) / chunk;
