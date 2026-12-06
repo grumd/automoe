@@ -34,6 +34,9 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --help                     this text
 )";
 
+// MiB counts are shifted to bytes; 16 TiB is more memory than any host or GPU has, and far from wrapping.
+constexpr uint64_t kMaxMib = uint64_t(1) << 24;
+
 struct Reserve {
     uint64_t mib = 0;
     bool from_flag = false;
@@ -71,7 +74,8 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
         const std::string_view value = eq == std::string_view::npos ? std::string_view() : item.substr(eq + 1);
         if (key == "cache-mib") {
             const std::optional<uint64_t> mib = to_number<uint64_t>(value);
-            if (!mib || *mib == 0)
+            // The same bound as the reserves, so the byte count can't wrap.
+            if (!mib || *mib == 0 || *mib > kMaxMib)
                 return am::make_error("--debug cache-mib={}: expected a positive number of MiB", value);
             cli.debug_cache_mib = *mib;
         } else if (key == "dump") {
@@ -104,7 +108,7 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
         }
         const auto mib = [&](Reserve& r) -> am::Status {
             const std::optional<uint64_t> v = to_number<uint64_t>(value);
-            if (!v || *v > (uint64_t(1) << 44))
+            if (!v || *v > kMaxMib)
                 return am::make_error("{} {}: expected a number of MiB", arg, value);
             r = {.mib = *v, .from_flag = true};
             return {};
