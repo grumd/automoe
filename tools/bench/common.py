@@ -123,6 +123,7 @@ class Client:
         span = arrivals[-1] - arrivals[0]
         return {
             'prompt_tokens': usage.get('prompt_tokens'),
+            'cached_tokens': (usage.get('prompt_tokens_details') or {}).get('cached_tokens'),
             'completion_tokens': n,
             'stream_chunks': len(arrivals),
             'ttft_s': arrivals[0] - t0,

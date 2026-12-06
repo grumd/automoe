@@ -44,7 +44,7 @@ Decode and prefill repeats send the same prompt, so they get the same text back 
 One JSON object per line and per request (plus a `turn: "total"` line per agent session):
 
 - what ran: `bench`, `server`, `server_version`, `model_file`, `model_id` (from `/v1/models`), `server_cmd`, `gpus`, `url`, `session_started`, `time` (UTC);
-- the measurement: `depth` / `size` / `session` and `turn`, `run` (`warmup`, `error` or the repeat index), `prompt_tokens` and `completion_tokens` (from the server's `usage`), `stream_chunks` (SSE chunks that carried text; equal to `completion_tokens` when the server streams one token per chunk), `ttft_s`, `decode_tps`, `prefill_tps`, `wall_s`, `finish_reason`;
+- the measurement: `depth` / `size` / `session` and `turn`, `run` (`warmup`, `error` or the repeat index), `prompt_tokens`, `cached_tokens` (`usage.prompt_tokens_details.cached_tokens`, the prompt tokens a prefix cache served; null when the server doesn't send it) and `completion_tokens` (from the server's `usage`), `stream_chunks` (SSE chunks that carried text; equal to `completion_tokens` when the server streams one token per chunk), `ttft_s`, `decode_tps`, `prefill_tps`, `wall_s`, `finish_reason`;
 - `server_timings`: the server's own `timings` block when it sends one (llama.cpp does), for cross-checking.
 
 ## Prompts
