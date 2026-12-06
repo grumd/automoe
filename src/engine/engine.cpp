@@ -90,9 +90,9 @@ struct Sequence {
     // reads); at finish its tip goes to the cache and the node it resumed from retires.
     PrefixCache::Node* lock = nullptr;
     PrefixCache::Node* resumed = nullptr;
-    int cached_tokens = 0;  // P, reused at admission (Finish::cached_tokens)
-    int64_t tip = 0;        // the turn edge T; a snapshot there when T > P
-    int tip_slot = -1;      // the snapshot at T, from the prefill chunk containing T until finish
+    int cached_tokens = 0; // P, reused at admission (Finish::cached_tokens)
+    int64_t tip = 0;       // the turn edge T; a snapshot there when T > P
+    int tip_slot = -1;     // the snapshot at T, from the prefill chunk containing T until finish
     bool tip_written = false;
 
     bool prefilling() const { return n_done < n_prompt; }
@@ -1065,7 +1065,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
     if (hit.tokens > 0) {
         const bool from_ram = !hit.host_pages.empty() || hit.snapshot_at == PageLocation::Host;
-        const Stopwatch restore;
         if (!hit.host_pages.empty()) {
             std::vector<int32_t> pages;
             for (size_t i = 0; i < hit.host_pages.size(); ++i) {
@@ -1082,10 +1081,8 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
         else
             states->copy(s.slot, hit.snapshot_slot, *stream);
         if (from_ram) {
-            stream->sync(); // to time it: the prefill waits for these copies anyway
-            log_info("prefix cache: restored {} tokens from RAM ({} pages{}) in {:.1f} ms", hit.tokens,
-                     hit.host_pages.size(), hit.snapshot_at == PageLocation::Host ? " and the snapshot" : "",
-                     restore.elapsed_ms());
+            log_info("prefix cache: restoring {} tokens from RAM ({} pages{})", hit.tokens, hit.host_pages.size(),
+                     hit.snapshot_at == PageLocation::Host ? " and the snapshot" : "");
         }
     } else {
         states->reset(s.slot, *stream);
@@ -1806,8 +1803,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  "cache's mean); conversation tips stay in VRAM until a request needs the memory, older snapshots "
                  "live in RAM at least {} tokens apart",
                  PrefixCache::kTurnEdgeMargin, m.states->bytes_per_slot(), mib(int64_t(m.states->bytes_per_slot())),
-                 slot_bytes > 0.0 ? double(m.states->bytes_per_slot()) / slot_bytes : 0.0,
-                 slot_bytes / double(1 << 20), o.older_snapshot_spacing);
+                 slot_bytes > 0.0 ? double(m.states->bytes_per_slot()) / slot_bytes : 0.0, slot_bytes / double(1 << 20),
+                 o.older_snapshot_spacing);
         log_info("prefix cache: RAM tier {:.2f} GiB (the RAM budget {:.2f} GiB minus {:.2f} GiB of pinned experts, "
                  "capped by available RAM), pinned memory in blocks of {:.1f} MiB pinned on first use",
                  gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)), gib(int64_t(plan.ram_pinned)),

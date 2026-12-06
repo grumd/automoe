@@ -27,7 +27,7 @@ struct PrefixCache::Node {
     std::vector<int32_t> tokens; // whole pages
     std::vector<int32_t> pages;  // tokens.size() / page_tokens ids, in `pages_at`
     PageLocation pages_at = kVram;
-    int end = 0;  // tokens from the root to this node's end
+    int end = 0;   // tokens from the root to this node's end
     int slot = -1; // snapshot of the state after `end` tokens, in `slot_at`
     PageLocation slot_at = kVram;
     bool tip = false; // the snapshot is a conversation's tip (else an older snapshot)
@@ -38,9 +38,8 @@ struct PrefixCache::Node {
 
     bool leaf() const { return children.empty(); }
     bool all_children_in_ram(const Node* except = nullptr) const {
-        return std::ranges::all_of(children, [&](const std::unique_ptr<Node>& c) {
-            return c.get() == except || c->pages_at == kHost;
-        });
+        return std::ranges::all_of(
+            children, [&](const std::unique_ptr<Node>& c) { return c.get() == except || c->pages_at == kHost; });
     }
 };
 
@@ -385,25 +384,26 @@ PrefixCache::Spill PrefixCache::spill_lru_tip() const {
     Spill best;
     uint64_t best_used = 0;
     for (Node* n : m.nodes()) {
-        if (n->locks != 0)
+        if (n->locks != 0 || (best.node != nullptr && n->last_used >= best_used))
             continue;
         Spill s;
         s.node = n;
         s.slot = n->slot >= 0 && n->slot_at == kVram ? n->slot : -1;
         // Pages go up the path while nothing else in VRAM (a snapshot, a lock, another branch) needs them.
+        std::vector<const Node*> path;
         const Node* from = nullptr;
         for (const Node* p = n; p != &m.root; from = p, p = p->parent) {
             const bool snapshot_stays = p != n && p->slot >= 0 && p->slot_at == kVram;
             if (p->pages_at != kVram || p->locks != 0 || snapshot_stays || !p->all_children_in_ram(from))
                 break;
-            s.pages.insert(s.pages.begin(), p->pages.begin(), p->pages.end());
+            path.push_back(p);
         }
-        if (s.slot < 0 && s.pages.empty())
+        if (s.slot < 0 && path.empty())
             continue;
-        if (best.node == nullptr || n->last_used < best_used) {
-            best = std::move(s);
-            best_used = n->last_used;
-        }
+        for (auto it = path.rbegin(); it != path.rend(); ++it)
+            s.pages.insert(s.pages.end(), (*it)->pages.begin(), (*it)->pages.end());
+        best = std::move(s);
+        best_used = n->last_used;
     }
     return best;
 }
@@ -411,7 +411,8 @@ PrefixCache::Spill PrefixCache::spill_lru_tip() const {
 PrefixCache::Freed PrefixCache::spilled(const Spill& spill, std::span<const int32_t> host_pages, int host_slot) {
     Impl& m = *impl_;
     Node* n = spill.node;
-    if (n == nullptr || n->locks != 0 || host_pages.size() != spill.pages.size() || (spill.slot >= 0) != (host_slot >= 0))
+    if (n == nullptr || n->locks != 0 || host_pages.size() != spill.pages.size() ||
+        (spill.slot >= 0) != (host_slot >= 0))
         fatal("PrefixCache::spilled: {} RAM pages for {}, RAM slot {} for VRAM slot {}", host_pages.size(),
               spill.pages.size(), host_slot, spill.slot);
     Freed out;

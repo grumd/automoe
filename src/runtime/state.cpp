@@ -86,10 +86,18 @@ Result<SlotOffsets> compute_offsets(const StateLayout& layout) {
     return o;
 }
 
-// Free lists are sorted descending, so allocate() pops the lowest free id: held ids pack low and an idle shrink can
-// stop just above the highest one (ARCHITECTURE.md 4, prefix cache).
-void insert_free(std::vector<int>& free_list, int id) {
-    free_list.insert(std::upper_bound(free_list.begin(), free_list.end(), id, std::greater<>()), id);
+// Free lists are min-heaps (std::greater<>), so allocate() pops the lowest free id in O(log n): held ids pack low and
+// an idle shrink can stop just above the highest one (ARCHITECTURE.md 4, prefix cache).
+void push_free(std::vector<int>& free_list, int id) {
+    free_list.push_back(id);
+    std::ranges::push_heap(free_list, std::greater<>());
+}
+
+int pop_free(std::vector<int>& free_list) {
+    std::ranges::pop_heap(free_list, std::greater<>());
+    const int id = free_list.back();
+    free_list.pop_back();
+    return id;
 }
 
 // Fixed-size units (KV pages or state slots) in HostTier blocks: unit id = block * per_block + index in the block.
@@ -98,7 +106,7 @@ struct HostUnits {
     size_t unit_bytes = 0;
     int per_block = 0;
     int n_used = 0;
-    std::vector<uint8_t> used;  // by unit id
+    std::vector<uint8_t> used; // by unit id
     std::map<int, int> blocks; // block -> units in use
 
     void attach(HostTier& t, size_t unit, const char* what) {
@@ -167,7 +175,8 @@ void copy_units(const HostUnits& host, char* vram_base, std::span<const int32_t>
     size_t i = 0;
     while (i < vram.size()) {
         size_t n = 1;
-        while (i + n < vram.size() && vram[i + n] == vram[i] + int32_t(n) && host_ids[i + n] == host_ids[i] + int32_t(n) &&
+        while (i + n < vram.size() && vram[i + n] == vram[i] + int32_t(n) &&
+               host_ids[i + n] == host_ids[i] + int32_t(n) &&
                host_ids[i + n] / host.per_block == host_ids[i] / host.per_block)
             ++n;
         char* h = host.ptr(host_ids[i], what);
@@ -341,8 +350,9 @@ struct KvPool::Impl {
         : geometry(g), off(o), max_pages(max_p), n_pages(init_p), owned_pool(std::move(own)), buf(std::move(b)),
           in_use(size_t(max_p), 0) {
         free_list.reserve(size_t(max_p));
-        for (int p = init_p - 1; p >= 0; --p)
+        for (int p = 0; p < init_p; ++p)
             free_list.push_back(p);
+        std::ranges::make_heap(free_list, std::greater<>());
     }
 
     void check_layer(int layer, const char* what) const {
@@ -425,7 +435,7 @@ Status KvPool::resize(int n_pages) {
         AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
         for (int p = impl_->n_pages; p < n_pages; ++p)
             impl_->free_list.push_back(p);
-        std::ranges::sort(impl_->free_list, std::greater<>());
+        std::ranges::make_heap(impl_->free_list, std::greater<>());
         impl_->n_pages = n_pages;
         return {};
     }
@@ -435,6 +445,7 @@ Status KvPool::resize(int n_pages) {
     }
     AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
     std::erase_if(impl_->free_list, [n_pages](int p) { return p >= n_pages; });
+    std::ranges::make_heap(impl_->free_list, std::greater<>());
     impl_->n_pages = n_pages;
     return {};
 }
@@ -478,8 +489,7 @@ int64_t KvPool::idx_pool_page_stride() const {
 int KvPool::allocate() {
     if (impl_->free_list.empty())
         return -1;
-    const int page = impl_->free_list.back();
-    impl_->free_list.pop_back();
+    const int page = pop_free(impl_->free_list);
     impl_->in_use[size_t(page)] = 1;
     ++impl_->used_pages;
     return page;
@@ -491,7 +501,7 @@ void KvPool::release(int page) {
         fatal("KvPool::release: page {} is not allocated", page);
     impl_->in_use[size_t(page)] = 0;
     --impl_->used_pages;
-    insert_free(impl_->free_list, page);
+    push_free(impl_->free_list, page);
 }
 
 void KvPool::attach_host(HostTier& tier) {
@@ -621,8 +631,9 @@ struct StateSlots::Impl {
         : layout(l), off(o), max_slots(max_s), n_slots(init_s), owned_pool(std::move(own)), buf(std::move(b)),
           in_use(size_t(max_s), 0) {
         free_list.reserve(size_t(max_s));
-        for (int s = init_s - 1; s >= 0; --s)
+        for (int s = 0; s < init_s; ++s)
             free_list.push_back(s);
+        std::ranges::make_heap(free_list, std::greater<>());
     }
 
     size_t slot_bytes() const { return size_t(off.slot_stride) * sizeof(float); }
@@ -706,7 +717,7 @@ Status StateSlots::resize(int n_slots) {
         AM_CHECK(impl_->buf.resize(size_t(n_slots) * impl_->slot_bytes()));
         for (int s = impl_->n_slots; s < n_slots; ++s)
             impl_->free_list.push_back(s);
-        std::ranges::sort(impl_->free_list, std::greater<>());
+        std::ranges::make_heap(impl_->free_list, std::greater<>());
         impl_->n_slots = n_slots;
         return {};
     }
@@ -716,6 +727,7 @@ Status StateSlots::resize(int n_slots) {
     }
     AM_CHECK(impl_->buf.resize(size_t(n_slots) * impl_->slot_bytes()));
     std::erase_if(impl_->free_list, [n_slots](int s) { return s >= n_slots; });
+    std::ranges::make_heap(impl_->free_list, std::greater<>());
     impl_->n_slots = n_slots;
     return {};
 }
@@ -723,8 +735,7 @@ Status StateSlots::resize(int n_slots) {
 int StateSlots::allocate() {
     if (impl_->free_list.empty())
         return -1;
-    const int slot = impl_->free_list.back();
-    impl_->free_list.pop_back();
+    const int slot = pop_free(impl_->free_list);
     impl_->in_use[size_t(slot)] = 1;
     ++impl_->used_slots;
     return slot;
@@ -736,7 +747,7 @@ void StateSlots::release(int slot) {
         fatal("StateSlots::release: slot {} is not allocated", slot);
     impl_->in_use[size_t(slot)] = 0;
     --impl_->used_slots;
-    insert_free(impl_->free_list, slot);
+    push_free(impl_->free_list, slot);
 }
 
 float* StateSlots::gdn_state_base(int gdn_layer) const {
