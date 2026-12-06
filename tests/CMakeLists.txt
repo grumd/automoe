@@ -37,7 +37,7 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/ops_test.cpp kernels/hc_test.cpp kernels/gdn_test.cpp
-    kernels/ple_test.cpp kernels/qsa_test.cpp
+    kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
   DEPS kernels LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp DEPS runtime LABELS unit)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime LABELS gpu)
@@ -45,10 +45,15 @@ automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf ru
 automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
-automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model LABELS gpu parity)
+automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model text LABELS gpu parity)
 automoe_test(text_unit SOURCES text/text_unit_test.cpp DEPS text LABELS unit)
 automoe_test(text_parity SOURCES text/text_parity_test.cpp DEPS text LABELS parity)
 target_compile_definitions(text_parity PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# End-to-end KLD evaluation runner: standalone binary, never adds flags to automoe.
+add_executable(automoe_kld kld/automoe_kld.cpp)
+automoe_warnings(automoe_kld)
+target_link_libraries(automoe_kld PRIVATE automoe_model automoe_text)
 
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
 if(AUTOMOE_BUILD_ORACLE)

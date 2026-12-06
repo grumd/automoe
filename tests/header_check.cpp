@@ -21,6 +21,7 @@
 #include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
+#include "kernels/sampler.h"
 #include "model/qwen4.h"
 #include "model/qwen4_config.h"
 #include "model/qwen4_weights.h"
