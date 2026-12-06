@@ -340,10 +340,6 @@ bool gpu_supports_ids(QuantType type) {
     return gpu_supports(type) && !is_float(type);
 }
 
-bool cpu_supports(QuantType /*type*/) {
-    return false;
-}
-
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     if (is_float(type))

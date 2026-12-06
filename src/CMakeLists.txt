@@ -8,7 +8,13 @@ automoe_module(kernels
     kernels/ple.cu kernels/qsa.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu kernels/float/gemm.cu kernels/float/mmf.cu
     kernels/float/mmvf.cu kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu
     kernels/quant/mmvq.cu kernels/quant/quantize.cu
+    kernels/cpu/cpu_quant.cpp kernels/cpu/cpu_quant_scalar.cpp kernels/cpu/cpu_quant_avx2.cpp kernels/cpu/cpu_quant_avx512.cpp
   DEPS base gguf gpu CUDA)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  set_source_files_properties(kernels/cpu/cpu_quant_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(kernels/cpu/cpu_quant_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mf16c")
+endif()
 # ggml-cuda builds with fast math; the same flag keeps results bit-identical to the oracle.
 target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/expert_store.cpp runtime/moe_executor.cpp runtime/ple_hash.cpp
