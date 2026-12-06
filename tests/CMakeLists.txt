@@ -46,6 +46,8 @@ automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
 automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model text LABELS gpu parity)
+automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine LABELS gpu)
+automoe_test(engine_parity SOURCES engine/engine_parity_test.cpp DEPS engine text LABELS gpu parity)
 automoe_test(text_unit SOURCES text/text_unit_test.cpp DEPS text LABELS unit)
 automoe_test(text_parity SOURCES text/text_parity_test.cpp DEPS text LABELS parity)
 target_compile_definitions(text_parity PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -58,7 +60,7 @@ target_link_libraries(automoe_kld PRIVATE automoe_model automoe_text)
 # Decode benchmark: standalone like automoe_kld.
 add_executable(automoe_decode bench/automoe_decode.cpp)
 automoe_warnings(automoe_decode)
-target_link_libraries(automoe_decode PRIVATE automoe_model automoe_text)
+target_link_libraries(automoe_decode PRIVATE automoe_engine automoe_text)
 target_compile_definitions(automoe_decode PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.

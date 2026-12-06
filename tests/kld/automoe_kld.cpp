@@ -8,6 +8,7 @@
 //   N] [--device D] [--cache-mib N]
 // --cache-mib sets the VRAM expert cache; the default is the cache floor.
 
+#include "../support/ram_budget.h"
 #include "base/cpu.h"
 #include "base/log.h"
 #include "gguf/gguf.h"
@@ -345,7 +346,7 @@ int main(int argc, char** argv) {
     }
 
     const am::CpuInfo cpu = am::detect_cpu();
-    auto store_r = am::ExpertStore::load(q.moe_layers(), cpu);
+    auto store_r = am::ExpertStore::load(q.moe_layers(), cpu, am::test::default_ram_budget());
     if (!store_r) {
         std::fprintf(stderr, "error: ExpertStore::load: %s\n", store_r.error().message.c_str());
         return 1;
@@ -375,6 +376,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     am::StateSlots states = std::move(states_r).value();
+    if (auto st = q.reserve({.max_tokens = chunk_size,
+                             .max_seqs = 1,
+                             .max_context = int64_t(n_pages) * kPageTokens,
+                             .max_logit_rows = chunk_size,
+                             .page_tokens = kPageTokens});
+        !st) {
+        std::fprintf(stderr, "error: Qwen4::reserve: %s\n", st.error().message.c_str());
+        return 1;
+    }
 
     std::optional<am::RowStore> ple_rows;
     if (q.weights().global.ple_table != nullptr) {

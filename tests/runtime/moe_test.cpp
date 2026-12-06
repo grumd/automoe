@@ -3,6 +3,7 @@
 // and miss counts through eviction, pools and their split, the floor, and CUDA graph replay.
 
 #include "../gpu/gpu_test.h"
+#include "../support/ram_budget.h"
 #include "base/cpu.h"
 #include "gguf/gguf.h"
 #include "gguf/quant.h"
@@ -254,7 +255,7 @@ TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to
         banks.fused_from(2, banks.descs[0]);
         banks.separate(3, n_expert, top_k, n_embd, sh.n_ff, QuantType::Q5_K, QuantType::Q6_K, 200);
         banks.separate(4, n_expert, top_k, n_embd, sh.n_ff, QuantType::Q5_K, QuantType::Q6_K, 210);
-        ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+        ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
         DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
         CHECK(!MoeExecutor::create(store, 0, 0, MoeExecutor::cache_floor_bytes(store)).ok());
 
@@ -309,7 +310,7 @@ TEST_CASE("MoeExecutor counts hits and misses through eviction at and above the 
     Banks banks(6);
     banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q6_K, 300);
     banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q6_K, 400);
-    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
     DeviceInputs in = device_inputs(4, top_k, n_embd);
     const size_t floor = MoeExecutor::cache_floor_bytes(store);
     const size_t slot_bytes = floor / n_expert; // one pool of 2 layers: the floor is E slots
@@ -361,7 +362,7 @@ TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails bel
     for (int l = 0; l < 3; ++l)
         banks.separate(l, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 500 + 10 * uint64_t(l));
     banks.separate(3, n_expert, top_k, n_embd, n_ff, QuantType::Q5_K, QuantType::Q6_K, 600);
-    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
 
     const auto expert_bytes = [&](int layer) {
         const ExpertStore::LayerBanks& b = store.host_banks(layer);
@@ -402,7 +403,7 @@ TEST_CASE("MoeExecutor run replays from a CUDA graph like eager runs, through hi
     Banks banks(6);
     banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 800);
     banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 900);
-    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
     const size_t floor = MoeExecutor::cache_floor_bytes(store);
     MoeExecutor graphed = must(MoeExecutor::create(store, 0, 4, floor));
     MoeExecutor eager = must(MoeExecutor::create(store, 0, 4, floor));

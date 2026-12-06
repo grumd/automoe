@@ -147,6 +147,11 @@ Result<std::vector<DeviceInfo>> list_devices() {
         info.smem_per_block = prop.sharedMemPerBlock;
         info.smem_per_block_optin = prop.sharedMemPerBlockOptin;
         info.vram_total = prop.totalGlobalMem;
+        CUmemAllocationProp alloc{};
+        alloc.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        alloc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        alloc.location.id = i;
+        AM_CUDA_TRY(cuMemGetAllocationGranularity(&info.vram_granularity, &alloc, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
         info.pci_bus_id = bus_id;
         info.link_max = read_link(info.pci_bus_id, "max_link_speed", "max_link_width");
         info.vmm = device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) != 0;
@@ -189,6 +194,47 @@ const DeviceInfo& current_device_info() {
     int device = 0;
     AM_CUDA(cudaGetDevice(&device));
     return devices.at(size_t(device));
+}
+
+size_t vram_free(int device) {
+    if (Status s = detail::init(); !s.ok())
+        fatal("vram_free({}): {}", device, s.error().message);
+    detail::DeviceGuard guard(device);
+    size_t free = 0;
+    size_t total = 0;
+    AM_CUDA(cudaMemGetInfo(&free, &total));
+    return free;
+}
+
+size_t vram_allocatable(int device) {
+    const size_t free = vram_free(device);
+    detail::DeviceGuard guard(device);
+    const size_t unit = current_device_info().vram_granularity;
+    const auto fits = [&](size_t units) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, units * unit) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        AM_CUDA(cudaFree(p));
+        return true;
+    };
+    // The driver keeps back little, so step down from the top in doubling steps, then bisect: few large trials.
+    size_t hi = free / unit + 1; // in units: hi doesn't fit, lo does
+    size_t lo = 0;
+    for (size_t step = 1; hi > 1; step *= 2) {
+        const size_t try_units = hi > step ? hi - step : 0;
+        if (try_units == 0 || fits(try_units)) {
+            lo = try_units;
+            break;
+        }
+        hi = try_units;
+    }
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        (fits(mid) ? lo : hi) = mid;
+    }
+    return lo * unit;
 }
 
 void check_last_error(const char* what) {

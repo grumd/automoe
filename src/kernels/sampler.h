@@ -16,7 +16,7 @@ struct SamplingParams {
     float top_p = 1.0f;       // >= 1.0f means disabled
     float min_p = 0.0f;       // <= 0.0f means disabled
     uint64_t seed = 0;
-    uint64_t step = 0; // combined with seed and sequence index for deterministic per-step RNG
+    uint64_t step = 0; // with seed, keys the draw: the same (seed, step) gives the same token in any batch row
 };
 
 // Scratch bytes needed by sample_tokens() for up to n_seqs sequences over n_vocab logits.
@@ -27,7 +27,7 @@ size_t sample_workspace_bytes(int64_t n_seqs, int64_t n_vocab);
 // - Greedy (temperature <= 0): exact argmax, ties broken to lower token id.
 // - Stochastic (temperature > 0): divide by temperature, apply min_p (relative to max prob), top_k,
 //   and top_p (nucleus, keeping >= 1 token), renormalize in fp32, and draw from deterministic RNG
-//   keyed by (seed, step, seq).
+//   keyed by (seed, step).
 void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const SamplingParams* params_dev,
                    int32_t* out_ids, void* workspace, size_t workspace_bytes, cudaStream_t stream);
 

@@ -2,11 +2,16 @@
 // tools/bench/prompts/corpus.txt, then greedy-decodes --tokens tokens one at a time. Standalone, so the automoe
 // binary gets no flags.
 //
-// Usage: automoe_decode --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N] [--device D] [--cache-mib N]
-// --cache-mib sets the VRAM expert cache; the default is the cache floor.
+// Usage: automoe_decode --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N] [--device D]
+//                       [--cache-mib N | --engine]
+// --cache-mib sets the VRAM expert cache; the default is the cache floor. --engine runs the same request through
+// Engine with the default reserves (VRAM 0, RAM 2048 MiB) and its memory plan, timing tokens as they
+// arrive on the channel.
 
+#include "../support/ram_budget.h"
 #include "base/cpu.h"
 #include "base/time.h"
+#include "engine/engine.h"
 #include "gguf/gguf.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -27,6 +32,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -49,6 +55,41 @@ double median(std::vector<double> v) {
     return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+// The request through Engine: one greedy request with no stop tokens, timed as its tokens reach this thread.
+int run_engine(const am::GgufModel& gguf, int device, const std::vector<int32_t>& prompt, int n_gen, int depth) {
+    am::Engine engine = must(am::Engine::create(gguf, {.device = device, .keep_free_ram_bytes = uint64_t(2048) << 20}),
+                             "Engine::create");
+    const am::MemoryPlan plan = engine.memory_plan();
+    std::thread runner([&] { engine.run(); });
+    const int64_t t_start = am::now_ns();
+    auto ch = engine.submit({.prompt = prompt, .sampling = {}, .max_tokens = n_gen, .stop_tokens = {}});
+    std::vector<int64_t> t_tok; // when each generated token reached this thread
+    std::optional<am::Finish> finish;
+    while (!finish) {
+        am::Channel::Events ev = ch->read(std::chrono::milliseconds(1000));
+        const int64_t now = am::now_ns();
+        t_tok.insert(t_tok.end(), ev.tokens.size(), now);
+        finish = ev.finish;
+    }
+    engine.stop();
+    runner.join();
+    if (finish->reason != am::FinishReason::Length || int(t_tok.size()) != n_gen) {
+        std::fprintf(stderr, "error: the request finished with %zu of %d tokens: %s\n", t_tok.size(), n_gen,
+                     finish->error.c_str());
+        return 1;
+    }
+    std::vector<double> step_ms;
+    for (size_t i = 1; i < t_tok.size(); ++i)
+        step_ms.push_back(double(t_tok[i] - t_tok[i - 1]) * 1e-6);
+    const double decode_s = double(t_tok.back() - t_tok.front()) * 1e-9;
+    std::printf(
+        "automoe_decode: engine, depth %d (%zu prompt tokens), %d generated tokens, device %d, cache %llu MiB\n", depth,
+        prompt.size(), n_gen, device, (unsigned long long)(plan.cache >> 20));
+    std::printf("prefill: %.1f ms\n", double(t_tok.front() - t_start) * 1e-6);
+    std::printf("decode: %.2f tok/s, median step %.3f ms\n", double(n_gen - 1) / decode_s, median(step_ms));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -60,6 +101,7 @@ int main(int argc, char** argv) {
     int n_gen = 256;
     int device = 0;
     size_t cache_mib = 0;
+    bool engine = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto need = [&]() -> std::string {
@@ -81,15 +123,17 @@ int main(int argc, char** argv) {
             device = std::stoi(need());
         else if (a == "--cache-mib")
             cache_mib = std::stoull(need());
+        else if (a == "--engine")
+            engine = true;
         else {
             std::fprintf(stderr, "error: unknown flag %s\n", a.c_str());
             return 1;
         }
     }
-    if (model_path.empty() || depth < 0 || n_gen < 2) {
+    if (model_path.empty() || depth < 0 || n_gen < 2 || (engine && cache_mib > 0)) {
         std::fprintf(stderr,
                      "usage: %s --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N >= 2] "
-                     "[--device D] [--cache-mib N]\n",
+                     "[--device D] [--cache-mib N | --engine]\n",
                      argv[0]);
         return 1;
     }
@@ -103,8 +147,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     const am::GgufModel gguf = must(am::GgufModel::open(paths), "GgufModel::open");
-    am::Qwen4 q = must(am::Qwen4::load(gguf, device), "Qwen4::load");
-    const am::Qwen4Config& c = q.config();
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(gguf), "Tokenizer::from_gguf");
 
     // The prompt: the corpus' first max(depth, 1) tokens (depth 0 still needs one token to start from).
@@ -119,14 +161,28 @@ int main(int argc, char** argv) {
         return 1;
     }
     tokens.resize(size_t(n_prompt));
+    if (engine)
+        return run_engine(gguf, device, tokens, n_gen, depth);
 
+    am::Qwen4 q = must(am::Qwen4::load(gguf, device), "Qwen4::load");
+    const am::Qwen4Config& c = q.config();
     const am::CpuInfo cpu = am::detect_cpu();
-    am::ExpertStore store = must(am::ExpertStore::load(q.moe_layers(), cpu), "ExpertStore::load");
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), cpu, am::test::default_ram_budget()), "ExpertStore::load");
     const size_t cache_bytes = cache_mib > 0 ? cache_mib << 20 : am::MoeExecutor::cache_floor_bytes(store);
     am::MoeExecutor moe = must(am::MoeExecutor::create(store, device, kChunk, cache_bytes), "MoeExecutor::create");
     const int n_pages = (n_prompt + n_gen + kPageTokens - 1) / kPageTokens;
     am::KvPool kv = must(am::KvPool::create(device, c.kv_geometry(kPageTokens), n_pages), "KvPool::create");
     am::StateSlots states = must(am::StateSlots::create(device, c.state_layout(), 1), "StateSlots::create");
+    if (auto st = q.reserve({.max_tokens = kChunk,
+                             .max_seqs = 1,
+                             .max_context = int64_t(n_pages) * kPageTokens,
+                             .max_logit_rows = 1,
+                             .page_tokens = kPageTokens});
+        !st) {
+        std::fprintf(stderr, "error: Qwen4::reserve: %s\n", st.error().message.c_str());
+        return 1;
+    }
     std::optional<am::RowStore> ple_rows;
     if (q.weights().global.ple_table != nullptr) {
         const std::string& file = gguf.files()[size_t(q.weights().global.ple_table->file_index)];
