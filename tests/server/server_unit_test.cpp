@@ -20,10 +20,11 @@ am::ChatRequest parse(std::string_view body) {
     return must(am::parse_chat_request(Json::parse(body), defaults, 42));
 }
 
-std::string error_of(std::string_view body) {
-    const am::Result<am::ChatRequest> r = am::parse_chat_request(Json::parse(body), defaults, 42);
+std::pair<std::string, std::string> error_of(std::string_view body) {
+    std::string param;
+    const am::Result<am::ChatRequest> r = am::parse_chat_request(Json::parse(body), defaults, 42, &param);
     REQUIRE_FALSE(r.ok());
-    return r.error().message;
+    return {param, r.error().message};
 }
 
 am::GgufModel sampling_model(const am::test::TempDir& dir, bool with_keys) {
@@ -100,6 +101,23 @@ TEST_CASE("request fields map to the template, the sampler and the reply") {
     CHECK(parse(R"({"messages": [], "stop": "x"})").stop == std::vector<std::string>{"x"});
     CHECK(parse(R"({"messages": [], "seed": -1})").sampling.seed == 42); // llama.cpp's "random"
     CHECK(parse(R"({"messages": [], "temperature": null})").sampling.temperature == 1.0f);
+    // Open WebUI and bench clients send explicit nulls, float defaults and extra fields.
+    for (const char* valid : {R"({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+              "frequency_penalty": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0,
+              "stream_options": null, "tools": null, "tool_choice": null, "response_format": null,
+              "max_tokens": null, "seed": null, "stop": null, "metadata": {"chat_id": "abc"}})",
+                              R"({"messages": [{"role": "developer", "content": "be concise"},
+                           {"role": "assistant", "content": null, "tool_calls": [
+                             {"id": "call_1", "type": "function",
+                              "function": {"name": "f", "arguments": "{\"x\":1}"}}]},
+                           {"role": "tool", "tool_call_id": "call_1", "name": "f", "content": "ok"},
+                           {"role": "user", "content": "thanks"}]})",
+                              R"({"messages": [{"role": "assistant", "tool_calls": [
+                             {"type": "function", "function": {"name": "f", "arguments": {"x": 1}}}]},
+                           {"role": "user", "content": "next"}]})"}) {
+        CAPTURE(valid);
+        CHECK(am::parse_chat_request(Json::parse(valid), defaults, 42).ok());
+    }
 }
 
 TEST_CASE("tools and reasoning effort map as llama-server maps them") {
@@ -123,48 +141,79 @@ TEST_CASE("tools and reasoning effort map as llama-server maps them") {
           Json::parse(R"({"reasoning_effort": "low"})"));
 }
 
-TEST_CASE("invalid and unsupported requests are rejected with a message") {
-    CHECK(error_of("[]").find("JSON object") != std::string::npos);
-    CHECK(error_of("{}").find("'messages'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [{"role": "assistant", "content": "x"}]})").find("final assistant") !=
-          std::string::npos);
-    CHECK(error_of(R"({"messages": [], "tool_choice": "required"})").find("tool_choice") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "n": 2})").find("'n'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "logprobs": true})").find("'logprobs'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "frequency_penalty": 0.5})").find("'frequency_penalty'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "presence_penalty": 1})").find("'presence_penalty'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "repeat_penalty": 1.1})").find("'repeat_penalty'") != std::string::npos);
-    CHECK(error_of(R"({"messages": [], "response_format": {"type": "json_object"}})").find("response_format") !=
-          std::string::npos);
-    for (const char* bad : {R"({"messages": {}})",
-                            R"({"messages": [], "tools": {}})",
-                            R"({"messages": [], "chat_template_kwargs": []})",
-                            R"({"messages": [], "reasoning_effort": 1})",
-                            R"({"messages": [], "stream": "yes"})",
-                            R"({"messages": [], "stream_options": true})",
-                            R"({"messages": [], "max_tokens": 0})",
-                            R"({"messages": [], "max_tokens": -1})",
-                            R"({"messages": [], "max_tokens": "5"})",
-                            R"({"messages": [], "max_completion_tokens": 1.5})",
-                            R"({"messages": [], "temperature": -1})",
-                            R"({"messages": [], "temperature": "hot"})",
-                            R"({"messages": [], "top_p": 2})",
-                            R"({"messages": [], "min_p": -0.1})",
-                            R"({"messages": [], "top_k": 1.5})",
-                            R"({"messages": [], "seed": 1.5})",
-                            R"({"messages": [], "stop": 5})",
-                            R"({"messages": [], "stop": ["a", 1]})",
-                            R"({"messages": [], "ignore_eos": 1})",
-                            R"({"messages": [], "response_format": {"type": 1}})",
-                            R"({"messages": [], "response_format": {"type": null}})"}) {
-        CAPTURE(bad);
-        CHECK_FALSE(am::parse_chat_request(Json::parse(bad), defaults, 42).ok());
-    }
-    // A role of the wrong type is not "assistant"; the chat template rejects it (a 400 in server_e2e).
-    for (const char* role : {R"({"messages": [{"role": 5, "content": "x"}]})",
-                             R"({"messages": [{"role": null, "content": "x"}]})", R"({"messages": [5]})"}) {
-        CAPTURE(role);
-        CHECK(am::parse_chat_request(Json::parse(role), defaults, 42).ok());
+TEST_CASE("invalid and unsupported requests are rejected with a JSON pointer") {
+    struct Case {
+        const char* body;
+        const char* expected_pointer;
+    };
+    const std::vector<Case> cases = {
+        {"[]", ""},
+        {"{}", ""},
+        {R"({"messages": null})", "/messages"},
+        {R"({"messages": {}})", "/messages"},
+        {R"({"messages": [5]})", "/messages/0"},
+        {R"({"messages": [{"content": "x"}]})", "/messages/0"},
+        {R"({"messages": [{"role": "user"}]})", "/messages/0"},
+        {R"({"messages": [{"role": 5, "content": "x"}]})", "/messages/0/role"},
+        {R"({"messages": [{"role": null, "content": "x"}]})", "/messages/0/role"},
+        {R"({"messages": [{"role": "admin", "content": "x"}]})", "/messages/0/role"},
+        {R"({"messages": [{"role": "assistant", "content": "x"}]})", "/messages/0/role"},
+        {R"({"messages": [{"role": "user", "content": 5}]})", "/messages/0/content"},
+        {R"({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]})", "/messages/0/content"},
+        {R"({"messages": [{"role": "user", "content": [{"type": "text", "text": 1}]}]})", "/messages/0/content"},
+        {R"({"messages": [{"role": "user", "content": "x", "reasoning_content": 1}]})",
+         "/messages/0/reasoning_content"},
+        {R"({"messages": [{"role": "user", "content": "x", "name": 1}]})", "/messages/0/name"},
+        {R"({"messages": [{"role": "tool", "content": "x", "tool_call_id": 1}]})", "/messages/0/tool_call_id"},
+        {R"({"messages": [{"role": "user", "content": "x", "tool_calls": {}}]})", "/messages/0/tool_calls"},
+        {R"({"messages": [{"role": "assistant", "tool_calls": [{"type": "code", "function": {"name": "f", "arguments": "{}"}}]}, {"role": "user", "content": "x"}]})",
+         "/messages/0/tool_calls"},
+        {R"({"messages": [{"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "f"}}]}, {"role": "user", "content": "x"}]})",
+         "/messages/0/tool_calls"},
+        {R"({"messages": [{"role": "assistant", "tool_calls": [{"id": 1, "type": "function", "function": {"name": "f", "arguments": "{}"}}]}, {"role": "user", "content": "x"}]})",
+         "/messages/0/tool_calls"},
+        {R"({"messages": [], "tools": {}})", "/tools"},
+        {R"({"messages": [], "tools": [{"type": "web", "function": {"name": "f"}}]})", "/tools"},
+        {R"({"messages": [], "tools": [{"type": "function", "function": {}}]})", "/tools"},
+        {R"({"messages": [], "tools": [{"type": "function", "function": {"name": "f", "description": 1}}]})", "/tools"},
+        {R"({"messages": [], "tools": [{"type": "function", "function": {"name": "f", "parameters": []}}]})", "/tools"},
+        {R"({"messages": [], "tool_choice": "required"})", "/tool_choice"},
+        {R"({"messages": [], "chat_template_kwargs": []})", "/chat_template_kwargs"},
+        {R"({"messages": [], "reasoning_effort": 1})", "/reasoning_effort"},
+        {R"({"messages": [], "model": 1})", "/model"},
+        {R"({"messages": [], "stream": "yes"})", "/stream"},
+        {R"({"messages": [], "ignore_eos": 1})", "/ignore_eos"},
+        {R"({"messages": [], "stream_options": true})", "/stream_options"},
+        {R"({"messages": [], "stream_options": {"include_usage": "yes"}})", "/stream_options"},
+        {R"({"messages": [], "max_tokens": 0})", "/max_tokens"},
+        {R"({"messages": [], "max_tokens": -1})", "/max_tokens"},
+        {R"({"messages": [], "max_tokens": "5"})", "/max_tokens"},
+        {R"({"messages": [], "max_tokens": 2147483648})", "/max_tokens"},
+        {R"({"messages": [], "max_completion_tokens": 1.5})", "/max_completion_tokens"},
+        {R"({"messages": [], "temperature": -1})", "/temperature"},
+        {R"({"messages": [], "temperature": "hot"})", "/temperature"},
+        {R"({"messages": [], "top_p": 2})", "/top_p"},
+        {R"({"messages": [], "min_p": -0.1})", "/min_p"},
+        {R"({"messages": [], "top_k": 1.5})", "/top_k"},
+        {R"({"messages": [], "seed": 1.5})", "/seed"},
+        {R"({"messages": [], "stop": 5})", "/stop"},
+        {R"({"messages": [], "stop": ["a", 1]})", "/stop"},
+        {R"({"messages": [], "n": 2})", "/n"},
+        {R"({"messages": [], "logprobs": true})", "/logprobs"},
+        {R"({"messages": [], "frequency_penalty": 0.5})", "/frequency_penalty"},
+        {R"({"messages": [], "presence_penalty": 1})", "/presence_penalty"},
+        {R"({"messages": [], "repeat_penalty": 1.1})", "/repeat_penalty"},
+        {R"({"messages": [], "response_format": {"type": "json_object"}})", "/response_format"},
+        {R"({"messages": [], "response_format": {"type": 1}})", "/response_format"},
+        {R"({"messages": [], "response_format": {"type": null}})", "/response_format"},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.body);
+        const auto [param, msg] = error_of(c.body);
+        CAPTURE(param);
+        CAPTURE(msg);
+        CHECK(param.starts_with(c.expected_pointer));
+        CHECK_FALSE(msg.empty());
     }
 }
 
@@ -272,6 +321,8 @@ TEST_CASE("responses, chunks and SSE events have the OpenAI shapes") {
     CHECK(am::sse_event(Json{{"a", "\xe2\x82"}}) == "data: {\"a\":\"\xef\xbf\xbd\"}\n\n");
     CHECK(am::error_json("bad", "invalid_request_error") ==
           Json::parse(R"({"error": {"message": "bad", "type": "invalid_request_error"}})"));
+    CHECK(am::error_json("/n: bad", "invalid_request_error", "/n") ==
+          Json::parse(R"({"error": {"message": "/n: bad", "type": "invalid_request_error", "param": "/n"}})"));
 }
 
 TEST_CASE("random ids are letters and digits") {

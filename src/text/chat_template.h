@@ -20,10 +20,11 @@ public:
     ChatTemplate& operator=(ChatTemplate&&) noexcept;
     ~ChatTemplate();
 
-    // Renders an OpenAI-style chat request: "messages", optional "tools" and "chat_template_kwargs". Messages
-    // and tools are first normalized the way llama-server does it, so the prompt matches llama.cpp byte for
-    // byte. Ordered JSON keeps the request's key order, which tool definitions render in. Bad requests and
-    // template errors (raise_exception) come back as an Error.
+    // Renders an OpenAI-style chat request: "messages", optional "tools" and "chat_template_kwargs". Precondition:
+    // `body` matches the server's request schema. Messages and tools are normalized the way llama-server
+    // does it, so the prompt matches llama.cpp byte for byte. Ordered JSON keeps the request's key order, which tool
+    // definitions render in. Template errors (raise_exception) and unparseable tool-call argument strings come back
+    // as an Error.
     Result<std::string> apply(const nlohmann::ordered_json& body, bool add_generation_prompt) const;
 
 private:

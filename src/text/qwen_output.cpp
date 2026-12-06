@@ -129,15 +129,13 @@ struct Tool {
 };
 
 // The tools' functions with their parameters: the properties of an object schema, as llama.cpp's foreach_parameter.
+// Precondition: `tools` is null or validated against the server's request schema; each tool's own
+// `parameters` JSON Schema is arbitrary client input and is still read defensively.
 std::vector<Tool> read_tools(const Json& tools) {
     std::vector<Tool> out;
     if (!tools.is_array())
         return out;
     for (const Json& t : tools) {
-        if (!t.is_object() || t.value("type", Json()) != "function" || !t.contains("function") ||
-            !t.at("function").is_object() || !t.at("function").contains("name") ||
-            !t.at("function").at("name").is_string())
-            continue;
         const Json& fn = t.at("function");
         Tool tool{.name = fn.at("name").get<std::string>(), .required = {}, .optional = {}};
         Json params = fn.value("parameters", Json());

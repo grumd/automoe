@@ -24,9 +24,21 @@ automoe_module(text
 # nlohmann/json is in the public interface (ChatTemplate::apply); minja stays inside the module.
 target_include_directories(automoe_text SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party/nlohmann
   PRIVATE ${PROJECT_SOURCE_DIR}/third_party/minja)
+add_library(automoe_json_schema_validator STATIC
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/json-patch.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/json-schema-draft7.json.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/json-uri.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/json-validator.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/smtp-address-validator.cpp
+  ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src/string-format-check.cpp)
+target_include_directories(automoe_json_schema_validator
+  SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party/json-schema-validator/src
+  SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/nlohmann)
+
 automoe_module(server SOURCES server/api.cpp server/server.cpp DEPS base gguf gpu kernels runtime model engine text)
-# cpp-httplib stays inside the module; the end-to-end test adds it for its client.
+# cpp-httplib and json-schema-validator stay inside the module; the end-to-end test adds cpp-httplib for its client.
 target_include_directories(automoe_server SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+target_link_libraries(automoe_server PRIVATE automoe_json_schema_validator)
 find_package(Threads REQUIRED)
 target_link_libraries(automoe_server PUBLIC Threads::Threads)
 
