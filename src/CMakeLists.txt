@@ -5,7 +5,7 @@ automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
   SOURCES kernels/activations.cu kernels/gdn.cu kernels/hc.cu kernels/matmul.cu kernels/moe_combine.cu kernels/norm.cu
-    kernels/ple.cu kernels/qsa.cu kernels/rope.cu kernels/router.cu kernels/float/gemm.cu kernels/float/mmf.cu
+    kernels/ple.cu kernels/qsa.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu kernels/float/gemm.cu kernels/float/mmf.cu
     kernels/float/mmvf.cu kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu
     kernels/quant/mmvq.cu kernels/quant/quantize.cu
   DEPS base gguf gpu CUDA)

@@ -10,9 +10,12 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/sampler.h"
 #include "model/qwen4.h"
 #include "runtime/moe.h"
 #include "runtime/state.h"
+#include "text/chat_template.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +24,7 @@
 #include <doctest.h>
 #include <filesystem>
 #include <format>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <string>
 #include <vector>
@@ -466,5 +470,90 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                     m.rel_rms, m.max_abs, t1, (long long)kCodeWin);
         CHECK(m.rel_rms < 2e-3);
         CHECK(t1 == int(kCodeWin));
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. End-to-end generation smoke test: ChatTemplate -> Tokenizer -> prefill
+    //    + 16 greedy decode steps via kernels::sample_tokens -> Detokenizer
+    // -------------------------------------------------------------------------
+    {
+        const Tokenizer tok = must(Tokenizer::from_gguf(model));
+        const ChatTemplate tmpl = must(ChatTemplate::from_gguf(model, tok));
+        const nlohmann::ordered_json req = {
+            {"messages",
+             {{{"role", "user"}, {"content", "What is the capital of France? Answer in one short sentence."}}}},
+            {"chat_template_kwargs", {{"enable_thinking", false}}},
+        };
+        const std::string rendered = must(tmpl.apply(req, /*add_generation_prompt=*/true));
+        std::vector<int32_t> seq_tokens = tok.encode(rendered, /*parse_special=*/true);
+        REQUIRE(!seq_tokens.empty());
+        REQUIRE(int64_t(seq_tokens.size()) + 16 <= 128);
+
+        states.reset(slot0, stream);
+        const std::vector<int32_t> gen_pages{page0, page1};
+        const size_t ws_bytes = kernels::sample_workspace_bytes(1, c.n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+        auto d_params = must(gpu::DeviceBuffer::create(0, sizeof(kernels::SamplingParams)));
+        const kernels::SamplingParams greedy{.temperature = 0.0f};
+        gpu::copy_async(d_params.data(), &greedy, sizeof(greedy), stream);
+        auto pinned_id = must(gpu::PinnedBuffer::create(sizeof(int32_t)));
+
+        // Prefill prompt (all_logits=false -> returns logits for the last prompt token)
+        StepPlan pre;
+        pre.tokens = seq_tokens;
+        pre.seqs = {{.state_slot = slot0,
+                     .first_token = 0,
+                     .n_tokens = int(seq_tokens.size()),
+                     .start_pos = 0,
+                     .kv_pages = gen_pages,
+                     .ple_prev_tokens = {}}};
+        pre.all_logits = false;
+        const float* d_logits = must(q.forward(pre, rt, stream.get()));
+
+        std::vector<float> h_logits(size_t(c.n_vocab));
+        gpu::copy_async(h_logits.data(), d_logits, h_logits.size() * sizeof(float), stream);
+        kernels::sample_tokens(d_logits, 1, c.n_vocab, as<const kernels::SamplingParams>(d_params.data()),
+                               static_cast<int32_t*>(pinned_id.device_ptr()), d_ws.data(), ws_bytes, stream.get());
+        stream.sync();
+        for (float v : h_logits)
+            REQUIRE(std::isfinite(v));
+
+        Detokenizer detok(tok);
+        std::string generated;
+        constexpr int kGenSteps = 16;
+        for (int step = 0; step < kGenSteps; ++step) {
+            const int32_t next_id = *static_cast<const int32_t*>(pinned_id.host());
+            REQUIRE(next_id >= 0);
+            REQUIRE(next_id < c.n_vocab);
+            generated += detok.push(next_id);
+            seq_tokens.push_back(next_id);
+            if (step + 1 == kGenSteps)
+                break;
+
+            const int pos = int(seq_tokens.size()) - 1;
+            const int prev_start = std::max(0, pos - prev_k);
+            StepPlan dec;
+            dec.tokens = std::span(seq_tokens).subspan(size_t(pos), 1);
+            dec.seqs = {{
+                .state_slot = slot0,
+                .first_token = 0,
+                .n_tokens = 1,
+                .start_pos = pos,
+                .kv_pages = gen_pages,
+                .ple_prev_tokens = std::span(seq_tokens).subspan(size_t(prev_start), size_t(pos - prev_start)),
+            }};
+            dec.all_logits = false;
+            const float* d_step_logits = must(q.forward(dec, rt, stream.get()));
+            gpu::copy_async(h_logits.data(), d_step_logits, h_logits.size() * sizeof(float), stream);
+            kernels::sample_tokens(d_step_logits, 1, c.n_vocab, as<const kernels::SamplingParams>(d_params.data()),
+                                   static_cast<int32_t*>(pinned_id.device_ptr()), d_ws.data(), ws_bytes, stream.get());
+            stream.sync();
+            for (float v : h_logits)
+                REQUIRE(std::isfinite(v));
+        }
+        generated += detok.flush();
+        std::printf("[layer_parity] Generation smoke (16 greedy tokens): \"%s\"\n", generated.c_str());
+        CHECK(!generated.empty());
+        CHECK(generated.find("Paris") != std::string::npos);
     }
 }
