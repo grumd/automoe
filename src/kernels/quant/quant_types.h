@@ -8,3 +8,6 @@
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows). Each needs QuantTraits::qr and
 // QuantTraits::dequantize; a gather-only type (IQ4_NL) has nothing else.
 #define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(IQ4_NL)
+
+// The quant types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this list.
+#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
