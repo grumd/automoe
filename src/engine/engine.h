@@ -73,10 +73,12 @@ struct EngineOptions {
     uint64_t cache_bytes = 0;          // --debug cache-mib: cap expert cache instead of using all remaining chunks
     std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
     bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
-    float decode_fetch_share = -1.0f;  // --debug decode-share=plain|<0..1>: <0 selects plain GPU-only decode arm
-    float routed_fetch_share = 0.35f;  // --debug routed-share=gpu|<0..1>: <0 disables CPU on routed prefill
-    int stream_cutoff = 512;           // --debug stream-cutoff=N: tokens above which prefill streams full layers
-    int cpu_threads = 0;               // --debug cpu-threads=N: 0 = auto (physical cores - 1)
+    bool autotune = true;              // --debug autotune=off: disable startup probe and online A/B tuners
+    std::optional<float> decode_fetch_share = std::nullopt; // --debug decode-share=plain|<0..1>: nullopt = auto
+    std::optional<float> routed_fetch_share = std::nullopt; // --debug routed-share=gpu|<0..1>: nullopt = auto
+    std::optional<int> stream_cutoff = std::nullopt;        // --debug stream-cutoff=N: nullopt = auto
+    int cpu_threads = 0;                                    // --debug cpu-threads=N: 0 = auto (physical cores - 1)
+    double probe_min_h2d_s = 0.4; // H2D probe minimum duration (tests may pass 0.0 for fast startup)
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions

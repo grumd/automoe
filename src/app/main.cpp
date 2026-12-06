@@ -54,10 +54,11 @@ struct Cli {
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
     bool debug_graphs = true;
-    float debug_decode_share = -1.0f; // < 0 = plain GPU-only arm (ShareTuner tunes online)
-    float debug_routed_share = 0.35f; // < 0 = GPU-only routed prefill
-    int debug_stream_cutoff = 512;    // tokens above which prefill streams full layers
-    int debug_cpu_threads = 0;        // 0 = auto
+    bool debug_autotune = true;
+    std::optional<float> debug_decode_share; // nullopt = auto; < 0 = plain GPU-only arm
+    std::optional<float> debug_routed_share; // nullopt = auto; < 0 = GPU-only routed prefill
+    std::optional<int> debug_stream_cutoff;  // nullopt = auto
+    int debug_cpu_threads = 0;               // 0 = auto
     bool help = false;
 };
 
@@ -93,6 +94,10 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             if (value != "on" && value != "off")
                 return am::make_error("--debug graphs={}: expected on or off", value);
             cli.debug_graphs = value == "on";
+        } else if (key == "autotune") {
+            if (value != "on" && value != "off")
+                return am::make_error("--debug autotune={}: expected on or off", value);
+            cli.debug_autotune = value == "on";
         } else if (key == "decode-share") {
             if (value == "plain") {
                 cli.debug_decode_share = -1.0f;
@@ -123,8 +128,8 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             cli.debug_cpu_threads = *n;
         } else {
             return am::make_error(
-                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, decode-share=plain|F, "
-                "routed-share=gpu|F, stream-cutoff=N, cpu-threads=N)",
+                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, autotune=on|off, "
+                "decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, cpu-threads=N)",
                 key);
         }
     }
@@ -283,6 +288,7 @@ int run(int argc, char** argv) {
                                            .cache_bytes = cli.debug_cache_mib << 20,
                                            .dump_dir = cli.debug_dump,
                                            .decode_graphs = cli.debug_graphs,
+                                           .autotune = cli.debug_autotune,
                                            .decode_fetch_share = cli.debug_decode_share,
                                            .routed_fetch_share = cli.debug_routed_share,
                                            .stream_cutoff = cli.debug_stream_cutoff,
