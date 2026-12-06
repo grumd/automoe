@@ -37,9 +37,10 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/ops_test.cpp kernels/hc_test.cpp kernels/gdn_test.cpp
+    kernels/qsa_test.cpp
   DEPS kernels LABELS gpu)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp DEPS runtime LABELS gpu)
-automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf LABELS gpu parity)
+automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime LABELS gpu parity)
 automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
@@ -56,7 +57,7 @@ if(AUTOMOE_BUILD_ORACLE)
 
   automoe_test(kernels_oracle
     SOURCES kernels/matmul_oracle_test.cpp kernels/ops_oracle_test.cpp kernels/hc_oracle_test.cpp
-      kernels/gdn_oracle_test.cpp
+      kernels/gdn_oracle_test.cpp kernels/qsa_oracle_test.cpp
     DEPS kernels LABELS gpu oracle)
   target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
   set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600

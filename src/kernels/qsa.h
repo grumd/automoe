@@ -1,0 +1,83 @@
+#pragma once
+
+// QSA (Query-Sparse Attention) kernels:
+// - qsa_append_kv: writes F32 K, V, and raw indexer K cast to F16 into paged KvPool slabs.
+// - qsa_pool_keys: pools completed blocks of `compress_ratio` raw indexer keys (mean -> RMS norm -> partial NEOX RoPE
+//   at the block's first position -> F16).
+// - qsa_indexer_score: scores complete visible pooled blocks against normed + rotated indexer queries.
+// - qsa_indexer_select: workspace-bounded scoring, exact top-k block selection (ties broken by lower block index),
+//   and incomplete causal tail expansion.
+// - qsa_attend_sparse: gather-based sparse GQA over the selected logical positions with split-K + LSE merge.
+
+#include "kernels/kernels.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <driver_types.h>
+
+namespace am::kernels {
+
+// Writes F32 K [n_tokens, n_kv_heads, head_dim], V [n_tokens, n_kv_heads, head_dim], and optional raw indexer K
+// [n_tokens, idx_dim] cast to F16 into the paged KvPool slabs at each token's logical position (seq_ids[t],
+// positions[t]). When seq_ids is nullptr, all tokens belong to sequence 0.
+void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* positions,
+                   const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, uint16_t* k_cache,
+                   int64_t k_page_stride, uint16_t* v_cache, int64_t v_page_stride, uint16_t* idx_raw_cache,
+                   int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
+                   int64_t head_dim, int64_t idx_dim, cudaStream_t stream);
+
+// For every token t with (positions[t] + 1) % compress_ratio == 0, averages the `compress_ratio` raw F16 keys of
+// logical block b = positions[t] / compress_ratio in fp32, applies RMS norm (k_norm_gamma, eps), applies partial NEOX
+// RoPE (rope_dims, freq_base) at position b * compress_ratio, and writes the F16 pooled key to idx_pool_cache.
+// k_norm_gamma may be nullptr (unit weights).
+void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, const float* k_norm_gamma, float eps,
+                   int64_t rope_dims, float freq_base, const int32_t* positions, const int32_t* seq_ids,
+                   const int32_t* page_table, int64_t page_table_stride, uint16_t* idx_pool_cache,
+                   int64_t idx_pool_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t idx_dim,
+                   int64_t compress_ratio, cudaStream_t stream);
+
+// Computes indexer scores [n_tokens, max_blocks] in fp32:
+//   scores[t, b] = sum_{h=0}^{n_idx_heads-1} relu(dot(idx_q[t, h], idx_pool[b])) / sqrt(idx_dim)
+// for visible complete blocks b < (positions[t] + 1) / compress_ratio, and -INFINITY for b >= n_visible.
+void qsa_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
+                       const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                       int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,
+                       int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t compress_ratio,
+                       cudaStream_t stream);
+
+// Workspace bytes needed by qsa_indexer_select for up to n_tokens queries and context up to max_context tokens.
+// Returns 0 when max_context <= top_k + compress_ratio - 1 (fast-path needs no scoring workspace).
+size_t qsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_t compress_ratio, int64_t top_k);
+
+// Scores visible complete blocks, selects the exact top min(n_visible, top_k / compress_ratio) blocks (ties broken by
+// lower block index), expands them to logical token positions plus the incomplete causal tail, and writes:
+// - sel_pos_out [n_tokens, n_sel_max] (n_sel_max = top_k + compress_ratio - 1; unused slots set to -1)
+// - sel_count_out [n_tokens] (number of valid selected tokens for token t)
+// Fast-paths to writing 0..positions[t] directly when max_context <= n_sel_max (or per-token when pos + 1 <=
+// n_sel_max).
+void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
+                        const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                        int64_t page_table_stride, int32_t* sel_pos_out, int32_t* sel_count_out, int64_t n_tokens,
+                        int64_t max_context, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
+                        int64_t compress_ratio, int64_t top_k, Workspace ws, cudaStream_t stream);
+
+// Workspace bytes needed by qsa_attend_sparse on the current device (0 when single-pass split=1 is chosen).
+size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
+                                  int64_t n_sel_max);
+
+// Gather-based sparse GQA over the selected logical positions sel_pos [n_tokens, n_sel_max] (with optional per-token
+// valid counts sel_count [n_tokens]; unused slots marked -1).
+// - q: fp32 [n_tokens, n_q_heads, head_dim] with optional strides:
+//     q_head_stride == 0 -> head_dim; q_token_stride == 0 -> n_q_heads * q_head_stride.
+//   To read directly from [q | gate] interleaved per head, pass q_head_stride = 2 * head_dim and
+//   q_token_stride = n_q_heads * 2 * head_dim.
+// - scale <= 0 uses 1 / sqrt(head_dim).
+// - out: contiguous fp32 [n_tokens, n_q_heads, head_dim].
+void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint16_t* k_cache,
+                       int64_t k_page_stride, const uint16_t* v_cache, int64_t v_page_stride, const int32_t* sel_pos,
+                       const int32_t* sel_count, const int32_t* seq_ids, const int32_t* page_table,
+                       int64_t page_table_stride, float* out, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
+                       int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, float scale, Workspace ws,
+                       cudaStream_t stream);
+
+} // namespace am::kernels

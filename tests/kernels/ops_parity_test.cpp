@@ -14,8 +14,10 @@
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
 #include "kernels/norm.h"
+#include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
+#include "runtime/state.h"
 
 #include <algorithm>
 #include <cmath>
@@ -670,5 +672,182 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
                         m.max_abs, m.exact_mismatches);
             CHECK(m.rel_rms < 1e-6);
         }
+    }
+}
+
+namespace {
+
+float fp16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h >> 15) << 31;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            bits = sign | (uint32_t(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B short dump") {
+    const std::filesystem::path dump_dir = am::test::fixture_dump_dir("short");
+    REQUIRE_MESSAGE(std::filesystem::exists(dump_dir / "index.txt"), "dump not found at ", dump_dir.string());
+
+    const DumpReader dump = must(DumpReader::open(dump_dir));
+    const std::vector<std::string> model_paths{reference_gguf_path().string()};
+    const GgufModel model = must(GgufModel::open(model_paths));
+
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const int64_t T = dump.n_tokens(); // 54
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t n_q_heads = 16;
+    constexpr int64_t n_kv_heads = 2;
+    constexpr int64_t head_dim = 256;
+    constexpr int64_t n_idx_heads = 4;
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t compress_ratio = 4;
+    constexpr int64_t top_k = 2048;
+    constexpr int64_t n_sel_max = top_k + compress_ratio - 1;
+    const int64_t n_complete = T / compress_ratio; // 13
+
+    const KvGeometry geom{
+        .n_attn_layers = 1,
+        .page_tokens = int(page_tokens),
+        .n_kv_heads = int(n_kv_heads),
+        .head_dim = int(head_dim),
+        .idx_dim = int(idx_dim),
+        .compress_ratio = int(compress_ratio),
+    };
+    KvPool pool = must(KvPool::create(0, geom, 2));
+    const int page0 = pool.allocate();
+    REQUIRE(page0 >= 0);
+
+    std::vector<int32_t> pos(static_cast<size_t>(T));
+    std::iota(pos.begin(), pos.end(), 0);
+    const std::vector<int32_t> pt{page0};
+    auto d_pos = upload(pos, stream);
+    auto d_pt = upload(pt, stream);
+
+    const size_t att_ws = kernels::qsa_attend_workspace_bytes(T, n_q_heads, n_kv_heads, head_dim, n_sel_max);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(att_ws, 256)));
+    auto d_scores = must(gpu::DeviceBuffer::create(0, size_t(T * n_complete) * sizeof(float)));
+    auto d_sel_pos = must(gpu::DeviceBuffer::create(0, size_t(T * n_sel_max) * sizeof(int32_t)));
+    auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * head_dim) * sizeof(float)));
+
+    for (int il : {3, 19, 39}) {
+        CAPTURE(il);
+        const auto idx_k_raw = dump.read_f32(std::format("indexer_k_raw-{}", il));
+        const auto idx_q = dump.read_f32(std::format("indexer_q-{}", il));
+        const auto q = dump.read_f32(std::format("Qcur-{}", il));
+        const auto k = dump.read_f32(std::format("Kcur-{}#1", il));
+        const auto v = dump.read_f32(std::format("Vcur-{}", il));
+
+        const auto ref_pool_new = dump.read_f32(std::format("indexer_pool_k_new-{}", il));
+        const auto ref_pool_k = dump.read_f32(std::format("indexer_k-{}", il));
+        const auto ref_score = dump.read_f32(std::format("indexer_score-{}", il));
+        const auto ref_attn = dump.read_f32(std::format("attn_pregate-{}", il));
+        const int64_t dump_n_pool = dump.info(std::format("indexer_score-{}", il)).ne[0];
+
+        auto d_ik_raw = upload(idx_k_raw, stream);
+        auto d_iq = upload(idx_q, stream);
+        auto d_q = upload(q, stream);
+        auto d_k = upload(k, stream);
+        auto d_v = upload(v, stream);
+        auto d_k_norm = upload_tensor_f32(model, std::format("blk.{}.indexer.k_norm.weight", il), stream);
+
+        // 1. Append KV + raw indexer keys into KvPool.
+        kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik_raw.data()),
+                               as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1, pool.k_base(0),
+                               pool.k_page_stride(), pool.v_base(0), pool.v_page_stride(), pool.idx_raw_base(0),
+                               pool.idx_raw_page_stride(), T, page_tokens, n_kv_heads, head_dim, idx_dim, stream.get());
+
+        // 2. Pool completed blocks -> verify against indexer_pool_k_new and indexer_k (first 13 blocks).
+        kernels::qsa_pool_keys(pool.idx_raw_base(0), pool.idx_raw_page_stride(), as<float>(d_k_norm.data()), kRmsEps,
+                               64, kRopeBase, as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                               pool.idx_pool_base(0), pool.idx_pool_page_stride(), T, page_tokens, idx_dim,
+                               compress_ratio, stream.get());
+
+        std::vector<uint16_t> pool_h(size_t(n_complete * idx_dim));
+        gpu::copy_async(pool_h.data(), pool.idx_pool_base(0) + int64_t(page0) * pool.idx_pool_page_stride(),
+                        pool_h.size() * sizeof(uint16_t), stream);
+        stream.sync();
+        std::vector<float> got_pool(pool_h.size());
+        for (size_t i = 0; i < pool_h.size(); ++i)
+            got_pool[i] = fp16_bits_to_f32(pool_h[i]);
+
+        const std::vector<float> ref_pool_new_slice(ref_pool_new.begin(),
+                                                    ref_pool_new.begin() + std::ptrdiff_t(n_complete * idx_dim));
+        const std::vector<float> ref_pool_k_slice(ref_pool_k.begin(),
+                                                  ref_pool_k.begin() + std::ptrdiff_t(n_complete * idx_dim));
+        const Metrics mp_new = compare_f32(got_pool, ref_pool_new_slice);
+        const Metrics mp_k = compare_f32(got_pool, ref_pool_k_slice);
+        std::printf("[parity] L%02d qsa_pool_k_new  rel_rms=%.3e max_abs=%.3e (vs f16 indexer_k: rel_rms=%.3e)\n", il,
+                    mp_new.rel_rms, mp_new.max_abs, mp_k.rel_rms);
+        CHECK(mp_new.rel_rms < 5e-4);
+        CHECK(mp_k.rel_rms < 1e-5);
+
+        // 3. Indexer scoring -> verify against indexer_score on all visible complete blocks.
+        kernels::qsa_indexer_score(as<float>(d_iq.data()), pool.idx_pool_base(0), pool.idx_pool_page_stride(),
+                                   as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                                   as<float>(d_scores.data()), T, n_complete, page_tokens, n_idx_heads, idx_dim,
+                                   compress_ratio, stream.get());
+        const auto got_scores = download<float>(d_scores, size_t(T * n_complete), stream);
+
+        std::vector<float> vis_got, vis_ref;
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t n_vis = (t + 1) / compress_ratio;
+            for (int64_t b = 0; b < n_vis; ++b) {
+                vis_got.push_back(got_scores[size_t(t * n_complete + b)]);
+                vis_ref.push_back(ref_score[size_t(t * dump_n_pool + b)]);
+            }
+        }
+        const Metrics ms = compare_f32(vis_got, vis_ref);
+        std::printf("[parity] L%02d qsa_idx_score   rel_rms=%.3e max_abs=%.3e\n", il, ms.rel_rms, ms.max_abs);
+        CHECK(ms.rel_rms < 1e-4);
+
+        // 4. Selection + sparse GQA attention -> verify selected cells and attn_pregate.
+        kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.idx_pool_base(0), pool.idx_pool_page_stride(),
+                                    as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                                    as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, T, page_tokens,
+                                    n_idx_heads, idx_dim, compress_ratio, top_k, {}, stream.get());
+
+        const auto sel_pos = download<int32_t>(d_sel_pos, size_t(T * n_sel_max), stream);
+        const auto sel_cnt = download<int32_t>(d_sel_cnt, size_t(T), stream);
+        for (int64_t t = 0; t < T; ++t) {
+            CHECK(sel_cnt[size_t(t)] == int32_t(t + 1));
+            for (int64_t j = 0; j <= t; ++j)
+                CHECK(sel_pos[size_t(t * n_sel_max + j)] == int32_t(j));
+        }
+
+        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(0), pool.k_page_stride(), pool.v_base(0),
+                                   pool.v_page_stride(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
+                                   nullptr, as<int32_t>(d_pt.data()), 1, as<float>(d_out.data()), T, n_sel_max,
+                                   page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {d_ws.data(), att_ws},
+                                   stream.get());
+        const auto got_attn = download<float>(d_out, ref_attn.size(), stream);
+        const Metrics ma = compare_f32(got_attn, ref_attn);
+        std::printf("[parity] L%02d qsa_attn_out    rel_rms=%.3e max_abs=%.3e\n", il, ma.rel_rms, ma.max_abs);
+        CHECK(ma.rel_rms < 5e-4);
     }
 }

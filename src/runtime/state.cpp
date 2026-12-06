@@ -12,14 +12,24 @@ namespace am {
 
 namespace {
 
-// Align every sub-buffer to 256 bytes (64 floats) so every slot and layer base is 256-byte aligned.
+// Align every sub-buffer to 256 bytes (64 floats or 128 F16 values) so every slot, page, and layer base is
+// 256-byte aligned.
 constexpr int64_t kAlignFloats = 64;
+constexpr int64_t kAlignHalves = 128;
 
 bool checked_align_floats(int64_t n, int64_t& out) {
     int64_t padded = 0;
     if (__builtin_add_overflow(n, kAlignFloats - 1, &padded))
         return false;
     out = (padded / kAlignFloats) * kAlignFloats;
+    return true;
+}
+
+bool checked_align_halves(int64_t n, int64_t& out) {
+    int64_t padded = 0;
+    if (__builtin_add_overflow(n, kAlignHalves - 1, &padded))
+        return false;
+    out = (padded / kAlignHalves) * kAlignHalves;
     return true;
 }
 
@@ -71,7 +81,185 @@ Result<SlotOffsets> compute_offsets(const StateLayout& layout) {
     return o;
 }
 
+struct KvOffsets {
+    int64_t k_page_stride = 0;        // F16 elements per page of K (aligned to 256 B)
+    int64_t v_page_stride = 0;        // F16 elements per page of V (aligned to 256 B)
+    int64_t idx_raw_page_stride = 0;  // F16 elements per page of raw indexer K (aligned to 256 B)
+    int64_t idx_pool_page_stride = 0; // F16 elements per page of pooled indexer K (aligned to 256 B)
+    int64_t v_layer_off = 0;          // F16 offset from layer base to V slab
+    int64_t idx_raw_layer_off = 0;    // F16 offset from layer base to raw indexer K slab
+    int64_t idx_pool_layer_off = 0;   // F16 offset from layer base to pooled indexer K slab
+    int64_t layer_stride = 0;         // total F16 elements for all n_pages of one layer
+    size_t page_bytes = 0;            // total bytes per page per layer (all 4 slabs)
+    size_t total_bytes = 0;           // total allocation bytes across all layers and pages
+};
+
+Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int n_pages) {
+    if (n_pages <= 0)
+        return make_error("KvPool: n_pages ({}) must be positive", n_pages);
+    if (g.n_attn_layers <= 0 || g.page_tokens <= 0 || g.n_kv_heads <= 0 || g.head_dim <= 0 || g.idx_dim <= 0 ||
+        g.compress_ratio <= 0)
+        return make_error("KvPool: geometry dimensions must all be positive");
+    if (g.page_tokens % g.compress_ratio != 0)
+        return make_error("KvPool: page_tokens ({}) must be a multiple of compress_ratio ({})", g.page_tokens,
+                          g.compress_ratio);
+
+    KvOffsets o{};
+    const int64_t blocks_per_page = int64_t(g.page_tokens / g.compress_ratio);
+    int64_t kv_tok_elems = 0;
+    int64_t kv_page_raw = 0;
+    int64_t idx_raw_page_raw = 0;
+    int64_t idx_pool_page_raw = 0;
+    int64_t k_slab = 0;
+    int64_t v_slab = 0;
+    int64_t idx_raw_slab = 0;
+    int64_t idx_pool_slab = 0;
+    int64_t per_page_elems_0 = 0;
+    int64_t per_page_elems_1 = 0;
+    int64_t per_page_elems = 0;
+    int64_t total_elems = 0;
+
+    if (!checked_mul_i64(int64_t(g.n_kv_heads), int64_t(g.head_dim), kv_tok_elems) ||
+        !checked_mul_i64(int64_t(g.page_tokens), kv_tok_elems, kv_page_raw) ||
+        !checked_mul_i64(int64_t(g.page_tokens), int64_t(g.idx_dim), idx_raw_page_raw) ||
+        !checked_mul_i64(blocks_per_page, int64_t(g.idx_dim), idx_pool_page_raw) ||
+        !checked_align_halves(kv_page_raw, o.k_page_stride) || !checked_align_halves(kv_page_raw, o.v_page_stride) ||
+        !checked_align_halves(idx_raw_page_raw, o.idx_raw_page_stride) ||
+        !checked_align_halves(idx_pool_page_raw, o.idx_pool_page_stride) ||
+        !checked_mul_i64(int64_t(n_pages), o.k_page_stride, k_slab) ||
+        !checked_mul_i64(int64_t(n_pages), o.v_page_stride, v_slab) ||
+        !checked_mul_i64(int64_t(n_pages), o.idx_raw_page_stride, idx_raw_slab) ||
+        !checked_mul_i64(int64_t(n_pages), o.idx_pool_page_stride, idx_pool_slab) ||
+        !checked_add_i64(k_slab, v_slab, o.idx_raw_layer_off) ||
+        !checked_add_i64(o.idx_raw_layer_off, idx_raw_slab, o.idx_pool_layer_off) ||
+        !checked_add_i64(o.idx_pool_layer_off, idx_pool_slab, o.layer_stride) ||
+        !checked_add_i64(o.k_page_stride, o.v_page_stride, per_page_elems_0) ||
+        !checked_add_i64(per_page_elems_0, o.idx_raw_page_stride, per_page_elems_1) ||
+        !checked_add_i64(per_page_elems_1, o.idx_pool_page_stride, per_page_elems) ||
+        !checked_mul_size(size_t(per_page_elems), sizeof(uint16_t), o.page_bytes) ||
+        !checked_mul_i64(int64_t(g.n_attn_layers), o.layer_stride, total_elems) ||
+        !checked_mul_size(size_t(total_elems), sizeof(uint16_t), o.total_bytes)) {
+        return make_error("KvPool: allocation size overflow");
+    }
+    o.v_layer_off = k_slab;
+    return o;
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------
+// KvPool
+
+struct KvPool::Impl {
+    KvGeometry geometry{};
+    KvOffsets off{};
+    int n_pages = 0;
+    gpu::DeviceBuffer buf;
+    std::vector<int> free_list;
+    std::vector<uint8_t> in_use;
+
+    Impl(KvGeometry g, KvOffsets o, int pages, gpu::DeviceBuffer b)
+        : geometry(g), off(o), n_pages(pages), buf(std::move(b)), in_use(size_t(pages), 0) {
+        free_list.reserve(size_t(pages));
+        for (int p = pages - 1; p >= 0; --p)
+            free_list.push_back(p);
+    }
+
+    void check_layer(int layer, const char* what) const {
+        if (layer < 0 || layer >= geometry.n_attn_layers)
+            fatal("KvPool::{}: layer {} out of range [0, {})", what, layer, geometry.n_attn_layers);
+    }
+
+    void check_page(int page, const char* what) const {
+        if (page < 0 || page >= n_pages)
+            fatal("KvPool::{}: page {} out of range [0, {})", what, page, n_pages);
+    }
+
+    uint16_t* layer_ptr(int layer) const {
+        return static_cast<uint16_t*>(buf.data()) + int64_t(layer) * off.layer_stride;
+    }
+};
+
+KvPool::KvPool(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+KvPool::KvPool(KvPool&&) noexcept = default;
+KvPool& KvPool::operator=(KvPool&&) noexcept = default;
+KvPool::~KvPool() = default;
+
+Result<KvPool> KvPool::create(int device, const KvGeometry& geometry, int n_pages) {
+    AM_TRY(const KvOffsets off, compute_kv_offsets(geometry, n_pages));
+    AM_TRY(auto buf, gpu::DeviceBuffer::create(device, off.total_bytes));
+    return KvPool(std::make_unique<Impl>(geometry, off, n_pages, std::move(buf)));
+}
+
+const KvGeometry& KvPool::geometry() const {
+    return impl_->geometry;
+}
+
+int KvPool::n_pages() const {
+    return impl_->n_pages;
+}
+
+size_t KvPool::page_bytes() const {
+    return impl_->off.page_bytes;
+}
+
+uint16_t* KvPool::k_base(int attn_layer) const {
+    impl_->check_layer(attn_layer, "k_base");
+    return impl_->layer_ptr(attn_layer);
+}
+
+int64_t KvPool::k_page_stride() const {
+    return impl_->off.k_page_stride;
+}
+
+uint16_t* KvPool::v_base(int attn_layer) const {
+    impl_->check_layer(attn_layer, "v_base");
+    return impl_->layer_ptr(attn_layer) + impl_->off.v_layer_off;
+}
+
+int64_t KvPool::v_page_stride() const {
+    return impl_->off.v_page_stride;
+}
+
+uint16_t* KvPool::idx_raw_base(int attn_layer) const {
+    impl_->check_layer(attn_layer, "idx_raw_base");
+    return impl_->layer_ptr(attn_layer) + impl_->off.idx_raw_layer_off;
+}
+
+int64_t KvPool::idx_raw_page_stride() const {
+    return impl_->off.idx_raw_page_stride;
+}
+
+uint16_t* KvPool::idx_pool_base(int attn_layer) const {
+    impl_->check_layer(attn_layer, "idx_pool_base");
+    return impl_->layer_ptr(attn_layer) + impl_->off.idx_pool_layer_off;
+}
+
+int64_t KvPool::idx_pool_page_stride() const {
+    return impl_->off.idx_pool_page_stride;
+}
+
+int KvPool::allocate() {
+    if (impl_->free_list.empty())
+        return -1;
+    const int page = impl_->free_list.back();
+    impl_->free_list.pop_back();
+    impl_->in_use[size_t(page)] = 1;
+    return page;
+}
+
+void KvPool::release(int page) {
+    impl_->check_page(page, "release");
+    if (!impl_->in_use[size_t(page)])
+        fatal("KvPool::release: page {} is not allocated", page);
+    impl_->in_use[size_t(page)] = 0;
+    impl_->free_list.push_back(page);
+}
+
+PageLocation KvPool::location(int page) const {
+    impl_->check_page(page, "location");
+    return PageLocation::Vram;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // VerifyScratch

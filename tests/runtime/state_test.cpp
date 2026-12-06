@@ -10,6 +10,7 @@
 #include "gpu/stream.h"
 #include "kernels/gdn.h"
 #include "kernels/kernels.h"
+#include "kernels/qsa.h"
 #include "runtime/state.h"
 
 #include <algorithm>
@@ -397,4 +398,138 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
         CHECK(download_ptr(slots.gdn_conv_base(0) + int64_t(s) * slots.gdn_conv_slot_stride(), 64, stream) == expected);
         CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(s) * slots.ple_conv_slot_stride(), 64, stream) == expected);
     }
+}
+
+TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-sequence page table") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    // Invalid creation arguments return errors.
+    CHECK(!KvPool::create(0, KvGeometry{}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, 128, 4, 0}, 0).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
+    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, 128, 4, 0}, 4).ok());
+
+    // Overflowing dimensions return errors rather than wrapping.
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, 128, 1, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, 128, 4, 0}, 1000000).ok());
+
+    const KvGeometry geom{
+        .n_attn_layers = 2,
+        .page_tokens = 16,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .idx_dim = 32,
+        .compress_ratio = 4,
+    };
+    KvPool pool = must(KvPool::create(0, geom, 6));
+    CHECK(pool.n_pages() == 6);
+    CHECK(pool.geometry() == geom);
+    CHECK(pool.page_bytes() >= size_t(16 * 2 * 64 * 2 + 16 * 32 + 4 * 32) * sizeof(uint16_t));
+
+    // Every per-layer slab base is 256-byte aligned and non-overlapping.
+    for (int l = 0; l < 2; ++l) {
+        CHECK((reinterpret_cast<uintptr_t>(pool.k_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(pool.v_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(pool.idx_raw_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(pool.idx_pool_base(l)) & 255u) == 0);
+        CHECK(pool.v_base(l) >= pool.k_base(l) + int64_t(pool.n_pages()) * pool.k_page_stride());
+        CHECK(pool.idx_raw_base(l) >= pool.v_base(l) + int64_t(pool.n_pages()) * pool.v_page_stride());
+        CHECK(pool.idx_pool_base(l) >= pool.idx_raw_base(l) + int64_t(pool.n_pages()) * pool.idx_raw_page_stride());
+    }
+    CHECK(pool.k_base(1) >= pool.idx_pool_base(0) + int64_t(pool.n_pages()) * pool.idx_pool_page_stride());
+
+    // Allocate until exhausted, verify PageLocation::Vram, release and re-allocate.
+    std::vector<int> pages;
+    for (int i = 0; i < 6; ++i) {
+        const int p = pool.allocate();
+        REQUIRE(p >= 0);
+        CHECK(pool.location(p) == PageLocation::Vram);
+        pages.push_back(p);
+    }
+    CHECK(pool.allocate() == -1);
+    const std::set<int> uniq(pages.begin(), pages.end());
+    CHECK(uniq.size() == 6);
+
+    pool.release(pages[2]);
+    CHECK(pool.allocate() == pages[2]);
+    CHECK(pool.allocate() == -1);
+
+    // Multi-sequence non-contiguous page table: 2 sequences, 2 pages each (non-contiguous physical ids).
+    // seq 0 -> pages [4, 1], seq 1 -> pages [5, 0].
+    constexpr int max_pages_per_seq = 2;
+    const std::vector<int32_t> page_table{4, 1, 5, 0};
+    auto d_pt = upload(page_table, stream);
+
+    // Append 20 tokens for seq 0 and 18 tokens for seq 1 (interleaved).
+    std::vector<int32_t> positions;
+    std::vector<int32_t> seq_ids;
+    for (int p = 0; p < 20; ++p) {
+        positions.push_back(p);
+        seq_ids.push_back(0);
+    }
+    for (int p = 0; p < 18; ++p) {
+        positions.push_back(p);
+        seq_ids.push_back(1);
+    }
+    const int64_t T = int64_t(positions.size());
+    const auto k_in = random_range(size_t(T * geom.n_kv_heads * geom.head_dim), 301, -1.0f, 1.0f);
+    const auto v_in = random_range(size_t(T * geom.n_kv_heads * geom.head_dim), 302, -1.0f, 1.0f);
+    const auto idx_k = random_range(size_t(T * geom.idx_dim), 303, -1.0f, 1.0f);
+    const auto q_in = random_range(size_t(T * 4 * geom.head_dim), 304, -1.0f, 1.0f);
+    const auto idx_q = random_range(size_t(T * 2 * geom.idx_dim), 305, -1.0f, 1.0f);
+
+    auto d_pos = upload(positions, stream);
+    auto d_seq = upload(seq_ids, stream);
+    auto d_k = upload(k_in, stream);
+    auto d_v = upload(v_in, stream);
+    auto d_ik = upload(idx_k, stream);
+    auto d_q = upload(q_in, stream);
+    auto d_iq = upload(idx_q, stream);
+
+    constexpr int64_t top_k = 8; // 2 blocks + up to 3 tail = 11 tokens (< 20, exercises sparse selection)
+    constexpr int64_t n_sel_max = top_k + 4 - 1;
+    auto d_sel_pos = must(gpu::DeviceBuffer::create(0, size_t(T * n_sel_max) * sizeof(int32_t)));
+    auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * 4 * geom.head_dim) * sizeof(float)));
+
+    const size_t idx_ws_bytes = kernels::qsa_indexer_workspace_bytes(T, 32, geom.compress_ratio, top_k);
+    const size_t att_ws_bytes = kernels::qsa_attend_workspace_bytes(T, 4, geom.n_kv_heads, geom.head_dim, n_sel_max);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>({idx_ws_bytes, att_ws_bytes, 256})));
+
+    kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik.data()),
+                           as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
+                           max_pages_per_seq, pool.k_base(1), pool.k_page_stride(), pool.v_base(1),
+                           pool.v_page_stride(), pool.idx_raw_base(1), pool.idx_raw_page_stride(), T, geom.page_tokens,
+                           geom.n_kv_heads, geom.head_dim, geom.idx_dim, stream.get());
+    kernels::qsa_pool_keys(pool.idx_raw_base(1), pool.idx_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
+                           as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
+                           max_pages_per_seq, pool.idx_pool_base(1), pool.idx_pool_page_stride(), T, geom.page_tokens,
+                           geom.idx_dim, geom.compress_ratio, stream.get());
+    kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.idx_pool_base(1), pool.idx_pool_page_stride(),
+                                as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
+                                max_pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, 32,
+                                geom.page_tokens, 2, geom.idx_dim, geom.compress_ratio, top_k,
+                                {d_ws.data(), idx_ws_bytes}, stream.get());
+    kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(1), pool.k_page_stride(), pool.v_base(1),
+                               pool.v_page_stride(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
+                               as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()), max_pages_per_seq,
+                               as<float>(d_out.data()), T, n_sel_max, geom.page_tokens, 4, geom.n_kv_heads,
+                               geom.head_dim, 0.0f, {d_ws.data(), att_ws_bytes}, stream.get());
+
+    const auto out = download_ptr(as<float>(d_out.data()), size_t(T * 4 * geom.head_dim), stream);
+    CHECK(std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); }));
+
+    std::vector<int32_t> sel_cnt(static_cast<size_t>(T));
+    gpu::copy_async(sel_cnt.data(), d_sel_cnt.data(), sel_cnt.size() * sizeof(int32_t), stream);
+    stream.sync();
+    // Token at pos=19 (seq 0) has 5 complete blocks (> 2) and 0 tail -> 8 selected tokens.
+    CHECK(sel_cnt[19] == 8);
+    // Token at pos=17 (seq 1) has 4 complete blocks (> 2) and 2 tail -> 10 selected tokens.
+    CHECK(sel_cnt[20 + 17] == 10);
+    // Token at pos=0 (seq 0) has 1 selected token.
+    CHECK(sel_cnt[0] == 1);
 }

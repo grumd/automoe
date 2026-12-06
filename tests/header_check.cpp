@@ -17,6 +17,7 @@
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
 #include "kernels/norm.h"
+#include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
 #include "model/qwen4.h"

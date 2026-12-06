@@ -12,13 +12,19 @@
 
 namespace am {
 
-// Paged KV storage for attention layers. A page holds `page_tokens` positions of every attention layer,
-// so one page id serves all layers. Pages carry a location so a RAM tier can be added later without
-// changing callers.
+// Paged KV storage for QSA attention layers (all K, V, raw indexer K, and pooled indexer K are F16).
+// A page holds `page_tokens` positions of every attention layer, so one page id serves all layers.
+// Pages carry a location so a RAM tier can be added later without changing callers.
 struct KvGeometry {
     int n_attn_layers = 0;
-    int page_tokens = 0;        // a multiple of the QSA compress ratio
-    size_t bytes_per_token = 0; // per layer: K, V and indexer key rows
+    int page_tokens = 0; // must be positive and a multiple of compress_ratio
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    int idx_dim = 0;
+    int compress_ratio = 0;
+    size_t bytes_per_token = 0; // informational per-layer estimate (populated by Qwen4Config::kv_geometry)
+
+    bool operator==(const KvGeometry&) const = default;
 };
 
 enum class PageLocation : uint8_t { Vram, Host };
@@ -31,8 +37,19 @@ public:
     ~KvPool();
 
     const KvGeometry& geometry() const;
-    void* layer_base(int attn_layer) const; // device pointer: page p of this layer at base + p * page_bytes
-    size_t page_bytes() const;              // per layer
+    int n_pages() const;
+    size_t page_bytes() const; // total allocated bytes per page per layer (all 4 slabs)
+
+    // Per-layer base pointers (F16 elements stored as uint16_t) and page strides in F16 elements.
+    // Page p of layer l starts at *_base(l) + int64_t(p) * *_page_stride().
+    uint16_t* k_base(int attn_layer) const;
+    int64_t k_page_stride() const;
+    uint16_t* v_base(int attn_layer) const;
+    int64_t v_page_stride() const;
+    uint16_t* idx_raw_base(int attn_layer) const;
+    int64_t idx_raw_page_stride() const;
+    uint16_t* idx_pool_base(int attn_layer) const;
+    int64_t idx_pool_page_stride() const;
 
     int allocate(); // -1 when full
     void release(int page);
