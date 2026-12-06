@@ -14,6 +14,7 @@
 #include "runtime/moe.h"
 #include "runtime/ple_hash.h"
 #include "runtime/state.h"
+#include "runtime/tuner.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <deque>
 #include <format>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -139,9 +141,23 @@ struct Engine::Impl {
     std::vector<int> graph_buckets;              // ascending max_context buckets, ending with max_context
     std::vector<gpu::Graph> decode_graphs;       // plain arm: [bucket * max_seqs + (n - 1)]
     std::vector<gpu::Graph> decode_split_graphs; // CPU-split arm: [bucket * max_seqs + (n - 1)]
-    std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share
+    std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
+    std::atomic<bool> tune_decode{false};        // true while decode share is tuned online by ShareTuner
     float applied_decode_share = -1.0f;          // last share uploaded to device (engine thread only)
     bool routed_use_cpu = true;                  // whether routed prefill splits least-routed misses to CPU
+    bool tune_routed = false;                    // true while routed prefill share follows cache residency
+    bool tune_cutoff = false;                    // true while prefill stream cutoff is tuned online by CutoffTuner
+    std::optional<HostProfile> host_profile;
+    int decode_seed_index = ShareTuner::kPlainIndex;
+    std::map<std::pair<int, int>, ShareTuner> share_tuners; // keyed by (batch_size, verify_width)
+    std::optional<CutoffTuner> cutoff_tuner;
+    size_t last_tuned_cache_bytes = 0;
+
+    ShareTuner& share_tuner_for(int batch_size, int verify_width = 1) {
+        auto [it, inserted] = share_tuners.try_emplace({batch_size, verify_width}, decode_seed_index);
+        (void)inserted;
+        return it->second;
+    }
 
     // Shared with submit(), stop(), and elastic_snapshot(), under mu.
     mutable std::mutex mu;
@@ -205,7 +221,7 @@ struct Engine::Impl {
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed) const;
-    int choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed) const;
+    int choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed, bool allow_probe = false);
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed);
     void return_prefill_workspace();
     void record_snapshot();
@@ -287,10 +303,12 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         }
         return {};
     };
+    moe->set_routed_use_cpu(false);
     AM_CHECK(capture_arm(false, decode_graphs));
     if (cpu_pool.has_value())
         AM_CHECK(capture_arm(true, decode_split_graphs));
     moe->set_decode_use_cpu(false);
+    moe->set_routed_use_cpu(routed_use_cpu);
     if (first)
         plan.graphs = uint64_t(std::max<int64_t>(0, free_before - int64_t(gpu::vram_free(device))));
     return {};
@@ -371,6 +389,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         if (Status st = drain_ple_ahead(); !st)
             log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
     }
+    const Stopwatch step_sw;
     const uint64_t seq = ++ple_seq;
     const uint64_t wait_seq = async_ple ? seq : 0;
     const ModelRuntime rt = runtime(wait_seq, ple_prefetched_raw);
@@ -379,13 +398,19 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         fatal("Engine: a decode step of {} sequences samples {} rows", shape.n_seqs, params.size());
     std::copy(params.begin(), params.end(), params_host);
 
-    const float cfg_share = decode_share_cfg.load(std::memory_order_acquire);
-    const bool use_cpu = decode && cpu_pool.has_value() && cfg_share >= 0.0f && dump == nullptr;
+    const bool active_decode_tuner =
+        decode && served && cpu_pool.has_value() && tune_decode.load(std::memory_order_acquire) && dump == nullptr;
+    float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
+    if (active_decode_tuner) {
+        const std::optional<float> arm = share_tuner_for(shape.n_seqs, 1).arm();
+        chosen_share = arm.has_value() ? *arm : -1.0f;
+    }
+    const bool use_cpu = decode && cpu_pool.has_value() && chosen_share >= 0.0f && dump == nullptr;
     const bool prefill_routed_cpu = !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr &&
                                     (int(step.tokens.size()) <= moe->stream_cutoff() || !cur_prefill_streamed);
-    if (use_cpu && cfg_share != applied_decode_share) {
-        moe->set_decode_fetch_share(cfg_share, stream->get());
-        applied_decode_share = cfg_share;
+    if (use_cpu && chosen_share != applied_decode_share) {
+        moe->set_decode_fetch_share(chosen_share, stream->get());
+        applied_decode_share = chosen_share;
     }
     moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
 
@@ -414,6 +439,22 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         start_ple_ahead(*next_ahead);
     step_done->sync();
     moe->end_decode_step();
+    const double step_ms = step_sw.elapsed_ms();
+    if (enqueued.ok() && ple_io.ok()) {
+        if (active_decode_tuner) {
+            ShareTuner& st = share_tuner_for(shape.n_seqs, 1);
+            if (st.observe_step(step_ms)) {
+                const auto cur = st.current();
+                log_info("autotune: decode (batch={}) -> {}", shape.n_seqs,
+                         cur ? std::format("split share {:.2f}", *cur) : std::string("plain (GPU-only)"));
+            }
+        } else if (!decode && served && tune_cutoff && cutoff_tuner && dump == nullptr) {
+            if (cutoff_tuner->observe_chunk(int(step.tokens.size()), !cur_prefill_streamed, step_ms)) {
+                moe->set_stream_cutoff(cutoff_tuner->cutoff());
+                log_info("autotune: prefill stream cutoff -> {} tokens", cutoff_tuner->cutoff());
+            }
+        }
+    }
     AM_CHECK(enqueued);
     AM_CHECK(ple_io);
     return std::span<const int32_t>(sampled_ids, params.size());
@@ -514,7 +555,7 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed) c
 
 // Chooses the largest prefill chunk up to min(remaining, cap) that fits free chunks plus borrowable expert cache
 // chunks above the cache floor. Picks exact `remaining` when it fits so we never over-borrow.
-int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed) const {
+int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed, bool allow_probe) {
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
     const int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
 
@@ -528,12 +569,14 @@ int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, 
     const auto try_size = [&](int t, bool streamed) { return prefill_workspace_chunks(t, streamed) <= avail; };
 
     const int cutoff = moe->stream_cutoff();
+    const bool want_routed =
+        (allow_probe && tune_cutoff && cutoff_tuner) ? cutoff_tuner->use_routed(want) : (want <= cutoff);
     // Exact remaining tokens (or cap) first.
-    if (want > cutoff && try_size(want, true)) {
+    if (!want_routed && try_size(want, true)) {
         out_streamed = true;
         return want;
     }
-    if (want <= cutoff && try_size(want, false)) {
+    if (want_routed && try_size(want, false)) {
         out_streamed = false;
         return want;
     }
@@ -629,6 +672,27 @@ void Engine::Impl::record_snapshot() {
         .mapped_prefill_bytes = model->mapped_prefill_bytes() + moe->mapped_prefill_bytes(),
         .free_chunks = chunk_pool->free_chunks(),
     };
+    // When elastic VRAM resizes the resting expert cache by >10% (not a temporary prefill borrow), notify tuners.
+    if (cur_prefill_tokens == 0 && last_tuned_cache_bytes > 0) {
+        const size_t diff = s.cache_bytes > last_tuned_cache_bytes ? s.cache_bytes - last_tuned_cache_bytes
+                                                                   : last_tuned_cache_bytes - s.cache_bytes;
+        if (diff * 10 >= last_tuned_cache_bytes) {
+            last_tuned_cache_bytes = s.cache_bytes;
+            if (tune_decode.load(std::memory_order_acquire)) {
+                for (auto& [key, st] : share_tuners)
+                    st.on_cache_resized();
+            }
+            if (tune_routed && host_profile && store && store->bytes() > 0) {
+                const double res = double(s.cache_bytes) / double(store->bytes());
+                const TunedParams tp =
+                    derive_initial_params(*host_profile, res, model->config().n_expert, model->config().n_expert_used);
+                routed_use_cpu = tp.routed_share.has_value();
+                moe->set_routed_use_cpu(routed_use_cpu);
+                if (tp.routed_share)
+                    moe->set_routed_fetch_share(*tp.routed_share, stream->get());
+            }
+        }
+    }
     std::lock_guard lock(mu);
     snapshot = s;
 }
@@ -826,7 +890,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
         }
     }
     bool streamed = false;
-    const int n = choose_prefill_chunk(s.n_prompt - start, others_decoding, streamed);
+    const int n = choose_prefill_chunk(s.n_prompt - start, others_decoding, streamed, /*allow_probe=*/true);
     if (!grow_pages(s, start + n)) {
         finish(s, FinishReason::Length);
         return;
@@ -1137,8 +1201,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
-    m.decode_share_cfg.store(o.decode_fetch_share, std::memory_order_release);
-    m.routed_use_cpu = o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
+    m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
+    m.routed_use_cpu = o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
     if (m.store->layer_end() > 0) {
         if (auto pool = CpuMoePool::create(*m.store, cpu, o.cpu_threads, cap))
             m.cpu_pool.emplace(std::move(pool).value());
@@ -1181,7 +1245,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         AM_TRY(MoeExecutor temp_moe,
                MoeExecutor::create(*m.store, *m.chunk_pool, cap, plan.cache_floor, plan.cache_floor, warm_prefill));
         m.moe.emplace(std::move(temp_moe));
-        m.moe->set_stream_cutoff(o.stream_cutoff);
+        m.moe->set_stream_cutoff(o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff));
         m.moe->set_routed_use_cpu(false); // warm-up exercises GPU kernels cleanly without allocating prefill CPU IO
         if (m.cpu_pool)
             AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
@@ -1317,19 +1381,92 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     AM_TRY(MoeExecutor moe,
            MoeExecutor::create(*m.store, *m.chunk_pool, cap, max_cache_req, init_cache_lo, m.prefill_max_tokens));
     m.moe.emplace(std::move(moe));
-    m.moe->set_stream_cutoff(o.stream_cutoff);
-    m.moe->set_routed_use_cpu(m.routed_use_cpu);
 
-    if (m.cpu_pool) {
+    if (m.cpu_pool)
         AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
-        if (o.decode_fetch_share >= 0.0f) {
-            m.moe->set_decode_fetch_share(o.decode_fetch_share, m.stream->get());
-            m.applied_decode_share = o.decode_fetch_share;
+
+    // Startup HostProfile probe and initial TunedParams derivation (ARCHITECTURE.md section 6).
+    const bool run_probe = m.cpu_pool.has_value() && o.autotune && o.dump_dir.empty();
+    TunedParams tp{
+        .cpu_workers = m.cpu_pool ? m.cpu_pool->n_threads() : 0,
+        .decode_share = std::nullopt,
+        .routed_share = 0.35f,
+        .stream_cutoff = MoeExecutor::kDefaultStreamCutoff,
+    };
+    const double init_residency = m.store->bytes() > 0 ? double(m.moe->cache_bytes()) / double(m.store->bytes()) : 1.0;
+    if (run_probe) {
+        if (auto prof = probe_host(*m.store, *m.cpu_pool, o.device, cpu, o.probe_min_h2d_s)) {
+            const HostProfile& hp = prof.value();
+            m.host_profile.emplace(hp);
+            tp = derive_initial_params(hp, init_residency, c.n_expert, c.n_expert_used);
+            log_info("host profile: PCIe Gen{} x{}, H2D {:.1f} GB/s ({:.0f} us/exp), CPU {} ({} workers, {} phys "
+                     "cores) {:.1f} GB/s ({:.0f} us/exp @1t, +{:.1f} us/tok), concurrent H2D {:.1f} + CPU {:.1f} GB/s",
+                     hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa), hp.cpu_workers,
+                     hp.physical_cores, hp.cpu_gb_s, hp.cpu_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s,
+                     hp.concurrent_cpu_gb_s);
+        } else {
+            log_warn("autotune: host probe skipped ({})", prof.error().message);
         }
-        if (o.routed_fetch_share >= 0.0f)
-            m.moe->set_routed_fetch_share(o.routed_fetch_share, m.stream->get());
-        m.stream->sync();
     }
+
+    // Apply each knob: explicit --debug override locks that knob; otherwise autotune owns it.
+    if (o.decode_fetch_share.has_value()) {
+        m.tune_decode.store(false, std::memory_order_release);
+        m.decode_share_cfg.store(*o.decode_fetch_share, std::memory_order_release);
+        if (*o.decode_fetch_share >= 0.0f) {
+            m.moe->set_decode_fetch_share(*o.decode_fetch_share, m.stream->get());
+            m.applied_decode_share = *o.decode_fetch_share;
+        }
+    } else if (run_probe && m.host_profile) {
+        m.decode_seed_index = ShareTuner::snap(tp.decode_share);
+        m.tune_decode.store(true, std::memory_order_release);
+        if (tp.decode_share) {
+            m.moe->set_decode_fetch_share(*tp.decode_share, m.stream->get());
+            m.applied_decode_share = *tp.decode_share;
+        }
+    }
+
+    if (o.routed_fetch_share.has_value()) {
+        m.tune_routed = false;
+        m.routed_use_cpu = *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
+        m.moe->set_routed_use_cpu(m.routed_use_cpu);
+        if (*o.routed_fetch_share >= 0.0f)
+            m.moe->set_routed_fetch_share(*o.routed_fetch_share, m.stream->get());
+    } else if (run_probe && m.host_profile) {
+        m.tune_routed = true;
+        m.routed_use_cpu = tp.routed_share.has_value();
+        m.moe->set_routed_use_cpu(m.routed_use_cpu);
+        if (tp.routed_share)
+            m.moe->set_routed_fetch_share(*tp.routed_share, m.stream->get());
+    } else {
+        m.routed_use_cpu = false;
+        m.moe->set_routed_use_cpu(false);
+    }
+
+    const int init_cutoff = o.stream_cutoff.value_or(tp.stream_cutoff);
+    m.moe->set_stream_cutoff(init_cutoff);
+    if (!o.stream_cutoff.has_value() && run_probe && m.host_profile) {
+        m.tune_cutoff = true;
+        m.cutoff_tuner.emplace(init_cutoff, 512, 4096);
+    }
+    m.last_tuned_cache_bytes = m.moe->cache_bytes();
+    m.stream->sync();
+
+    log_info(
+        "autotune: decode={}, routed prefill={}, stream cutoff={} tokens (cache residency {:.0f}%)",
+        o.decode_fetch_share
+            ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug decode-share)")
+                                            : std::format("split {:.2f} (--debug decode-share)", *o.decode_fetch_share))
+            : (m.tune_decode.load()
+                   ? std::format("online A/B seeded at {}",
+                                 tp.decode_share ? std::format("split {:.2f}", *tp.decode_share) : std::string("plain"))
+                   : std::string("plain (autotune off)")),
+        o.routed_fetch_share ? (*o.routed_fetch_share < 0.0f
+                                    ? std::string("GPU-only (--debug routed-share)")
+                                    : std::format("hybrid {:.2f} (--debug routed-share)", *o.routed_fetch_share))
+                             : (m.routed_use_cpu ? std::format("hybrid {:.2f} (from HostProfile)", *tp.routed_share)
+                                                 : std::string("GPU-only (high cache residency)")),
+        init_cutoff, init_residency * 100.0);
 
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
     const Stopwatch capture;
@@ -1411,6 +1548,7 @@ ElasticSnapshot Engine::elastic_snapshot() const {
 }
 
 void Engine::set_decode_share(std::optional<float> share) {
+    impl_->tune_decode.store(false, std::memory_order_release);
     impl_->decode_share_cfg.store(share ? std::clamp(*share, 0.0f, 1.0f) : -1.0f, std::memory_order_release);
 }
 

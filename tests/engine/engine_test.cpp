@@ -87,7 +87,10 @@ struct TinyFixture {
         const std::vector<std::string> paths{path};
         model.emplace(must(am::GgufModel::open(paths)));
     }
-    am::Engine create(am::EngineOptions o) { return must(am::Engine::create(*model, o)); }
+    am::Engine create(am::EngineOptions o) {
+        o.probe_min_h2d_s = 0.0;
+        return must(am::Engine::create(*model, o));
+    }
 };
 
 std::vector<int32_t> prompt_of(int n, int salt = 0) {
@@ -676,5 +679,19 @@ TEST_CASE("engine: plain and CPU-split decode graphs switch without re-capture")
     r.engine.set_decode_share(std::nullopt);
     const Output plain_again = collect(*r.submit(greedy(prompt, 16)));
     CHECK(plain_again.tokens == plain_out.tokens);
+    CHECK(am::gpu::Graph::capture_count() == captures_after_init);
+}
+
+TEST_CASE("engine: auto-tuner explores decode share without graph re-capture") {
+    TinyFixture fx;
+    const std::vector<int32_t> prompt = prompt_of(32, 23);
+
+    // Run 40 decode steps so ShareTuner executes multiple 8-step blocks and switches arms cleanly.
+    Running r(fx.create({.max_seqs = 2, .max_context = 256, .decode_graphs = true, .autotune = true}));
+    const uint64_t captures_after_init = am::gpu::Graph::capture_count();
+
+    const Output out = collect(*r.submit(greedy(prompt, 40)));
+    CHECK(out.finish.reason == am::FinishReason::Length);
+    CHECK(out.tokens.size() == 40);
     CHECK(am::gpu::Graph::capture_count() == captures_after_init);
 }

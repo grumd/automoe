@@ -32,6 +32,7 @@
 #include "runtime/moe.h"
 #include "runtime/ple_hash.h"
 #include "runtime/state.h"
+#include "runtime/tuner.h"
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"

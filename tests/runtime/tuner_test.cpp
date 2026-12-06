@@ -1,0 +1,168 @@
+#include "runtime/tuner.h"
+
+#include <cmath>
+#include <doctest.h>
+#include <optional>
+
+namespace {
+
+// Feeds `n_steps` synthetic decode steps to `tuner` using `latency_ms(arm)`.
+void run_share_steps(am::ShareTuner& tuner, int n_steps, auto&& latency_ms) {
+    for (int i = 0; i < n_steps; ++i)
+        tuner.observe_step(latency_ms(tuner.arm()));
+}
+
+} // namespace
+
+TEST_CASE("tuner: derive_initial_params picks plain at high residency and hybrid at low residency") {
+    const am::HostProfile host{
+        .h2d_gb_s = 13.0,
+        .fetch_us = 150.0,
+        .cpu_gb_s = 48.0,
+        .cpu_us = 42.0,
+        .cpu_token_us = 12.0,
+        .concurrent_h2d_gb_s = 12.0,
+        .concurrent_cpu_gb_s = 44.0,
+        .mean_expert_bytes = 2'000'000,
+        .physical_cores = 8,
+        .cpu_workers = 7,
+        .cpu_isa = am::CpuIsa::Avx512,
+        .pcie = {.gen = 4, .width = 8},
+    };
+
+    // High residency (80%): plain decode and GPU-only routed prefill.
+    const am::TunedParams high = am::derive_initial_params(host, 0.80, 128, 4);
+    CHECK(high.cpu_workers == 7);
+    CHECK(!high.decode_share.has_value());
+    CHECK(!high.routed_share.has_value());
+    CHECK(high.stream_cutoff >= 512);
+    CHECK(high.stream_cutoff <= 4096);
+
+    // Low residency (25%): hybrid decode and hybrid routed prefill.
+    const am::TunedParams low = am::derive_initial_params(host, 0.25, 128, 4);
+    CHECK(low.cpu_workers == 7);
+    REQUIRE(low.decode_share.has_value());
+    CHECK(*low.decode_share >= 0.06f);
+    CHECK(*low.decode_share <= 0.50f);
+    REQUIRE(low.routed_share.has_value());
+    CHECK(*low.routed_share >= 0.15f);
+    CHECK(*low.routed_share <= 0.50f);
+
+    // Zero CPU bandwidth: stays plain / GPU-only even at low residency.
+    am::HostProfile no_cpu = host;
+    no_cpu.cpu_gb_s = 0.0;
+    no_cpu.cpu_us = 0.0;
+    no_cpu.concurrent_cpu_gb_s = 0.0;
+    const am::TunedParams fallback = am::derive_initial_params(no_cpu, 0.25, 128, 4);
+    CHECK(!fallback.decode_share.has_value());
+    CHECK(!fallback.routed_share.has_value());
+}
+
+TEST_CASE("tuner: ShareTuner converges to optimal CPU split share") {
+    // True optimum is at share = 0.12 (9.0 ms); plain is 13.5 ms; others are slower.
+    auto latency = [](std::optional<float> arm) -> double {
+        if (!arm.has_value())
+            return 13.5;
+        const double d = double(*arm) - 0.12;
+        return 9.0 + 40.0 * d * d;
+    };
+
+    // Starting from plain: should find 0.12.
+    am::ShareTuner from_plain(am::ShareTuner::kPlainIndex);
+    run_share_steps(from_plain, 400, latency);
+    REQUIRE(from_plain.current().has_value());
+    CHECK(*from_plain.current() == doctest::Approx(0.12f));
+
+    // Starting from 0.25: should walk down to 0.12.
+    am::ShareTuner from_high(am::ShareTuner::snap(0.25f));
+    run_share_steps(from_high, 400, latency);
+    REQUIRE(from_high.current().has_value());
+    CHECK(*from_high.current() == doctest::Approx(0.12f));
+}
+
+TEST_CASE("tuner: ShareTuner converges to plain when GPU-only is fastest") {
+    auto latency = [](std::optional<float> arm) -> double {
+        if (!arm.has_value())
+            return 7.6;
+        return 8.4 + 2.0 * double(*arm);
+    };
+
+    am::ShareTuner tuner(am::ShareTuner::snap(0.12f));
+    run_share_steps(tuner, 300, latency);
+    CHECK(!tuner.current().has_value());
+}
+
+TEST_CASE("tuner: ShareTuner fast-fails a much slower candidate on block 1") {
+    am::ShareTuner tuner(am::ShareTuner::snap(0.12f));
+    const std::optional<float> first_cand = [&] {
+        // Block 0 is cur (8 steps); block 1 is cand.
+        for (int i = 0; i < 8; ++i)
+            tuner.observe_step(10.0);
+        return tuner.arm();
+    }();
+    REQUIRE(first_cand.has_value());
+    REQUIRE(*first_cand != doctest::Approx(0.12f));
+
+    // Feed 15.0 ms (> 1.2 * 10.0 ms) for the candidate's first block.
+    for (int i = 0; i < 8; ++i)
+        tuner.observe_step(15.0);
+
+    // Fast-fail should have moved on to the next candidate (block 0 of next candidate is cur = 0.12).
+    CHECK(tuner.arm().has_value());
+    CHECK(*tuner.arm() == doctest::Approx(0.12f));
+    for (int i = 0; i < 8; ++i)
+        tuner.observe_step(10.0);
+    CHECK(tuner.arm() != first_cand);
+}
+
+TEST_CASE("tuner: ShareTuner on_cache_resized re-triggers search after settling") {
+    bool low_residency = false;
+    auto latency = [&](std::optional<float> arm) -> double {
+        if (!low_residency)
+            return !arm.has_value() ? 7.5 : 9.0;
+        if (!arm.has_value())
+            return 14.0;
+        const double d = double(*arm) - 0.12;
+        return 9.5 + 30.0 * d * d;
+    };
+
+    am::ShareTuner tuner(am::ShareTuner::kPlainIndex);
+    run_share_steps(tuner, 200, latency);
+    CHECK(!tuner.current().has_value());
+
+    // Simulate cache shrink making hybrid faster, then notify tuner.
+    low_residency = true;
+    tuner.on_cache_resized();
+    run_share_steps(tuner, 200, latency);
+    REQUIRE(tuner.current().has_value());
+    CHECK(*tuner.current() == doctest::Approx(0.12f));
+}
+
+TEST_CASE("tuner: CutoffTuner converges to linear crossover and respects warmup and bounds") {
+    // Routed: 2.0 + 0.015 * n; Streamed: 12.0 + 0.005 * n -> crossover at n = 1000.
+    auto routed_ms = [](int n) { return 2.0 + 0.015 * double(n); };
+    auto streamed_ms = [](int n) { return 12.0 + 0.005 * double(n); };
+
+    am::CutoffTuner tuner(512, 256, 4096);
+
+    // First observation on each path is warmup and must not change cutoff.
+    CHECK(!tuner.observe_chunk(256, true, 999.0));
+    CHECK(!tuner.observe_chunk(2048, false, 999.0));
+    CHECK(tuner.cutoff() == 512);
+
+    // Feed points spanning >= 1.5x width on both paths.
+    tuner.observe_chunk(256, true, routed_ms(256));
+    tuner.observe_chunk(512, true, routed_ms(512));
+    // First post-warmup streamed point uses flat streamed estimate and steps by at most 1.5x (512 -> 768).
+    const bool moved1 = tuner.observe_chunk(1024, false, streamed_ms(1024));
+    CHECK(moved1);
+    CHECK(tuner.cutoff() == 768);
+
+    // Second streamed point gives full 2-point linear fit and converges to the crossover (1000 -> 1024).
+    const bool moved2 = tuner.observe_chunk(2048, false, streamed_ms(2048));
+    CHECK(moved2);
+    CHECK(std::abs(tuner.cutoff() - 1000) <= 64);
+
+    // Subsequent observation at the same lines hits the 5% deadband -> no churn.
+    CHECK(!tuner.observe_chunk(512, true, routed_ms(512)));
+}

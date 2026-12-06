@@ -15,6 +15,7 @@
 #include "kernels/moe_combine.h"
 #include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
+#include "runtime/tuner.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -814,4 +815,23 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
     upload_inputs(in, {0, 1, 2, 3}, 2, top_k, n_embd, ++seed, stream);
     (void)run(exec, 0, in, 2, true, n_embd, stream);
     CHECK(misses(exec.stats(stream.get())) == misses_before_check);
+}
+
+TEST_CASE("tuner: probe_host measures H2D and CPU bandwidth on the host") {
+    gpu::set_device(0);
+    must(kernels::init());
+
+    Banks banks(4);
+    banks.separate(0, /*n_expert=*/16, /*top_k=*/2, /*n_embd=*/256, /*n_ff=*/256, QuantType::Q4_K, QuantType::Q4_K,
+                   123);
+    const CpuInfo cpu = detect_cpu();
+    ExpertStore store = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, cpu, /*n_threads=*/0, /*max_tokens=*/32));
+
+    const HostProfile hp = must(probe_host(store, cpu_pool, 0, cpu, /*min_h2d_s=*/0.05, /*max_h2d_s=*/0.2));
+    CHECK(hp.h2d_gb_s > 0.1);
+    CHECK(hp.cpu_gb_s > 0.1);
+    CHECK(hp.cpu_workers >= 1);
+    CHECK(hp.physical_cores >= 1);
+    CHECK(hp.mean_expert_bytes > 0);
 }
