@@ -455,12 +455,11 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
     CHECK(pool.k_base(1) > pool.idx_pool_base(0));
     CHECK(pool.k_base(0) + pool.k_page_stride() > pool.idx_pool_base(1));
 
-    // Allocate until exhausted, verify PageLocation::Vram, release and re-allocate.
+    // Allocate until exhausted, release and re-allocate.
     std::vector<int> pages;
     for (int i = 0; i < 6; ++i) {
         const int p = pool.allocate();
         REQUIRE(p >= 0);
-        CHECK(pool.location(p) == PageLocation::Vram);
         pages.push_back(p);
     }
     CHECK(pool.allocate() == -1);
@@ -803,6 +802,102 @@ TEST_CASE("KvPool and StateSlots allocate the lowest free id, so held ids pack l
     SUBCASE("StateSlots") {
         check_pool(st, 8);
     }
+}
+
+TEST_CASE("the RAM tier: KV pages and state slots round-trip bit-exactly, within the block budget") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    const KvGeometry geom{
+        .n_attn_layers = 2, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
+    KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/32, /*initial_pages=*/16));
+    const StateLayout layout{
+        .n_gdn_layers = 2, .gdn_state_elems = 16384, .gdn_conv_elems = 192, .n_ple_layers = 1, .ple_conv_elems = 64};
+    StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/8, /*initial_slots=*/4));
+    const size_t page = kv.page_stride_bytes();
+    const size_t slot = st.bytes_per_slot();
+    // A block holds one slot or a few whole pages; the budget holds 3 blocks.
+    const size_t block = (slot + page - 1) / page * page;
+    const int pages_per_block = int(block / page);
+    HostTier tier(3 * block + block / 2, block);
+    kv.attach_host(tier);
+    st.attach_host(tier);
+    CHECK(tier.pinned_bytes() == 0); // pinned on first use
+
+    // Fill 8 VRAM pages and 2 slots with distinct bytes.
+    const size_t n_pages = 8;
+    std::vector<uint8_t> src(n_pages * page);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = uint8_t(i * 131 + i / 977);
+    std::vector<int32_t> vram;
+    for (size_t i = 0; i < n_pages; ++i)
+        vram.push_back(kv.allocate());
+    std::vector<int32_t> scattered = {7, 2, 3, 4, 0, 1, 5, 6}; // runs and jumps
+    auto* kv_base = reinterpret_cast<uint8_t*>(kv.k_base(0));
+    for (size_t i = 0; i < n_pages; ++i)
+        gpu::copy_async(kv_base + size_t(scattered[i]) * page, src.data() + i * page, page, stream);
+    std::vector<uint8_t> slot_src(2 * slot);
+    for (size_t i = 0; i < slot_src.size(); ++i)
+        slot_src[i] = uint8_t(i * 7 + 3);
+    const int s0 = st.allocate();
+    const int s1 = st.allocate();
+    auto* st_base = reinterpret_cast<uint8_t*>(st.gdn_state_base(0));
+    gpu::copy_async(st_base + size_t(s0) * slot, slot_src.data(), slot, stream);
+    gpu::copy_async(st_base + size_t(s1) * slot, slot_src.data() + slot, slot, stream);
+
+    // To RAM: pages take ceil(8 / per_block) blocks, the slot one more; the budget then refuses another block.
+    std::vector<int32_t> host;
+    for (size_t i = 0; i < n_pages; ++i) {
+        const int h = kv.allocate_host();
+        REQUIRE(h >= 0);
+        host.push_back(h);
+    }
+    const int blocks_for_pages = (int(n_pages) + pages_per_block - 1) / pages_per_block;
+    REQUIRE(blocks_for_pages == 2);
+    const int hs = st.allocate_host();
+    REQUIRE(hs >= 0);
+    CHECK(kv.used_host_pages() == int(n_pages));
+    CHECK(st.used_host_slots() == 1);
+    CHECK(tier.used_bytes() == uint64_t(blocks_for_pages + 1) * block);
+    CHECK(tier.pinned_bytes() == tier.used_bytes());
+    CHECK(st.allocate_host() == -1);
+    kv.copy_to_host(scattered, host, stream);
+    st.copy_to_host(s0, hs, stream);
+
+    // Clobber VRAM, then back into other ids.
+    gpu::memset_async(kv_base, 0, 16 * page, stream);
+    gpu::memset_async(st_base, 0, 4 * slot, stream);
+    std::vector<int32_t> back = {15, 14, 13, 12, 3, 4, 5, 6};
+    kv.copy_to_vram(host, back, stream);
+    st.copy_to_vram(hs, s1, stream);
+    std::vector<uint8_t> got(n_pages * page);
+    for (size_t i = 0; i < n_pages; ++i)
+        gpu::copy_async(got.data() + i * page, kv_base + size_t(back[i]) * page, page, stream);
+    std::vector<uint8_t> got_slot(slot);
+    gpu::copy_async(got_slot.data(), st_base + size_t(s1) * slot, slot, stream);
+    stream.sync();
+    CHECK(got == src);
+    CHECK(std::equal(got_slot.begin(), got_slot.end(), slot_src.begin()));
+
+    // Freed units give their blocks back (still pinned), and the other pool reuses them.
+    const uint64_t pinned = tier.pinned_bytes();
+    for (int32_t h : host)
+        kv.release_host(h);
+    st.release_host(hs);
+    CHECK(tier.used_bytes() == 0);
+    CHECK(kv.used_host_pages() == 0);
+    std::vector<int> slots;
+    for (int i = 0; i < 3; ++i) {
+        const int h = st.allocate_host();
+        REQUIRE(h >= 0);
+        slots.push_back(h);
+    }
+    CHECK(st.allocate_host() == -1); // 3 blocks: the budget's whole
+    CHECK(kv.allocate_host() == -1);
+    CHECK(tier.pinned_bytes() == 3 * block);
+    CHECK(tier.pinned_bytes() >= pinned);
+    st.release_host(slots[1]);
+    CHECK(kv.allocate_host() >= 0);
 }
 
 TEST_CASE("RowStore: async doorbell ring on completion, I/O error, and watchdog timeout") {

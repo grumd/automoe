@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -91,6 +92,94 @@ void insert_free(std::vector<int>& free_list, int id) {
     free_list.insert(std::upper_bound(free_list.begin(), free_list.end(), id, std::greater<>()), id);
 }
 
+// Fixed-size units (KV pages or state slots) in HostTier blocks: unit id = block * per_block + index in the block.
+struct HostUnits {
+    HostTier* tier = nullptr;
+    size_t unit_bytes = 0;
+    int per_block = 0;
+    int n_used = 0;
+    std::vector<uint8_t> used;  // by unit id
+    std::map<int, int> blocks; // block -> units in use
+
+    void attach(HostTier& t, size_t unit, const char* what) {
+        if (tier != nullptr)
+            fatal("{}::attach_host: already attached", what);
+        if (unit == 0 || unit > t.block_bytes())
+            fatal("{}::attach_host: a {} B unit doesn't fit the tier's {} B blocks", what, unit, t.block_bytes());
+        tier = &t;
+        unit_bytes = unit;
+        per_block = int(t.block_bytes() / unit);
+    }
+
+    int allocate(const char* what) {
+        if (tier == nullptr)
+            fatal("{}::allocate_host: no RAM tier attached", what);
+        int block = -1;
+        for (const auto& [b, n] : blocks)
+            if (n < per_block) {
+                block = b;
+                break;
+            }
+        if (block < 0) {
+            block = tier->acquire();
+            if (block < 0)
+                return -1;
+            blocks[block] = 0;
+        }
+        const size_t first = size_t(block) * size_t(per_block);
+        if (used.size() < first + size_t(per_block))
+            used.resize(first + size_t(per_block), 0);
+        for (int i = 0; i < per_block; ++i)
+            if (!used[first + size_t(i)]) {
+                used[first + size_t(i)] = 1;
+                ++blocks[block];
+                ++n_used;
+                return int(first) + i;
+            }
+        fatal("{}::allocate_host: block {} miscounted", what, block);
+    }
+
+    void release(int id, const char* what) {
+        if (id < 0 || size_t(id) >= used.size() || !used[size_t(id)])
+            fatal("{}::release_host: {} is not allocated", what, id);
+        used[size_t(id)] = 0;
+        --n_used;
+        const int block = id / per_block;
+        if (--blocks[block] == 0) {
+            blocks.erase(block);
+            tier->release(block);
+        }
+    }
+
+    char* ptr(int id, const char* what) const {
+        if (id < 0 || size_t(id) >= used.size() || !used[size_t(id)])
+            fatal("{}: RAM unit {} is not allocated", what, id);
+        return tier->block(id / per_block) + size_t(id % per_block) * unit_bytes;
+    }
+};
+
+// Pairwise copies of `n` units between VRAM (base + id * unit) and the RAM tier, merging runs that are consecutive on
+// both sides within one block.
+void copy_units(const HostUnits& host, char* vram_base, std::span<const int32_t> vram,
+                std::span<const int32_t> host_ids, bool to_host, const gpu::Stream& stream, const char* what) {
+    if (vram.size() != host_ids.size())
+        fatal("{}: {} VRAM ids for {} RAM ids", what, vram.size(), host_ids.size());
+    size_t i = 0;
+    while (i < vram.size()) {
+        size_t n = 1;
+        while (i + n < vram.size() && vram[i + n] == vram[i] + int32_t(n) && host_ids[i + n] == host_ids[i] + int32_t(n) &&
+               host_ids[i + n] / host.per_block == host_ids[i] / host.per_block)
+            ++n;
+        char* h = host.ptr(host_ids[i], what);
+        char* d = vram_base + size_t(vram[i]) * host.unit_bytes;
+        if (to_host)
+            gpu::copy_async(h, d, n * host.unit_bytes, stream);
+        else
+            gpu::copy_async(d, h, n * host.unit_bytes, stream);
+        i += n;
+    }
+}
+
 Result<gpu::ChunkPool> create_private_pool(int device, size_t min_bytes) {
     AM_TRY(const auto devices, gpu::list_devices());
     if (device < 0 || device >= int(devices.size()))
@@ -160,6 +249,79 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages) {
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
+// HostTier
+
+struct HostTier::Impl {
+    uint64_t budget = 0;
+    size_t block = 0;
+    std::vector<gpu::PinnedBuffer> blocks;
+    std::vector<uint8_t> in_use;
+    int n_used = 0;
+};
+
+HostTier::HostTier(uint64_t budget_bytes, size_t block_bytes) : impl_(std::make_unique<Impl>()) {
+    if (block_bytes == 0)
+        fatal("HostTier: zero block size");
+    impl_->budget = budget_bytes;
+    impl_->block = block_bytes;
+}
+HostTier::HostTier(HostTier&&) noexcept = default;
+HostTier& HostTier::operator=(HostTier&&) noexcept = default;
+HostTier::~HostTier() = default;
+
+uint64_t HostTier::budget_bytes() const {
+    return impl_->budget;
+}
+
+size_t HostTier::block_bytes() const {
+    return impl_->block;
+}
+
+uint64_t HostTier::pinned_bytes() const {
+    return uint64_t(impl_->blocks.size()) * impl_->block;
+}
+
+uint64_t HostTier::used_bytes() const {
+    return uint64_t(impl_->n_used) * impl_->block;
+}
+
+int HostTier::acquire() {
+    Impl& m = *impl_;
+    int id = -1;
+    for (size_t i = 0; i < m.in_use.size() && id < 0; ++i)
+        if (!m.in_use[i])
+            id = int(i);
+    if (id < 0) {
+        if (pinned_bytes() + m.block > m.budget)
+            return -1;
+        Result<gpu::PinnedBuffer> b = gpu::PinnedBuffer::create(m.block);
+        if (!b) {
+            log_warn("RAM tier: pinning a {} MiB block failed: {}", m.block >> 20, b.error().message);
+            return -1;
+        }
+        m.blocks.push_back(std::move(b).value());
+        m.in_use.push_back(0);
+        id = int(m.blocks.size()) - 1;
+    }
+    m.in_use[size_t(id)] = 1;
+    ++m.n_used;
+    return id;
+}
+
+void HostTier::release(int block) {
+    if (block < 0 || size_t(block) >= impl_->in_use.size() || !impl_->in_use[size_t(block)])
+        fatal("HostTier::release: block {} is not in use", block);
+    impl_->in_use[size_t(block)] = 0;
+    --impl_->n_used;
+}
+
+char* HostTier::block(int id) const {
+    if (id < 0 || size_t(id) >= impl_->blocks.size())
+        fatal("HostTier::block: {} out of range [0, {})", id, impl_->blocks.size());
+    return static_cast<char*>(impl_->blocks[size_t(id)].host());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // KvPool
 
 struct KvPool::Impl {
@@ -173,6 +335,7 @@ struct KvPool::Impl {
     gpu::VirtualBuffer buf;
     std::vector<int> free_list;
     std::vector<uint8_t> in_use;
+    HostUnits host;
 
     Impl(KvGeometry g, KvOffsets o, int max_p, int init_p, std::optional<gpu::ChunkPool> own, gpu::VirtualBuffer b)
         : geometry(g), off(o), max_pages(max_p), n_pages(init_p), owned_pool(std::move(own)), buf(std::move(b)),
@@ -331,9 +494,36 @@ void KvPool::release(int page) {
     insert_free(impl_->free_list, page);
 }
 
-PageLocation KvPool::location(int page) const {
-    impl_->check_page(page, "location");
-    return PageLocation::Vram;
+void KvPool::attach_host(HostTier& tier) {
+    impl_->host.attach(tier, impl_->off.page_stride_bytes, "KvPool");
+}
+
+int KvPool::allocate_host() {
+    return impl_->host.allocate("KvPool");
+}
+
+void KvPool::release_host(int host_page) {
+    impl_->host.release(host_page, "KvPool");
+}
+
+int KvPool::used_host_pages() const {
+    return impl_->host.n_used;
+}
+
+void KvPool::copy_to_host(std::span<const int32_t> pages, std::span<const int32_t> host_pages,
+                          const gpu::Stream& stream) const {
+    for (int32_t p : pages)
+        impl_->check_page(p, "copy_to_host");
+    copy_units(impl_->host, static_cast<char*>(impl_->buf.data()), pages, host_pages, true, stream,
+               "KvPool::copy_to_host");
+}
+
+void KvPool::copy_to_vram(std::span<const int32_t> host_pages, std::span<const int32_t> pages,
+                          const gpu::Stream& stream) const {
+    for (int32_t p : pages)
+        impl_->check_page(p, "copy_to_vram");
+    copy_units(impl_->host, static_cast<char*>(impl_->buf.data()), pages, host_pages, false, stream,
+               "KvPool::copy_to_vram");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -425,6 +615,7 @@ struct StateSlots::Impl {
     gpu::VirtualBuffer buf;
     std::vector<int> free_list;
     std::vector<uint8_t> in_use;
+    HostUnits host;
 
     Impl(StateLayout l, SlotOffsets o, int max_s, int init_s, std::optional<gpu::ChunkPool> own, gpu::VirtualBuffer b)
         : layout(l), off(o), max_slots(max_s), n_slots(init_s), owned_pool(std::move(own)), buf(std::move(b)),
@@ -584,6 +775,38 @@ void StateSlots::reset(int slot, const gpu::Stream& stream) const {
     impl_->check_slot(slot, "reset");
     auto* dst = static_cast<char*>(impl_->buf.data()) + size_t(slot) * bytes_per_slot();
     gpu::memset_async(dst, 0, bytes_per_slot(), stream);
+}
+
+void StateSlots::attach_host(HostTier& tier) {
+    impl_->host.attach(tier, bytes_per_slot(), "StateSlots");
+}
+
+int StateSlots::allocate_host() {
+    return impl_->host.allocate("StateSlots");
+}
+
+void StateSlots::release_host(int host_slot) {
+    impl_->host.release(host_slot, "StateSlots");
+}
+
+int StateSlots::used_host_slots() const {
+    return impl_->host.n_used;
+}
+
+void StateSlots::copy_to_host(int slot, int host_slot, const gpu::Stream& stream) const {
+    impl_->check_slot(slot, "copy_to_host");
+    const int32_t v = slot;
+    const int32_t h = host_slot;
+    copy_units(impl_->host, static_cast<char*>(impl_->buf.data()), {&v, 1}, {&h, 1}, true, stream,
+               "StateSlots::copy_to_host");
+}
+
+void StateSlots::copy_to_vram(int host_slot, int slot, const gpu::Stream& stream) const {
+    impl_->check_slot(slot, "copy_to_vram");
+    const int32_t v = slot;
+    const int32_t h = host_slot;
+    copy_units(impl_->host, static_cast<char*>(impl_->buf.data()), {&v, 1}, {&h, 1}, false, stream,
+               "StateSlots::copy_to_vram");
 }
 
 void StateSlots::copy(int dst_slot, int src_slot, const gpu::Stream& stream) const {
