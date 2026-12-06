@@ -129,10 +129,10 @@ __global__ void __launch_bounds__(kClassifyThreads)
     if (tid == 0) {
         if (n_slots < n_expert)
             __trap();
-        if (!has_split) {
+        if (!has_split || n_miss == 0) {
             s_n_fetch = n_miss;
         } else {
-            // Carried Q16 fetch credit (Lowtide offload_kernels.py:800-801,855).
+            // Carried Q16 fetch credit (Lowtide offload_kernels.py:800-801,855); untouched on 0-miss steps.
             const uint32_t share = *split.fetch_share_q16;
             uint32_t credit = t.fetch_credit_q16[pool_layer] + uint32_t(n_miss) * share;
             int nf = int(credit >> 16);

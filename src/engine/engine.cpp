@@ -139,7 +139,7 @@ struct Engine::Impl {
     std::vector<int> graph_buckets;              // ascending max_context buckets, ending with max_context
     std::vector<gpu::Graph> decode_graphs;       // plain arm: [bucket * max_seqs + (n - 1)]
     std::vector<gpu::Graph> decode_split_graphs; // CPU-split arm: [bucket * max_seqs + (n - 1)]
-    std::atomic<float> decode_share_cfg{0.25f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share
+    std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share
     float applied_decode_share = -1.0f;          // last share uploaded to device (engine thread only)
 
     // Shared with submit(), stop(), and elastic_snapshot(), under mu.

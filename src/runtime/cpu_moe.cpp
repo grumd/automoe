@@ -59,9 +59,9 @@ struct CpuMoePool::Impl {
     std::atomic<kernels::ExpertCpuMailbox*> mailbox{nullptr};
     std::vector<const gpu::Doorbell*> done_dbs;
 
-    // Worker synchronization.
+    // Worker synchronization (Dekker seq_cst pair on hot_until_ns/work_gen vs sleeping_count prevents lost wakeups).
     std::atomic<bool> stop{false};
-    std::atomic<bool> sleeping{false};
+    std::atomic<int> sleeping_count{0};
     std::atomic<int64_t> hot_until_ns{0};
     std::atomic<uint32_t> wake_gen{0};
 
@@ -129,9 +129,9 @@ struct CpuMoePool::Impl {
     }
 
     void wake_all() {
-        hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
-        if (sleeping.load(std::memory_order_acquire)) {
-            wake_gen.fetch_add(1, std::memory_order_release);
+        hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_seq_cst);
+        if (sleeping_count.load(std::memory_order_seq_cst) > 0) {
+            wake_gen.fetch_add(1, std::memory_order_seq_cst);
             wake_gen.notify_all();
         }
     }
@@ -140,10 +140,10 @@ struct CpuMoePool::Impl {
         current_work = {.layer = layer, .n_tokens = n_tokens, .phase = phase, .out = out};
         if (n_threads > 1) {
             phase_done.store(0, std::memory_order_relaxed);
-            work_gen.fetch_add(1, std::memory_order_release);
-            // If any helper is sleeping, wake it.
-            if (sleeping.load(std::memory_order_acquire)) {
-                wake_gen.fetch_add(1, std::memory_order_release);
+            work_gen.fetch_add(1, std::memory_order_seq_cst);
+            // If any helper is sleeping, wake it (seq_cst pairs with helper_loop's sleeping_count increment).
+            if (sleeping_count.load(std::memory_order_seq_cst) > 0) {
+                wake_gen.fetch_add(1, std::memory_order_seq_cst);
                 wake_gen.notify_all();
             }
             execute_phase(0);
@@ -318,6 +318,8 @@ struct CpuMoePool::Impl {
                     hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
                     compute_layer(sync_req.layer, sync_req.x, sync_req.cpu_ids, sync_req.cpu_weights, sync_req.n_tokens,
                                   sync_req.out);
+                } else {
+                    last_req = 0; // reset on mailbox rebind so a new MoeExecutor starting at step_seq=1 never collides
                 }
                 sync_pending.store(false, std::memory_order_release);
                 sync_done_gen.fetch_add(1, std::memory_order_release);
@@ -333,19 +335,20 @@ struct CpuMoePool::Impl {
                 continue;
             }
 
-            // Transition to futex sleep with lost-wakeup re-check.
-            const uint32_t seen = wake_gen.load(std::memory_order_acquire);
-            sleeping.store(true, std::memory_order_seq_cst);
+            // Transition to futex sleep with Dekker seq_cst re-check.
+            const uint32_t seen = wake_gen.load(std::memory_order_seq_cst);
+            sleeping_count.fetch_add(1, std::memory_order_seq_cst);
             const auto* mb = mailbox.load(std::memory_order_acquire);
-            const bool has_req =
-                mb != nullptr &&
-                std::atomic_ref<uint64_t>(const_cast<uint64_t&>(mb->req)).load(std::memory_order_acquire) != last_req &&
-                std::atomic_ref<uint64_t>(const_cast<uint64_t&>(mb->req)).load(std::memory_order_acquire) != 0;
-            if (!stop.load(std::memory_order_acquire) && !has_req && !sync_pending.load(std::memory_order_acquire) &&
-                now_ns() >= hot_until_ns.load(std::memory_order_acquire)) {
+            const uint64_t cur_req =
+                mb != nullptr
+                    ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(mb->req)).load(std::memory_order_acquire)
+                    : 0;
+            const bool has_req = cur_req != 0 && cur_req != last_req;
+            if (!stop.load(std::memory_order_seq_cst) && !has_req && !sync_pending.load(std::memory_order_seq_cst) &&
+                now_ns() >= hot_until_ns.load(std::memory_order_seq_cst)) {
                 wake_gen.wait(seen, std::memory_order_acquire);
             }
-            sleeping.store(false, std::memory_order_release);
+            sleeping_count.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
 
@@ -368,11 +371,13 @@ struct CpuMoePool::Impl {
                 cpu_pause();
                 continue;
             }
-            const uint32_t seen_wake = wake_gen.load(std::memory_order_acquire);
-            if (!stop.load(std::memory_order_acquire) && work_gen.load(std::memory_order_acquire) == seen_work &&
-                now_ns() >= hot_until_ns.load(std::memory_order_acquire)) {
+            const uint32_t seen_wake = wake_gen.load(std::memory_order_seq_cst);
+            sleeping_count.fetch_add(1, std::memory_order_seq_cst);
+            if (!stop.load(std::memory_order_seq_cst) && work_gen.load(std::memory_order_seq_cst) == seen_work &&
+                now_ns() >= hot_until_ns.load(std::memory_order_seq_cst)) {
                 wake_gen.wait(seen_wake, std::memory_order_acquire);
             }
+            sleeping_count.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
 
@@ -410,6 +415,7 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
         return make_error("CpuMoePool::create: max_tokens {} must be >= 1", max_tokens);
 
     int max_top_k = 1;
+    int max_expert = 1;
     int64_t max_embd = 0;
     int64_t max_ff = 0;
     for (int l = 0; l < store.layer_end(); ++l) {
@@ -426,6 +432,7 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
         if (!kernels::cpu_supports(b.down.type))
             return make_error("CpuMoePool::create: unsupported CPU quant type for layer {} down", l);
         max_top_k = std::max(max_top_k, b.top_k);
+        max_expert = std::max(max_expert, int(b.down.n_matrices));
         max_embd = std::max(max_embd, b.down.n_out);
         max_ff = std::max(max_ff, b.down.n_in);
     }
@@ -451,6 +458,12 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
     }
 
     const size_t max_routes = size_t(max_tokens) * size_t(max_top_k);
+    impl->expert_counts.reserve(size_t(max_expert));
+    impl->expert_offsets.reserve(size_t(max_expert));
+    impl->groups.reserve(size_t(max_expert));
+    impl->route_tok.reserve(max_routes);
+    impl->route_weight.reserve(max_routes);
+    impl->x_ptrs.reserve(max_routes);
     impl->inter_buf.resize(max_routes * size_t(max_ff));
     impl->thread_gate.resize(size_t(chosen));
     impl->thread_up.resize(size_t(chosen));

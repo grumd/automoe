@@ -478,8 +478,13 @@ TEST_CASE("expert_cache_classify: hybrid split Q16 credit, recency admission, an
     CHECK(mb->cpu_ids[1] == 5);
     CHECK(mb->cpu_ids[2] == -1); // expert 2 was fetched!
 
-    // Step 5: route ONLY expert 2 (now a cache hit!) -> n_cpu == 0 -> GPU fast-path rings done_db directly!
+    // Step 5: route ONLY expert 2 (now a cache hit!) -> n_cpu == 0 -> GPU fast-path rings done_db directly,
+    // AND carried credit (0.50 left over from step 4) must survive the 0-miss step!
     CHECK(run_split(5, {2}) == 0);
     CHECK(mb->cpu_count == 0);
     CHECK(done_db.load() == 5);
+
+    // Step 6: 2 misses {0, 5} -> carried 0.50 + 2*0.25 = 1.00 -> MUST fetch 1 expert (proves credit survived step 5).
+    CHECK(run_split(6, {0, 5}) == 1);
+    CHECK(mb->cpu_count == 1);
 }
