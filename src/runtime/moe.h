@@ -131,16 +131,22 @@ public:
     // shrinking.
     Status resize_prefill(int max_tokens, bool need_stream_buf);
 
-    // Optional hybrid GPU+CPU decode offload. `pool` must outlive the MoeExecutor (or be detached via nullptr
+    // Optional hybrid GPU+CPU offload. `pool` must outlive the MoeExecutor (or be detached via nullptr
     // before destruction). Allocates the fixed mapped-pinned mailbox and per-layer done doorbells once.
     Status attach_cpu_pool(CpuMoePool* pool);
     // Updates the device-resident decode fetch share (in [0, 1]) between steps without re-capturing CUDA graphs.
     void set_decode_fetch_share(float share, cudaStream_t stream);
+    // Updates the device-resident routed-prefill fetch share (in [0, 1]) and whether routed prefill uses CPU.
+    void set_routed_fetch_share(float share, cudaStream_t stream);
+    void set_routed_use_cpu(bool use_cpu);
+    // Token threshold above which prefill switches from routed to double-buffered streaming.
+    void set_stream_cutoff(int cutoff);
+    int stream_cutoff() const;
     // Selects whether decode steps (n_tokens <= max_decode_tokens) enqueue the CPU-split arm or plain arm.
     void set_decode_use_cpu(bool use_cpu);
-    // Prepares the CPU mailbox for a decode step (`step_seq` >= 1) and wakes the CPU pool if `use_cpu` is true.
+    // Prepares the CPU mailbox(es) for a step (`step_seq` >= 1) and wakes the CPU pool if `use_cpu` is true.
     void begin_decode_step(uint64_t step_seq, bool use_cpu);
-    // Disarms the CPU pool watchdog once the decode step finishes.
+    // Disarms the CPU pool watchdog once the step finishes.
     void end_decode_step();
 
     // Optional forward-pass brackets for double-buffered streamed prefill: begin_prefill fences the copy stream behind

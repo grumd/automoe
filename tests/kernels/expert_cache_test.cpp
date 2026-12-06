@@ -488,3 +488,82 @@ TEST_CASE("expert_cache_classify: hybrid split Q16 credit, recency admission, an
     CHECK(run_split(6, {0, 5}) == 1);
     CHECK(mb->cpu_count == 1);
 }
+
+TEST_CASE("expert_cache_classify: rank_by_frequency fetches most-routed misses with demote and leaves credit intact") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int E = 8, n_slots = 8, n_layers = 1, n_embd = 16;
+
+    DeviceCache dev(n_layers, E, n_slots, 64, stream);
+    gpu::DeviceBuffer d_last_seen = must(gpu::DeviceBuffer::create(0, n_layers * E * sizeof(uint64_t)));
+    gpu::DeviceBuffer d_credit = must(gpu::DeviceBuffer::create(0, n_layers * sizeof(uint32_t)));
+    gpu::DeviceBuffer d_share = must(gpu::DeviceBuffer::create(0, sizeof(uint32_t)));
+    gpu::DeviceBuffer d_x = must(gpu::DeviceBuffer::create(0, 8 * n_embd * sizeof(float)));
+    gpu::DeviceBuffer d_w = must(gpu::DeviceBuffer::create(0, 16 * sizeof(float)));
+    gpu::DeviceBuffer d_ids = must(gpu::DeviceBuffer::create(0, 16 * sizeof(int32_t)));
+    gpu::memset_async(d_last_seen.data(), 0, n_layers * E * sizeof(uint64_t), stream);
+
+    // Seed decode carried credit to 12345; frequency-ranked routed prefill must not touch it.
+    const uint32_t init_credit = 12345u;
+    gpu::copy_async(d_credit.data(), &init_credit, sizeof(init_credit), stream);
+    const uint32_t share_q16 = 32768u; // 0.5 -> 2 of 4 misses fetched
+    gpu::copy_async(d_share.data(), &share_q16, sizeof(share_q16), stream);
+
+    dev.t.last_seen_step = static_cast<uint64_t*>(d_last_seen.data());
+    dev.t.fetch_credit_q16 = static_cast<uint32_t*>(d_credit.data());
+
+    // Pre-warm expert 0 as a decode hit (usage = 2).
+    const std::vector<int32_t> warm_ids = {0};
+    gpu::copy_async(d_ids.data(), warm_ids.data(), warm_ids.size() * sizeof(int32_t), stream);
+    kernels::expert_cache_classify(dev.t, 0, E, static_cast<const int32_t*>(d_ids.data()), 1, dev.slot_ids, dev.fetch,
+                                   dev.stats, stream.get(), /*demote=*/false);
+
+    gpu::PinnedBuffer pin = must(gpu::PinnedBuffer::create(4096));
+    std::memset(pin.host(), 0, 4096);
+    auto* base = static_cast<std::byte*>(pin.host());
+    auto* mb = new (base) kernels::ExpertCpuMailbox{};
+    mb->cpu_ids = reinterpret_cast<int32_t*>(base + 256);
+    mb->cpu_weights = reinterpret_cast<float*>(base + 512);
+    mb->x_pinned = reinterpret_cast<float*>(base + 1024);
+    mb->cpu_out = reinterpret_cast<float*>(base + 2048);
+    mb->step_seq = 1;
+    gpu::Doorbell done_db = must(gpu::Doorbell::create());
+
+    // 10 routes: expert 0 (hit, freq 2); misses: expert 6 (freq 4), expert 3 (freq 2), expert 1 (freq 1), expert 5
+    // (freq 1). With share=0.5, the 2 most-routed misses {6, 3} must be fetched (and demoted to kPrefillUsage), while
+    // {1, 5} go to CPU.
+    const std::vector<int32_t> ids = {0, 0, 6, 6, 6, 6, 3, 3, 1, 5};
+    gpu::copy_async(d_ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    kernels::ExpertSplitParams sp{
+        .fetch_share_q16 = static_cast<const uint32_t*>(d_share.data()),
+        .mailbox = mb,
+        .done_doorbell_ptr = done_db.ptr(),
+        .x = static_cast<const float*>(d_x.data()),
+        .topk_weights = static_cast<const float*>(d_w.data()),
+        .n_tokens = 5,
+        .n_embd = n_embd,
+        .layer = 0,
+        .rank_by_frequency = true,
+    };
+    kernels::expert_cache_classify(dev.t, 0, E, static_cast<const int32_t*>(d_ids.data()), int(ids.size()),
+                                   dev.slot_ids, dev.fetch, dev.stats, stream.get(), /*demote=*/true, &sp);
+    stream.sync();
+
+    CHECK(download(dev.fetch.count, 1, stream)[0] == 2);
+    const auto fetched = download(dev.fetch.experts, 2, stream);
+    CHECK(fetched[0] == 6);
+    CHECK(fetched[1] == 3);
+    CHECK(mb->cpu_count == 2);
+    CHECK(mb->cpu_ids[8] == 1);
+    CHECK(mb->cpu_ids[9] == 5);
+    CHECK(mb->cpu_ids[2] == -1); // expert 6 fetched on GPU
+
+    // Hit expert 0 preserved usage 2; fetched misses stamped with kPrefillUsage; decode credit untouched.
+    const auto usage = download(dev.t.usage, n_slots, stream);
+    const auto fslots = download(dev.fetch.slots, 2, stream);
+    CHECK(usage[0] == 2);
+    CHECK(usage[size_t(fslots[0])] == kernels::kPrefillUsage);
+    CHECK(usage[size_t(fslots[1])] == kernels::kPrefillUsage);
+    CHECK(download(static_cast<const uint32_t*>(d_credit.data()), 1, stream)[0] == init_credit);
+}

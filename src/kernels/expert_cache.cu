@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(kClassifyThreads)
     __syncthreads();
     for (int r = tid; r < n_routes; r += kClassifyThreads) {
         if (ids[r] >= 0)
-            atomicExch(&active[ids[r]], 1);
+            atomicAdd(&active[ids[r]], 1);
     }
     __syncthreads();
     const uint64_t step = s_step;
@@ -131,6 +131,32 @@ __global__ void __launch_bounds__(kClassifyThreads)
             __trap();
         if (!has_split || n_miss == 0) {
             s_n_fetch = n_miss;
+        } else if (split.rank_by_frequency) {
+            // Routed prefill: fetch the most-routed misses without touching decode's carried credit.
+            const uint32_t share = *split.fetch_share_q16;
+            int nf = int((uint32_t(n_miss) * share + 32768u) >> 16);
+            if (nf > n_miss)
+                nf = n_miss;
+            s_n_fetch = nf;
+
+            for (int i = 0; i < nf; ++i) {
+                int best_j = i;
+                int best_e = miss[i];
+                int best_freq = active[best_e];
+                for (int j = i + 1; j < n_miss; ++j) {
+                    const int ej = miss[j];
+                    const int fj = active[ej];
+                    if (fj > best_freq || (fj == best_freq && ej < best_e)) {
+                        best_j = j;
+                        best_e = ej;
+                        best_freq = fj;
+                    }
+                }
+                if (best_j != i) {
+                    miss[best_j] = miss[i];
+                    miss[i] = best_e;
+                }
+            }
         } else {
             // Carried Q16 fetch credit (Lowtide offload_kernels.py:800-801,855); untouched on 0-miss steps.
             const uint32_t share = *split.fetch_share_q16;

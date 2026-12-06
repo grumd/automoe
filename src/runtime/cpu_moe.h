@@ -30,6 +30,8 @@ public:
     // Binds the mapped-pinned mailbox and per-layer done doorbells for GPU-driven hybrid decode steps.
     // Pass nullptr to unbind before destroying the mailbox or doorbells.
     void bind_mailbox(kernels::ExpertCpuMailbox* mailbox, std::span<const gpu::Doorbell* const> done_dbs);
+    // Binds an optional second mapped-pinned mailbox for eager hybrid routed prefill (shares `done_dbs`).
+    void bind_prefill_mailbox(kernels::ExpertCpuMailbox* mailbox);
 
     // Wakes sleeping workers (no syscall when already hot) and arms the 10 s watchdog for `step_seq`.
     void begin_step(uint64_t step_seq);
