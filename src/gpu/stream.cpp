@@ -76,7 +76,11 @@ void Event::record(cudaStream_t stream) {
 }
 
 void Event::make_wait(const Stream& stream) const {
-    AM_CUDA(cudaStreamWaitEvent(stream.get(), event_, 0));
+    make_wait(stream.get());
+}
+
+void Event::make_wait(cudaStream_t stream) const {
+    AM_CUDA(cudaStreamWaitEvent(stream, event_, 0));
 }
 
 bool Event::done() const {

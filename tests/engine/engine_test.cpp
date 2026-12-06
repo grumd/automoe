@@ -570,3 +570,43 @@ TEST_CASE("engine: graph decode is bit-identical to eager across changing batche
         CHECK(graphed[i].tokens == eager[i].tokens);
     }
 }
+
+TEST_CASE("engine: elastic prefill borrow returns 100% of chunks before decode and keeps graphs valid") {
+    TinyFixture fx;
+    const auto run_case = [&](bool graphs) {
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 2048,
+                             .max_chunk = 1024,
+                             .concurrent_max_chunk = 128,
+                             .decode_graphs = graphs}));
+        const uint64_t captures_after = am::gpu::Graph::capture_count();
+        const am::ElasticSnapshot init = r.engine.elastic_snapshot();
+        CHECK(init.mapped_prefill_bytes == 0);
+
+        // Solo 600-token prompt (> kDefaultStreamCutoff = 512): borrows elastic prefill workspace + streaming double
+        // buffer, runs streamed prefill, returns 100% of prefill chunks before decode step 1, then replays decode
+        // graph.
+        const Output solo = collect(*r.submit(greedy(prompt_of(600, 7), 24)));
+        CHECK(solo.finish.reason == am::FinishReason::Length);
+        CHECK(solo.tokens.size() == 24);
+
+        // Wait for idle shrink and verify 0 mapped prefill bytes and full cache reclamation.
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const am::ElasticSnapshot s = r.engine.elastic_snapshot();
+            if (s.mapped_prefill_bytes == 0 && s.free_chunks == init.free_chunks && s.cache_bytes == init.cache_bytes)
+                break;
+            std::this_thread::sleep_for(5ms);
+        }
+        const am::ElasticSnapshot after = r.engine.elastic_snapshot();
+        CHECK(after.mapped_prefill_bytes == 0);
+        CHECK(after.cache_bytes == init.cache_bytes);
+        CHECK(after.free_chunks == init.free_chunks);
+        CHECK(am::gpu::Graph::capture_count() == captures_after);
+        return solo;
+    };
+
+    const Output eager = run_case(/*graphs=*/false);
+    const Output graphed = run_case(/*graphs=*/true);
+    CHECK(graphed.tokens == eager.tokens);
+}

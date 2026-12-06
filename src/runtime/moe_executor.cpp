@@ -187,54 +187,44 @@ size_t chunks_for_slots(const std::vector<PoolPlan>& plans, const std::vector<in
     return total;
 }
 
-// Fixed DeviceBuffer layout: slot tables (sized for max_slots), counters, and per-call scratch.
-// Slot matrix arrays themselves live in per-matrix VirtualBuffers.
-struct ScratchLayout {
-    struct Pool {
-        int max_slots = 0;
-        size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
-    };
-    std::vector<PoolPlan> plans;
-    std::vector<Pool> pools;
-    size_t stats = 0;
-    size_t tables_end = 0; // everything before this is zeroed at init
-    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, fetch_slots = 0, fetch_experts = 0, fetch_count = 0;
-    size_t ws = 0, ws_bytes = 0;
-    size_t total = 0;
+// Per-call activation and workspace scratch layout (used for both fixed decode scratch and elastic prefill scratch).
+struct CallScratchLayout {
+    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, ws = 0, ws_bytes = 0, total = 0;
 };
 
-Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_tokens, size_t max_cache_bytes) {
+struct CallScratch {
+    float* gate_buf = nullptr;
+    float* up_buf = nullptr; // also serves as the second half of gate_up when fused; gate_buf holds [2 * n_ff]
+    float* act_buf = nullptr;
+    float* routed_buf = nullptr;
+    int32_t* slot_ids = nullptr;
+    void* ws = nullptr;
+    size_t ws_bytes = 0;
+};
+
+CallScratch bind_call_scratch(std::byte* base, const CallScratchLayout& lay) {
+    return {
+        .gate_buf = reinterpret_cast<float*>(base + lay.gate),
+        .up_buf = reinterpret_cast<float*>(base + lay.up),
+        .act_buf = reinterpret_cast<float*>(base + lay.act),
+        .routed_buf = reinterpret_cast<float*>(base + lay.routed),
+        .slot_ids = reinterpret_cast<int32_t*>(base + lay.ids),
+        .ws = base + lay.ws,
+        .ws_bytes = lay.ws_bytes,
+    };
+}
+
+Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std::vector<PoolPlan>& plans,
+                                            const std::vector<int>& max_slots, int max_tokens) {
     if (max_tokens <= 0)
-        return make_error("MoeExecutor::create: max_tokens ({}) must be positive", max_tokens);
-    ScratchLayout lay;
-    lay.plans = plan_pools(store);
-    if (lay.plans.empty())
-        return make_error("MoeExecutor::create: ExpertStore has no layers");
-    AM_TRY(const std::vector<int> max_slots, split_pool_slots(lay.plans, max_cache_bytes));
-
-    Carver carve;
-    for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
-        ScratchLayout::Pool& pool = lay.pools.emplace_back();
-        pool.max_slots = max_slots[pi];
-        const size_t keys = lay.plans[pi].layers.size() * size_t(lay.plans[pi].n_expert);
-        pool.slot_of = carve.take(keys * sizeof(int32_t));
-        pool.owner = carve.take(size_t(pool.max_slots) * sizeof(int32_t));
-        pool.usage = carve.take(size_t(pool.max_slots) * sizeof(uint64_t));
-        pool.step = carve.take(sizeof(uint64_t));
-        pool.n_slots = carve.take(sizeof(int32_t));
-    }
-    lay.stats = carve.take(checked_mul(size_t(store.layer_end()), 3 * sizeof(uint64_t), "the counters"));
-    lay.tables_end = carve.total;
-
-    // Per-call scratch: expert activations, the slot ids, the fetch list and the matmul workspace.
+        return make_error("MoeExecutor: max_tokens ({}) must be positive", max_tokens);
     size_t max_half_gu_bytes = 0;
     size_t max_routed_bytes = 0;
     size_t max_routes = 0;
-    size_t max_expert = 0;
     size_t ws_bytes = 0;
-    for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
-        const PoolPlan& plan = lay.plans[pi];
-        const int n_slots = lay.pools[pi].max_slots;
+    for (size_t pi = 0; pi < plans.size(); ++pi) {
+        const PoolPlan& plan = plans[pi];
+        const int n_slots = max_slots[pi];
         for (int l : plan.layers) {
             const ExpertStore::LayerBanks& b = store.host_banks(l);
             const size_t n_rows = checked_mul(size_t(max_tokens), size_t(b.top_k), "the route count");
@@ -243,7 +233,6 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_toke
             max_routed_bytes =
                 std::max(max_routed_bytes, checked_mul(n_rows, size_t(b.down.n_out) * sizeof(float), "routed_buf"));
             max_routes = std::max(max_routes, n_rows);
-            max_expert = std::max(max_expert, size_t(plan.n_expert));
             for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
                 if (v->data != nullptr)
                     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(
@@ -254,20 +243,89 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_toke
         }
     }
     if (max_routes > size_t(std::numeric_limits<int32_t>::max()))
-        return make_error("MoeExecutor::create: {} routes per call exceed int32", max_routes);
-    const size_t max_fetch = std::min(max_expert, max_routes);
+        return make_error("MoeExecutor: {} routes per call exceed int32", max_routes);
 
+    CallScratchLayout lay;
+    Carver carve;
     // gate_buf and up_buf are contiguous: fused gate_up writes [n_rows, 2 * n_ff] starting at gate_buf.
     lay.gate = carve.take(max_half_gu_bytes);
     lay.up = carve.take(max_half_gu_bytes);
     lay.act = carve.take(max_half_gu_bytes);
     lay.routed = carve.take(max_routed_bytes);
     lay.ids = carve.take(max_routes * sizeof(int32_t));
-    lay.fetch_slots = carve.take(max_fetch * sizeof(int32_t));
-    lay.fetch_experts = carve.take(max_fetch * sizeof(int32_t));
-    lay.fetch_count = carve.take(sizeof(int32_t));
     lay.ws_bytes = std::max(ws_bytes, kAlignBytes);
     lay.ws = carve.take(lay.ws_bytes);
+    lay.total = carve.total;
+    return lay;
+}
+
+// Per-matrix offsets and total bytes for one full layer in the streaming double buffer.
+std::pair<std::array<size_t, 4>, size_t> plan_stream_layer(const PoolPlan& plan) {
+    Carver carve;
+    std::array<size_t, 4> offsets{};
+    for (size_t i = 0; i < plan.shapes.size(); ++i) {
+        if (!plan.shapes[i].present)
+            continue;
+        offsets[i] = carve.take(checked_mul(size_t(plan.n_expert), plan.shapes[i].matrix_bytes, "a stream buffer"));
+    }
+    return {offsets, carve.total};
+}
+
+size_t max_stream_layer_bytes(const std::vector<PoolPlan>& plans) {
+    size_t best = 0;
+    for (const PoolPlan& p : plans)
+        best = std::max(best, plan_stream_layer(p).second);
+    return best;
+}
+
+// Fixed DeviceBuffer layout: slot tables (sized for max_slots), counters, fetch list, and fixed decode scratch.
+// Slot matrix arrays, prefill scratch, and the 2-layer streaming double buffer live in VirtualBuffers.
+struct ScratchLayout {
+    struct Pool {
+        int max_slots = 0;
+        size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
+    };
+    std::vector<PoolPlan> plans;
+    std::vector<Pool> pools;
+    size_t stats = 0;
+    size_t tables_end = 0; // everything before this is zeroed at init
+    size_t fetch_slots = 0, fetch_experts = 0, fetch_count = 0;
+    size_t decode_base = 0;
+    CallScratchLayout decode;
+    size_t total = 0;
+};
+
+Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_decode_tokens, size_t max_cache_bytes) {
+    if (max_decode_tokens <= 0)
+        return make_error("MoeExecutor::create: max_tokens ({}) must be positive", max_decode_tokens);
+    ScratchLayout lay;
+    lay.plans = plan_pools(store);
+    if (lay.plans.empty())
+        return make_error("MoeExecutor::create: ExpertStore has no layers");
+    AM_TRY(const std::vector<int> max_slots, split_pool_slots(lay.plans, max_cache_bytes));
+    AM_TRY(lay.decode, plan_call_scratch(store, lay.plans, max_slots, max_decode_tokens));
+
+    Carver carve;
+    size_t max_expert = 0;
+    for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
+        ScratchLayout::Pool& pool = lay.pools.emplace_back();
+        pool.max_slots = max_slots[pi];
+        max_expert = std::max(max_expert, size_t(lay.plans[pi].n_expert));
+        const size_t keys = lay.plans[pi].layers.size() * size_t(lay.plans[pi].n_expert);
+        pool.slot_of = carve.take(keys * sizeof(int32_t));
+        pool.owner = carve.take(size_t(pool.max_slots) * sizeof(int32_t));
+        pool.usage = carve.take(size_t(pool.max_slots) * sizeof(uint64_t));
+        pool.step = carve.take(sizeof(uint64_t));
+        pool.n_slots = carve.take(sizeof(int32_t));
+    }
+    lay.stats = carve.take(checked_mul(size_t(store.layer_end()), 3 * sizeof(uint64_t), "the counters"));
+    lay.tables_end = carve.total;
+
+    // Fetch list holds up to n_expert entries (covers both decode and routed prefill).
+    lay.fetch_slots = carve.take(max_expert * sizeof(int32_t));
+    lay.fetch_experts = carve.take(max_expert * sizeof(int32_t));
+    lay.fetch_count = carve.take(sizeof(int32_t));
+    lay.decode_base = carve.take(lay.decode.total);
     lay.total = carve.total;
     return lay;
 }
@@ -284,39 +342,60 @@ struct MoeExecutor::Impl {
         uint64_t slot_bytes = 0;
         std::array<std::optional<gpu::VirtualBuffer>, 4> vbufs;
         std::array<kernels::BankView, 4> slots{}; // gate, up, gate_up, down over the VirtualBuffers
+        std::array<size_t, 4> stream_offsets{};   // per-matrix byte offset within one streaming layer buffer
         kernels::ExpertCacheTables tables;
         int32_t* n_slots_dev = nullptr; // device storage for tables.n_slots
     };
     struct Layer {
         int pool = -1;
         int pool_layer = 0;
+        int next_moe_layer = -1; // next MoE layer in forward order, or -1 for the last MoE layer
         std::array<kernels::ExpertMatrixCopy, kernels::kMaxExpertMatrices> copies{};
         int n_copies = 0;
     };
 
     const ExpertStore* store = nullptr;
     int device = 0;
-    int max_tokens = 0;
+    int max_decode_tokens = 0;
+    int max_prefill_tokens = 0;
+    int mapped_prefill_tokens = 0;
+    bool stream_buf_mapped = false;
+    int stream_cutoff = MoeExecutor::kDefaultStreamCutoff;
+    size_t stream_layer_bytes = 0;
     int fetch_blocks = 0;
-    // Declaration order matters: pools (holding VirtualBuffers) must be destroyed before owned_pool.
+    // Declaration order matters: VirtualBuffers (pools, prefill_scratch_vb, stream_vb) must be destroyed before
+    // owned_pool, and copy_stream must be synced before unmapping/destroying stream_vb or pools.
     std::optional<gpu::ChunkPool> owned_pool;
     gpu::ChunkPool* chunk_pool = nullptr;
     size_t chunk_bytes = 0;
     std::vector<PoolPlan> plans;
     std::vector<Pool> pools;
     std::vector<Layer> layers; // indexed by model layer
+    std::vector<int> moe_layers;
     std::optional<gpu::DeviceBuffer> memory;
+    std::optional<gpu::VirtualBuffer> prefill_scratch_vb;
+    std::optional<gpu::VirtualBuffer> stream_vb;
+    std::optional<gpu::Stream> copy_stream;
+    std::array<std::optional<gpu::Event>, 2> buf_ready;
+    std::array<std::optional<gpu::Event>, 2> buf_done;
+    std::optional<gpu::Event> prefill_fence;
     size_t cache_bytes = 0;
     size_t max_cache_bytes = 0;
     uint64_t* stats = nullptr; // [layers.size()][3]
-    float* gate_buf = nullptr;
-    float* up_buf = nullptr; // also serves as the second half of gate_up when fused; gate_buf holds [2 * n_ff]
-    float* act_buf = nullptr;
-    float* routed_buf = nullptr;
-    int32_t* slot_ids = nullptr;
     kernels::ExpertFetchList fetch;
-    void* ws = nullptr;
-    size_t ws_bytes = 0;
+    CallScratch decode_scratch;
+    CallScratch prefill_scratch;
+
+    // Active double-buffered streaming state across layers of one forward pass.
+    bool stream_active = false;
+    int stream_prefetched_layer = -1;
+    int stream_prefetched_buf = 0;
+    std::array<bool, 2> buf_done_recorded = {false, false};
+
+    ~Impl() {
+        if (copy_stream)
+            copy_stream->sync();
+    }
 
     std::vector<int> max_slots_vec() const {
         std::vector<int> v;
@@ -333,27 +412,60 @@ struct MoeExecutor::Impl {
         cache_bytes = sum;
     }
 
+    void launch_stream_load(int layer_idx, int buf_idx) {
+        const Layer& l = layers[size_t(layer_idx)];
+        const Pool& pool = pools[size_t(l.pool)];
+        const auto lm = matrices(store->host_banks(layer_idx));
+        auto* buf_base = static_cast<std::byte*>(stream_vb->data()) + size_t(buf_idx) * stream_layer_bytes;
+        std::array<kernels::ExpertStreamMatrix, kernels::kMaxExpertMatrices> sm{};
+        int n_mat = 0;
+        for (size_t i = 0; i < lm.size(); ++i) {
+            if (lm[i]->data == nullptr)
+                continue;
+            sm[size_t(n_mat++)] = {.host_src = lm[i]->data,
+                                   .cache_slots = pool.slots[i].data,
+                                   .dst = buf_base + pool.stream_offsets[i],
+                                   .bytes = lm[i]->matrix_bytes};
+        }
+        kernels::expert_cache_stream_load(sm.data(), n_mat, pool.tables.slot_of, l.pool_layer, pool.n_expert,
+                                          fetch_blocks, copy_stream->get());
+    }
+
     static Result<std::unique_ptr<Impl>> create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool,
-                                                gpu::ChunkPool* chunk_pool, int max_tokens, size_t max_cache_bytes,
-                                                size_t initial_cache_bytes);
+                                                gpu::ChunkPool* chunk_pool, int max_decode_tokens,
+                                                size_t max_cache_bytes, size_t initial_cache_bytes,
+                                                int max_prefill_tokens);
 };
 
-Result<std::unique_ptr<MoeExecutor::Impl>>
-MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool, gpu::ChunkPool* chunk_pool,
-                          int max_tokens, size_t max_cache_bytes, size_t initial_cache_bytes) {
+Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore& store,
+                                                                     std::optional<gpu::ChunkPool> owned_pool,
+                                                                     gpu::ChunkPool* chunk_pool, int max_decode_tokens,
+                                                                     size_t max_cache_bytes, size_t initial_cache_bytes,
+                                                                     int max_prefill_tokens) {
+    if (max_prefill_tokens < 0)
+        return make_error("MoeExecutor::create: max_prefill_tokens ({}) must be non-negative", max_prefill_tokens);
     const int device = owned_pool ? owned_pool->device() : chunk_pool->device();
-    AM_TRY(const ScratchLayout lay, plan_scratch_layout(store, max_tokens, max_cache_bytes));
+    AM_TRY(const ScratchLayout lay, plan_scratch_layout(store, max_decode_tokens, max_cache_bytes));
     std::vector<int> max_slots;
     max_slots.reserve(lay.pools.size());
     for (const ScratchLayout::Pool& p : lay.pools)
         max_slots.push_back(p.max_slots);
     AM_TRY(const std::vector<int> init_slots, split_pool_slots(lay.plans, initial_cache_bytes, &max_slots));
 
+    size_t prefill_scratch_va_bytes = 0;
+    if (max_prefill_tokens > max_decode_tokens) {
+        AM_TRY(const CallScratchLayout p_lay, plan_call_scratch(store, lay.plans, max_slots, max_prefill_tokens));
+        prefill_scratch_va_bytes = p_lay.total;
+    }
+    const size_t stream_layer = max_stream_layer_bytes(lay.plans);
+
     gpu::set_device(device);
     auto impl = std::make_unique<Impl>();
     impl->store = &store;
     impl->device = device;
-    impl->max_tokens = max_tokens;
+    impl->max_decode_tokens = max_decode_tokens;
+    impl->max_prefill_tokens = max_prefill_tokens;
+    impl->stream_layer_bytes = stream_layer;
     impl->owned_pool = std::move(owned_pool);
     impl->chunk_pool = impl->owned_pool ? &*impl->owned_pool : chunk_pool;
     impl->chunk_bytes = impl->chunk_pool->chunk_bytes();
@@ -374,6 +486,7 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
 
     impl->pools.reserve(lay.plans.size());
     size_t max_bytes_sum = 0;
+    const uint64_t init_step = kernels::kPrefillUsage;
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
         const PoolPlan& plan = lay.plans[pi];
         const ScratchLayout::Pool& off = lay.pools[pi];
@@ -384,6 +497,7 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
         pool.max_slots = off.max_slots;
         pool.n_slots = init_slots[pi];
         pool.slot_bytes = plan.slot_bytes;
+        pool.stream_offsets = plan_stream_layer(plan).first;
         max_bytes_sum += size_t(pool.max_slots) * size_t(pool.slot_bytes);
 
         const auto m = matrices(store.host_banks(plan.layers[0]));
@@ -409,6 +523,8 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
                        pool.n_slots_dev};
         gpu::memset_async(pool.tables.slot_of, 0xff, keys * sizeof(int32_t), init);
         gpu::memset_async(pool.tables.owner, 0xff, size_t(pool.max_slots) * sizeof(int32_t), init);
+        // Initialize *step = kPrefillUsage (1) so decode steps stamp >= 2, above demoted prefill fetches.
+        gpu::copy_async(pool.tables.step, &init_step, sizeof(uint64_t), init);
         static_assert(sizeof(pool.n_slots) == sizeof(int32_t));
         gpu::copy_async(pool.n_slots_dev, &pool.n_slots, sizeof(int32_t), init);
 
@@ -425,19 +541,42 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
     }
     init.sync();
 
+    // Ordered list of MoE layers and per-layer next pointer for N+1 streamed prefetch.
+    for (int l = 0; l < store.layer_end(); ++l) {
+        if (store.has_layer(l))
+            impl->moe_layers.push_back(l);
+    }
+    for (size_t i = 0; i + 1 < impl->moe_layers.size(); ++i)
+        impl->layers[size_t(impl->moe_layers[i])].next_moe_layer = impl->moe_layers[i + 1];
+
+    // Reserve elastic VirtualBuffers for prefill scratch and the 2-layer streaming double buffer (0 mapped initially).
+    if (prefill_scratch_va_bytes > 0) {
+        AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, prefill_scratch_va_bytes, {device}));
+        impl->prefill_scratch_vb.emplace(std::move(vb));
+    }
+    if (max_prefill_tokens > 0 && stream_layer > 0) {
+        const size_t double_bytes = checked_mul(size_t(2), stream_layer, "the streaming double buffer");
+        AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, double_bytes, {device}));
+        impl->stream_vb.emplace(std::move(vb));
+        AM_TRY(auto cs, gpu::Stream::create(device));
+        impl->copy_stream.emplace(std::move(cs));
+        for (int b = 0; b < 2; ++b) {
+            AM_TRY(auto r, gpu::Event::create(device, /*timing=*/false));
+            AM_TRY(auto d, gpu::Event::create(device, /*timing=*/false));
+            impl->buf_ready[size_t(b)].emplace(std::move(r));
+            impl->buf_done[size_t(b)].emplace(std::move(d));
+        }
+        AM_TRY(auto f, gpu::Event::create(device, /*timing=*/false));
+        impl->prefill_fence.emplace(std::move(f));
+    }
+
     impl->max_cache_bytes = max_bytes_sum;
     impl->update_cache_bytes();
     impl->stats = reinterpret_cast<uint64_t*>(base + lay.stats);
-    impl->gate_buf = reinterpret_cast<float*>(base + lay.gate);
-    impl->up_buf = reinterpret_cast<float*>(base + lay.up);
-    impl->act_buf = reinterpret_cast<float*>(base + lay.act);
-    impl->routed_buf = reinterpret_cast<float*>(base + lay.routed);
-    impl->slot_ids = reinterpret_cast<int32_t*>(base + lay.ids);
     impl->fetch = {reinterpret_cast<int32_t*>(base + lay.fetch_slots),
                    reinterpret_cast<int32_t*>(base + lay.fetch_experts),
                    reinterpret_cast<int32_t*>(base + lay.fetch_count)};
-    impl->ws = base + lay.ws;
-    impl->ws_bytes = lay.ws_bytes;
+    impl->decode_scratch = bind_call_scratch(base + lay.decode_base, lay.decode);
     impl->memory.emplace(std::move(mem));
 
     // A lone miss needs many blocks in flight to approach the link rate (>= 34 blocks of 256 threads on
@@ -445,7 +584,7 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
     impl->fetch_blocks = gpu::current_device_info().sm_count;
 
     log_info("expert cache: {} B ({:.2f} GiB) requested, {} B ({:.2f} GiB) in {} pools ({:.2f} GiB mapped), split by "
-             "layer count; floor {} B ({:.2f} GiB); tables and scratch {:.0f} MiB",
+             "layer count; floor {} B ({:.2f} GiB); fixed tables and decode scratch {:.0f} MiB",
              initial_cache_bytes, gib(initial_cache_bytes), impl->cache_bytes, gib(impl->cache_bytes), lay.plans.size(),
              gib(needed_chunks * impl->chunk_bytes), cache_floor_from_plans(lay.plans),
              gib(cache_floor_from_plans(lay.plans)), double(lay.total) / double(1 << 20));
@@ -457,8 +596,9 @@ MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owne
                  lay.plans[pi].slot_bytes, gib(uint64_t(pool.n_slots) * lay.plans[pi].slot_bytes),
                  100.0 * double(pool.n_slots) / double(experts), experts);
     }
-    log_info("expert cache: misses are fetched by {} blocks of 256 threads, one per SM (from the device)",
-             impl->fetch_blocks);
+    log_info("expert cache: misses are fetched by {} blocks of 256 threads, one per SM (from the device); "
+             "streamed prefill cutoff {} tokens (2-layer double buffer {:.0f} MiB elastic)",
+             impl->fetch_blocks, impl->stream_cutoff, double(2 * stream_layer) / double(1 << 20));
     return impl;
 }
 
@@ -466,8 +606,8 @@ size_t MoeExecutor::cache_floor_bytes(const ExpertStore& store) {
     return cache_floor_from_plans(plan_pools(store));
 }
 
-size_t MoeExecutor::scratch_bytes_for(const ExpertStore& store, int max_tokens, size_t max_cache_bytes) {
-    const Result<ScratchLayout> lay = plan_scratch_layout(store, max_tokens, max_cache_bytes);
+size_t MoeExecutor::scratch_bytes_for(const ExpertStore& store, int max_decode_tokens, size_t max_cache_bytes) {
+    const Result<ScratchLayout> lay = plan_scratch_layout(store, max_decode_tokens, max_cache_bytes);
     return lay ? lay.value().total : SIZE_MAX;
 }
 
@@ -483,6 +623,30 @@ size_t MoeExecutor::cache_chunks_for(const ExpertStore& store, size_t target_cac
     return chunks_for_slots(plans, slots.value(), chunk_bytes);
 }
 
+size_t MoeExecutor::prefill_chunks_for(const ExpertStore& store, int max_decode_tokens, int max_tokens,
+                                       size_t max_cache_bytes, bool need_stream_buf, size_t chunk_bytes) {
+    if (chunk_bytes == 0 || max_tokens < 0)
+        return SIZE_MAX;
+    if (max_tokens == 0 && !need_stream_buf)
+        return 0;
+    const std::vector<PoolPlan> plans = plan_pools(store);
+    if (plans.empty())
+        return SIZE_MAX;
+    const Result<std::vector<int>> max_slots = split_pool_slots(plans, max_cache_bytes);
+    if (!max_slots)
+        return SIZE_MAX;
+    size_t chunks = 0;
+    if (max_tokens > max_decode_tokens) {
+        const Result<CallScratchLayout> lay = plan_call_scratch(store, plans, max_slots.value(), max_tokens);
+        if (!lay)
+            return SIZE_MAX;
+        chunks += ceil_div(lay.value().total, chunk_bytes);
+    }
+    if (need_stream_buf)
+        chunks += ceil_div(checked_mul(size_t(2), max_stream_layer_bytes(plans), "stream buffer"), chunk_bytes);
+    return chunks;
+}
+
 Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes) {
     const std::vector<PoolPlan> plans = plan_pools(store);
     if (plans.empty())
@@ -494,13 +658,14 @@ Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_
     const size_t gran = devices[size_t(device)].vram_granularity;
     const size_t chunks = chunks_for_slots(plans, slots, gran);
     AM_TRY(auto own, gpu::ChunkPool::create(device, checked_mul(std::max<size_t>(1, chunks), gran, "private pool")));
-    AM_TRY(auto impl, Impl::create(store, std::move(own), nullptr, max_tokens, cache_bytes, cache_bytes));
+    AM_TRY(auto impl, Impl::create(store, std::move(own), nullptr, max_tokens, cache_bytes, cache_bytes, 0));
     return MoeExecutor(std::move(impl));
 }
 
-Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, gpu::ChunkPool& pool, int max_tokens,
-                                        size_t max_cache_bytes, size_t initial_cache_bytes) {
-    AM_TRY(auto impl, Impl::create(store, std::nullopt, &pool, max_tokens, max_cache_bytes, initial_cache_bytes));
+Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, gpu::ChunkPool& pool, int max_decode_tokens,
+                                        size_t max_cache_bytes, size_t initial_cache_bytes, int max_prefill_tokens) {
+    AM_TRY(auto impl, Impl::create(store, std::nullopt, &pool, max_decode_tokens, max_cache_bytes, initial_cache_bytes,
+                                   max_prefill_tokens));
     return MoeExecutor(std::move(impl));
 }
 
@@ -510,7 +675,7 @@ MoeExecutor& MoeExecutor::operator=(MoeExecutor&&) noexcept = default;
 MoeExecutor::~MoeExecutor() = default;
 
 int MoeExecutor::max_tokens() const {
-    return impl_->max_tokens;
+    return std::max(impl_->max_decode_tokens, impl_->mapped_prefill_tokens);
 }
 
 size_t MoeExecutor::cache_bytes() const {
@@ -530,6 +695,15 @@ size_t MoeExecutor::mapped_cache_bytes() const {
     return sum;
 }
 
+size_t MoeExecutor::mapped_prefill_bytes() const {
+    size_t sum = 0;
+    if (impl_->prefill_scratch_vb)
+        sum += impl_->prefill_scratch_vb->mapped_bytes();
+    if (impl_->stream_vb)
+        sum += impl_->stream_vb->mapped_bytes();
+    return sum;
+}
+
 size_t MoeExecutor::scratch_bytes() const {
     return impl_->memory->bytes();
 }
@@ -540,6 +714,94 @@ size_t MoeExecutor::chunks_needed_for(size_t target_cache_bytes) const {
     if (!slots)
         return SIZE_MAX;
     return chunks_for_slots(impl_->plans, slots.value(), impl_->chunk_bytes);
+}
+
+size_t MoeExecutor::prefill_chunks_for(int max_tokens, bool need_stream_buf) const {
+    if (max_tokens < 0)
+        return SIZE_MAX;
+    if (max_tokens == 0 && !need_stream_buf)
+        return 0;
+    if (max_tokens > impl_->max_prefill_tokens && max_tokens > impl_->max_decode_tokens)
+        return SIZE_MAX;
+    if (need_stream_buf && !impl_->stream_vb)
+        return SIZE_MAX;
+    size_t chunks = 0;
+    if (max_tokens > impl_->max_decode_tokens) {
+        const Result<CallScratchLayout> lay =
+            plan_call_scratch(*impl_->store, impl_->plans, impl_->max_slots_vec(), max_tokens);
+        if (!lay)
+            return SIZE_MAX;
+        chunks += ceil_div(lay.value().total, impl_->chunk_bytes);
+    }
+    if (need_stream_buf)
+        chunks += ceil_div(2 * impl_->stream_layer_bytes, impl_->chunk_bytes);
+    return chunks;
+}
+
+Status MoeExecutor::resize_prefill(int max_tokens, bool need_stream_buf) {
+    if (max_tokens < 0)
+        return make_error("MoeExecutor::resize_prefill: max_tokens ({}) must be non-negative", max_tokens);
+    if (max_tokens > impl_->max_decode_tokens && max_tokens > impl_->max_prefill_tokens)
+        return make_error("MoeExecutor::resize_prefill: max_tokens ({}) exceeds VA limit ({})", max_tokens,
+                          impl_->max_prefill_tokens);
+    if (need_stream_buf && !impl_->stream_vb)
+        return make_error("MoeExecutor::resize_prefill: streaming double buffer was not reserved");
+
+    gpu::set_device(impl_->device);
+    // Always fence copy_stream before unmapping or changing prefill buffers.
+    if (impl_->copy_stream)
+        impl_->copy_stream->sync();
+    impl_->stream_active = false;
+    impl_->stream_prefetched_layer = -1;
+    impl_->buf_done_recorded = {false, false};
+
+    const size_t new_stream_bytes = need_stream_buf ? 2 * impl_->stream_layer_bytes : 0;
+    CallScratchLayout new_lay{};
+    size_t new_scratch_bytes = 0;
+    if (max_tokens > impl_->max_decode_tokens) {
+        AM_TRY(new_lay, plan_call_scratch(*impl_->store, impl_->plans, impl_->max_slots_vec(), max_tokens));
+        new_scratch_bytes = new_lay.total;
+    }
+
+    // Shrink first so freed chunks are immediately available if the other buffer is growing.
+    const size_t old_stream_bytes = impl_->stream_vb ? impl_->stream_vb->mapped_bytes() : 0;
+    const size_t old_scratch_bytes = impl_->prefill_scratch_vb ? impl_->prefill_scratch_vb->mapped_bytes() : 0;
+    if (impl_->stream_vb && new_stream_bytes < old_stream_bytes) {
+        AM_CHECK(impl_->stream_vb->resize(new_stream_bytes));
+        impl_->stream_buf_mapped = new_stream_bytes > 0;
+    }
+    if (impl_->prefill_scratch_vb && new_scratch_bytes < old_scratch_bytes) {
+        AM_CHECK(impl_->prefill_scratch_vb->resize(new_scratch_bytes));
+        if (new_scratch_bytes == 0) {
+            impl_->prefill_scratch = {};
+            impl_->mapped_prefill_tokens = 0;
+        }
+    }
+
+    // Grow any buffers that need more chunks, rolling back on error.
+    if (impl_->prefill_scratch_vb && new_scratch_bytes > impl_->prefill_scratch_vb->mapped_bytes()) {
+        const Status st = impl_->prefill_scratch_vb->resize(new_scratch_bytes);
+        if (!st)
+            return st;
+    }
+    if (impl_->stream_vb && new_stream_bytes > impl_->stream_vb->mapped_bytes()) {
+        const Status st = impl_->stream_vb->resize(new_stream_bytes);
+        if (!st) {
+            if (impl_->prefill_scratch_vb)
+                (void)impl_->prefill_scratch_vb->resize(old_scratch_bytes);
+            return st;
+        }
+    }
+
+    if (new_scratch_bytes > 0) {
+        impl_->prefill_scratch = bind_call_scratch(static_cast<std::byte*>(impl_->prefill_scratch_vb->data()), new_lay);
+        impl_->mapped_prefill_tokens = max_tokens;
+    } else {
+        impl_->prefill_scratch = {};
+        impl_->mapped_prefill_tokens = 0;
+    }
+    impl_->stream_buf_mapped = need_stream_buf;
+    return {};
 }
 
 Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
@@ -564,6 +826,8 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
                           dst_chunks - cur_chunks, impl_->chunk_pool->free_chunks());
 
     gpu::set_device(impl_->device);
+    if (impl_->copy_stream)
+        impl_->copy_stream->sync();
 
     // 1. Shrink pools first (hot-first compaction, fenced before unmap) so freed chunks are available to any grow.
     for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
@@ -697,40 +961,130 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
     return {};
 }
 
+void MoeExecutor::begin_prefill(int64_t n_tokens, cudaStream_t stream) {
+    if (n_tokens <= impl_->stream_cutoff || !impl_->stream_buf_mapped || impl_->moe_layers.empty())
+        return;
+    impl_->prefill_fence->record(stream);
+    impl_->prefill_fence->make_wait(*impl_->copy_stream);
+    const int first = impl_->moe_layers.front();
+    impl_->launch_stream_load(first, 0);
+    impl_->buf_ready[0]->record(*impl_->copy_stream);
+    impl_->stream_active = true;
+    impl_->stream_prefetched_layer = first;
+    impl_->stream_prefetched_buf = 0;
+    impl_->buf_done_recorded = {false, false};
+}
+
+void MoeExecutor::end_prefill(cudaStream_t stream) {
+    if (!impl_->stream_active)
+        return;
+    if (impl_->stream_prefetched_layer >= 0)
+        impl_->buf_ready[size_t(impl_->stream_prefetched_buf)]->make_wait(stream);
+    impl_->stream_active = false;
+    impl_->stream_prefetched_layer = -1;
+    impl_->buf_done_recorded = {false, false};
+}
+
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
                       float* out, cudaStream_t stream, const float* shared_out, const float* shared_gate_logits,
                       int64_t shared_gate_stride) {
     if (n_tokens == 0)
         return;
-    if (n_tokens < 0 || n_tokens > impl_->max_tokens)
-        fatal("MoeExecutor::run: n_tokens {} out of range [0, {}]", n_tokens, impl_->max_tokens);
+    const int limit = max_tokens();
+    if (n_tokens < 0 || n_tokens > limit)
+        fatal("MoeExecutor::run: n_tokens {} out of range [0, {}]", n_tokens, limit);
 
+    const CallScratch& sc = n_tokens <= impl_->max_decode_tokens ? impl_->decode_scratch : impl_->prefill_scratch;
     const ExpertStore::LayerBanks& b = impl_->store->host_banks(layer);
     const Impl::Layer& l = impl_->layers[size_t(layer)];
     const Impl::Pool& pool = impl_->pools[size_t(l.pool)];
-    const auto& [gate, up, gate_up, down] = pool.slots;
     const int top_k = b.top_k;
     const int64_t n_rows = n_tokens * top_k;
     const int64_t n_ff = b.down.n_in;
     const int64_t n_embd = b.down.n_out;
-    const kernels::Workspace ws{impl_->ws, impl_->ws_bytes};
-    const int32_t* ids = impl_->slot_ids;
+    const kernels::Workspace ws{sc.ws, sc.ws_bytes};
 
-    kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), impl_->slot_ids,
-                                   impl_->fetch, impl_->stats + size_t(layer) * 3, stream);
+    // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with hit-D2D + H2D misses).
+    // Never mutates the decode expert cache tables.
+    if (n_tokens > impl_->stream_cutoff && impl_->stream_buf_mapped) {
+        int cur = 0;
+        if (impl_->stream_active && impl_->stream_prefetched_layer == layer) {
+            cur = impl_->stream_prefetched_buf;
+        } else {
+            impl_->prefill_fence->record(stream);
+            impl_->prefill_fence->make_wait(*impl_->copy_stream);
+            impl_->launch_stream_load(layer, 0);
+            impl_->buf_ready[0]->record(*impl_->copy_stream);
+            impl_->stream_active = true;
+            impl_->buf_done_recorded = {false, false};
+            cur = 0;
+        }
+
+        impl_->buf_ready[size_t(cur)]->make_wait(stream);
+
+        const int next_l = l.next_moe_layer;
+        if (next_l >= 0) {
+            const int next_buf = 1 - cur;
+            if (impl_->buf_done_recorded[size_t(next_buf)])
+                impl_->buf_done[size_t(next_buf)]->make_wait(*impl_->copy_stream);
+            impl_->launch_stream_load(next_l, next_buf);
+            impl_->buf_ready[size_t(next_buf)]->record(*impl_->copy_stream);
+            impl_->stream_prefetched_layer = next_l;
+            impl_->stream_prefetched_buf = next_buf;
+        } else {
+            impl_->stream_prefetched_layer = -1;
+        }
+
+        auto* buf_base = static_cast<std::byte*>(impl_->stream_vb->data()) + size_t(cur) * impl_->stream_layer_bytes;
+        const auto stage_bank = [&](const kernels::BankView& host_view, size_t idx) {
+            kernels::BankView v = host_view;
+            if (v.data != nullptr) {
+                v.data = buf_base + pool.stream_offsets[idx];
+                v.n_matrices = pool.n_expert;
+            }
+            return v;
+        };
+        const kernels::BankView gate = stage_bank(b.gate, 0);
+        const kernels::BankView up = stage_bank(b.up, 1);
+        const kernels::BankView gate_up = stage_bank(b.gate_up, 2);
+        const kernels::BankView down = stage_bank(b.down, 3);
+
+        if (gate_up.data != nullptr) {
+            kernels::matmul_ids(gate_up, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+            kernels::swiglu(sc.gate_buf, sc.act_buf, n_rows, n_ff, stream);
+        } else {
+            kernels::matmul_ids(gate, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+            kernels::matmul_ids(up, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.up_buf, ws, stream);
+            kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, n_rows, n_ff, stream);
+        }
+        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, topk_ids, n_rows, 1, sc.routed_buf, ws, stream);
+        impl_->buf_done[size_t(cur)]->record(stream);
+        impl_->buf_done_recorded[size_t(cur)] = true;
+        kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
+                             out, n_tokens, top_k, n_embd, stream);
+        return;
+    }
+
+    // Path 1 (on-demand: n_rows < n_expert, demote=false) and Path 2 (routed prefill: n_rows >= n_expert, demote=true).
+    const bool demote = n_rows >= pool.n_expert;
+    const auto& [gate, up, gate_up, down] = pool.slots;
+    const int32_t* ids = sc.slot_ids;
+
+    kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), sc.slot_ids,
+                                   impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote);
     kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
 
     if (gate_up.data != nullptr) {
-        kernels::matmul_ids(gate_up, pool.n_expert, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
-        kernels::swiglu(impl_->gate_buf, impl_->act_buf, n_rows, n_ff, stream);
+        kernels::matmul_ids(gate_up, pool.n_expert, x, ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+        kernels::swiglu(sc.gate_buf, sc.act_buf, n_rows, n_ff, stream);
     } else {
-        kernels::matmul_ids(gate, pool.n_expert, x, ids, n_tokens, top_k, impl_->gate_buf, ws, stream);
-        kernels::matmul_ids(up, pool.n_expert, x, ids, n_tokens, top_k, impl_->up_buf, ws, stream);
-        kernels::swiglu(impl_->gate_buf, impl_->up_buf, impl_->act_buf, n_rows, n_ff, stream);
+        kernels::matmul_ids(gate, pool.n_expert, x, ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+        kernels::matmul_ids(up, pool.n_expert, x, ids, n_tokens, top_k, sc.up_buf, ws, stream);
+        kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, n_rows, n_ff, stream);
     }
-    kernels::matmul_ids(down, pool.n_expert, impl_->act_buf, ids, n_rows, 1, impl_->routed_buf, ws, stream);
-    kernels::moe_combine(impl_->routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
-                         out, n_tokens, top_k, n_embd, stream);
+    kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, n_rows, 1, sc.routed_buf, ws, stream);
+    kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride, out,
+                         n_tokens, top_k, n_embd, stream);
 }
 
 MoeCacheStats MoeExecutor::stats(cudaStream_t stream) const {
