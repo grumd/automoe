@@ -13,6 +13,7 @@
 #include "kernels/activations.h"
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
+#include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
 
 #include <algorithm>
@@ -615,4 +616,110 @@ TEST_CASE("MoeExecutor streamed prefill matches oracle bit-for-bit, mixes hit-D2
         CHECK(same_bits(run(exec, l, in, 1, true, n_embd, stream), oracle(store.host_banks(l), in, 1, true, stream)));
     }
     CHECK(misses(exec.stats(stream.get())) == misses(stats_before));
+}
+
+TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUDA graphs") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 24, top_k = 2, max_tokens = 8;
+
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 900);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q5_K, QuantType::Q6_K, 910);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, max_tokens));
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    MoeExecutor exec = must(MoeExecutor::create(store, 0, max_tokens, floor));
+    must(exec.attach_cpu_pool(&cpu_pool));
+
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    std::mt19937 rng(321);
+    uint64_t seed = 8000;
+    uint64_t seq = 0;
+
+    auto rel_rms = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = double(got[i]) - double(ref[i]);
+            d2 += d * d;
+            r2 += double(ref[i]) * double(ref[i]);
+        }
+        return r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+    };
+
+    for (float share : {0.0f, 0.25f, 0.5f, 1.0f}) {
+        exec.set_decode_fetch_share(share, stream.get());
+        exec.set_decode_use_cpu(true);
+        stream.sync();
+        for (int64_t T : {1, 4, 8}) {
+            for (int layer : {0, 1}) {
+                CAPTURE(share);
+                CAPTURE(T);
+                CAPTURE(layer);
+                std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+                upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+                exec.begin_decode_step(++seq, /*use_cpu=*/true);
+                const auto got = run(exec, layer, in, T, true, n_embd, stream);
+                exec.end_decode_step();
+                const auto ref = oracle(store.host_banks(layer), in, T, true, stream);
+                // CPU path keeps activations fp32 while GPU oracle quantizes to q8_1 (amplified by SwiGLU on
+                // synthetic random blocks); verify share=0 matches run_layer_sync bit-tightly as well.
+                CHECK(rel_rms(got, ref) <= 0.08);
+                if (share == 0.0f) {
+                    std::vector<float> hx(size_t(T * n_embd)), hw(size_t(T * top_k)), hsh(size_t(T * n_embd)),
+                        hgl(size_t(T * kGateStride)), cpu_ref(size_t(T * n_embd));
+                    gpu::copy_async(hx.data(), in.x.data(), hx.size() * sizeof(float), stream);
+                    gpu::copy_async(hw.data(), in.w.data(), hw.size() * sizeof(float), stream);
+                    gpu::copy_async(hsh.data(), in.sh.data(), hsh.size() * sizeof(float), stream);
+                    gpu::copy_async(hgl.data(), in.gl.data(), hgl.size() * sizeof(float), stream);
+                    stream.sync();
+                    cpu_pool.run_layer_sync(layer, hx.data(), ids.data(), hw.data(), int(T), cpu_ref.data());
+                    for (int64_t t = 0; t < T; ++t) {
+                        const float g = 1.0f / (1.0f + std::exp(-hgl[size_t(t * kGateStride)]));
+                        for (int64_t c = 0; c < n_embd; ++c)
+                            cpu_ref[size_t(t * n_embd + c)] += g * hsh[size_t(t * n_embd + c)];
+                    }
+                    CHECK(rel_rms(got, cpu_ref) <= 1e-6);
+                }
+            }
+        }
+    }
+
+    // Graph capture and replay of both plain and split arms without re-capture.
+    constexpr int64_t kG = 2;
+    exec.set_decode_fetch_share(0.25f, stream.get());
+    stream.sync();
+
+    exec.set_decode_use_cpu(false);
+    gpu::Graph::begin_capture(stream);
+    exec.run(0, static_cast<const float*>(in.x.data()), static_cast<const int32_t*>(in.ids.data()),
+             static_cast<const float*>(in.w.data()), kG, static_cast<float*>(in.out.data()), stream.get(),
+             static_cast<const float*>(in.sh.data()), static_cast<const float*>(in.gl.data()), kGateStride);
+    gpu::Graph plain_g = must(gpu::Graph::end_capture(stream));
+
+    exec.set_decode_use_cpu(true);
+    exec.begin_decode_step(1, /*use_cpu=*/false);
+    gpu::Graph::begin_capture(stream);
+    exec.run(0, static_cast<const float*>(in.x.data()), static_cast<const int32_t*>(in.ids.data()),
+             static_cast<const float*>(in.w.data()), kG, static_cast<float*>(in.out.data()), stream.get(),
+             static_cast<const float*>(in.sh.data()), static_cast<const float*>(in.gl.data()), kGateStride);
+    gpu::Graph split_g = must(gpu::Graph::end_capture(stream));
+
+    for (int rep = 0; rep < 6; ++rep) {
+        const bool split = (rep % 2) == 1;
+        std::vector<int32_t> ids = routes(kG, top_k, n_expert, rng);
+        upload_inputs(in, ids, kG, top_k, n_embd, ++seed, stream);
+        exec.begin_decode_step(++seq, split);
+        (split ? split_g : plain_g).launch(stream, seq);
+        stream.sync();
+        exec.end_decode_step();
+        std::vector<float> got(size_t(kG * n_embd));
+        gpu::copy_async(got.data(), in.out.data(), got.size() * sizeof(float), stream);
+        stream.sync();
+        const auto ref = oracle(store.host_banks(0), in, kG, true, stream);
+        CHECK(rel_rms(got, ref) <= (split ? 0.08 : 1e-6));
+    }
 }

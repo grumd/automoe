@@ -73,6 +73,8 @@ struct EngineOptions {
     uint64_t cache_bytes = 0;          // --debug cache-mib: cap expert cache instead of using all remaining chunks
     std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
     bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
+    float decode_fetch_share = -1.0f;  // --debug decode-share=plain|<0..1>: <0 selects plain GPU-only decode arm
+    int cpu_threads = 0;               // --debug cpu-threads=N: 0 = auto (physical cores - 1)
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions
@@ -137,6 +139,9 @@ public:
 
     const MemoryPlan& memory_plan() const;
     ElasticSnapshot elastic_snapshot() const;
+    // Thread-safe: switches between plain GPU-only decode (`nullopt`) and CPU-split decode (`share` in [0, 1]) on the
+    // next decode step without re-capturing CUDA graphs.
+    void set_decode_share(std::optional<float> share);
 
 private:
     struct Impl;

@@ -649,3 +649,32 @@ TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk 
     CHECK(gb == eb);
     CHECK(ga == std::vector<int32_t>(ref_single_chunk.begin(), ref_single_chunk.begin() + 16));
 }
+
+TEST_CASE("engine: plain and CPU-split decode graphs switch without re-capture") {
+    TinyFixture fx;
+    const std::vector<int32_t> prompt = prompt_of(32, 19);
+
+    Running r(fx.create({.max_seqs = 2, .max_context = 256, .decode_graphs = true, .decode_fetch_share = -1.0f}));
+    const uint64_t captures_after_init = am::gpu::Graph::capture_count();
+
+    // Plain arm.
+    const Output plain_out = collect(*r.submit(greedy(prompt, 16)));
+    CHECK(plain_out.finish.reason == am::FinishReason::Length);
+    CHECK(plain_out.tokens.size() == 16);
+
+    // Switch to CPU-split arm (share 0.0 -> all misses on CPU, then 0.25) with zero graph re-captures.
+    r.engine.set_decode_share(0.0f);
+    const Output cpu_only_out = collect(*r.submit(greedy(prompt, 16)));
+    CHECK(cpu_only_out.finish.reason == am::FinishReason::Length);
+    CHECK(cpu_only_out.tokens.size() == 16);
+
+    r.engine.set_decode_share(0.25f);
+    const Output split_out = collect(*r.submit(greedy(prompt, 16)));
+    CHECK(split_out.finish.reason == am::FinishReason::Length);
+    CHECK(split_out.tokens.size() == 16);
+
+    r.engine.set_decode_share(std::nullopt);
+    const Output plain_again = collect(*r.submit(greedy(prompt, 16)));
+    CHECK(plain_again.tokens == plain_out.tokens);
+    CHECK(am::gpu::Graph::capture_count() == captures_after_init);
+}

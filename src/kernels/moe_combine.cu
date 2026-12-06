@@ -20,8 +20,9 @@ bool is_aligned16(const void* p) {
 template <bool has_ids, bool has_shared, bool has_gate>
 __global__ void k_moe_combine_vec(const float* __restrict__ routed, const float* __restrict__ weights,
                                   const int32_t* __restrict__ ids, const float* __restrict__ shared,
-                                  const float* __restrict__ gate_logits, int64_t gate_stride, float* __restrict__ out,
-                                  int top_k, int64_t n_embd4) {
+                                  const float* __restrict__ gate_logits, int64_t gate_stride,
+                                  const float* __restrict__ cpu_out, const int32_t* __restrict__ cpu_count,
+                                  float* __restrict__ out, int top_k, int64_t n_embd4) {
     const int64_t tok = blockIdx.x;
     const int64_t col4 = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
     if (col4 >= n_embd4)
@@ -42,6 +43,14 @@ __global__ void k_moe_combine_vec(const float* __restrict__ routed, const float*
         sum.y += r.y * w;
         sum.z += r.z * w;
         sum.w += r.w * w;
+    }
+
+    if (cpu_out != nullptr && (cpu_count == nullptr || *cpu_count > 0)) {
+        const float4 c = reinterpret_cast<const float4*>(cpu_out)[tok * n_embd4 + col4];
+        sum.x += c.x;
+        sum.y += c.y;
+        sum.z += c.z;
+        sum.w += c.w;
     }
 
     if constexpr (has_shared) {
@@ -67,6 +76,7 @@ template <bool has_ids, bool has_shared, bool has_gate>
 __global__ void k_moe_combine_scalar(const float* __restrict__ routed, const float* __restrict__ weights,
                                      const int32_t* __restrict__ ids, const float* __restrict__ shared,
                                      const float* __restrict__ gate_logits, int64_t gate_stride,
+                                     const float* __restrict__ cpu_out, const int32_t* __restrict__ cpu_count,
                                      float* __restrict__ out, int top_k, int64_t n_embd) {
     const int64_t tok = blockIdx.x;
     const int64_t col = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
@@ -84,6 +94,9 @@ __global__ void k_moe_combine_scalar(const float* __restrict__ routed, const flo
         sum += routed[(row0 + j) * n_embd + col] * weights[row0 + j];
     }
 
+    if (cpu_out != nullptr && (cpu_count == nullptr || *cpu_count > 0))
+        sum += cpu_out[tok * n_embd + col];
+
     if constexpr (has_shared) {
         const float s = shared[tok * n_embd + col];
         if constexpr (has_gate)
@@ -97,21 +110,23 @@ __global__ void k_moe_combine_scalar(const float* __restrict__ routed, const flo
 
 template <bool has_ids, bool has_shared, bool has_gate>
 void launch_moe_combine(const float* routed, const float* weights, const int32_t* ids, const float* shared,
-                        const float* gate_logits, int64_t gate_stride, float* out, int64_t n_tokens, int top_k,
-                        int64_t n_embd, cudaStream_t stream) {
+                        const float* gate_logits, int64_t gate_stride, const float* cpu_out, const int32_t* cpu_count,
+                        float* out, int64_t n_tokens, int top_k, int64_t n_embd, cudaStream_t stream) {
     bool vec = (n_embd % 4 == 0) && is_aligned16(routed) && is_aligned16(out);
     if constexpr (has_shared)
         vec = vec && is_aligned16(shared);
+    if (cpu_out != nullptr)
+        vec = vec && is_aligned16(cpu_out);
 
     if (vec) {
         const int64_t n_embd4 = n_embd / 4;
         const dim3 grid(unsigned(n_tokens), unsigned((n_embd4 + kCombineBlockSize - 1) / kCombineBlockSize), 1);
         k_moe_combine_vec<has_ids, has_shared, has_gate><<<grid, kCombineBlockSize, 0, stream>>>(
-            routed, weights, ids, shared, gate_logits, gate_stride, out, top_k, n_embd4);
+            routed, weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd4);
     } else {
         const dim3 grid(unsigned(n_tokens), unsigned((n_embd + kCombineBlockSize - 1) / kCombineBlockSize), 1);
         k_moe_combine_scalar<has_ids, has_shared, has_gate><<<grid, kCombineBlockSize, 0, stream>>>(
-            routed, weights, ids, shared, gate_logits, gate_stride, out, top_k, n_embd);
+            routed, weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd);
     }
     gpu::check_last_error("moe_combine");
 }
@@ -120,7 +135,7 @@ void launch_moe_combine(const float* routed, const float* weights, const int32_t
 
 void moe_combine(const float* routed, const float* weights, const int32_t* ids, const float* shared,
                  const float* gate_logits, int64_t gate_stride, float* out, int64_t n_tokens, int top_k, int64_t n_embd,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const float* cpu_out, const int32_t* cpu_count) {
     if (n_tokens <= 0)
         return;
     if (top_k <= 0)
@@ -137,23 +152,23 @@ void moe_combine(const float* routed, const float* weights, const int32_t* ids, 
     const bool has_gate = has_shared && gate_logits != nullptr;
 
     if (has_ids && has_shared && has_gate)
-        launch_moe_combine<true, true, true>(routed, weights, ids, shared, gate_logits, stride, out, n_tokens, top_k,
-                                             n_embd, stream);
+        launch_moe_combine<true, true, true>(routed, weights, ids, shared, gate_logits, stride, cpu_out, cpu_count, out,
+                                             n_tokens, top_k, n_embd, stream);
     else if (has_ids && has_shared)
-        launch_moe_combine<true, true, false>(routed, weights, ids, shared, nullptr, stride, out, n_tokens, top_k,
-                                              n_embd, stream);
+        launch_moe_combine<true, true, false>(routed, weights, ids, shared, nullptr, stride, cpu_out, cpu_count, out,
+                                              n_tokens, top_k, n_embd, stream);
     else if (has_ids)
-        launch_moe_combine<true, false, false>(routed, weights, ids, nullptr, nullptr, stride, out, n_tokens, top_k,
-                                               n_embd, stream);
+        launch_moe_combine<true, false, false>(routed, weights, ids, nullptr, nullptr, stride, cpu_out, cpu_count, out,
+                                               n_tokens, top_k, n_embd, stream);
     else if (has_shared && has_gate)
-        launch_moe_combine<false, true, true>(routed, weights, nullptr, shared, gate_logits, stride, out, n_tokens,
-                                              top_k, n_embd, stream);
+        launch_moe_combine<false, true, true>(routed, weights, nullptr, shared, gate_logits, stride, cpu_out, cpu_count,
+                                              out, n_tokens, top_k, n_embd, stream);
     else if (has_shared)
-        launch_moe_combine<false, true, false>(routed, weights, nullptr, shared, nullptr, stride, out, n_tokens, top_k,
-                                               n_embd, stream);
+        launch_moe_combine<false, true, false>(routed, weights, nullptr, shared, nullptr, stride, cpu_out, cpu_count,
+                                               out, n_tokens, top_k, n_embd, stream);
     else
-        launch_moe_combine<false, false, false>(routed, weights, nullptr, nullptr, nullptr, stride, out, n_tokens,
-                                                top_k, n_embd, stream);
+        launch_moe_combine<false, false, false>(routed, weights, nullptr, nullptr, nullptr, stride, cpu_out, cpu_count,
+                                                out, n_tokens, top_k, n_embd, stream);
 }
 
 } // namespace am::kernels

@@ -26,6 +26,8 @@ public:
     void cpu_ring(uint64_t value) const;
     void cpu_wait(uint64_t value) const; // spins with pause: callers sleep on a futex between steps instead
     uint64_t load() const;
+    // Mapped pinned pointer (identical on host and device under unified addressing), for GPU-side fast-path rings.
+    uint64_t* ptr() const { return counter_; }
 
 private:
     friend Status probe_memops(int device);
