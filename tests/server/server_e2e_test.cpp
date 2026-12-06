@@ -284,6 +284,18 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         const Reply too_long = post(cli, ask(huge.c_str()));
         CHECK(too_long.status == 400);
         CHECK(too_long.body["error"]["message"].get<std::string>().find("context") != std::string::npos);
+
+        // Malformed bodies that once threw past the validator: each is a 400 with an OpenAI error body.
+        for (const char* body :
+             {R"({"messages": [{"role": 5, "content": "x"}]})", R"({"messages": [{"role": null, "content": "x"}]})",
+              R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": 1}})",
+              "{\"messages\": \"\xff\xfe"}) {
+            CAPTURE(body);
+            const httplib::Result r = cli.Post("/v1/chat/completions", body, "application/json");
+            REQUIRE(r);
+            CHECK(r->status == 400);
+            CHECK(Json::parse(r->body)["error"]["type"] == "invalid_request_error");
+        }
     }
 
     // A sampled request (the GGUF's defaults, top_k 20), then: serving allocated no VRAM.

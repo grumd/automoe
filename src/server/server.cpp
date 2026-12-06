@@ -24,9 +24,11 @@ using namespace std::chrono_literals;
 // Requests waiting for a sequence of the cap, /v1/models and /health get these threads beyond one per sequence.
 constexpr int kExtraHttpThreads = 4;
 
+// Messages can quote the request's raw bytes (a JSON parse error does), so invalid UTF-8 is replaced, not thrown on.
 void send_error(httplib::Response& res, int status, std::string_view message) {
     res.status = status;
-    res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error").dump(),
+    res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error")
+                        .dump(-1, ' ', false, Json::error_handler_t::replace),
                     "application/json");
 }
 
@@ -249,7 +251,7 @@ Result<std::unique_ptr<Server>> Server::bind(Engine& engine, const Tokenizer& to
                                                     {"object", "model"},
                                                     {"created", m.created},
                                                     {"owned_by", "automoe"}}})}};
-        res.set_content(models.dump(), "application/json");
+        res.set_content(models.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json");
     });
     // The server exists only once the engine is up.
     m.http.Get("/health", [](const httplib::Request&, httplib::Response& res) {

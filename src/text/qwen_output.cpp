@@ -134,7 +134,7 @@ std::vector<Tool> read_tools(const Json& tools) {
     if (!tools.is_array())
         return out;
     for (const Json& t : tools) {
-        if (!t.is_object() || t.value("type", "") != "function" || !t.contains("function") ||
+        if (!t.is_object() || t.value("type", Json()) != "function" || !t.contains("function") ||
             !t.at("function").is_object() || !t.at("function").contains("name") ||
             !t.at("function").at("name").is_string())
             continue;
@@ -178,7 +178,7 @@ std::string_view trim_trailing(std::string_view s) {
 
 // A JSON string's text without its quotes.
 std::string escape_json(std::string_view s) {
-    const std::string quoted = Json(std::string(s)).dump();
+    const std::string quoted = Json(std::string(s)).dump(-1, ' ', false, Json::error_handler_t::replace);
     return quoted.substr(1, quoted.size() - 2);
 }
 
@@ -437,7 +437,9 @@ St parse_arg(const Parser& P, size_t p, const Param& param, std::string& args, i
     std::string_view name = param.name;
     if (!name.empty() && is_space(name.front()))
         name.remove_prefix(1);
-    const std::string key = (n_args > 0 ? "," : "") + Json(std::string(trim_trailing(name))).dump() + ":";
+    const std::string key =
+        (n_args > 0 ? "," : "") +
+        Json(std::string(trim_trailing(name))).dump(-1, ' ', false, Json::error_handler_t::replace) + ":";
     p = open.end;
 
     if ((param.kinds & kString) == 0) {

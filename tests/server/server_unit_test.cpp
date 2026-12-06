@@ -136,18 +136,35 @@ TEST_CASE("invalid and unsupported requests are rejected with a message") {
     CHECK(error_of(R"({"messages": [], "repeat_penalty": 1.1})").find("'repeat_penalty'") != std::string::npos);
     CHECK(error_of(R"({"messages": [], "response_format": {"type": "json_object"}})").find("response_format") !=
           std::string::npos);
-    for (const char* bad :
-         {R"({"messages": {}})", R"({"messages": [], "tools": {}})", R"({"messages": [], "chat_template_kwargs": []})",
-          R"({"messages": [], "reasoning_effort": 1})", R"({"messages": [], "stream": "yes"})",
-          R"({"messages": [], "stream_options": true})", R"({"messages": [], "max_tokens": 0})",
-          R"({"messages": [], "max_tokens": -1})", R"({"messages": [], "max_tokens": "5"})",
-          R"({"messages": [], "max_completion_tokens": 1.5})", R"({"messages": [], "temperature": -1})",
-          R"({"messages": [], "temperature": "hot"})", R"({"messages": [], "top_p": 2})",
-          R"({"messages": [], "min_p": -0.1})", R"({"messages": [], "top_k": 1.5})", R"({"messages": [], "seed": 1.5})",
-          R"({"messages": [], "stop": 5})", R"({"messages": [], "stop": ["a", 1]})",
-          R"({"messages": [], "ignore_eos": 1})"}) {
+    for (const char* bad : {R"({"messages": {}})",
+                            R"({"messages": [], "tools": {}})",
+                            R"({"messages": [], "chat_template_kwargs": []})",
+                            R"({"messages": [], "reasoning_effort": 1})",
+                            R"({"messages": [], "stream": "yes"})",
+                            R"({"messages": [], "stream_options": true})",
+                            R"({"messages": [], "max_tokens": 0})",
+                            R"({"messages": [], "max_tokens": -1})",
+                            R"({"messages": [], "max_tokens": "5"})",
+                            R"({"messages": [], "max_completion_tokens": 1.5})",
+                            R"({"messages": [], "temperature": -1})",
+                            R"({"messages": [], "temperature": "hot"})",
+                            R"({"messages": [], "top_p": 2})",
+                            R"({"messages": [], "min_p": -0.1})",
+                            R"({"messages": [], "top_k": 1.5})",
+                            R"({"messages": [], "seed": 1.5})",
+                            R"({"messages": [], "stop": 5})",
+                            R"({"messages": [], "stop": ["a", 1]})",
+                            R"({"messages": [], "ignore_eos": 1})",
+                            R"({"messages": [], "response_format": {"type": 1}})",
+                            R"({"messages": [], "response_format": {"type": null}})"}) {
         CAPTURE(bad);
         CHECK_FALSE(am::parse_chat_request(Json::parse(bad), defaults, 42).ok());
+    }
+    // A role of the wrong type is not "assistant"; the chat template rejects it (a 400 in server_e2e).
+    for (const char* role : {R"({"messages": [{"role": 5, "content": "x"}]})",
+                             R"({"messages": [{"role": null, "content": "x"}]})", R"({"messages": [5]})"}) {
+        CAPTURE(role);
+        CHECK(am::parse_chat_request(Json::parse(role), defaults, 42).ok());
     }
 }
 

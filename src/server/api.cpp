@@ -34,8 +34,9 @@ kernels::SamplingParams sampling_defaults(const GgufModel& model) {
     return p;
 }
 
-Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
-                                       uint64_t random_seed) {
+namespace {
+
+Result<ChatRequest> parse_request(const Json& body, const kernels::SamplingParams& defaults, uint64_t random_seed) {
     if (!body.is_object())
         return make_error("the request body must be a JSON object");
     ChatRequest r;
@@ -45,7 +46,7 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
     const Json* messages = field(body, "messages");
     if (messages == nullptr || !messages->is_array())
         return make_error("'messages' must be an array");
-    if (!messages->empty() && messages->back().is_object() && messages->back().value("role", "") == "assistant")
+    if (!messages->empty() && messages->back().is_object() && messages->back().value("role", Json()) == "assistant")
         return make_error("a final assistant message (continuing a reply) is not supported");
 
     std::string tool_choice = "auto";
@@ -163,10 +164,22 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
     AM_CHECK(reject("presence_penalty", 0));
     AM_CHECK(reject("repeat_penalty", 1));
     if (const Json* rf = field(body, "response_format")) {
-        if (!rf->is_object() || rf->value("type", "text") != "text")
+        if (!rf->is_object() || rf->value("type", Json("text")) != "text")
             return make_error("'response_format' {} is not supported (only type \"text\")", rf->dump());
     }
     return r;
+}
+
+} // namespace
+
+Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
+                                       uint64_t random_seed) {
+    // The checks above test each type before reading it; a JSON access they missed is still a 400, not a crash.
+    try {
+        return parse_request(body, defaults, random_seed);
+    } catch (const Json::exception& e) {
+        return make_error("invalid request: {}", e.what());
+    }
 }
 
 ReplyStream::ReplyStream(std::vector<std::string> stop, bool reasoning_open, nlohmann::ordered_json tools,
