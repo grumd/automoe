@@ -10,6 +10,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/qwen4.h"
+#include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
 #include "runtime/ple_hash.h"
 #include "runtime/state.h"
@@ -117,13 +118,14 @@ struct Engine::Impl {
     std::optional<gpu::ChunkPool> chunk_pool;
     std::optional<Qwen4> model;
     std::optional<ExpertStore> store;
+    std::optional<CpuMoePool> cpu_pool; // after store, before moe (~MoeExecutor unbinds before ~CpuMoePool)
     // ple_ready and ple_ahead_buf outlive ple_rows so ~RowStore() joins I/O workers before freeing them.
     std::optional<gpu::Doorbell> ple_ready;
     std::array<std::optional<gpu::PinnedBuffer>, 2> ple_ahead_buf;
     std::optional<RowStore> ple_rows;
     std::optional<KvPool> kv;
     std::optional<StateSlots> states;
-    std::optional<MoeExecutor> moe; // after store and chunk_pool
+    std::optional<MoeExecutor> moe; // after store, cpu_pool, and chunk_pool
     std::optional<gpu::Stream> stream;
     std::optional<gpu::Event> step_done;
     std::optional<gpu::DeviceBuffer> sampler_dev;  // [max_seqs] params, then the sampler workspace
@@ -134,8 +136,11 @@ struct Engine::Impl {
     kernels::SamplingParams* params_host = nullptr;
     int32_t* sampled_ids = nullptr;
     bool use_graphs = false;
-    std::vector<int> graph_buckets;        // ascending max_context buckets, ending with max_context
-    std::vector<gpu::Graph> decode_graphs; // [bucket * max_seqs + (n - 1)]: decode step of n seqs in that bucket
+    std::vector<int> graph_buckets;              // ascending max_context buckets, ending with max_context
+    std::vector<gpu::Graph> decode_graphs;       // plain arm: [bucket * max_seqs + (n - 1)]
+    std::vector<gpu::Graph> decode_split_graphs; // CPU-split arm: [bucket * max_seqs + (n - 1)]
+    std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share
+    float applied_decode_share = -1.0f;          // last share uploaded to device (engine thread only)
 
     // Shared with submit(), stop(), and elastic_snapshot(), under mu.
     mutable std::mutex mu;
@@ -255,25 +260,36 @@ Status Engine::Impl::enqueue_step(const StepShape& shape, int n_sampled, const c
 Status Engine::Impl::capture_decode_graphs(int max_context) {
     const bool first = plan.graphs == 0 && decode_graphs.empty();
     decode_graphs.clear();
+    decode_split_graphs.clear();
     graph_buckets.clear();
     if (max_context > kShortGraphContext)
         graph_buckets.push_back(kShortGraphContext);
     graph_buckets.push_back(max_context);
 
-    // Placeholder seq 1 for the PLE doorbell wait node; Graph::launch patches it to each step's monotonic ple_seq.
+    // Placeholder seq 1 for doorbell wait nodes; Graph::launch patches them to each step's monotonic seq.
     const ModelRuntime capture_rt = runtime(ple_ready ? 1 : 0, nullptr);
     const int64_t free_before = int64_t(gpu::vram_free(device));
-    for (int bucket_ctx : graph_buckets) {
-        for (int n = 1; n <= plan.max_seqs; ++n) {
-            gpu::Graph::begin_capture(*stream);
-            const Status enqueued = enqueue_step(decode_shape(n, bucket_ctx), n, nullptr, capture_rt);
-            Result<gpu::Graph> graph = gpu::Graph::end_capture(*stream);
-            AM_CHECK(enqueued);
-            if (!graph)
-                return graph.error();
-            decode_graphs.push_back(std::move(graph).value());
+    auto capture_arm = [&](bool split, std::vector<gpu::Graph>& out_graphs) -> Status {
+        moe->set_decode_use_cpu(split);
+        if (split)
+            moe->begin_decode_step(1, /*use_cpu=*/false);
+        for (int bucket_ctx : graph_buckets) {
+            for (int n = 1; n <= plan.max_seqs; ++n) {
+                gpu::Graph::begin_capture(*stream);
+                const Status enqueued = enqueue_step(decode_shape(n, bucket_ctx), n, nullptr, capture_rt);
+                Result<gpu::Graph> graph = gpu::Graph::end_capture(*stream);
+                AM_CHECK(enqueued);
+                if (!graph)
+                    return graph.error();
+                out_graphs.push_back(std::move(graph).value());
+            }
         }
-    }
+        return {};
+    };
+    AM_CHECK(capture_arm(false, decode_graphs));
+    if (cpu_pool.has_value())
+        AM_CHECK(capture_arm(true, decode_split_graphs));
+    moe->set_decode_use_cpu(false);
     if (first)
         plan.graphs = uint64_t(std::max<int64_t>(0, free_before - int64_t(gpu::vram_free(device))));
     return {};
@@ -354,12 +370,23 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         if (Status st = drain_ple_ahead(); !st)
             log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
     }
-    const uint64_t wait_seq = async_ple ? ++ple_seq : 0;
+    const uint64_t seq = ++ple_seq;
+    const uint64_t wait_seq = async_ple ? seq : 0;
     const ModelRuntime rt = runtime(wait_seq, ple_prefetched_raw);
     AM_TRY(const StepShape shape, model->prepare(step, rt));
     if (decode && params.size() != size_t(shape.n_seqs))
         fatal("Engine: a decode step of {} sequences samples {} rows", shape.n_seqs, params.size());
     std::copy(params.begin(), params.end(), params_host);
+
+    const float cfg_share = decode_share_cfg.load(std::memory_order_acquire);
+    const bool use_cpu = decode && cpu_pool.has_value() && cfg_share >= 0.0f && dump == nullptr;
+    if (use_cpu && cfg_share != applied_decode_share) {
+        moe->set_decode_fetch_share(cfg_share, stream->get());
+        applied_decode_share = cfg_share;
+    }
+    if (decode)
+        moe->begin_decode_step(seq, use_cpu);
+
     Status enqueued;
     if (decode && use_graphs) {
         size_t bucket = graph_buckets.size() - 1;
@@ -369,8 +396,11 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
                 break;
             }
         }
-        decode_graphs[bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1)].launch(*stream, wait_seq);
+        const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
+        auto& graphs = (use_cpu && !decode_split_graphs.empty()) ? decode_split_graphs : decode_graphs;
+        graphs[idx].launch(*stream, seq);
     } else {
+        moe->set_decode_use_cpu(use_cpu);
         enqueued = enqueue_step(decode ? decode_shape(shape.n_seqs, max_context) : shape, int(params.size()), dump, rt);
     }
     model->fence_staging(stream->get());
@@ -381,6 +411,8 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     if (enqueued.ok() && ple_io.ok() && next_ahead != nullptr)
         start_ple_ahead(*next_ahead);
     step_done->sync();
+    if (decode)
+        moe->end_decode_step();
     AM_CHECK(enqueued);
     AM_CHECK(ple_io);
     return std::span<const int32_t>(sampled_ids, params.size());
@@ -1103,6 +1135,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
+    m.decode_share_cfg.store(o.decode_fetch_share, std::memory_order_release);
+    if (m.store->layer_end() > 0) {
+        if (auto pool = CpuMoePool::create(*m.store, cpu, o.cpu_threads, cap))
+            m.cpu_pool.emplace(std::move(pool).value());
+        else
+            log_warn("engine: CPU MoE offload disabled ({})", pool.error().message);
+    }
 
     const Stopwatch warm;
     int64_t graph_reserve = 0;
@@ -1139,11 +1178,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         AM_TRY(MoeExecutor temp_moe,
                MoeExecutor::create(*m.store, *m.chunk_pool, cap, plan.cache_floor, plan.cache_floor, warm_prefill));
         m.moe.emplace(std::move(temp_moe));
+        if (m.cpu_pool)
+            AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
         AM_CHECK(m.warm_up(est_max_context, warm_prefill, warm_stream));
         // Measure any VRAM that clearing the temporary decode graphs returns to the driver so the elastic ChunkPool
         // leaves room to re-capture the permanent decode graphs.
         const int64_t free_with_graphs = int64_t(gpu::vram_free(o.device));
         m.decode_graphs.clear();
+        m.decode_split_graphs.clear();
         graph_reserve = std::max<int64_t>(0, int64_t(gpu::vram_free(o.device)) - free_with_graphs);
         m.model->release_elastic();
         m.moe.reset();
@@ -1271,6 +1313,15 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
            MoeExecutor::create(*m.store, *m.chunk_pool, cap, max_cache_req, init_cache_lo, m.prefill_max_tokens));
     m.moe.emplace(std::move(moe));
 
+    if (m.cpu_pool) {
+        AM_CHECK(m.moe->attach_cpu_pool(&*m.cpu_pool));
+        if (o.decode_fetch_share >= 0.0f) {
+            m.moe->set_decode_fetch_share(o.decode_fetch_share, m.stream->get());
+            m.applied_decode_share = o.decode_fetch_share;
+            m.stream->sync();
+        }
+    }
+
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
     const Stopwatch capture;
     if (m.use_graphs)
@@ -1298,9 +1349,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              plan.max_context, o.max_context > 0 ? "from --max-context" : "auto: largest fitting elastic pool",
              max_pages, kPageTokens, plan.initial_kv_tokens, m.prefill_max_tokens, m.concurrent_max_chunk);
     if (m.use_graphs)
-        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s), "
+        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s) ({}), "
                  "captured in {:.0f} ms (valid across elastic resizes); prefill chunks run eagerly",
-                 cap, m.graph_buckets.size(), capture_ms);
+                 cap, m.graph_buckets.size(), m.cpu_pool ? "plain + CPU-split arms" : "plain arm", capture_ms);
     else
         log_info("engine: decode steps run eagerly ({})",
                  o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
@@ -1348,6 +1399,10 @@ const MemoryPlan& Engine::memory_plan() const {
 ElasticSnapshot Engine::elastic_snapshot() const {
     std::lock_guard lock(impl_->mu);
     return impl_->snapshot;
+}
+
+void Engine::set_decode_share(std::optional<float> share) {
+    impl_->decode_share_cfg.store(share ? std::clamp(*share, 0.0f, 1.0f) : -1.0f, std::memory_order_release);
 }
 
 std::shared_ptr<Channel> Engine::submit(Request request) {

@@ -54,6 +54,8 @@ struct Cli {
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
     bool debug_graphs = true;
+    float debug_decode_share = -1.0f; // < 0 = plain GPU-only arm (ShareTuner tunes online)
+    int debug_cpu_threads = 0;        // 0 = auto
     bool help = false;
 };
 
@@ -89,8 +91,25 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             if (value != "on" && value != "off")
                 return am::make_error("--debug graphs={}: expected on or off", value);
             cli.debug_graphs = value == "on";
+        } else if (key == "decode-share") {
+            if (value == "plain") {
+                cli.debug_decode_share = -1.0f;
+            } else {
+                const std::optional<float> share = to_number<float>(value);
+                if (!share || *share < 0.0f || *share > 1.0f)
+                    return am::make_error("--debug decode-share={}: expected plain or a float in [0, 1]", value);
+                cli.debug_decode_share = *share;
+            }
+        } else if (key == "cpu-threads") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 1024)
+                return am::make_error("--debug cpu-threads={}: expected a positive integer", value);
+            cli.debug_cpu_threads = *n;
         } else {
-            return am::make_error("--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off)", key);
+            return am::make_error(
+                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, decode-share=plain|F, "
+                "cpu-threads=N)",
+                key);
         }
     }
     return {};
@@ -247,7 +266,9 @@ int run(int argc, char** argv) {
                                            .max_context = cli.max_context,
                                            .cache_bytes = cli.debug_cache_mib << 20,
                                            .dump_dir = cli.debug_dump,
-                                           .decode_graphs = cli.debug_graphs});
+                                           .decode_graphs = cli.debug_graphs,
+                                           .decode_fetch_share = cli.debug_decode_share,
+                                           .cpu_threads = cli.debug_cpu_threads});
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

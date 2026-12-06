@@ -3,6 +3,7 @@
 
 #include "../gpu/gpu_test.h"
 #include "gpu/device.h"
+#include "gpu/doorbell.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/expert_cache.h"
@@ -384,4 +385,106 @@ TEST_CASE("expert_cache_stream_load copies cached experts D2D and misses H2D wit
         }
     }
     CHECK(download(static_cast<const int32_t*>(d_slot_of.data()), slot_of.size(), stream) == slot_of);
+}
+
+TEST_CASE("expert_cache_classify: hybrid split Q16 credit, recency admission, and GPU fast-path") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int E = 8, n_slots = 8, n_layers = 1, n_embd = 16;
+
+    DeviceCache dev(n_layers, E, n_slots, 32, stream);
+    gpu::DeviceBuffer d_last_seen = must(gpu::DeviceBuffer::create(0, n_layers * E * sizeof(uint64_t)));
+    gpu::DeviceBuffer d_credit = must(gpu::DeviceBuffer::create(0, n_layers * sizeof(uint32_t)));
+    gpu::DeviceBuffer d_share = must(gpu::DeviceBuffer::create(0, sizeof(uint32_t)));
+    gpu::DeviceBuffer d_x = must(gpu::DeviceBuffer::create(0, n_embd * sizeof(float)));
+    gpu::DeviceBuffer d_w = must(gpu::DeviceBuffer::create(0, 8 * sizeof(float)));
+    gpu::memset_async(d_last_seen.data(), 0, n_layers * E * sizeof(uint64_t), stream);
+    gpu::memset_async(d_credit.data(), 0, n_layers * sizeof(uint32_t), stream);
+
+    const std::vector<float> hx(n_embd, 1.5f);
+    const std::vector<float> hw = {0.25f, 0.75f, 0.5f, 0.5f};
+    gpu::copy_async(d_x.data(), hx.data(), hx.size() * sizeof(float), stream);
+    gpu::copy_async(d_w.data(), hw.data(), hw.size() * sizeof(float), stream);
+
+    dev.t.last_seen_step = static_cast<uint64_t*>(d_last_seen.data());
+    dev.t.fetch_credit_q16 = static_cast<uint32_t*>(d_credit.data());
+    gpu::DeviceBuffer d_ids = must(gpu::DeviceBuffer::create(0, 32 * sizeof(int32_t)));
+
+    gpu::PinnedBuffer pin = must(gpu::PinnedBuffer::create(4096));
+    std::memset(pin.host(), 0, 4096);
+    auto* base = static_cast<std::byte*>(pin.host());
+    auto* mb = new (base) kernels::ExpertCpuMailbox{};
+    mb->cpu_ids = reinterpret_cast<int32_t*>(base + 256);
+    mb->cpu_weights = reinterpret_cast<float*>(base + 512);
+    mb->x_pinned = reinterpret_cast<float*>(base + 1024);
+    mb->cpu_out = reinterpret_cast<float*>(base + 2048);
+
+    gpu::Doorbell done_db = must(gpu::Doorbell::create());
+
+    // Share = 0.25 (16384 in Q16): 1 miss per step -> fetches on step 4, 8 (exact carried credit!).
+    const uint32_t share_q16 = 16384u;
+    gpu::copy_async(d_share.data(), &share_q16, sizeof(share_q16), stream);
+    stream.sync();
+
+    auto run_split = [&](uint64_t seq, const std::vector<int32_t>& ids) {
+        mb->step_seq = seq;
+        gpu::copy_async(d_ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+        kernels::ExpertSplitParams sp{
+            .fetch_share_q16 = static_cast<const uint32_t*>(d_share.data()),
+            .mailbox = mb,
+            .done_doorbell_ptr = done_db.ptr(),
+            .x = static_cast<const float*>(d_x.data()),
+            .topk_weights = static_cast<const float*>(d_w.data()),
+            .n_tokens = 1,
+            .n_embd = n_embd,
+            .layer = 3,
+        };
+        kernels::expert_cache_classify(dev.t, 0, E, static_cast<const int32_t*>(d_ids.data()), int(ids.size()),
+                                       dev.slot_ids, dev.fetch, dev.stats, stream.get(), false, &sp);
+        stream.sync();
+        int32_t fc = -1;
+        gpu::copy_async(&fc, dev.fetch.count, sizeof(fc), stream);
+        stream.sync();
+        return fc;
+    };
+
+    // Steps 1..3: 1 miss each -> credit 0.25, 0.50, 0.75 -> 0 fetches, 1 CPU miss each.
+    // Expert 5 is routed at step 1 and step 2 (recency = 3); expert 2 at step 3 (recency = 4).
+    CHECK(run_split(1, {5}) == 0);
+    CHECK(mb->cpu_count == 1);
+    CHECK(mb->cpu_ids[0] == 5);
+    CHECK(mb->req == ((1ull << 16) | 3ull));
+    CHECK(done_db.load() == 0); // CPU path: GPU did not ring done_db
+
+    CHECK(run_split(2, {5}) == 0);
+    CHECK(mb->cpu_count == 1);
+    CHECK(mb->req == ((2ull << 16) | 3ull));
+
+    CHECK(run_split(3, {2}) == 0);
+    CHECK(mb->cpu_count == 1);
+    CHECK(mb->req == ((3ull << 16) | 3ull));
+
+    // Step 4: misses {0, 5, 2} -> credit 0.75 + 3*0.25 = 1.50 -> 1 fetch!
+    // Expert 2 was seen most recently (step 4), ahead of 5 (step 3) and 0 (never = 0).
+    // So recency-ordered admission MUST fetch expert 2, leaving {0, 5} on CPU!
+    CHECK(run_split(4, {0, 5, 2}) == 1);
+    int32_t fetched_e = -1;
+    gpu::copy_async(&fetched_e, dev.fetch.experts, sizeof(fetched_e), stream);
+    stream.sync();
+    CHECK(fetched_e == 2);
+    CHECK(mb->cpu_count == 2);
+    CHECK(mb->cpu_ids[0] == 0);
+    CHECK(mb->cpu_ids[1] == 5);
+    CHECK(mb->cpu_ids[2] == -1); // expert 2 was fetched!
+
+    // Step 5: route ONLY expert 2 (now a cache hit!) -> n_cpu == 0 -> GPU fast-path rings done_db directly,
+    // AND carried credit (0.50 left over from step 4) must survive the 0-miss step!
+    CHECK(run_split(5, {2}) == 0);
+    CHECK(mb->cpu_count == 0);
+    CHECK(done_db.load() == 5);
+
+    // Step 6: 2 misses {0, 5} -> carried 0.50 + 2*0.25 = 1.00 -> MUST fetch 1 expert (proves credit survived step 5).
+    CHECK(run_split(6, {0, 5}) == 1);
+    CHECK(mb->cpu_count == 1);
 }

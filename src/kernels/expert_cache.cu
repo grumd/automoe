@@ -48,28 +48,33 @@ __device__ void block_argmin(uint64_t& u, int& s, uint64_t* warp_u, int* warp_s)
     }
 }
 
-// Shared memory: hit_usage[n_expert] (saved usage for hits when demote=true), active[n_expert] flags,
-// slot[n_expert] (the slot of each active expert after the call), miss[n_expert] (the missed experts in expert order).
+// Shared memory: hit_usage[n_expert], prev_seen[n_expert] (for recency admission), active[n_expert],
+// slot[n_expert] (the slot of each active expert after the call), miss[n_expert] (the missed experts).
 __global__ void __launch_bounds__(kClassifyThreads)
-    k_expert_cache_classify(ExpertCacheTables t, int key_base, int n_expert, const int32_t* __restrict__ ids,
+    k_expert_cache_classify(ExpertCacheTables t, int pool_layer, int n_expert, const int32_t* __restrict__ ids,
                             int n_routes, int32_t* __restrict__ slot_ids, ExpertFetchList fetch,
-                            uint64_t* __restrict__ stats, bool demote) {
+                            uint64_t* __restrict__ stats, bool demote, ExpertSplitParams split) {
     extern __shared__ uint64_t smem64[];
     uint64_t* hit_usage = smem64;
-    int32_t* active = reinterpret_cast<int32_t*>(hit_usage + n_expert);
+    uint64_t* prev_seen = hit_usage + n_expert;
+    int32_t* active = reinterpret_cast<int32_t*>(prev_seen + n_expert);
     int32_t* slot = active + n_expert;
     int32_t* miss = slot + n_expert;
     __shared__ uint64_t s_step;
+    __shared__ int s_n_fetch;
     __shared__ int warp_count[kClassifyWarps];
     __shared__ uint64_t warp_u[kClassifyWarps];
     __shared__ int warp_s[kClassifyWarps];
 
+    const int key_base = pool_layer * n_expert;
+    const bool has_split = split.fetch_share_q16 != nullptr;
     const int tid = int(threadIdx.x);
     const int lane = tid % kWarp;
     const int warp = tid / kWarp;
     for (int e = tid; e < n_expert; e += kClassifyThreads) {
         active[e] = 0;
         hit_usage[e] = UINT64_MAX;
+        prev_seen[e] = 0;
     }
     if (tid == 0) {
         const uint64_t cur = *t.step;
@@ -92,6 +97,10 @@ __global__ void __launch_bounds__(kClassifyThreads)
         const int e = e0 + tid;
         const bool is_active = e < n_expert && active[e] != 0;
         const int s = is_active ? t.slot_of[key_base + e] : -1;
+        if (is_active && t.last_seen_step != nullptr) {
+            prev_seen[e] = t.last_seen_step[key_base + e];
+            t.last_seen_step[key_base + e] = step;
+        }
         if (s >= 0) {
             if (demote)
                 hit_usage[e] = t.usage[s];
@@ -116,11 +125,50 @@ __global__ void __launch_bounds__(kClassifyThreads)
         __syncthreads();
     }
 
-    // Every miss is fetched for now; a fetch credit could pick fewer and leaves the rest at slot -1 for the CPU.
     const int n_slots = *t.n_slots;
-    if (tid == 0 && n_slots < n_expert)
-        __trap();
-    const int n_fetch = n_miss;
+    if (tid == 0) {
+        if (n_slots < n_expert)
+            __trap();
+        if (!has_split || n_miss == 0) {
+            s_n_fetch = n_miss;
+        } else {
+            // Carried Q16 fetch credit (Lowtide offload_kernels.py:800-801,855); untouched on 0-miss steps.
+            const uint32_t share = *split.fetch_share_q16;
+            uint32_t credit = t.fetch_credit_q16[pool_layer] + uint32_t(n_miss) * share;
+            int nf = int(credit >> 16);
+            if (nf >= n_miss) {
+                nf = n_miss;
+                credit = 0;
+            } else {
+                credit -= uint32_t(nf) << 16;
+            }
+            t.fetch_credit_q16[pool_layer] = credit;
+            s_n_fetch = nf;
+
+            // Recency-ordered admission: select the top nf misses with largest prev_seen (ties: lowest expert id).
+            for (int i = 0; i < nf; ++i) {
+                int best_j = i;
+                int best_e = miss[i];
+                uint64_t best_seen = prev_seen[best_e];
+                for (int j = i + 1; j < n_miss; ++j) {
+                    const int ej = miss[j];
+                    const uint64_t sj = prev_seen[ej];
+                    if (sj > best_seen || (sj == best_seen && ej < best_e)) {
+                        best_j = j;
+                        best_e = ej;
+                        best_seen = sj;
+                    }
+                }
+                if (best_j != i) {
+                    miss[best_j] = miss[i];
+                    miss[i] = best_e;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_fetch = s_n_fetch;
     for (int i = 0; i < n_fetch; ++i) {
         uint64_t best_u = UINT64_MAX;
         int best_s = INT_MAX;
@@ -161,6 +209,34 @@ __global__ void __launch_bounds__(kClassifyThreads)
 
     for (int r = tid; r < n_routes; r += kClassifyThreads)
         slot_ids[r] = ids[r] >= 0 ? slot[ids[r]] : -1;
+
+    if (has_split) {
+        const int n_cpu = n_miss - n_fetch;
+        if (n_cpu > 0) {
+            const int n_x = split.n_tokens * split.n_embd;
+            for (int idx = tid; idx < n_x; idx += kClassifyThreads)
+                split.mailbox->x_pinned[idx] = split.x[idx];
+            for (int r = tid; r < n_routes; r += kClassifyThreads) {
+                const int e = ids[r];
+                split.mailbox->cpu_ids[r] = (e >= 0 && slot[e] < 0) ? e : -1;
+                split.mailbox->cpu_weights[r] = split.topk_weights[r];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                split.mailbox->n_tokens = split.n_tokens;
+                split.mailbox->cpu_count = n_cpu;
+                __threadfence_system();
+                const uint64_t req = (split.mailbox->step_seq << 16) | uint64_t(split.layer);
+                *reinterpret_cast<volatile uint64_t*>(&split.mailbox->req) = req;
+            }
+        } else if (tid == 0) {
+            // Fast-path: no CPU routes -> ring done doorbell directly on the GPU so CPU never wakes.
+            split.mailbox->cpu_count = 0;
+            __threadfence_system();
+            *reinterpret_cast<volatile uint64_t*>(split.done_doorbell_ptr) = split.mailbox->step_seq;
+        }
+    }
+
     if (tid == 0) {
         *fetch.count = n_fetch;
         stats[0] += 1;
@@ -260,17 +336,27 @@ __global__ void __launch_bounds__(kFetchThreads)
 
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
-                           cudaStream_t stream, bool demote) {
+                           cudaStream_t stream, bool demote, const ExpertSplitParams* split) {
     if (n_routes <= 0)
         return;
     if (n_expert < 1 || pool_layer < 0 || tables.n_slots == nullptr)
         fatal("expert_cache_classify: invalid arguments (n_expert={}, pool_layer={}, n_slots_ptr={})", n_expert,
               pool_layer, static_cast<const void*>(tables.n_slots));
-    const size_t smem = size_t(n_expert) * (sizeof(uint64_t) + 3 * sizeof(int32_t));
+    ExpertSplitParams sp{};
+    if (split != nullptr) {
+        if (split->fetch_share_q16 == nullptr || split->mailbox == nullptr || split->done_doorbell_ptr == nullptr ||
+            split->x == nullptr || split->topk_weights == nullptr || split->n_tokens < 1 || split->n_embd < 1 ||
+            split->layer < 0 || split->layer >= 65536 || tables.last_seen_step == nullptr ||
+            tables.fetch_credit_q16 == nullptr) {
+            fatal("expert_cache_classify: invalid split parameters");
+        }
+        sp = *split;
+    }
+    const size_t smem = size_t(n_expert) * (2 * sizeof(uint64_t) + 3 * sizeof(int32_t));
     if (smem > gpu::current_device_info().smem_per_block)
         fatal("expert_cache_classify: {} experts need {} B of shared memory", n_expert, smem);
-    k_expert_cache_classify<<<1, kClassifyThreads, smem, stream>>>(tables, pool_layer * n_expert, n_expert, ids,
-                                                                   n_routes, slot_ids, fetch, stats, demote);
+    k_expert_cache_classify<<<1, kClassifyThreads, smem, stream>>>(tables, pool_layer, n_expert, ids, n_routes,
+                                                                   slot_ids, fetch, stats, demote, sp);
     gpu::check_last_error("expert_cache_classify");
 }
 

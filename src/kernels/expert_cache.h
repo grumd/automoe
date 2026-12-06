@@ -17,6 +17,33 @@ struct ExpertCacheTables {
     uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used
     uint64_t* step = nullptr;         // [1]: the number of classify calls on this pool
     const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_expert)
+    // Optional hybrid-split state (allocated when CPU offload is attached, nullptr otherwise):
+    uint64_t* last_seen_step = nullptr;   // [n_pool_layers * n_expert]: last step each expert was routed (recency)
+    uint32_t* fetch_credit_q16 = nullptr; // [n_pool_layers]: carried Q16 fractional fetch credit across steps
+};
+
+// Mapped pinned mailbox shared by the GPU classify kernel and CpuMoePool. Fixed address for CUDA graph capture.
+struct alignas(64) ExpertCpuMailbox {
+    alignas(64) uint64_t step_seq = 0; // written by engine thread before step launch
+    alignas(64) uint64_t req = 0; // GPU writes (step_seq << 16) | layer after __threadfence_system() when cpu_count > 0
+    int32_t n_tokens = 0;
+    int32_t cpu_count = 0;        // distinct CPU-routed misses for the current layer (0 = GPU fast-path)
+    int32_t* cpu_ids = nullptr;   // [max_tokens * top_k] mapped pinned: expert id for CPU routes, else -1
+    float* cpu_weights = nullptr; // [max_tokens * top_k] mapped pinned: routing weight per route
+    float* x_pinned = nullptr;    // [max_tokens * n_embd] mapped pinned: fp32 activations copied when cpu_count > 0
+    float* cpu_out = nullptr;     // [max_tokens * n_embd] mapped pinned: fp32 weighted sum written by CPU workers
+};
+
+// Optional hybrid GPU+CPU split parameters for expert_cache_classify.
+struct ExpertSplitParams {
+    const uint32_t* fetch_share_q16 = nullptr; // [1] in VRAM, range [0, 65536]; patchable between graph replays
+    ExpertCpuMailbox* mailbox = nullptr;       // mapped pinned mailbox
+    uint64_t* done_doorbell_ptr = nullptr; // mapped pinned doorbell for this layer (written on GPU when cpu_count == 0)
+    const float* x = nullptr;              // [n_tokens, n_embd] device activations
+    const float* topk_weights = nullptr;   // [n_tokens * top_k] device routing weights
+    int n_tokens = 0;
+    int n_embd = 0;
+    int layer = 0; // model layer id packed into mailbox->req
 };
 
 // What a classify call leaves for the fetch: experts[i] (a row of the layer's banks) goes into slots[i], i < *count.
@@ -34,15 +61,18 @@ constexpr uint64_t kPrefillUsage = 1;
 // n_expert):
 // - increments *step (at least 2) and stamps the slots of hits with it (when demote=true, hits preserve their
 //   existing usage while remaining protected from self-eviction during the call);
-// - each miss, in expert order, takes the least recently used slot whose stamp is below this call's (ties: the lowest
-//   slot), so a call never evicts its own routes; the slot's old key becomes absent; when demote=true, newly fetched
-//   miss slots are stamped with kPrefillUsage at the end of the call;
-// - writes slot_ids[r], the slot of route r (-1 if inactive), and the fetch list;
+// - when `split == nullptr`, every miss is fetched in expert order; when `split != nullptr`, carried Q16 credit
+//   picks `n_fetch` misses with the highest prior `last_seen_step` to fetch into LRU victim slots and routes the
+//   remaining `n_cpu = n_miss - n_fetch` misses to the CPU via `split->mailbox` (or rings `done_doorbell_ptr`
+//   directly on the GPU when `n_cpu == 0`);
+// - each fetched miss takes the least recently used slot whose stamp is below this call's (ties: the lowest slot),
+//   so a call never evicts its own routes; when demote=true, newly fetched miss slots are stamped with kPrefillUsage;
+// - writes slot_ids[r], the slot of route r (-1 if inactive or CPU-routed), and the fetch list;
 // - adds the call, its distinct active experts and its misses to stats[0], stats[1], stats[2].
 // The pool must hold at least n_expert slots (the cache floor), so every miss finds a victim. One block.
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
-                           cudaStream_t stream, bool demote = false);
+                           cudaStream_t stream, bool demote = false, const ExpertSplitParams* split = nullptr);
 
 // One matrix of every expert (gate, up, gate_up or down): expert e at src + e * bytes, slot s at dst + s * bytes.
 struct ExpertMatrixCopy {
