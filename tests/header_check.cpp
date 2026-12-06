@@ -30,7 +30,10 @@
 #include "runtime/moe.h"
 #include "runtime/ple_hash.h"
 #include "runtime/state.h"
+#include "server/api.h"
+#include "server/server.h"
 #include "text/chat_template.h"
+#include "text/qwen_output.h"
 #include "text/tokenizer.h"
 
 int main() {
