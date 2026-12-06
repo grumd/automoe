@@ -3,8 +3,10 @@
 //
 // Usage:
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --ref <prefix> --out <file.json> [--chunk N] [--device D]
+//               [--cache-mib N]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> [--parts p1,p2,...] [--chunk
-//   N] [--device D]
+//   N] [--device D] [--cache-mib N]
+// --cache-mib sets the VRAM expert cache; the default is the cache floor.
 
 #include "base/cpu.h"
 #include "base/log.h"
@@ -244,6 +246,7 @@ int main(int argc, char** argv) {
     std::string parts_csv = "wiki,code,text,chat,long";
     int chunk_size = 4096;
     int device = 0;
+    size_t cache_mib = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -272,6 +275,8 @@ int main(int argc, char** argv) {
             chunk_size = std::stoi(need("--chunk"));
         } else if (a == "--device") {
             device = std::stoi(need("--device"));
+        } else if (a == "--cache-mib") {
+            cache_mib = std::stoull(need("--cache-mib"));
         } else {
             std::fprintf(stderr, "error: unknown flag %s\n", a.c_str());
             return 1;
@@ -282,7 +287,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s --model <gguf> [--ple <engram.gguf>] --ref <prefix> --out <file.json> [--chunk N]\n"
                      "       %s --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> "
-                     "[--parts p1,p2,...] [--chunk N]\n",
+                     "[--parts p1,p2,...] [--chunk N] [--cache-mib N]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -347,7 +352,8 @@ int main(int argc, char** argv) {
     }
     am::ExpertStore store = std::move(store_r).value();
 
-    auto moe_r = am::MoeExecutor::create(store, device, chunk_size);
+    const size_t cache_bytes = cache_mib > 0 ? cache_mib << 20 : am::MoeExecutor::cache_floor_bytes(store);
+    auto moe_r = am::MoeExecutor::create(store, device, chunk_size, cache_bytes);
     if (!moe_r) {
         std::fprintf(stderr, "error: MoeExecutor::create: %s\n", moe_r.error().message.c_str());
         return 1;

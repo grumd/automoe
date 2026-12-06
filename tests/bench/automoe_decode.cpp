@@ -2,7 +2,8 @@
 // tools/bench/prompts/corpus.txt, then greedy-decodes --tokens tokens one at a time. Standalone, so the automoe
 // binary gets no flags.
 //
-// Usage: automoe_decode --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N] [--device D]
+// Usage: automoe_decode --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N] [--device D] [--cache-mib N]
+// --cache-mib sets the VRAM expert cache; the default is the cache floor.
 
 #include "base/cpu.h"
 #include "base/time.h"
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
     int depth = 0;
     int n_gen = 256;
     int device = 0;
+    size_t cache_mib = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto need = [&]() -> std::string {
@@ -77,6 +79,8 @@ int main(int argc, char** argv) {
             n_gen = std::stoi(need());
         else if (a == "--device")
             device = std::stoi(need());
+        else if (a == "--cache-mib")
+            cache_mib = std::stoull(need());
         else {
             std::fprintf(stderr, "error: unknown flag %s\n", a.c_str());
             return 1;
@@ -85,7 +89,7 @@ int main(int argc, char** argv) {
     if (model_path.empty() || depth < 0 || n_gen < 2) {
         std::fprintf(stderr,
                      "usage: %s --model <gguf> [--ple <engram.gguf>] [--depth N] [--tokens N >= 2] "
-                     "[--device D]\n",
+                     "[--device D] [--cache-mib N]\n",
                      argv[0]);
         return 1;
     }
@@ -118,7 +122,8 @@ int main(int argc, char** argv) {
 
     const am::CpuInfo cpu = am::detect_cpu();
     am::ExpertStore store = must(am::ExpertStore::load(q.moe_layers(), cpu), "ExpertStore::load");
-    am::MoeExecutor moe = must(am::MoeExecutor::create(store, device, kChunk), "MoeExecutor::create");
+    const size_t cache_bytes = cache_mib > 0 ? cache_mib << 20 : am::MoeExecutor::cache_floor_bytes(store);
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, device, kChunk, cache_bytes), "MoeExecutor::create");
     const int n_pages = (n_prompt + n_gen + kPageTokens - 1) / kPageTokens;
     am::KvPool kv = must(am::KvPool::create(device, c.kv_geometry(kPageTokens), n_pages), "KvPool::create");
     am::StateSlots states = must(am::StateSlots::create(device, c.state_layout(), 1), "StateSlots::create");
@@ -168,19 +173,39 @@ int main(int argc, char** argv) {
     const int64_t t_start = am::now_ns();
     for (int64_t b = 0; b < n_prompt; b += kChunk)
         step(b, int(std::min<int64_t>(kChunk, n_prompt - b)), b + kChunk >= n_prompt);
+    const am::MoeCacheStats before = moe.stats(stream.get());
     std::vector<int64_t> t_tok{am::now_ns()}; // when each generated token reached the host
     for (int i = 1; i < n_gen; ++i) {
         step(int64_t(tokens.size()) - 1, 1, true);
         t_tok.push_back(am::now_ns());
     }
+    const am::MoeCacheStats after = moe.stats(stream.get());
 
     std::vector<double> step_ms;
     for (size_t i = 1; i < t_tok.size(); ++i)
         step_ms.push_back(double(t_tok[i] - t_tok[i - 1]) * 1e-6);
     const double decode_s = double(t_tok.back() - t_tok.front()) * 1e-9;
-    std::printf("automoe_decode: depth %d (%d prompt tokens), %d generated tokens, device %d\n", depth, n_prompt, n_gen,
-                device);
+    std::printf("automoe_decode: depth %d (%d prompt tokens), %d generated tokens, device %d, cache %zu MiB\n", depth,
+                n_prompt, n_gen, device, cache_bytes >> 20);
     std::printf("prefill: %.1f ms\n", double(t_tok.front() - t_start) * 1e-6);
     std::printf("decode: %.2f tok/s, median step %.3f ms\n", double(n_gen - 1) / decode_s, median(step_ms));
+
+    // Hit rate over the decode steps: 1 - misses / distinct experts routed, per pool and overall.
+    std::vector<uint64_t> active(after.pools.size()), misses(after.pools.size());
+    for (size_t l = 0; l < after.layers.size(); ++l) {
+        if (after.layers[l].pool < 0)
+            continue;
+        active[size_t(after.layers[l].pool)] += after.layers[l].active - before.layers[l].active;
+        misses[size_t(after.layers[l].pool)] += after.layers[l].misses - before.layers[l].misses;
+    }
+    uint64_t all_active = 0, all_misses = 0;
+    for (size_t p = 0; p < after.pools.size(); ++p) {
+        std::printf("hit rate: pool %s (%d slots, %d experts): %.2f%%\n", after.pools[p].layout.c_str(),
+                    after.pools[p].slots, after.pools[p].experts,
+                    100.0 * (1.0 - double(misses[p]) / double(active[p])));
+        all_active += active[p];
+        all_misses += misses[p];
+    }
+    std::printf("hit rate: overall %.2f%%\n", 100.0 * (1.0 - double(all_misses) / double(all_active)));
     return 0;
 }

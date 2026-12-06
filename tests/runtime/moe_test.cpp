@@ -1,5 +1,6 @@
-// GPU tests for MoeExecutor: separate gate/up and fused gate_up banks across Q4_K/Q5_K/Q6_K,
-// with and without shared expert, inactive route ids (< 0), and T = 0, 1, 7, 64.
+// GPU tests for MoeExecutor and its VRAM expert cache: bit-identical to the same kernels run zero-copy on the host
+// banks (separate and fused gate/up, Q4_K/Q5_K/Q6_K, shared expert on and off, decode to all-experts prefill), hit
+// and miss counts through eviction, pools and their split, the floor, and CUDA graph replay.
 
 #include "../gpu/gpu_test.h"
 #include "base/cpu.h"
@@ -8,16 +9,19 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/activations.h"
 #include "kernels/kernels.h"
+#include "kernels/moe_combine.h"
 #include "runtime/moe.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <doctest.h>
+#include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace am;
@@ -32,37 +36,30 @@ std::vector<std::byte> make_random_quant_bank(QuantType type, int64_t n_in, int6
     const QuantInfo* q = quant_info(type);
     REQUIRE(q != nullptr);
     REQUIRE(n_in % q->block_elems == 0);
-    const size_t blocks_per_row = size_t(n_in / q->block_elems);
-    const size_t total_blocks = size_t(n_matrices * n_out) * blocks_per_row;
+    const size_t total_blocks = size_t(n_matrices * n_out) * size_t(n_in / q->block_elems);
     std::vector<std::byte> data(total_blocks * q->block_bytes);
-
     std::mt19937_64 rng(seed);
-    std::uniform_int_distribution<uint32_t> byte_dist(0, 255);
-    const uint16_t d_bits = 0x2000;    // 2^-7
-    const uint16_t dmin_bits = 0x1c00; // 2^-8
-
+    for (size_t i = 0; i < data.size(); i += 8) {
+        const uint64_t r = rng();
+        std::memcpy(data.data() + i, &r, std::min<size_t>(8, data.size() - i));
+    }
+    const uint16_t d_bits = 0x2000, dmin_bits = 0x1c00;
     for (size_t b = 0; b < total_blocks; ++b) {
         std::byte* blk = data.data() + b * q->block_bytes;
-        for (size_t i = 0; i < q->block_bytes; ++i)
-            blk[i] = std::byte(byte_dist(rng));
         if (type == QuantType::Q4_K || type == QuantType::Q5_K) {
             std::memcpy(blk, &d_bits, 2);
             std::memcpy(blk + 2, &dmin_bits, 2);
         } else if (type == QuantType::Q6_K) {
             std::memcpy(blk + 208, &d_bits, 2);
-        } else if (type == QuantType::Q8_0) {
-            std::memcpy(blk, &d_bits, 2);
         }
     }
     return data;
 }
 
-// Packs separate gate [n_in, n_ff, E] and up [n_in, n_ff, E] banks into fused gate_up [n_in, 2*n_ff, E]
-// where each expert matrix has gate rows [0..n_ff-1] followed by up rows [n_ff..2*n_ff-1].
+// Packs separate gate and up banks into one gate_up bank: each expert's gate rows, then its up rows.
 std::vector<std::byte> pack_fused_gate_up(const std::vector<std::byte>& gate, const std::vector<std::byte>& up,
-                                          size_t matrix_bytes, int64_t n_matrices) {
-    REQUIRE(gate.size() == matrix_bytes * size_t(n_matrices));
-    REQUIRE(up.size() == matrix_bytes * size_t(n_matrices));
+                                          int64_t n_matrices) {
+    const size_t matrix_bytes = gate.size() / size_t(n_matrices);
     std::vector<std::byte> fused(2 * gate.size());
     for (int64_t e = 0; e < n_matrices; ++e) {
         std::byte* dst = fused.data() + size_t(e) * 2 * matrix_bytes;
@@ -70,18 +67,6 @@ std::vector<std::byte> pack_fused_gate_up(const std::vector<std::byte>& gate, co
         std::memcpy(dst + matrix_bytes, up.data() + size_t(e) * matrix_bytes, matrix_bytes);
     }
     return fused;
-}
-
-TensorInfo make_bank_tensor(const char* name, QuantType type, int64_t n_in, int64_t n_out, int64_t n_matrices,
-                            const std::vector<std::byte>& storage) {
-    TensorInfo t;
-    t.name = name;
-    t.type = type;
-    t.n_dims = 3;
-    t.ne = {n_in, n_out, n_matrices, 1};
-    t.bytes = storage.size();
-    t.data = storage.data();
-    return t;
 }
 
 std::vector<float> random_floats(size_t n, uint64_t seed) {
@@ -93,241 +78,363 @@ std::vector<float> random_floats(size_t n, uint64_t seed) {
     return v;
 }
 
-// Reference MoE forward using kernels::matmul_ids directly + CPU fp64 SwiGLU and combine.
-std::vector<float> reference_moe(const ExpertStore::LayerBanks& banks, const std::vector<float>& x,
-                                 const std::vector<int32_t>& ids, const std::vector<float>& weights, int64_t n_tokens,
-                                 const std::vector<float>* shared_out, const std::vector<float>* shared_gate_logits,
-                                 int64_t shared_gate_stride, const gpu::Stream& stream) {
-    const int top_k = banks.top_k;
-    const int64_t n_rows = n_tokens * top_k;
-    const int64_t n_ff = banks.down.n_in;
-    const int64_t n_embd = banks.down.n_out;
-    if (n_tokens == 0)
-        return {};
+// Expert banks for a set of layers; TensorInfos point into the owned storage.
+struct Banks {
+    std::vector<std::vector<std::byte>> storage;
+    std::vector<TensorInfo> tensors;
+    std::vector<MoeLayerDesc> descs;
 
-    auto d_x = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
-    auto d_ids = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
-    gpu::copy_async(d_x.data(), x.data(), x.size() * sizeof(float), stream);
-    gpu::copy_async(d_ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    explicit Banks(size_t max_tensors) { tensors.reserve(max_tensors); }
 
-    const bool fused = banks.gate_up.data != nullptr;
-    const size_t ws_bytes = std::max({
-        fused ? kernels::matmul_ids_workspace_bytes(banks.gate_up.type, banks.gate_up.n_in, banks.gate_up.n_matrices,
-                                                    n_tokens, top_k)
-              : std::max(kernels::matmul_ids_workspace_bytes(banks.gate.type, banks.gate.n_in, banks.gate.n_matrices,
-                                                             n_tokens, top_k),
-                         kernels::matmul_ids_workspace_bytes(banks.up.type, banks.up.n_in, banks.up.n_matrices,
-                                                             n_tokens, top_k)),
-        kernels::matmul_ids_workspace_bytes(banks.down.type, banks.down.n_in, banks.down.n_matrices, n_rows, 1),
-        size_t(256),
-    });
-    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
-    const kernels::Workspace ws{d_ws.data(), ws_bytes};
-
-    std::vector<float> act(size_t(n_rows * n_ff), 0.0f);
-    if (fused) {
-        auto d_gu = must(gpu::DeviceBuffer::create(0, size_t(n_rows * 2 * n_ff) * sizeof(float)));
-        gpu::memset_async(d_gu.data(), 0, d_gu.bytes(), stream);
-        kernels::matmul_ids(banks.gate_up, as<float>(d_x.data()), as<int32_t>(d_ids.data()), n_tokens, top_k,
-                            as<float>(d_gu.data()), ws, stream.get());
-        std::vector<float> h_gu(size_t(n_rows * 2 * n_ff));
-        gpu::copy_async(h_gu.data(), d_gu.data(), d_gu.bytes(), stream);
-        stream.sync();
-        for (int64_t r = 0; r < n_rows; ++r) {
-            for (int64_t c = 0; c < n_ff; ++c) {
-                const double g = double(h_gu[size_t(r * 2 * n_ff + c)]);
-                const double u = double(h_gu[size_t(r * 2 * n_ff + n_ff + c)]);
-                act[size_t(r * n_ff + c)] = float((g / (1.0 + std::exp(-g))) * u);
-            }
-        }
-    } else {
-        auto d_g = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_ff) * sizeof(float)));
-        auto d_u = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_ff) * sizeof(float)));
-        gpu::memset_async(d_g.data(), 0, d_g.bytes(), stream);
-        gpu::memset_async(d_u.data(), 0, d_u.bytes(), stream);
-        kernels::matmul_ids(banks.gate, as<float>(d_x.data()), as<int32_t>(d_ids.data()), n_tokens, top_k,
-                            as<float>(d_g.data()), ws, stream.get());
-        kernels::matmul_ids(banks.up, as<float>(d_x.data()), as<int32_t>(d_ids.data()), n_tokens, top_k,
-                            as<float>(d_u.data()), ws, stream.get());
-        std::vector<float> h_g(size_t(n_rows * n_ff)), h_u(size_t(n_rows * n_ff));
-        gpu::copy_async(h_g.data(), d_g.data(), d_g.bytes(), stream);
-        gpu::copy_async(h_u.data(), d_u.data(), d_u.bytes(), stream);
-        stream.sync();
-        for (size_t i = 0; i < act.size(); ++i) {
-            const double g = double(h_g[i]);
-            const double u = double(h_u[i]);
-            act[i] = float((g / (1.0 + std::exp(-g))) * u);
-        }
+    const TensorInfo* add(std::vector<std::byte> data, QuantType type, int64_t n_in, int64_t n_out, int64_t n_mat) {
+        storage.push_back(std::move(data));
+        TensorInfo t;
+        t.name = "bank" + std::to_string(tensors.size());
+        t.type = type;
+        t.n_dims = 3;
+        t.ne = {n_in, n_out, n_mat, 1};
+        t.bytes = storage.back().size();
+        t.data = storage.back().data();
+        REQUIRE(tensors.size() < tensors.capacity());
+        tensors.push_back(t);
+        return &tensors.back();
     }
-
-    auto d_act = must(gpu::DeviceBuffer::create(0, act.size() * sizeof(float)));
-    auto d_routed = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_embd) * sizeof(float)));
-    gpu::copy_async(d_act.data(), act.data(), d_act.bytes(), stream);
-    gpu::memset_async(d_routed.data(), 0, d_routed.bytes(), stream);
-    kernels::matmul_ids(banks.down, as<float>(d_act.data()), as<int32_t>(d_ids.data()), n_rows, 1,
-                        as<float>(d_routed.data()), ws, stream.get());
-    std::vector<float> h_routed(size_t(n_rows * n_embd));
-    gpu::copy_async(h_routed.data(), d_routed.data(), d_routed.bytes(), stream);
-    stream.sync();
-
-    std::vector<float> out(size_t(n_tokens * n_embd), 0.0f);
-    for (int64_t t = 0; t < n_tokens; ++t) {
-        double sh_scale = 1.0;
-        if (shared_out != nullptr && shared_gate_logits != nullptr) {
-            const int64_t stride = shared_gate_stride > 0 ? shared_gate_stride : 1;
-            const double gl = double((*shared_gate_logits)[size_t(t * stride)]);
-            sh_scale = 1.0 / (1.0 + std::exp(-gl));
-        }
-        for (int64_t c = 0; c < n_embd; ++c) {
-            double acc = 0.0;
-            for (int j = 0; j < top_k; ++j) {
-                const int32_t e = ids[size_t(t * top_k + j)];
-                if (e < 0)
-                    continue;
-                acc += double(weights[size_t(t * top_k + j)]) * double(h_routed[size_t((t * top_k + j) * n_embd + c)]);
-            }
-            if (shared_out != nullptr)
-                acc += sh_scale * double((*shared_out)[size_t(t * n_embd + c)]);
-            out[size_t(t * n_embd + c)] = float(acc);
-        }
+    // A layer with separate gate/up of type gu and down of type dn.
+    void separate(int layer, int n_expert, int top_k, int64_t n_embd, int64_t n_ff, QuantType gu, QuantType dn,
+                  uint64_t seed) {
+        const TensorInfo* g = add(make_random_quant_bank(gu, n_embd, n_ff, n_expert, seed), gu, n_embd, n_ff, n_expert);
+        const TensorInfo* u =
+            add(make_random_quant_bank(gu, n_embd, n_ff, n_expert, seed + 1), gu, n_embd, n_ff, n_expert);
+        const TensorInfo* d =
+            add(make_random_quant_bank(dn, n_ff, n_embd, n_expert, seed + 2), dn, n_ff, n_embd, n_expert);
+        descs.push_back({.layer = layer, .n_expert = n_expert, .top_k = top_k, .gate = g, .up = u, .down = d});
     }
-    return out;
+    // A layer with fused gate_up made from another layer's gate and up bytes, and that layer's down.
+    void fused_from(int layer, const MoeLayerDesc& src) {
+        const TensorInfo* gu = add(pack_fused_gate_up(*find(src.gate), *find(src.up), src.n_expert), src.gate->type,
+                                   src.gate->ne[0], 2 * src.gate->ne[1], src.n_expert);
+        descs.push_back(
+            {.layer = layer, .n_expert = src.n_expert, .top_k = src.top_k, .gate_up = gu, .down = src.down});
+    }
+    const std::vector<std::byte>* find(const TensorInfo* t) const { return &storage[size_t(t - tensors.data())]; }
+};
+
+struct DeviceInputs {
+    gpu::DeviceBuffer x, ids, w, sh, gl, out;
+};
+
+constexpr int64_t kGateStride = 257; // the merged [T, 257] router + shared-scale layout
+
+DeviceInputs device_inputs(int64_t max_tokens, int top_k, int64_t n_embd) {
+    return {must(gpu::DeviceBuffer::create(0, size_t(max_tokens * n_embd) * sizeof(float))),
+            must(gpu::DeviceBuffer::create(0, size_t(max_tokens * top_k) * sizeof(int32_t))),
+            must(gpu::DeviceBuffer::create(0, size_t(max_tokens * top_k) * sizeof(float))),
+            must(gpu::DeviceBuffer::create(0, size_t(max_tokens * n_embd) * sizeof(float))),
+            must(gpu::DeviceBuffer::create(0, size_t(max_tokens * kGateStride) * sizeof(float))),
+            must(gpu::DeviceBuffer::create(0, size_t(max_tokens * n_embd) * sizeof(float)))};
 }
 
-double rel_rms(const std::vector<float>& got, const std::vector<float>& ref) {
-    REQUIRE(got.size() == ref.size());
-    double num = 0.0, den = 0.0;
-    for (size_t i = 0; i < got.size(); ++i) {
-        const double d = double(got[i]) - double(ref[i]);
-        num += d * d;
-        den += double(ref[i]) * double(ref[i]);
+// Uploads random activations, weights and shared-expert inputs for T tokens with the given route ids.
+void upload_inputs(DeviceInputs& in, const std::vector<int32_t>& ids, int64_t T, int top_k, int64_t n_embd,
+                   uint64_t seed, const gpu::Stream& stream) {
+    const auto x = random_floats(size_t(T * n_embd), seed);
+    const auto sh = random_floats(size_t(T * n_embd), seed + 1);
+    const auto gl = random_floats(size_t(T * kGateStride), seed + 2);
+    std::vector<float> w(size_t(T * top_k));
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = 0.05f + 0.1f * float(i % size_t(top_k));
+    gpu::copy_async(in.x.data(), x.data(), x.size() * sizeof(float), stream);
+    gpu::copy_async(in.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    gpu::copy_async(in.w.data(), w.data(), w.size() * sizeof(float), stream);
+    gpu::copy_async(in.sh.data(), sh.data(), sh.size() * sizeof(float), stream);
+    gpu::copy_async(in.gl.data(), gl.data(), gl.size() * sizeof(float), stream);
+}
+
+std::vector<float> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::Stream& stream) {
+    std::vector<float> v(n);
+    gpu::copy_async(v.data(), buf.data(), n * sizeof(float), stream);
+    stream.sync();
+    return v;
+}
+
+// The oracle: the executor's kernels called directly on the zero-copy host banks with expert ids.
+std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& in, int64_t T, bool shared,
+                          const gpu::Stream& stream) {
+    const int top_k = b.top_k;
+    const int64_t n_rows = T * top_k, n_ff = b.down.n_in, n_embd = b.down.n_out;
+    const bool fused = b.gate_up.data != nullptr;
+    size_t ws_bytes = 256;
+    for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
+        if (v->data != nullptr)
+            ws_bytes =
+                std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(v->type, v->n_in, v->n_matrices, T, top_k));
     }
-    return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    ws_bytes =
+        std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, b.down.n_matrices, n_rows, 1));
+    auto ws_buf = must(gpu::DeviceBuffer::create(0, ws_bytes));
+    auto gate = must(gpu::DeviceBuffer::create(0, size_t(n_rows * 2 * n_ff) * sizeof(float)));
+    auto up = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_ff) * sizeof(float)));
+    auto act = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_ff) * sizeof(float)));
+    auto routed = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_embd) * sizeof(float)));
+    auto out = must(gpu::DeviceBuffer::create(0, size_t(T * n_embd) * sizeof(float)));
+    const kernels::Workspace ws{ws_buf.data(), ws_bytes};
+    const auto* x = as<const float>(in.x.data());
+    const auto* ids = as<const int32_t>(in.ids.data());
+    const cudaStream_t s = stream.get();
+    if (fused) {
+        kernels::matmul_ids(b.gate_up, x, ids, T, top_k, as<float>(gate.data()), ws, s);
+        kernels::swiglu(as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s);
+    } else {
+        kernels::matmul_ids(b.gate, x, ids, T, top_k, as<float>(gate.data()), ws, s);
+        kernels::matmul_ids(b.up, x, ids, T, top_k, as<float>(up.data()), ws, s);
+        kernels::swiglu(as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows, n_ff, s);
+    }
+    kernels::matmul_ids(b.down, as<float>(act.data()), ids, n_rows, 1, as<float>(routed.data()), ws, s);
+    kernels::moe_combine(
+        as<float>(routed.data()), as<const float>(in.w.data()), ids, shared ? as<const float>(in.sh.data()) : nullptr,
+        shared ? as<const float>(in.gl.data()) : nullptr, kGateStride, as<float>(out.data()), T, top_k, n_embd, s);
+    return download(out, size_t(T * n_embd), stream);
+}
+
+std::vector<float> run(MoeExecutor& exec, int layer, DeviceInputs& in, int64_t T, bool shared, int64_t n_embd,
+                       const gpu::Stream& stream) {
+    exec.run(layer, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()), T,
+             as<float>(in.out.data()), stream.get(), shared ? as<float>(in.sh.data()) : nullptr,
+             shared ? as<float>(in.gl.data()) : nullptr, kGateStride);
+    return download(in.out, size_t(T * n_embd), stream);
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// T tokens of distinct routes; with T * top_k >= n_expert every expert is active.
+std::vector<int32_t> routes(int64_t T, int top_k, int n_expert, std::mt19937& rng) {
+    std::vector<int32_t> perm(static_cast<size_t>(n_expert));
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    const int64_t start = std::uniform_int_distribution<int64_t>(0, n_expert - 1)(rng);
+    std::vector<int32_t> ids(size_t(T * top_k));
+    for (size_t r = 0; r < ids.size(); ++r)
+        ids[r] = perm[size_t((start + int64_t(r)) % n_expert)];
+    return ids;
+}
+
+uint64_t misses(const MoeCacheStats& s) {
+    uint64_t n = 0;
+    for (const auto& l : s.layers)
+        n += l.misses;
+    return n;
 }
 
 } // namespace
 
-TEST_CASE("MoeExecutor separate and fused banks across Q4_K/Q5_K/Q6_K, shared expert, inactive routes, T=0,1,7,64") {
+TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to an all-experts prefill") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    constexpr int64_t n_embd = 512;
-    constexpr int64_t n_ff = 256;
-    constexpr int n_expert = 16;
-    constexpr int top_k = 4;
-    constexpr int max_tokens = 64;
+    // Real-model widths and expert count, so MMQ partitions its work the same way for both.
+    constexpr int64_t n_embd = 512, n_ff = 512, max_tokens = 64;
+    constexpr int n_expert = 256, top_k = 8;
+    // Pools: layers 0-1 (two layers, so up to 2E slots), layer 2 (layer 0 with gate and up fused, E slots at most)
+    // and layers 3-4. The one-layer pool binds the floor, so the others hold more than E slots and fewer than 2E.
+    Banks banks(15);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 100);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 110);
+    banks.fused_from(2, banks.descs[0]);
+    banks.separate(3, n_expert, top_k, n_embd, n_ff, QuantType::Q5_K, QuantType::Q6_K, 200);
+    banks.separate(4, n_expert, top_k, n_embd, n_ff, QuantType::Q5_K, QuantType::Q6_K, 210);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    CHECK(!MoeExecutor::create(store, 0, 0, MoeExecutor::cache_floor_bytes(store)).ok());
 
-    // Layer 0: separate Q4_K gate/up + Q5_K down.
-    const auto l0_gate_b = make_random_quant_bank(QuantType::Q4_K, n_embd, n_ff, n_expert, 101);
-    const auto l0_up_b = make_random_quant_bank(QuantType::Q4_K, n_embd, n_ff, n_expert, 102);
-    const auto l0_down_b = make_random_quant_bank(QuantType::Q5_K, n_ff, n_embd, n_expert, 103);
-    const TensorInfo l0_gate = make_bank_tensor("l0.gate", QuantType::Q4_K, n_embd, n_ff, n_expert, l0_gate_b);
-    const TensorInfo l0_up = make_bank_tensor("l0.up", QuantType::Q4_K, n_embd, n_ff, n_expert, l0_up_b);
-    const TensorInfo l0_down = make_bank_tensor("l0.down", QuantType::Q5_K, n_ff, n_embd, n_expert, l0_down_b);
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    for (const size_t cache_bytes : {floor, floor + floor / 16}) {
+        CAPTURE(cache_bytes);
+        MoeExecutor exec = must(MoeExecutor::create(store, 0, int(max_tokens), cache_bytes));
+        CHECK(exec.max_tokens() == max_tokens);
+        exec.run(0, nullptr, nullptr, nullptr, 0, nullptr, stream.get()); // T = 0 is a no-op
+        const MoeCacheStats s0 = exec.stats(stream.get());
+        REQUIRE(s0.pools.size() == 3);
+        CHECK(s0.pools[0].slots == 2 * n_expert);
+        CHECK(s0.pools[1].slots == n_expert);
+        CHECK(s0.pools[2].slots > n_expert);
+        CHECK(s0.pools[2].slots < 2 * n_expert);
 
-    // Layer 1: fused gate_up packed from the exact same layer-0 bytes so separate vs fused can also be cross-checked.
-    const size_t l0_mat_bytes = l0_gate_b.size() / size_t(n_expert);
-    const auto l1_gu_b = pack_fused_gate_up(l0_gate_b, l0_up_b, l0_mat_bytes, n_expert);
-    const TensorInfo l1_gu = make_bank_tensor("l1.gate_up", QuantType::Q4_K, n_embd, 2 * n_ff, n_expert, l1_gu_b);
-
-    // Layer 2: separate Q5_K gate/up + Q6_K down.
-    const auto l2_gate_b = make_random_quant_bank(QuantType::Q5_K, n_embd, n_ff, n_expert, 201);
-    const auto l2_up_b = make_random_quant_bank(QuantType::Q5_K, n_embd, n_ff, n_expert, 202);
-    const auto l2_down_b = make_random_quant_bank(QuantType::Q6_K, n_ff, n_embd, n_expert, 203);
-    const TensorInfo l2_gate = make_bank_tensor("l2.gate", QuantType::Q5_K, n_embd, n_ff, n_expert, l2_gate_b);
-    const TensorInfo l2_up = make_bank_tensor("l2.up", QuantType::Q5_K, n_embd, n_ff, n_expert, l2_up_b);
-    const TensorInfo l2_down = make_bank_tensor("l2.down", QuantType::Q6_K, n_ff, n_embd, n_expert, l2_down_b);
-
-    const std::vector<MoeLayerDesc> descs = {
-        MoeLayerDesc{
-            .layer = 0, .n_expert = n_expert, .top_k = top_k, .gate = &l0_gate, .up = &l0_up, .down = &l0_down},
-        MoeLayerDesc{.layer = 1, .n_expert = n_expert, .top_k = top_k, .gate_up = &l1_gu, .down = &l0_down},
-        MoeLayerDesc{
-            .layer = 2, .n_expert = n_expert, .top_k = top_k, .gate = &l2_gate, .up = &l2_up, .down = &l2_down},
-    };
-    ExpertStore store = must(ExpertStore::load(descs, detect_cpu()));
-    MoeExecutor exec = must(MoeExecutor::create(store, 0, max_tokens));
-    CHECK(exec.max_tokens() == max_tokens);
-
-    // Invalid max_tokens rejected.
-    CHECK(!MoeExecutor::create(store, 0, 0).ok());
-
-    std::mt19937 rng(42);
-    for (const int64_t T : {int64_t(0), int64_t(1), int64_t(7), int64_t(64)}) {
-        CAPTURE(T);
-        if (T == 0) {
-            // T = 0 is a no-op and must not dereference pointers or fail.
-            exec.run(0, nullptr, nullptr, nullptr, 0, nullptr, stream.get());
-            stream.sync();
-            continue;
-        }
-
-        const auto x = random_floats(size_t(T * n_embd), uint64_t(1000 + T));
-        std::vector<int32_t> ids(size_t(T * top_k));
-        std::vector<float> weights(size_t(T * top_k));
-        for (int64_t t = 0; t < T; ++t) {
-            std::vector<int32_t> pool(n_expert);
-            for (int e = 0; e < n_expert; ++e)
-                pool[size_t(e)] = e;
-            std::shuffle(pool.begin(), pool.end(), rng);
-            float wsum = 0.0f;
-            for (int j = 0; j < top_k; ++j) {
-                ids[size_t(t * top_k + j)] = pool[size_t(j)];
-                weights[size_t(t * top_k + j)] = 0.1f + 0.1f * float(j + 1);
-                wsum += weights[size_t(t * top_k + j)];
+        std::mt19937 rng(42);
+        uint64_t seed = 1000;
+        // Decode (mmvq), few-row MMQ, all-experts prefills (MMQ) that evict in pool 2, then decode again.
+        for (const int64_t T : {1, 2, 8, 16, 64, 1, 8, 64, 2}) {
+            for (int layer : {0, 1, 2, 3, 4}) {
+                for (const bool shared : {false, true}) {
+                    CAPTURE(T);
+                    CAPTURE(layer);
+                    CAPTURE(shared);
+                    std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+                    ids[1] = -1; // an inactive route
+                    upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+                    const auto got = run(exec, layer, in, T, shared, n_embd, stream);
+                    CHECK(same_bits(got, oracle(store.host_banks(layer), in, T, shared, stream)));
+                }
             }
-            for (int j = 0; j < top_k; ++j)
-                weights[size_t(t * top_k + j)] /= wsum;
         }
-        // Mark some routes inactive (< 0), including an all-inactive token when T >= 7.
-        ids[1] = -1;
-        if (T >= 7) {
-            for (int j = 0; j < top_k; ++j)
-                ids[size_t(3 * top_k + j)] = -1;
-        }
-
-        const auto shared = random_floats(size_t(T * n_embd), uint64_t(2000 + T));
-        constexpr int64_t gate_stride = 257; // matches merged [T, 257] router + shared_scale layout
-        const auto gate_logits = random_floats(size_t(T * gate_stride), uint64_t(3000 + T));
-
-        auto d_x = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
-        auto d_ids = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
-        auto d_w = must(gpu::DeviceBuffer::create(0, weights.size() * sizeof(float)));
-        auto d_sh = must(gpu::DeviceBuffer::create(0, shared.size() * sizeof(float)));
-        auto d_gl = must(gpu::DeviceBuffer::create(0, gate_logits.size() * sizeof(float)));
-        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * n_embd) * sizeof(float)));
-        gpu::copy_async(d_x.data(), x.data(), d_x.bytes(), stream);
-        gpu::copy_async(d_ids.data(), ids.data(), d_ids.bytes(), stream);
-        gpu::copy_async(d_w.data(), weights.data(), d_w.bytes(), stream);
-        gpu::copy_async(d_sh.data(), shared.data(), d_sh.bytes(), stream);
-        gpu::copy_async(d_gl.data(), gate_logits.data(), d_gl.bytes(), stream);
-
-        std::vector<float> l0_out_routed;
-        for (int layer : {0, 1, 2}) {
-            CAPTURE(layer);
-            // Without shared expert
-            exec.run(layer, as<float>(d_x.data()), as<int32_t>(d_ids.data()), as<float>(d_w.data()), T,
-                     as<float>(d_out.data()), stream.get());
-            std::vector<float> got(size_t(T * n_embd));
-            gpu::copy_async(got.data(), d_out.data(), d_out.bytes(), stream);
-            stream.sync();
-            const auto ref = reference_moe(store.host_banks(layer), x, ids, weights, T, nullptr, nullptr, 0, stream);
-            CHECK(rel_rms(got, ref) < 1e-5);
-            if (layer == 0)
-                l0_out_routed = got;
-            if (layer == 1)
-                CHECK(rel_rms(got, l0_out_routed) < 1e-5); // fused gate_up matches separate gate + up
-
-            // With gated shared expert (strided gate_logits, matching router_and_shared_scale)
-            exec.run(layer, as<float>(d_x.data()), as<int32_t>(d_ids.data()), as<float>(d_w.data()), T,
-                     as<float>(d_out.data()), stream.get(), as<float>(d_sh.data()), as<float>(d_gl.data()),
-                     gate_stride);
-            gpu::copy_async(got.data(), d_out.data(), d_out.bytes(), stream);
-            stream.sync();
-            const auto ref_sh =
-                reference_moe(store.host_banks(layer), x, ids, weights, T, &shared, &gate_logits, gate_stride, stream);
-            CHECK(rel_rms(got, ref_sh) < 1e-5);
-        }
+        const MoeCacheStats s = exec.stats(stream.get());
+        CHECK(s.layers[0].calls == 18);
+        uint64_t pool2_misses = 0;
+        for (const auto& l : s.layers)
+            pool2_misses += l.pool == 2 ? l.misses : 0;
+        CHECK(pool2_misses > uint64_t(s.pools[2].slots)); // it evicted
     }
+}
+
+TEST_CASE("MoeExecutor counts hits and misses through eviction at and above the floor") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 8, top_k = 2;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q6_K, 300);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q6_K, 400);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    DeviceInputs in = device_inputs(4, top_k, n_embd);
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    const size_t slot_bytes = floor / n_expert; // one pool of 2 layers: the floor is E slots
+
+    struct Call {
+        int layer;
+        std::vector<int32_t> ids;
+        uint64_t misses_at_floor, misses_above; // above: 10 slots
+    };
+    const std::vector<Call> script = {
+        {0, {0, 1}, 2, 2},                   // empty slots 0, 1
+        {0, {1, 0}, 0, 0},                   // hits
+        {1, {0, 1, 2, 3, 4, 5, 6, 7}, 8, 8}, // floor: 6 empty slots, then layer 0's two; above: 8 empty slots
+        {0, {0, 1}, 2, 0},                   // floor: evicted before; above: still cached
+        {1, {7, 6, 5, 4, 3, 2, 1, 0}, 2, 0}, // floor: layer 0 took two of layer 1's slots back
+        {1, {0, 7, -1, -1}, 0, 0},           // hits with inactive routes
+    };
+    for (const bool above : {false, true}) {
+        CAPTURE(above);
+        MoeExecutor exec = must(MoeExecutor::create(store, 0, 4, above ? 10 * slot_bytes : floor));
+        CHECK(exec.stats(stream.get()).pools[0].slots == (above ? 10 : n_expert));
+        uint64_t seed = 7000, total = 0;
+        for (size_t i = 0; i < script.size(); ++i) {
+            CAPTURE(i);
+            const Call& c = script[i];
+            const int64_t T = int64_t(c.ids.size()) / top_k;
+            upload_inputs(in, c.ids, T, top_k, n_embd, ++seed, stream);
+            const auto got = run(exec, c.layer, in, T, true, n_embd, stream);
+            CHECK(same_bits(got, oracle(store.host_banks(c.layer), in, T, true, stream)));
+            const uint64_t now = misses(exec.stats(stream.get()));
+            CHECK(now - total == (above ? c.misses_above : c.misses_at_floor));
+            total = now;
+        }
+        const MoeCacheStats s = exec.stats(stream.get());
+        CHECK(s.layers[0].calls == 3);
+        CHECK(s.layers[1].calls == 3);
+        CHECK(s.layers[0].active == 6);
+        CHECK(s.layers[1].active == 18);
+    }
+}
+
+TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails below the floor") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 8, top_k = 2;
+    Banks banks(12);
+    for (int l = 0; l < 3; ++l)
+        banks.separate(l, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 500 + 10 * uint64_t(l));
+    banks.separate(3, n_expert, top_k, n_embd, n_ff, QuantType::Q5_K, QuantType::Q6_K, 600);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+
+    const auto expert_bytes = [&](int layer) {
+        const ExpertStore::LayerBanks& b = store.host_banks(layer);
+        return size_t(b.gate.matrix_bytes + b.up.matrix_bytes + b.down.matrix_bytes);
+    };
+    const size_t sa = expert_bytes(0), sb = expert_bytes(3);
+    // The one-layer pool binds: it gets a quarter of the cache and must hold E experts.
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    CHECK(floor == std::max((n_expert * sa * 4 + 2) / 3, n_expert * sb * 4));
+
+    for (const size_t cache : {floor, 3 * floor, size_t(1) << 40}) {
+        CAPTURE(cache);
+        MoeExecutor exec = must(MoeExecutor::create(store, 0, 4, cache));
+        const MoeCacheStats s = exec.stats(stream.get());
+        REQUIRE(s.pools.size() == 2);
+        CHECK(s.pools[0].layout == "Q4_K/Q4_K/Q5_K");
+        CHECK(s.pools[1].layout == "Q5_K/Q5_K/Q6_K");
+        CHECK(s.pools[0].experts == 3 * n_expert);
+        CHECK(s.pools[1].experts == n_expert);
+        CHECK(size_t(s.pools[0].slots) == std::min((cache / 4 * 3 + cache % 4 * 3 / 4) / sa, size_t(3 * n_expert)));
+        CHECK(size_t(s.pools[1].slots) == std::min(cache / 4 / sb, size_t(n_expert)));
+        CHECK((s.layers[0].pool == 0 && s.layers[2].pool == 0 && s.layers[3].pool == 1));
+    }
+
+    const auto below = MoeExecutor::create(store, 0, 4, floor - 1);
+    REQUIRE(!below.ok());
+    CAPTURE(below.error().message);
+    CHECK(below.error().message.find("pool Q5_K/Q5_K/Q6_K (layers 3)") != std::string::npos);
+    CHECK(below.error().message.find(std::to_string(floor) + " B") != std::string::npos);
+}
+
+TEST_CASE("MoeExecutor run replays from a CUDA graph like eager runs, through hits, misses and evictions") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 800);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 900);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    MoeExecutor graphed = must(MoeExecutor::create(store, 0, 4, floor));
+    MoeExecutor eager = must(MoeExecutor::create(store, 0, 4, floor));
+    DeviceInputs gin = device_inputs(4, top_k, n_embd);
+    DeviceInputs ein = device_inputs(4, top_k, n_embd);
+
+    // One decode call of layer 0, captured once; the route ids are written into its input buffer per replay.
+    upload_inputs(gin, {0, 1, 2, 3}, 1, top_k, n_embd, 1, stream);
+    gpu::Graph::begin_capture(stream);
+    graphed.run(0, as<float>(gin.x.data()), as<int32_t>(gin.ids.data()), as<float>(gin.w.data()), 1,
+                as<float>(gin.out.data()), stream.get(), as<float>(gin.sh.data()), as<float>(gin.gl.data()),
+                kGateStride);
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+    CHECK(misses(graphed.stats(stream.get())) == 0); // capturing ran nothing
+
+    std::mt19937 rng(5);
+    std::vector<int32_t> ids;
+    for (int step = 0; step < 24; ++step) {
+        CAPTURE(step);
+        // Every third step, layer 1 routes every expert eagerly on both executors, evicting layer 0's experts.
+        if (step % 3 == 2) {
+            const std::vector<int32_t> all = routes(4, top_k, n_expert, rng);
+            upload_inputs(gin, all, 4, top_k, n_embd, 500 + uint64_t(step), stream);
+            upload_inputs(ein, all, 4, top_k, n_embd, 500 + uint64_t(step), stream);
+            CHECK(same_bits(run(graphed, 1, gin, 4, false, n_embd, stream),
+                            run(eager, 1, ein, 4, false, n_embd, stream)));
+        }
+        // Repeat the previous routes now and then, so some replays are all hits.
+        if (ids.empty() || step % 4 != 1)
+            ids = routes(1, top_k, n_expert, rng);
+        upload_inputs(gin, ids, 1, top_k, n_embd, 100 + uint64_t(step), stream);
+        upload_inputs(ein, ids, 1, top_k, n_embd, 100 + uint64_t(step), stream);
+        graph.launch(stream, uint64_t(step));
+        const auto got = download(gin.out, size_t(n_embd), stream);
+        CHECK(same_bits(got, run(eager, 0, ein, 1, true, n_embd, stream)));
+        CHECK(same_bits(got, oracle(store.host_banks(0), ein, 1, true, stream)));
+    }
+    const MoeCacheStats g = graphed.stats(stream.get()), e = eager.stats(stream.get());
+    for (int l : {0, 1}) {
+        CHECK(g.layers[size_t(l)].calls == e.layers[size_t(l)].calls);
+        CHECK(g.layers[size_t(l)].active == e.layers[size_t(l)].active);
+        CHECK(g.layers[size_t(l)].misses == e.layers[size_t(l)].misses);
+    }
+    CHECK(g.layers[0].calls == 24);
+    CHECK(g.layers[0].misses > 4);                  // layer 0 refetched after evictions
+    CHECK(g.layers[0].misses < g.layers[0].active); // and hit sometimes
 }

@@ -1,6 +1,8 @@
 // Per-layer isolation parity (all 40 trunk layers), full end-to-end forward parity
 // (single-shot vs chunked prefill + decode), code-dump spot-check (GDN chunked, QSA, head),
 // and --debug dump=layers smoke test against the llama.cpp dumps.
+// All of it with the expert cache at its floor, and an evicting cache bit-identical to one that never
+// evicts.
 
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <doctest.h>
 #include <filesystem>
 #include <format>
@@ -205,7 +208,8 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
 
     ExpertStore store = must(ExpertStore::load(q.moe_layers(), detect_cpu()));
     constexpr int kMaxTokens = 64; // covers short (54) and code spot-check (64)
-    MoeExecutor moe = must(MoeExecutor::create(store, 0, kMaxTokens));
+    // The expert cache at its floor, so every section below also runs through evictions.
+    MoeExecutor moe = must(MoeExecutor::create(store, 0, kMaxTokens, MoeExecutor::cache_floor_bytes(store)));
     KvPool kv = must(KvPool::create(0, c.kv_geometry(64), 4));
     StateSlots states = must(StateSlots::create(0, c.state_layout(), 2));
     RowStore ple_rows = must(RowStore::open(*q.weights().global.ple_table, model_paths[1], 4));
@@ -555,5 +559,74 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
         std::printf("[layer_parity] Generation smoke (16 greedy tokens): \"%s\"\n", generated.c_str());
         CHECK(!generated.empty());
         CHECK(generated.find("Paris") != std::string::npos);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Expert cache: 4 prefill + 8 decode tokens through the floor cache (warm from the sections above, evicting)
+    //    and through a 9 GiB cache that never evicts (each pool's share holds 12 tokens x 8 routes per layer) give
+    //    bit-identical logits.
+    // -------------------------------------------------------------------------
+    {
+        constexpr int kPrefill = 4, kDecode = 8, kSeq = kPrefill + kDecode;
+        MoeExecutor big = must(MoeExecutor::create(store, 0, kMaxTokens, size_t(9) << 30));
+        const auto run_seq = [&](MoeExecutor& exec) {
+            const ModelRuntime r{.moe = &exec, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+            states.reset(slot1, stream);
+            std::vector<float> logits(size_t(kSeq * c.n_vocab));
+            StepPlan p;
+            p.tokens = std::span(short_dump.tokens()).subspan(0, kPrefill);
+            p.seqs = {{.state_slot = slot1,
+                       .first_token = 0,
+                       .n_tokens = kPrefill,
+                       .start_pos = 0,
+                       .kv_pages = pages1,
+                       .ple_prev_tokens = {}}};
+            p.all_logits = true;
+            gpu::copy_async(logits.data(), must(q.forward(p, r, stream.get())),
+                            size_t(kPrefill * c.n_vocab) * sizeof(float), stream);
+            for (int pos = kPrefill; pos < kSeq; ++pos) {
+                p.tokens = std::span(short_dump.tokens()).subspan(size_t(pos), 1);
+                p.seqs = {
+                    {.state_slot = slot1,
+                     .first_token = 0,
+                     .n_tokens = 1,
+                     .start_pos = pos,
+                     .kv_pages = pages1,
+                     .ple_prev_tokens = std::span(short_dump.tokens()).subspan(size_t(pos - prev_k), size_t(prev_k))}};
+                p.all_logits = false;
+                gpu::copy_async(logits.data() + size_t(pos * c.n_vocab), must(q.forward(p, r, stream.get())),
+                                size_t(c.n_vocab) * sizeof(float), stream);
+            }
+            stream.sync();
+            return logits;
+        };
+        // Misses per pool between two snapshots. A pool that missed more than its slots evicted; a fresh pool fills its
+        // empty slots first, so one that missed at most its slots never evicted.
+        const auto pool_misses = [](const MoeCacheStats& before, const MoeCacheStats& after) {
+            std::vector<uint64_t> m(after.pools.size(), 0);
+            for (size_t l = 0; l < after.layers.size(); ++l)
+                if (after.layers[l].pool >= 0)
+                    m[size_t(after.layers[l].pool)] += after.layers[l].misses - before.layers[l].misses;
+            return m;
+        };
+        const MoeCacheStats floor0 = moe.stats(stream.get());
+        const MoeCacheStats big0 = big.stats(stream.get());
+        const std::vector<float> at_floor = run_seq(moe);
+        const std::vector<float> never = run_seq(big);
+        const MoeCacheStats floor1 = moe.stats(stream.get());
+        const MoeCacheStats big1 = big.stats(stream.get());
+        const auto mf = pool_misses(floor0, floor1);
+        const auto mb = pool_misses(big0, big1);
+        bool floor_evicted = false;
+        for (size_t pi = 0; pi < big1.pools.size(); ++pi) {
+            CAPTURE(pi);
+            std::printf("[layer_parity] Cache pool %s: floor %d slots, %llu misses; 9 GiB %d slots, %llu misses\n",
+                        big1.pools[pi].layout.c_str(), floor1.pools[pi].slots, (unsigned long long)mf[pi],
+                        big1.pools[pi].slots, (unsigned long long)mb[pi]);
+            floor_evicted = floor_evicted || mf[pi] > uint64_t(floor1.pools[pi].slots);
+            CHECK(mb[pi] <= uint64_t(big1.pools[pi].slots));
+        }
+        CHECK(floor_evicted);
+        CHECK(std::memcmp(at_floor.data(), never.data(), at_floor.size() * sizeof(float)) == 0);
     }
 }

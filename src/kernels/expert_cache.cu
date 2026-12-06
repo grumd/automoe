@@ -1,0 +1,230 @@
+// kernels::expert_cache_classify and kernels::expert_cache_fetch.
+
+#include "base/log.h"
+#include "gpu/device.h"
+#include "kernels/expert_cache.h"
+
+#include <climits>
+#include <cstdint>
+
+namespace am::kernels {
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kClassifyThreads = 1024;
+constexpr int kClassifyWarps = kClassifyThreads / kWarp;
+constexpr unsigned kFullMask = 0xffffffffu;
+static_assert(kClassifyWarps == kWarp, "block_argmin reduces one value per warp in one warp");
+
+// Lexicographic min of (usage, slot) over the block; the result is valid in thread 0.
+__device__ void block_argmin(uint64_t& u, int& s, uint64_t* warp_u, int* warp_s) {
+    const int lane = int(threadIdx.x) % kWarp;
+    const int warp = int(threadIdx.x) / kWarp;
+    for (int off = kWarp / 2; off > 0; off /= 2) {
+        const uint64_t ou = __shfl_down_sync(kFullMask, u, off);
+        const int os = __shfl_down_sync(kFullMask, s, off);
+        if (ou < u || (ou == u && os < s)) {
+            u = ou;
+            s = os;
+        }
+    }
+    if (lane == 0) {
+        warp_u[warp] = u;
+        warp_s[warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        u = warp_u[lane];
+        s = warp_s[lane];
+        for (int off = kWarp / 2; off > 0; off /= 2) {
+            const uint64_t ou = __shfl_down_sync(kFullMask, u, off);
+            const int os = __shfl_down_sync(kFullMask, s, off);
+            if (ou < u || (ou == u && os < s)) {
+                u = ou;
+                s = os;
+            }
+        }
+    }
+}
+
+// Shared memory: active[n_expert] flags, slot[n_expert] (the slot of each active expert after the call),
+// miss[n_expert] (the missed experts in expert order).
+__global__ void __launch_bounds__(kClassifyThreads)
+    k_expert_cache_classify(ExpertCacheTables t, int key_base, int n_expert, const int32_t* __restrict__ ids,
+                            int n_routes, int32_t* __restrict__ slot_ids, ExpertFetchList fetch,
+                            uint64_t* __restrict__ stats) {
+    extern __shared__ int32_t smem[];
+    int32_t* active = smem;
+    int32_t* slot = active + n_expert;
+    int32_t* miss = slot + n_expert;
+    __shared__ uint64_t s_step;
+    __shared__ int warp_count[kClassifyWarps];
+    __shared__ uint64_t warp_u[kClassifyWarps];
+    __shared__ int warp_s[kClassifyWarps];
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid % kWarp;
+    const int warp = tid / kWarp;
+    for (int e = tid; e < n_expert; e += kClassifyThreads)
+        active[e] = 0;
+    if (tid == 0) {
+        s_step = *t.step + 1;
+        *t.step = s_step;
+    }
+    __syncthreads();
+    for (int r = tid; r < n_routes; r += kClassifyThreads) {
+        if (ids[r] >= 0)
+            atomicExch(&active[ids[r]], 1);
+    }
+    __syncthreads();
+    const uint64_t step = s_step;
+
+    // Hits are stamped; misses are listed in expert order (a ballot scan per 1024 experts).
+    int n_miss = 0;
+    int n_active = 0;
+    for (int e0 = 0; e0 < n_expert; e0 += kClassifyThreads) {
+        const int e = e0 + tid;
+        const bool is_active = e < n_expert && active[e] != 0;
+        const int s = is_active ? t.slot_of[key_base + e] : -1;
+        if (s >= 0)
+            t.usage[s] = step;
+        if (e < n_expert)
+            slot[e] = s;
+        const bool is_miss = is_active && s < 0;
+        const unsigned ballot = __ballot_sync(kFullMask, is_miss);
+        if (lane == 0)
+            warp_count[warp] = __popc(ballot);
+        n_active += __syncthreads_count(is_active);
+        int offset = 0;
+        int total = 0;
+        for (int w = 0; w < kClassifyWarps; ++w) {
+            offset += w < warp ? warp_count[w] : 0;
+            total += warp_count[w];
+        }
+        if (is_miss)
+            miss[n_miss + offset + __popc(ballot & ((1u << lane) - 1))] = e;
+        n_miss += total;
+        __syncthreads();
+    }
+
+    // Every miss is fetched for now; a fetch credit could pick fewer and leaves the rest at slot -1 for the CPU.
+    const int n_fetch = n_miss;
+    for (int i = 0; i < n_fetch; ++i) {
+        uint64_t best_u = UINT64_MAX;
+        int best_s = INT_MAX;
+        for (int s = tid; s < t.n_slots; s += kClassifyThreads) {
+            const uint64_t u = t.usage[s];
+            if (u < step && u < best_u) {
+                best_u = u;
+                best_s = s;
+            }
+        }
+        block_argmin(best_u, best_s, warp_u, warp_s);
+        if (tid == 0) {
+            if (best_s == INT_MAX)
+                __trap(); // below the floor: create() rules this out
+            const int e = miss[i];
+            const int old = t.owner[best_s];
+            if (old >= 0)
+                t.slot_of[old] = -1;
+            t.owner[best_s] = key_base + e;
+            t.slot_of[key_base + e] = best_s;
+            t.usage[best_s] = step;
+            fetch.slots[i] = best_s;
+            fetch.experts[i] = e;
+            slot[e] = best_s;
+        }
+        __syncthreads();
+    }
+
+    for (int r = tid; r < n_routes; r += kClassifyThreads)
+        slot_ids[r] = ids[r] >= 0 ? slot[ids[r]] : -1;
+    if (tid == 0) {
+        *fetch.count = n_fetch;
+        stats[0] += 1;
+        stats[1] += uint64_t(n_active);
+        stats[2] += uint64_t(n_miss);
+    }
+}
+
+constexpr int kFetchThreads = 256;
+constexpr int kFetchUnroll = 4; // 16-byte loads in flight per thread, to cover the PCIe latency
+constexpr uint64_t kChunkWords = uint64_t(kFetchThreads) * kFetchUnroll;
+
+struct FetchArgs {
+    ExpertMatrixCopy m[kMaxExpertMatrices];
+    uint64_t chunks[kMaxExpertMatrices]; // 16 KiB chunks per matrix
+    uint64_t chunks_per_expert;
+};
+
+// Blocks take 16 KiB chunks of the flattened (fetch, matrix, chunk) list in turn.
+__global__ void __launch_bounds__(kFetchThreads)
+    k_expert_cache_fetch(FetchArgs a, const int32_t* __restrict__ slots, const int32_t* __restrict__ experts,
+                         const int32_t* __restrict__ count) {
+    const uint64_t n_chunks = uint64_t(*count) * a.chunks_per_expert;
+    for (uint64_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+        const uint64_t i = c / a.chunks_per_expert;
+        uint64_t chunk = c % a.chunks_per_expert;
+        int p = 0;
+        while (chunk >= a.chunks[p]) {
+            chunk -= a.chunks[p];
+            ++p;
+        }
+        const ExpertMatrixCopy& m = a.m[p];
+        const auto* src =
+            reinterpret_cast<const uint4*>(static_cast<const char*>(m.src) + uint64_t(experts[i]) * m.bytes);
+        auto* dst = reinterpret_cast<uint4*>(static_cast<char*>(m.dst) + uint64_t(slots[i]) * m.bytes);
+        const uint64_t n_words = m.bytes / 16;
+        const uint64_t w0 = chunk * kChunkWords + threadIdx.x;
+        uint4 v[kFetchUnroll];
+#pragma unroll
+        for (int k = 0; k < kFetchUnroll; ++k) {
+            const uint64_t w = w0 + uint64_t(k) * kFetchThreads;
+            if (w < n_words)
+                v[k] = src[w];
+        }
+#pragma unroll
+        for (int k = 0; k < kFetchUnroll; ++k) {
+            const uint64_t w = w0 + uint64_t(k) * kFetchThreads;
+            if (w < n_words)
+                dst[w] = v[k];
+        }
+    }
+}
+
+} // namespace
+
+void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
+                           int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
+                           cudaStream_t stream) {
+    if (n_routes <= 0)
+        return;
+    if (n_expert < 1 || pool_layer < 0 || tables.n_slots < n_expert)
+        fatal("expert_cache_classify: {} slots for {} experts (pool layer {})", tables.n_slots, n_expert, pool_layer);
+    const size_t smem = 3 * size_t(n_expert) * sizeof(int32_t);
+    if (smem > gpu::current_device_info().smem_per_block)
+        fatal("expert_cache_classify: {} experts need {} B of shared memory", n_expert, smem);
+    k_expert_cache_classify<<<1, kClassifyThreads, smem, stream>>>(tables, pool_layer * n_expert, n_expert, ids,
+                                                                   n_routes, slot_ids, fetch, stats);
+    gpu::check_last_error("expert_cache_classify");
+}
+
+void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const ExpertFetchList& fetch, int n_blocks,
+                        cudaStream_t stream) {
+    if (n_matrices < 1 || n_matrices > kMaxExpertMatrices || n_blocks < 1)
+        fatal("expert_cache_fetch: {} matrices, {} blocks", n_matrices, n_blocks);
+    FetchArgs a{};
+    for (int p = 0; p < n_matrices; ++p) {
+        const ExpertMatrixCopy& m = matrices[p];
+        if (m.bytes == 0 || m.bytes % 16 != 0 || uintptr_t(m.src) % 16 != 0 || uintptr_t(m.dst) % 16 != 0)
+            fatal("expert_cache_fetch: matrix {} of {} B is not in 16-byte words", p, m.bytes);
+        a.m[p] = m;
+        a.chunks[p] = (m.bytes / 16 + kChunkWords - 1) / kChunkWords;
+        a.chunks_per_expert += a.chunks[p];
+    }
+    k_expert_cache_fetch<<<n_blocks, kFetchThreads, 0, stream>>>(a, fetch.slots, fetch.experts, fetch.count);
+    gpu::check_last_error("expert_cache_fetch");
+}
+
+} // namespace am::kernels

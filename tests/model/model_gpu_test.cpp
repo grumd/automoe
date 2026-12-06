@@ -285,7 +285,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     am::Qwen4 q = must(am::Qwen4::load(model, 0));
     const am::Qwen4Config& c = q.config();
     am::ExpertStore store = must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu()));
-    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, 16));
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, 16, am::MoeExecutor::cache_floor_bytes(store)));
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(16), 8));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
     am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, path, 1));

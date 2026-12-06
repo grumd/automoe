@@ -12,6 +12,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/expert_cache.h"
 #include "kernels/gdn.h"
 #include "kernels/hc.h"
 #include "kernels/kernels.h"

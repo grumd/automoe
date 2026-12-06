@@ -37,7 +37,7 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/ops_test.cpp kernels/hc_test.cpp kernels/gdn_test.cpp
-    kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
+    kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp kernels/expert_cache_test.cpp
   DEPS kernels LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp DEPS runtime LABELS unit)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime LABELS gpu)
