@@ -100,6 +100,7 @@ struct Tokenizer::Impl {
     std::vector<std::string> merges;
     std::unordered_map<MergeKey, int, MergeHash> ranks;
     std::vector<int32_t> specials; // longest text first
+    std::vector<int32_t> eog;      // end of generation, sorted
     int32_t eos = -1;
     std::optional<int32_t> bos;
     bool add_bos = false;
@@ -279,6 +280,21 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
     if (t.add_bos && !t.bos)
         return make_error("tokenizer: add_bos_token is set but tokenizer.ggml.bos_token_id is missing");
 
+    // End of generation as llama.cpp's llama_vocab sets it for this family: EOS, EOT and EOM, the ChatML ends and
+    // the FIM pad, repo and file separator tokens.
+    t.eog.push_back(t.eos);
+    for (const char* key : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
+        AM_TRY(const std::optional<int32_t> id, token_id(key));
+        if (id)
+            t.eog.push_back(*id);
+    }
+    for (std::string_view text :
+         {"<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|fim_repo|>", "<|repo_name|>", "<|file_sep|>"})
+        if (const int32_t id = t.find(text); id >= 0)
+            t.eog.push_back(id);
+    std::ranges::sort(t.eog);
+    t.eog.erase(std::unique(t.eog.begin(), t.eog.end()), t.eog.end());
+
     for (size_t i = 0; i < n; ++i)
         if (t.types[i] == TokenType::Control || t.types[i] == TokenType::UserDefined ||
             t.types[i] == TokenType::Unknown)
@@ -354,6 +370,9 @@ int32_t Tokenizer::vocab_size() const {
 }
 int32_t Tokenizer::eos() const {
     return impl_->eos;
+}
+const std::vector<int32_t>& Tokenizer::end_of_generation() const {
+    return impl_->eog;
 }
 std::optional<int32_t> Tokenizer::bos() const {
     return impl_->bos;

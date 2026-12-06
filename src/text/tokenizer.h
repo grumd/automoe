@@ -35,6 +35,9 @@ public:
     int32_t vocab_size() const;
     int32_t eos() const;
     std::optional<int32_t> bos() const;
+    // The tokens that end a reply, as llama.cpp sets them for this vocab: EOS, EOT and EOM where the GGUF names them,
+    // <|im_end|>, <|endoftext|> and the FIM pad, repo and file-separator tokens. Sorted.
+    const std::vector<int32_t>& end_of_generation() const;
     // Control, user-defined and unknown tokens: the ones encode() matches as text when parse_special is set.
     bool is_special(int32_t id) const;
     std::optional<int32_t> id_of(std::string_view special_text) const; // nullopt unless it names a special token

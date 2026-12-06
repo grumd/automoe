@@ -1,13 +1,16 @@
-// Tokenizer, Detokenizer and ChatTemplate on small synthetic vocabularies and templates.
+// Tokenizer, Detokenizer and ChatTemplate on small synthetic vocabularies and templates, and the Qwen output parser.
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
+#include "text/qwen_output.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
 #include <algorithm>
 #include <doctest.h>
+#include <format>
 #include <string>
+#include <utility>
 #include <vector>
 
 using am::test::must;
@@ -269,4 +272,193 @@ TEST_CASE("chat template errors come back as errors") {
     CHECK_FALSE(am::ChatTemplate::from_gguf(broken, t).ok());
     am::test::TempDir dir3;
     CHECK_FALSE(am::ChatTemplate::from_gguf(vocab_model(dir3), t).ok()); // no tokenizer.chat_template
+}
+
+TEST_CASE("the tokenizer's end-of-generation set has EOS") {
+    am::test::TempDir dir;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(vocab_model(dir)));
+    CHECK(t.end_of_generation() == std::vector<int32_t>{IM_END});
+}
+
+// The Qwen output parser. Expected values were checked against llama.cpp's parser (tools/fixtures/parse_oracle).
+namespace {
+
+using Json = nlohmann::ordered_json;
+
+const Json parser_tools = Json::parse(R"([
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+        "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+    {"type": "function", "function": {"name": "set_alarm", "parameters": {"type": "object",
+        "properties": {"hour": {"type": "integer"}, "enabled": {"type": "boolean"}, "options": {"type": "object"}},
+        "required": ["hour", "enabled", "options"]}}},
+    {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object",
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}
+])");
+
+std::string call(std::string_view name, const std::vector<std::pair<std::string, std::string>>& params) {
+    std::string s = std::format("<tool_call>\n<function={}>\n", name);
+    for (const auto& [k, v] : params)
+        s += std::format("<parameter={}>\n{}\n</parameter>\n", k, v);
+    return s + "</function>\n</tool_call>";
+}
+
+const std::string paris = call("get_weather", {{"city", "Paris"}});
+
+// Both modes give the same result on finished text.
+am::ParsedMessage parse(std::string_view text, bool open, const Json& tools = Json()) {
+    am::ParsedMessage m = am::parse_qwen_output(text, open, tools, true);
+    const am::ParsedMessage partial = am::parse_qwen_output(text, open, tools, false);
+    CHECK(partial.reasoning == m.reasoning);
+    CHECK(partial.content == m.content);
+    CHECK(partial.tool_calls.size() == m.tool_calls.size());
+    return m;
+}
+
+void check_calls(const am::ParsedMessage& m, const std::vector<std::pair<std::string, std::string>>& calls) {
+    REQUIRE(m.tool_calls.size() == calls.size());
+    for (size_t i = 0; i < calls.size(); ++i) {
+        CHECK(m.tool_calls[i].name == calls[i].first);
+        CHECK(m.tool_calls[i].arguments_json == calls[i].second);
+    }
+}
+
+} // namespace
+
+TEST_CASE("the parser splits reasoning from content") {
+    SUBCASE("plain content") {
+        const am::ParsedMessage m = parse("Hello world.", false);
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "Hello world.");
+    }
+    SUBCASE("reasoning open, then closed") {
+        const am::ParsedMessage m = parse("Let me think.\n</think>\n\nParis.", true);
+        CHECK(m.reasoning == "Let me think.");
+        CHECK(m.content == "Paris.");
+    }
+    SUBCASE("reasoning that never closes") {
+        const am::ParsedMessage m = parse("Still thinking", true);
+        CHECK(m.reasoning == "Still thinking");
+        CHECK(m.content.empty());
+    }
+    SUBCASE("empty reasoning") {
+        for (const char* text : {"\n</think>\n\nHi", "</think>Hi"}) {
+            CAPTURE(text);
+            const am::ParsedMessage m = parse(text, true);
+            CHECK(m.reasoning.empty());
+            CHECK(m.content == "Hi");
+        }
+    }
+    SUBCASE("with reasoning off, think tags are content") {
+        CHECK(parse("<think>x</think>y", false).content == "<think>x</think>y");
+    }
+}
+
+TEST_CASE("the parser reads tool calls, typed by their schema") {
+    SUBCASE("a single call") {
+        const am::ParsedMessage m = parse(paris, false, parser_tools);
+        CHECK(m.content.empty());
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+    }
+    SUBCASE("parallel calls") {
+        const am::ParsedMessage m = parse(paris + "\n" + call("get_weather", {{"city", "Tokyo"}}), false, parser_tools);
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}, {"get_weather", R"({"city":"Tokyo"})"}});
+    }
+    SUBCASE("content, then a call") {
+        const am::ParsedMessage m = parse("Sure.\n\n" + paris, false, parser_tools);
+        CHECK(m.content == "Sure.");
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+    }
+    SUBCASE("a call after reasoning") {
+        const am::ParsedMessage m = parse("Check.\n</think>\n\n" + paris, true, parser_tools);
+        CHECK(m.reasoning == "Check.");
+        CHECK(m.content.empty());
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+    }
+    SUBCASE("reasoning ended by <tool_call>") {
+        const am::ParsedMessage m = parse("I need weather" + paris, true, parser_tools);
+        CHECK(m.reasoning == "I need weather");
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+    }
+    SUBCASE("typed parameters") {
+        const am::ParsedMessage m = parse(
+            call("set_alarm", {{"hour", "7"}, {"enabled", "true"}, {"options", R"({"snooze": 5, "label": "work"})"}}),
+            false, parser_tools);
+        check_calls(m, {{"set_alarm", R"({"hour":7,"enabled":true,"options":{"snooze": 5, "label": "work"}})"}});
+    }
+    SUBCASE("a multi-line string value") {
+        const am::ParsedMessage m = parse(
+            call("write_file", {{"path", "a.txt"}, {"content", "line 1\n  line 2\n\nline 4"}}), false, parser_tools);
+        check_calls(m, {{"write_file", R"({"path":"a.txt","content":"line 1\n  line 2\n\nline 4"})"}});
+    }
+    SUBCASE("without tools, a call is content") {
+        const am::ParsedMessage m = parse(paris, false);
+        CHECK(m.content == paris);
+        CHECK(m.tool_calls.empty());
+    }
+}
+
+TEST_CASE("malformed tool calls are handled as llama.cpp does") {
+    SUBCASE("text after the calls is dropped") {
+        const am::ParsedMessage m = parse(paris + "\nDone.", false, parser_tools);
+        CHECK(m.content.empty());
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+    }
+    SUBCASE("an unclosed call keeps what it has") {
+        check_calls(
+            parse("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n", false, parser_tools),
+            {{"get_weather", R"({"city":"Paris")"}});
+        check_calls(parse("<tool_call>\n<function=get_weather>\n<parameter=city>\nPar", false, parser_tools),
+                    {{"get_weather", R"({"city":"Par)"}});
+    }
+    SUBCASE("an unknown function or a mistyped value drops the calls from there on") {
+        const am::ParsedMessage unknown = parse(call("nope", {{"city", "Paris"}}), false, parser_tools);
+        CHECK(unknown.content.empty());
+        CHECK(unknown.tool_calls.empty());
+        check_calls(parse(paris + "\n" + call("nope", {{"city", "x"}}), false, parser_tools),
+                    {{"get_weather", R"({"city":"Paris"})"}});
+        const am::ParsedMessage typed =
+            parse(call("set_alarm", {{"hour", "seven"}, {"enabled", "true"}, {"options", "{}"}}), false, parser_tools);
+        CHECK(typed.content.empty());
+        CHECK(typed.tool_calls.empty());
+    }
+}
+
+TEST_CASE("every prefix parses to a prefix of the final message") {
+    const std::string full =
+        "Let me check both.\n</think>\n\nI'll look it up.\n\n" + paris + "\n" +
+        call("set_alarm", {{"hour", "12"}, {"enabled", "false"}, {"options", R"({"label": "a\nb", "n": [1, 2.5]})"}}) +
+        "\n" + call("write_file", {{"path", "x"}, {"content", "a\n</parameter\nb"}});
+    const am::ParsedMessage final_msg = am::parse_qwen_output(full, true, parser_tools, true);
+    REQUIRE(final_msg.tool_calls.size() == 3);
+    CHECK(final_msg.reasoning == "Let me check both.");
+    CHECK(final_msg.content == "I'll look it up.");
+    CHECK(final_msg.tool_calls[2].arguments_json == R"({"path":"x","content":"a\n</parameter\nb"})");
+
+    am::ParsedMessage prev;
+    for (size_t n = 0; n <= full.size(); ++n) {
+        CAPTURE(n);
+        const am::ParsedMessage m =
+            am::parse_qwen_output(std::string_view(full).substr(0, n), true, parser_tools, false);
+        // No partial tag is ever shown: what a prefix shows is in the final message, and nothing shown is taken back.
+        CHECK(final_msg.reasoning.starts_with(m.reasoning));
+        CHECK(final_msg.content.starts_with(m.content));
+        CHECK(m.reasoning.starts_with(prev.reasoning));
+        CHECK(m.content.starts_with(prev.content));
+        REQUIRE(m.tool_calls.size() <= final_msg.tool_calls.size());
+        REQUIRE(m.tool_calls.size() >= prev.tool_calls.size());
+        for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == final_msg.tool_calls[i].name);
+            CHECK(final_msg.tool_calls[i].arguments_json.starts_with(m.tool_calls[i].arguments_json));
+            if (i < prev.tool_calls.size())
+                CHECK(m.tool_calls[i].arguments_json.starts_with(prev.tool_calls[i].arguments_json));
+        }
+        prev = m;
+    }
+}
+
+TEST_CASE("only the parser's tags are output tags") {
+    for (const char* tag : {"<think>", "</think>", "<tool_call>", "</tool_call>"})
+        CHECK(am::is_qwen_output_tag(tag));
+    for (const char* other : {"<|im_end|>", "<|endoftext|>", "<tool_response>", "think"})
+        CHECK_FALSE(am::is_qwen_output_tag(other));
 }
