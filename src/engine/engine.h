@@ -68,7 +68,8 @@ struct EngineOptions {
     int max_seqs = 8;                  // the cap, lowered at startup when the states don't fit
     int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)
     int kv_step_tokens = 16384;        // elastic KV growth/hysteresis step (not a CLI flag)
-    int max_chunk = 2048;              // prefill chunk: Lowtide's standing prefill reserve
+    int max_chunk = 16384;             // solo prefill chunk ceiling (elastic workspace borrowed from ChunkPool)
+    int concurrent_max_chunk = 2048;   // prefill chunk cap while other sequences are decoding
     uint64_t cache_bytes = 0;          // --debug cache-mib: cap expert cache instead of using all remaining chunks
     std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
     bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
@@ -108,6 +109,7 @@ struct ElasticSnapshot {
     uint64_t mapped_kv_bytes = 0;
     uint64_t mapped_state_bytes = 0;
     uint64_t mapped_cache_bytes = 0;
+    uint64_t mapped_prefill_bytes = 0;
     uint64_t free_chunks = 0;
 };
 

@@ -83,16 +83,18 @@ struct Engine::Impl {
     MemoryPlan plan;
     int64_t n_vocab = 0;
     int n_prev = 0; // PLE n-gram predecessors per token
-    int max_step_tokens = 0;
+    int concurrent_max_chunk = 0;
+    int prefill_max_tokens = 0;
     int kv_step_pages = 0;
     int initial_kv_pages = 0;
     size_t cache_cap_bytes = 0; // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
     std::string dump_dir;       // --debug dump: served steps only, not the warm-up
+    // Declaration order matters: model, kv, states, moe hold VirtualBuffers into chunk_pool and must be destroyed
+    // before it.
+    std::optional<gpu::ChunkPool> chunk_pool;
     std::optional<Qwen4> model;
     std::optional<ExpertStore> store;
     std::optional<RowStore> ple_rows;
-    // Declaration order matters: kv, states, moe hold VirtualBuffers into chunk_pool and must be destroyed before it.
-    std::optional<gpu::ChunkPool> chunk_pool;
     std::optional<KvPool> kv;
     std::optional<StateSlots> states;
     std::optional<MoeExecutor> moe; // after store and chunk_pool
@@ -119,6 +121,8 @@ struct Engine::Impl {
     // Engine thread only.
     std::vector<Sequence> running; // oldest first
     bool last_was_prefill = false;
+    int cur_prefill_tokens = 0;
+    bool cur_prefill_streamed = false;
     std::vector<Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
     std::vector<int32_t> step_prev;
@@ -128,11 +132,18 @@ struct Engine::Impl {
     ModelRuntime runtime() {
         return {.moe = &*moe, .kv = &*kv, .states = &*states, .ple_rows = ple_rows ? &*ple_rows : nullptr};
     }
-    StepLimits limits(int max_seqs, int max_context) const {
-        return {.max_tokens = max_step_tokens,
+    StepLimits decode_limits(int max_seqs, int max_context) const {
+        return {.max_tokens = max_seqs,
                 .max_seqs = max_seqs,
                 .max_context = max_context,
                 .max_logit_rows = max_seqs,
+                .page_tokens = kPageTokens};
+    }
+    StepLimits prefill_limits(int max_tokens, int max_context) const {
+        return {.max_tokens = max_tokens,
+                .max_seqs = 1,
+                .max_context = max_context,
+                .max_logit_rows = 1,
                 .page_tokens = kPageTokens};
     }
     StepShape decode_shape(int n_seqs, int max_context) const {
@@ -143,9 +154,13 @@ struct Engine::Impl {
     Status capture_decode_graphs(int max_context);
     Result<std::span<const int32_t>> run_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
                                               bool decode, int max_context, bool served = true);
-    Status warm_up(int max_context);
+    Status warm_up(int max_context, int warm_prefill, bool warm_stream);
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
+    size_t prefill_workspace_chunks(int chunk_tokens, bool streamed) const;
+    int choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed) const;
+    Status prepare_prefill_workspace(int chunk_tokens, bool streamed);
+    void return_prefill_workspace();
     void record_snapshot();
     bool ensure_elastic_capacity(int needed_pages, int needed_slots);
     void shrink_at_idle();
@@ -251,10 +266,11 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     return std::span<const int32_t>(sampled_ids, params.size());
 }
 
-// The largest prefill chunk at position 0, then a decode step of every sequence count at the deepest positions with
-// greedy and stochastic rows, through the decode graphs when they are on. Uses mapped pages modulo kv->n_pages() so
-// warm-up exercises the full max_context indexer path without mapping the entire KV VA.
-Status Engine::Impl::warm_up(int max_context) {
+// A warm-up prefill chunk at position 0 (mapping and releasing elastic prefill buffers), then a decode step of every
+// sequence count at the deepest positions with greedy and stochastic rows, through the decode graphs when they are on.
+// Uses mapped pages modulo kv->n_pages() so warm-up exercises the full max_context indexer path without mapping the
+// entire KV VA.
+Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream) {
     const int n_seqs = plan.max_seqs;
     const int mapped_pages = kv->n_pages();
     const int total_pages = (max_context + kPageTokens - 1) / kPageTokens;
@@ -264,13 +280,15 @@ Status Engine::Impl::warm_up(int max_context) {
     for (int slot = 0; slot < n_seqs; ++slot)
         states->reset(slot, *stream);
 
-    const int n = std::min(plan.max_chunk, mapped_pages * kPageTokens);
+    const int n = std::min(warm_prefill, mapped_pages * kPageTokens);
     std::vector<int32_t> tokens(size_t(std::max(n, n_seqs)), 0);
     const std::vector<int32_t> prev(size_t(n_prev), 0);
     std::vector<kernels::SamplingParams> sampling(static_cast<size_t>(n_seqs));
     for (size_t i = 0; i < sampling.size(); i += 2)
         sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
 
+    AM_CHECK(model->resize_prefill(n));
+    AM_CHECK(moe->resize_prefill(n, warm_stream));
     StepPlan p;
     p.tokens = std::span(tokens).first(size_t(n));
     p.seqs = {{.state_slot = 0,
@@ -281,6 +299,10 @@ Status Engine::Impl::warm_up(int max_context) {
                .ple_prev_tokens = {}}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
+    // Release elastic prefill buffers before decode graph capture and replay.
+    stream->sync();
+    AM_CHECK(model->resize_prefill(0));
+    AM_CHECK(moe->resize_prefill(0, false));
 
     if (use_graphs)
         AM_CHECK(capture_decode_graphs(max_context));
@@ -329,6 +351,119 @@ size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
     return lo;
 }
 
+size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed) const {
+    const size_t mc = model->prefill_chunks_for(chunk_tokens);
+    const size_t ec = moe->prefill_chunks_for(chunk_tokens, streamed);
+    if (mc == SIZE_MAX || ec == SIZE_MAX)
+        return SIZE_MAX;
+    return mc + ec;
+}
+
+// Chooses the largest prefill chunk up to min(remaining, cap) that fits free chunks plus borrowable expert cache
+// chunks above the cache floor. Picks exact `remaining` when it fits so we never over-borrow.
+int Engine::Impl::choose_prefill_chunk(int64_t remaining, bool others_decoding, bool& out_streamed) const {
+    const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    const int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
+
+    const size_t chunk = chunk_pool->chunk_bytes();
+    const size_t cur_pf = (model->mapped_prefill_bytes() + moe->mapped_prefill_bytes()) / chunk;
+    const size_t cur_cache = moe->mapped_cache_bytes() / chunk;
+    const size_t floor_chunks = moe->chunks_needed_for(plan.cache_floor);
+    const size_t borrowable = cur_cache > floor_chunks ? cur_cache - floor_chunks : 0;
+    const size_t avail = cur_pf + chunk_pool->free_chunks() + borrowable;
+
+    const auto try_size = [&](int t, bool streamed) { return prefill_workspace_chunks(t, streamed) <= avail; };
+
+    // Exact remaining tokens (or cap) first.
+    if (want > MoeExecutor::kDefaultStreamCutoff && try_size(want, true)) {
+        out_streamed = true;
+        return want;
+    }
+    if (want <= MoeExecutor::kDefaultStreamCutoff && try_size(want, false)) {
+        out_streamed = false;
+        return want;
+    }
+
+    // Step down through power-of-two candidates: streamed above cutoff, routed at/below cutoff.
+    constexpr int kCandidates[] = {16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32};
+    for (int c : kCandidates) {
+        if (c >= want)
+            continue;
+        const bool streamed = c > MoeExecutor::kDefaultStreamCutoff;
+        if (try_size(c, streamed)) {
+            out_streamed = streamed;
+            return c;
+        }
+    }
+    // If double-buffered streaming didn't fit, try routed without double buffer up to want.
+    if (want > MoeExecutor::kDefaultStreamCutoff && try_size(want, false)) {
+        out_streamed = false;
+        return want;
+    }
+    // Fallback: fixed decode buffers (0 elastic chunks).
+    out_streamed = false;
+    return std::min(want, plan.max_seqs);
+}
+
+// Maps elastic prefill workspace for (chunk_tokens, streamed), borrowing from expert cache (down to floor) if needed.
+Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed) {
+    if (chunk_tokens == cur_prefill_tokens && streamed == cur_prefill_streamed)
+        return {};
+    const size_t need = prefill_workspace_chunks(chunk_tokens, streamed);
+    if (need == SIZE_MAX)
+        return make_error("elastic: prefill workspace size for {} tokens is invalid", chunk_tokens);
+
+    stream->sync();
+    // Release any previous prefill mapping first so old and new sizes never coexist.
+    AM_CHECK(model->resize_prefill(0));
+    AM_CHECK(moe->resize_prefill(0, false));
+    cur_prefill_tokens = 0;
+    cur_prefill_streamed = false;
+
+    const size_t free = chunk_pool->free_chunks();
+    if (need > free) {
+        const size_t chunk = chunk_pool->chunk_bytes();
+        const size_t cur_cache = moe->mapped_cache_bytes() / chunk;
+        const size_t shortfall = need - free;
+        const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
+        const size_t cache_target = cache_target_for_chunks(target_chunks);
+        if (cache_target == 0)
+            return make_error("elastic: cannot borrow {} chunks for {}-token prefill without breaching cache floor",
+                              shortfall, chunk_tokens);
+        AM_CHECK(moe->resize(cache_target, stream->get()));
+    }
+    AM_CHECK(model->resize_prefill(chunk_tokens));
+    AM_CHECK(moe->resize_prefill(chunk_tokens, streamed));
+    cur_prefill_tokens = chunk_tokens;
+    cur_prefill_streamed = streamed;
+    record_snapshot();
+    return {};
+}
+
+// Releases all elastic prefill chunks and returns 100% of them to the expert cache (before decode step 1 or at idle).
+void Engine::Impl::return_prefill_workspace() {
+    if (model->mapped_prefill_bytes() == 0 && moe->mapped_prefill_bytes() == 0)
+        return;
+    stream->sync();
+    if (Status st = model->resize_prefill(0); !st)
+        fatal("elastic: release model prefill workspace failed: {}", st.error().message);
+    if (Status st = moe->resize_prefill(0, false); !st)
+        fatal("elastic: release MoE prefill workspace failed: {}", st.error().message);
+    cur_prefill_tokens = 0;
+    cur_prefill_streamed = false;
+
+    const size_t chunk = chunk_pool->chunk_bytes();
+    const size_t kv_chunks = kv->mapped_bytes() / chunk;
+    const size_t st_chunks = states->mapped_bytes() / chunk;
+    const size_t avail_cache_chunks = chunk_pool->total_chunks() - kv_chunks - st_chunks;
+    const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
+    if (cache_target > 0) {
+        if (Status st = moe->resize(cache_target, stream->get()); !st)
+            fatal("elastic: return prefill workspace cache grow failed: {}", st.error().message);
+    }
+    record_snapshot();
+}
+
 void Engine::Impl::record_snapshot() {
     const ElasticSnapshot s{
         .kv_pages = kv->n_pages(),
@@ -337,6 +472,7 @@ void Engine::Impl::record_snapshot() {
         .mapped_kv_bytes = kv->mapped_bytes(),
         .mapped_state_bytes = states->mapped_bytes(),
         .mapped_cache_bytes = moe->mapped_cache_bytes(),
+        .mapped_prefill_bytes = model->mapped_prefill_bytes() + moe->mapped_prefill_bytes(),
         .free_chunks = chunk_pool->free_chunks(),
     };
     std::lock_guard lock(mu);
@@ -352,6 +488,9 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
     needed_slots = std::max(needed_slots, states->n_slots());
     if (needed_pages == kv->n_pages() && needed_slots == states->n_slots())
         return true;
+
+    // Return any borrowed prefill workspace before computing cache shrink for KV/state growth.
+    return_prefill_workspace();
 
     const size_t chunk = chunk_pool->chunk_bytes();
     const size_t total = chunk_pool->total_chunks();
@@ -403,6 +542,7 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
 
 // Shrinks KV and StateSlots back to their idle hysteresis floors and reclaims freed chunks into MoeExecutor.
 void Engine::Impl::shrink_at_idle() {
+    return_prefill_workspace();
     if (kv->n_pages() <= initial_kv_pages && states->n_slots() <= 1)
         return;
     const int old_pages = kv->n_pages();
@@ -521,9 +661,22 @@ void Engine::Impl::admit(Pending p) {
 
 void Engine::Impl::prefill_step(Sequence& s) {
     const int64_t start = s.n_done;
-    const int n = int(std::min<int64_t>(plan.max_chunk, s.n_prompt - start));
+    bool others_decoding = false;
+    for (const Sequence& other : running) {
+        if (&other != &s && !other.done && !other.prefilling()) {
+            others_decoding = true;
+            break;
+        }
+    }
+    bool streamed = false;
+    const int n = choose_prefill_chunk(s.n_prompt - start, others_decoding, streamed);
     if (!grow_pages(s, start + n)) {
         finish(s, FinishReason::Length);
+        return;
+    }
+    if (Status st = prepare_prefill_workspace(n, streamed); !st) {
+        log_error("engine: prefill workspace resize failed: {}", st.error().message);
+        finish(s, FinishReason::Error, st.error().message);
         return;
     }
     step_prev.resize(size_t(n_prev));
@@ -548,6 +701,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
 }
 
 void Engine::Impl::decode_step() {
+    // Return 100% of elastic prefill workspace to the expert cache before decode step 1.
+    return_prefill_workspace();
     std::vector<Sequence*>& batch = step_batch;
     batch.clear();
     for (Sequence& s : running) {
@@ -626,7 +781,7 @@ void Engine::Impl::finish_all(const std::string& error) {
 Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options) {
     const Stopwatch timer;
     const EngineOptions& o = options;
-    if (o.max_seqs < 1 || o.max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
+    if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
         o.max_context > std::numeric_limits<int>::max() - kPageTokens)
         return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
                           o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
@@ -720,7 +875,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const int est_max_context = est_max_pages * kPageTokens;
 
     plan.max_chunk = o.max_chunk;
-    m.max_step_tokens = std::max(o.max_chunk, o.max_seqs);
+    m.concurrent_max_chunk = std::min(o.concurrent_max_chunk, o.max_chunk);
+    m.prefill_max_tokens = std::min(o.max_chunk, est_max_context);
     const KvGeometry kvg = c.kv_geometry(kPageTokens);
     const size_t kv_page_bytes = KvPool::page_stride_bytes(kvg);
     if (kv_page_bytes == 0)
@@ -732,22 +888,28 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (o.cache_bytes > 0 && o.cache_bytes < plan.cache_floor)
         return make_error("--debug cache-mib {}: below the expert cache floor ({:.0f} MiB)", o.cache_bytes >> 20,
                           mib(int64_t(plan.cache_floor)));
-    const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.store, m.max_step_tokens, max_cache_req);
-    if (moe_scratch == SIZE_MAX || floor_chunks == SIZE_MAX)
+    if (floor_chunks == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
 
-    // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + step buffers)
-    // fits the VRAM budget.
+    // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
+    // step buffers) fits the VRAM budget.
     const int64_t left_after_dense = engine_budget - used();
-    const int warm_kv_pages = std::max(1, (std::min(plan.max_chunk, est_max_context) + kPageTokens - 1) / kPageTokens);
+    const int warm_kv_pages =
+        std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
     const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * kv_page_bytes, unit);
+    const size_t ple_iota_extra =
+        std::ranges::any_of(c.layers, &LayerConfig::ple)
+            ? align_up(size_t(m.prefill_max_tokens) * size_t(c.ple_n_heads()) * sizeof(int32_t))
+            : 0;
     const auto min_needed_for_seqs = [&](int n) -> int64_t {
-        const size_t steps = m.model->step_bytes(m.limits(n, est_max_context));
+        const size_t steps = m.model->step_bytes(m.decode_limits(n, est_max_context));
+        const size_t ms = MoeExecutor::scratch_bytes_for(*m.store, n, max_cache_req);
         const size_t st_chunks = ceil_div(size_t(n) * state_bytes, unit);
         const size_t elastic_min = (floor_chunks + st_chunks + warm_kv_chunks) * unit;
         size_t total = 0;
-        if (steps == SIZE_MAX || __builtin_add_overflow(steps, sampler_bytes(n, m.n_vocab), &total) ||
-            __builtin_add_overflow(total, moe_scratch, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
+        if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, ple_iota_extra, &total) ||
+            __builtin_add_overflow(total, sampler_bytes(n, m.n_vocab), &total) ||
+            __builtin_add_overflow(total, ms, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
             total > size_t(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
         return int64_t(total);
@@ -761,10 +923,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
                           mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
+    const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.store, cap, max_cache_req);
+    if (moe_scratch == SIZE_MAX)
+        return make_error("Engine::create: failed to size MoeExecutor");
 
-    // 5. Reserve fixed buffers (step buffers, sampler, stream) and run warm-up on a temporary minimal ChunkPool so
-    // kernel local memory and decode graph memory are reserved and measured before sizing the elastic ChunkPool.
-    AM_CHECK(m.model->reserve(m.limits(cap, est_max_context)));
+    // 5. Reserve fixed decode buffers (sampler, stream) and run warm-up on a temporary minimal ChunkPool so kernel
+    // local memory and decode graph memory are reserved and measured before sizing the elastic ChunkPool.
     AM_CHECK(m.carve_sampler(cap));
     AM_TRY(gpu::Stream stream, gpu::Stream::create(o.device));
     m.stream.emplace(std::move(stream));
@@ -781,22 +945,44 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     int64_t graph_reserve = 0;
     {
         const size_t warm_st_chunks = ceil_div(size_t(cap) * state_bytes, unit);
-        const size_t temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
+        // Exercise streamed prefill (>512) during warm-up when the budget allows; fall back to fixed decode size on
+        // tight --keep-free-vram-mib budgets so warm-up never OOMs.
+        int warm_prefill = std::min({plan.max_chunk, est_max_context, 1024});
+        bool warm_stream = warm_prefill > MoeExecutor::kDefaultStreamCutoff;
+        const size_t base_temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
+        const size_t fixed_est = m.model->step_bytes(m.decode_limits(cap, est_max_context)) + ple_iota_extra +
+                                 MoeExecutor::scratch_bytes_for(*m.store, cap, plan.cache_floor);
+        const int64_t avail_warm = std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_est));
+        const auto warm_extra_chunks = [&](int t, bool st) -> size_t {
+            const size_t mc = t > cap ? m.model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
+            const size_t ec = MoeExecutor::prefill_chunks_for(*m.store, cap, t, plan.cache_floor, st, unit);
+            return (mc == SIZE_MAX || ec == SIZE_MAX) ? SIZE_MAX : mc + ec;
+        };
+        size_t extra = warm_extra_chunks(warm_prefill, warm_stream);
+        if (extra == SIZE_MAX || (base_temp_chunks + extra) * unit > size_t(avail_warm)) {
+            warm_stream = false;
+            warm_prefill = std::min(warm_prefill, cap);
+            extra = 0;
+        }
+        const size_t temp_chunks = base_temp_chunks + extra;
         AM_TRY(gpu::ChunkPool temp_pool, gpu::ChunkPool::create(o.device, temp_chunks * unit));
         m.chunk_pool.emplace(std::move(temp_pool));
+        AM_CHECK(m.model->reserve_elastic(*m.chunk_pool, m.decode_limits(cap, est_max_context),
+                                          m.prefill_limits(std::max(warm_prefill, cap), est_max_context)));
         AM_TRY(KvPool temp_kv, KvPool::create(*m.chunk_pool, kvg, est_max_pages, warm_kv_pages));
         m.kv.emplace(std::move(temp_kv));
         AM_TRY(StateSlots temp_st, StateSlots::create(*m.chunk_pool, c.state_layout(), cap, cap));
         m.states.emplace(std::move(temp_st));
         AM_TRY(MoeExecutor temp_moe,
-               MoeExecutor::create(*m.store, *m.chunk_pool, m.max_step_tokens, plan.cache_floor, plan.cache_floor));
+               MoeExecutor::create(*m.store, *m.chunk_pool, cap, plan.cache_floor, plan.cache_floor, warm_prefill));
         m.moe.emplace(std::move(temp_moe));
-        AM_CHECK(m.warm_up(est_max_context));
+        AM_CHECK(m.warm_up(est_max_context, warm_prefill, warm_stream));
         // Measure any VRAM that clearing the temporary decode graphs returns to the driver so the elastic ChunkPool
         // leaves room to re-capture the permanent decode graphs.
         const int64_t free_with_graphs = int64_t(gpu::vram_free(o.device));
         m.decode_graphs.clear();
         graph_reserve = std::max<int64_t>(0, int64_t(gpu::vram_free(o.device)) - free_with_graphs);
+        m.model->release_elastic();
         m.moe.reset();
         m.states.reset();
         m.kv.reset();
@@ -805,14 +991,25 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const double warm_ms = warm.elapsed_ms();
 
     // 6. Create the single elastic ChunkPool covering all remaining VRAM in the budget (leaving room for MoeExecutor's
-    // fixed tables/scratch and decode graph re-capture, and capped by the model's maximum useful elastic capacity).
-    const size_t moe_scratch_aligned = ceil_div(moe_scratch, unit) * unit;
+    // fixed tables/decode scratch, ple_iota growth, and decode graph re-capture, and capped by the model's maximum
+    // useful elastic capacity).
+    const size_t fixed_reserve = ceil_div(moe_scratch + ple_iota_extra, unit) * unit;
     const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
     const int64_t avail_for_pool =
-        std::max<int64_t>(0, engine_budget - used() - int64_t(moe_scratch_aligned) - int64_t(graph_reserve_aligned));
+        std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));
+    const size_t max_pf_model_chunks =
+        m.prefill_max_tokens > cap
+            ? m.model->prefill_chunks_for(m.prefill_limits(m.prefill_max_tokens, est_max_context), unit)
+            : 0;
+    const size_t max_pf_moe_chunks =
+        MoeExecutor::prefill_chunks_for(*m.store, cap, m.prefill_max_tokens, max_cache_req,
+                                        m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff, unit);
+    const size_t max_pf_chunks = (max_pf_model_chunks == SIZE_MAX || max_pf_moe_chunks == SIZE_MAX)
+                                     ? 0
+                                     : max_pf_model_chunks + max_pf_moe_chunks;
     const size_t max_useful_chunks = ceil_div(size_t(est_max_pages) * kv_page_bytes, unit) +
                                      ceil_div(size_t(cap) * state_bytes, unit) +
-                                     MoeExecutor::cache_chunks_for(*m.store, max_cache_req, unit);
+                                     MoeExecutor::cache_chunks_for(*m.store, max_cache_req, unit) + max_pf_chunks;
     size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
     const size_t one_state_chunks = ceil_div(state_bytes, unit);
     const size_t min_kv_chunks = ceil_div(kv_page_bytes, unit);
@@ -825,17 +1022,17 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           mib(int64_t(plan.budget)));
 
     // cuMemCreate of thousands of 2 MiB chunks carries small driver page-table overhead; if the full budget OOMs or
-    // leaves less than moe_scratch + graph_reserve free, back off by small steps until it fits cleanly.
+    // leaves less than fixed_reserve + graph_reserve free, back off by small steps until it fits cleanly.
     std::optional<gpu::ChunkPool> elastic_pool;
     for (;;) {
         auto res = gpu::ChunkPool::create(o.device, pool_chunks * unit);
         if (res) {
             const int64_t rem = engine_budget - used();
-            if (rem >= int64_t(moe_scratch_aligned + graph_reserve_aligned) || pool_chunks <= min_pool_chunks) {
+            if (rem >= int64_t(fixed_reserve + graph_reserve_aligned) || pool_chunks <= min_pool_chunks) {
                 elastic_pool.emplace(std::move(res).value());
                 break;
             }
-            const size_t over = ceil_div(size_t(int64_t(moe_scratch_aligned + graph_reserve_aligned) - rem), unit);
+            const size_t over = ceil_div(size_t(int64_t(fixed_reserve + graph_reserve_aligned) - rem), unit);
             res = make_error("over budget"); // release pool before retrying smaller
             pool_chunks = pool_chunks > min_pool_chunks + over ? pool_chunks - over : min_pool_chunks;
             continue;
@@ -874,10 +1071,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         max_pages = max_kv_pages_by_vram;
     }
     plan.max_context = max_pages * kPageTokens;
+    m.prefill_max_tokens = std::min(plan.max_chunk, plan.max_context);
     m.initial_kv_pages = std::min(m.kv_step_pages, max_pages);
     plan.initial_kv_tokens = m.initial_kv_pages * kPageTokens;
 
-    // 8. Create elastic KvPool, StateSlots, and MoeExecutor on the single ChunkPool.
+    // 8. Reserve fixed decode + elastic prefill buffers on the permanent ChunkPool, plus elastic KvPool, StateSlots,
+    // and MoeExecutor. Prefill workspace starts at 0 mapped chunks, lending 100% of its chunks to the expert cache.
+    AM_CHECK(m.model->reserve_elastic(*m.chunk_pool, m.decode_limits(cap, plan.max_context),
+                                      m.prefill_limits(std::max(m.prefill_max_tokens, cap), plan.max_context)));
     AM_TRY(KvPool kv, KvPool::create(*m.chunk_pool, kvg, max_pages, m.initial_kv_pages));
     m.kv.emplace(std::move(kv));
     AM_TRY(StateSlots states, StateSlots::create(*m.chunk_pool, c.state_layout(), cap, /*initial_slots=*/1));
@@ -904,10 +1105,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         init_cache_lo = o.cache_bytes;
     }
     AM_TRY(MoeExecutor moe,
-           MoeExecutor::create(*m.store, *m.chunk_pool, m.max_step_tokens, max_cache_req, init_cache_lo));
+           MoeExecutor::create(*m.store, *m.chunk_pool, cap, max_cache_req, init_cache_lo, m.prefill_max_tokens));
     m.moe.emplace(std::move(moe));
 
-    // 9. Capture final decode graphs once over the permanent VirtualBuffer addresses.
+    // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
     const Stopwatch capture;
     if (m.use_graphs)
         AM_CHECK(m.capture_decode_graphs(plan.max_context));
@@ -916,8 +1117,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     // 10. Finalize and log the memory plan.
     plan.kv = m.kv->mapped_bytes();
     plan.states = m.states->mapped_bytes();
-    plan.workspace =
-        m.model->step_bytes(m.limits(cap, est_max_context)) + m.moe->scratch_bytes() + m.sampler_dev->bytes();
+    plan.workspace = m.model->fixed_step_bytes() + m.moe->scratch_bytes() + m.sampler_dev->bytes();
     plan.cache = m.moe->cache_bytes();
     plan.cache_mapped = m.moe->mapped_cache_bytes();
     const int64_t used_final = used();
@@ -926,14 +1126,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.record_snapshot();
 
     log_info("engine: sequence cap {} ({}), max_context {} ({}, {} pages of {}, initial {} tokens), prefill chunks "
-             "of up to {} tokens",
+             "of up to {} tokens (solo) / {} tokens (concurrent)",
              cap,
              cap == o.max_seqs ? std::format("the {}", o.max_seqs)
                                : std::format("lowered from {}: states and step buffers don't fit next to the cache "
                                              "floor",
                                              o.max_seqs),
              plan.max_context, o.max_context > 0 ? "from --max-context" : "auto: largest fitting elastic pool",
-             max_pages, kPageTokens, plan.initial_kv_tokens, plan.max_chunk);
+             max_pages, kPageTokens, plan.initial_kv_tokens, m.prefill_max_tokens, m.concurrent_max_chunk);
     if (m.use_graphs)
         log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s), "
                  "captured in {:.0f} ms (valid across elastic resizes); prefill chunks run eagerly",
@@ -943,11 +1143,11 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
     log_info("memory plan: CUDA context {:.2f} GiB (measured, see the budget)", gib(int64_t(plan.context)));
     log_info("memory plan: dense weights {:.2f} GiB (the model's dense tensors)", gib(int64_t(plan.dense)));
-    log_info("memory plan: workspace {:.2f} GiB (step buffers for {}-token steps of up to {} sequences at context {}: "
-             "{:.0f} MiB; expert tables and scratch {:.0f} MiB; sampler {:.0f} MiB)",
-             gib(int64_t(plan.workspace)), m.max_step_tokens, cap, plan.max_context,
-             mib(int64_t(m.model->step_bytes(m.limits(cap, est_max_context)))), mib(int64_t(m.moe->scratch_bytes())),
-             mib(int64_t(m.sampler_dev->bytes())));
+    log_info("memory plan: fixed decode workspace {:.0f} MiB (step buffers for up to {} sequences at context {}: "
+             "{:.0f} MiB; expert tables and decode scratch {:.0f} MiB; sampler {:.0f} MiB; prefill workspace is "
+             "elastic)",
+             mib(int64_t(plan.workspace)), cap, plan.max_context, mib(int64_t(m.model->fixed_step_bytes())),
+             mib(int64_t(m.moe->scratch_bytes())), mib(int64_t(m.sampler_dev->bytes())));
     if (m.use_graphs)
         log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
                  mib(int64_t(plan.graphs)));

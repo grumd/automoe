@@ -17,6 +17,8 @@ constexpr int kThreads = 1024;
 constexpr int kWarp = 32;
 constexpr int kWarps = kThreads / kWarp;
 constexpr unsigned kFullMask = 0xffffffffu;
+// Ranks processed per shared-memory histogram pass: 257 covers 256 experts + skipped in one pass (~33 KiB smem).
+constexpr int kRankTile = 257;
 
 // Exclusive prefix sum of one value per thread over the block; `total` gets the sum. Ends with a barrier.
 __device__ int block_exclusive_sum(int v, int* warp_sums, int& total) {
@@ -54,6 +56,8 @@ __global__ void __launch_bounds__(kThreads)
     int32_t* offset = matrix + max_used;
     __shared__ int warp_sums[kWarps];
     __shared__ int s_used, s_valid;
+    // Padded by 1 column to eliminate shared-memory bank conflicts in both warp counting and rank prefix sums.
+    __shared__ int32_t warp_hist[kRankTile][kWarps + 1];
 
     const int tid = int(threadIdx.x);
     const auto matrix_of = [&](int r) {
@@ -133,34 +137,77 @@ __global__ void __launch_bounds__(kThreads)
         if (!skipped)
             tile_spec[n_seam + k] = {e, lo, hi, 0};
     }
-    // Each route's rank (or `used` when skipped) for the placement, kept in ids_src1_inv until it is overwritten.
-    for (int r = tid; r < n_rows; r += kThreads) {
-        const int m = matrix_of(r);
-        ids_src1_inv[r] = m >= 0 ? rank[m] : s_used;
-    }
     __syncthreads();
 
-    // Placement in route order, so the layout is deterministic: one warp, 32 routes at a time, the routes of one
-    // matrix taking consecutive columns from its cursor.
-    if (tid >= kWarp)
-        return;
-    const unsigned lt = (1u << tid) - 1;
-    for (int r0 = 0; r0 < n_rows; r0 += kWarp) {
-        const int r = r0 + tid;
-        const int key = r < n_rows ? ids_src1_inv[r] : -1;
-        const unsigned same = __match_any_sync(kFullMask, key);
-        const int leader = __ffs(same) - 1;
-        int col = 0;
-        if (tid == leader && key >= 0) {
-            col = offset[key];
-            offset[key] = col + __popc(same);
+    // Parallel deterministic placement in route order across all 32 warps: each warp owns a contiguous slice of
+    // routes, counts per-rank occurrences in shared memory, prefix-sums across warps, then scatters in route order.
+    const int lane = tid % kWarp;
+    const int warp = tid / kWarp;
+    const unsigned lt = (1u << lane) - 1;
+    const int chunk = (n_rows + kWarps - 1) / kWarps;
+    const int w_begin = min(warp * chunk, n_rows);
+    const int w_end = min(w_begin + chunk, n_rows);
+    const int total_ranks = s_used + 1; // ranks 0..s_used-1 plus s_used for skipped routes
+
+    for (int rk0 = 0; rk0 < total_ranks; rk0 += kRankTile) {
+        const int tile_len = min(kRankTile, total_ranks - rk0);
+        for (int i = tid; i < tile_len * (kWarps + 1); i += kThreads)
+            (&warp_hist[0][0])[i] = 0;
+        __syncthreads();
+
+        // Pass 1: count routes per rank within each warp's contiguous slice.
+        for (int r0 = w_begin; r0 < w_end; r0 += kWarp) {
+            const int r = r0 + lane;
+            int key = -1;
+            if (r < w_end) {
+                const int m = matrix_of(r);
+                const int k = (m >= 0 ? rank[m] : s_used) - rk0;
+                if (k >= 0 && k < tile_len)
+                    key = k;
+            }
+            const unsigned same = __match_any_sync(kFullMask, key);
+            const int leader = __ffs(same) - 1;
+            if (key >= 0 && lane == leader)
+                warp_hist[key][warp] += __popc(same);
         }
-        col = __shfl_sync(kFullMask, col, leader) + __popc(same & lt);
-        if (key >= 0) {
-            ids_dst[col] = r;
-            ids_src1_inv[r] = col;
+        __syncthreads();
+
+        // Prefix sum across warps for each rank in this tile, seeded from offset[rk0 + k].
+        for (int k = tid; k < tile_len; k += kThreads) {
+            int acc = offset[rk0 + k];
+            for (int w = 0; w < kWarps; ++w) {
+                const int c = warp_hist[k][w];
+                warp_hist[k][w] = acc;
+                acc += c;
+            }
         }
-        __syncwarp();
+        __syncthreads();
+
+        // Pass 2: scatter routes in exact route order using each warp's starting cursor.
+        for (int r0 = w_begin; r0 < w_end; r0 += kWarp) {
+            const int r = r0 + lane;
+            int key = -1;
+            if (r < w_end) {
+                const int m = matrix_of(r);
+                const int k = (m >= 0 ? rank[m] : s_used) - rk0;
+                if (k >= 0 && k < tile_len)
+                    key = k;
+            }
+            const unsigned same = __match_any_sync(kFullMask, key);
+            const int leader = __ffs(same) - 1;
+            int col = 0;
+            if (key >= 0 && lane == leader) {
+                col = warp_hist[key][warp];
+                warp_hist[key][warp] = col + __popc(same);
+            }
+            col = __shfl_sync(kFullMask, col, leader) + __popc(same & lt);
+            if (key >= 0) {
+                ids_dst[col] = r;
+                ids_src1_inv[r] = col;
+            }
+        }
+        if (rk0 + kRankTile < total_ranks)
+            __syncthreads();
     }
 }
 

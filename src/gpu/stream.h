@@ -38,6 +38,7 @@ public:
     void record(const Stream& stream);
     void record(cudaStream_t stream);
     void make_wait(const Stream& stream) const; // `stream` waits for this event
+    void make_wait(cudaStream_t stream) const;
     bool done() const;
     void sync() const;
     float elapsed_ms_since(const Event& start) const;

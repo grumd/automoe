@@ -74,8 +74,23 @@ public:
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
     // first step: forward() and the *_for_test calls fail without it.
     Status reserve(const StepLimits& limits);
+    // Reserves fixed decode step buffers (`decode_limits`, fixed DeviceBuffer so decode CUDA graphs never move)
+    // plus an elastic VirtualBuffer in `pool` for prefill steps up to `max_prefill_limits` (initially 0 mapped).
+    // `pool` must outlive the elastic reservation (call release_elastic() before destroying `pool`).
+    Status reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_limits, const StepLimits& max_prefill_limits);
+    // Releases any elastic prefill VirtualBuffer (caller must fence the stream first).
+    void release_elastic();
+    // Maps exact chunks in the elastic prefill buffer for `max_tokens` (0 releases all prefill chunks back to pool).
+    // Caller must fence the stream before shrinking.
+    Status resize_prefill(int max_tokens);
     // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
     size_t step_bytes(const StepLimits& limits) const;
+    // Exact ChunkPool chunks needed for elastic prefill at `max_tokens` (0 if <= decode max_tokens, SIZE_MAX on error).
+    size_t prefill_chunks_for(int max_tokens) const;
+    // Exact ChunkPool chunks needed for elastic prefill at `limits` (without reserving); SIZE_MAX on error.
+    size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes) const;
+    size_t mapped_prefill_bytes() const;
+    size_t fixed_step_bytes() const;
 
     // prepare() + enqueue() + fence_staging() for eager callers. Returns device logits [n_out, n_vocab], valid until
     // the next step. When `dump_dir` is set, writes per-layer activations in the format of the llama.cpp reference

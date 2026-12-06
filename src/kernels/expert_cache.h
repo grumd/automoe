@@ -26,17 +26,23 @@ struct ExpertFetchList {
     int32_t* count = nullptr;
 };
 
+// Usage stamp written to newly fetched slots when demote=true (routed prefill). Empty slots have usage 0;
+// normal decode steps stamp >= 2 (*step is initialized to 1), so demoted slots are evicted right after empty slots.
+constexpr uint64_t kPrefillUsage = 1;
+
 // Classifies the n_routes route ids of one call to pool layer `pool_layer` (ids < 0 are inactive, others below
 // n_expert):
-// - increments *step and stamps the slots of hits with it;
+// - increments *step (at least 2) and stamps the slots of hits with it (when demote=true, hits preserve their
+//   existing usage while remaining protected from self-eviction during the call);
 // - each miss, in expert order, takes the least recently used slot whose stamp is below this call's (ties: the lowest
-//   slot), so a call never evicts its own routes; the slot's old key becomes absent;
+//   slot), so a call never evicts its own routes; the slot's old key becomes absent; when demote=true, newly fetched
+//   miss slots are stamped with kPrefillUsage at the end of the call;
 // - writes slot_ids[r], the slot of route r (-1 if inactive), and the fetch list;
 // - adds the call, its distinct active experts and its misses to stats[0], stats[1], stats[2].
 // The pool must hold at least n_expert slots (the cache floor), so every miss finds a victim. One block.
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
-                           cudaStream_t stream);
+                           cudaStream_t stream, bool demote = false);
 
 // One matrix of every expert (gate, up, gate_up or down): expert e at src + e * bytes, slot s at dst + s * bytes.
 struct ExpertMatrixCopy {
@@ -51,5 +57,19 @@ constexpr int kMaxExpertMatrices = 3;
 // blocks loop over however many fetches the classify call wrote.
 void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const ExpertFetchList& fetch, int n_blocks,
                         cudaStream_t stream);
+
+// One matrix of every expert for streamed layer load: cached experts copy D2D from cache_slots + slot * bytes,
+// uncached experts copy H2D from host_src + e * bytes, both into dst + e * bytes.
+struct ExpertStreamMatrix {
+    const void* host_src = nullptr;    // mapped pinned host memory
+    const void* cache_slots = nullptr; // VRAM expert cache slot array
+    void* dst = nullptr;               // VRAM staging buffer [n_expert, bytes]
+    uint64_t bytes = 0;                // matrix_bytes (16-byte multiple)
+};
+
+// Loads all n_expert experts of pool layer `pool_layer` into the staging buffer `dst`, reading `slot_of` on the GPU:
+// cached experts (slot >= 0) copy D2D from `cache_slots`, misses copy H2D from `host_src`. Does not mutate the cache.
+void expert_cache_stream_load(const ExpertStreamMatrix* matrices, int n_matrices, const int32_t* slot_of,
+                              int pool_layer, int n_expert, int n_blocks, cudaStream_t stream);
 
 } // namespace am::kernels

@@ -491,17 +491,20 @@ TEST_CASE("elastic MoeExecutor shrink preserves hot retired experts via compacti
              stream.get(), as<float>(in.sh.data()), as<float>(in.gl.data()), kGateStride);
     gpu::Graph graph = must(gpu::Graph::end_capture(stream));
 
-    // Step 1: load all 32 experts of layer 0 -> occupies slots [0, 32) at step 1 (cold).
+    // Step 1: load all 32 experts of layer 0 as a routed prefill -> occupies slots [0, 32) at usage 1 (demoted/cold).
     std::vector<int32_t> all_e(n_expert);
     std::iota(all_e.begin(), all_e.end(), 0);
     upload_inputs(in, all_e, n_expert / top_k, top_k, n_embd, 20, stream);
     CHECK(same_bits(run(exec, 0, in, n_expert / top_k, true, n_embd, stream),
                     oracle(store.host_banks(0), in, n_expert / top_k, true, stream)));
 
-    // Step 2: load all 32 experts of layer 1 -> occupies slots [32, 64) at step 2 (hotter than layer 0!).
-    upload_inputs(in, all_e, n_expert / top_k, top_k, n_embd, 21, stream);
-    CHECK(same_bits(run(exec, 1, in, n_expert / top_k, true, n_embd, stream),
-                    oracle(store.host_banks(1), in, n_expert / top_k, true, stream)));
+    // Step 2: load all 32 experts of layer 1 via decode calls (T=1, 4 experts each) -> occupies slots [32, 64) at
+    // decode usage >= 2 (hotter than layer 0!).
+    for (int i = 0; i < n_expert; i += top_k) {
+        const std::vector<int32_t> sub(all_e.begin() + i, all_e.begin() + i + top_k);
+        upload_inputs(in, sub, 1, top_k, n_embd, 21 + uint64_t(i), stream);
+        CHECK(same_bits(run(exec, 1, in, 1, true, n_embd, stream), oracle(store.host_banks(1), in, 1, true, stream)));
+    }
     const uint64_t misses_before_shrink = misses(exec.stats(stream.get()));
     CHECK(misses_before_shrink == 2 * n_expert);
 
@@ -542,4 +545,74 @@ TEST_CASE("elastic MoeExecutor shrink preserves hot retired experts via compacti
     upload_inputs(in, {8, 9, 10, 11}, 1, top_k, n_embd, 25, stream);
     graph.launch(stream, 2);
     CHECK(same_bits(download(in.out, size_t(n_embd), stream), oracle(store.host_banks(1), in, 1, true, stream)));
+}
+
+TEST_CASE("MoeExecutor streamed prefill matches oracle bit-for-bit, mixes hit-D2D/H2D, and preserves cache") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int kStreamTokens = MoeExecutor::kDefaultStreamCutoff + 32; // 544 > 512 -> streamed path
+    Banks banks(9);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 2000);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 2100);
+    banks.fused_from(2, banks.descs[0]);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kStreamTokens));
+    CHECK(exec.mapped_prefill_bytes() == 0);
+    const size_t free_before = pool.free_chunks();
+
+    DeviceInputs in = device_inputs(kStreamTokens, top_k, n_embd);
+
+    // Warm up half of layer 0 and half of layer 1 via decode calls (mixed hit-D2D + H2D misses during streaming).
+    for (int l : {0, 1, 2}) {
+        upload_inputs(in, {0, 1, 2, 3}, 1, top_k, n_embd, 3000 + uint64_t(l), stream);
+        CHECK(same_bits(run(exec, l, in, 1, true, n_embd, stream), oracle(store.host_banks(l), in, 1, true, stream)));
+    }
+    const MoeCacheStats stats_before = exec.stats(stream.get());
+
+    // Map elastic prefill scratch + 2-layer streaming double buffer.
+    must(exec.resize_prefill(kStreamTokens, /*need_stream_buf=*/true));
+    CHECK(exec.mapped_prefill_bytes() > 0);
+    CHECK(pool.free_chunks() < free_before);
+    CHECK(exec.max_tokens() == kStreamTokens);
+
+    // Run streamed prefill across all 3 layers (N+1 prefetch on copy_stream).
+    std::mt19937 rng(777);
+    exec.begin_prefill(kStreamTokens, stream.get());
+    for (int l : {0, 1, 2}) {
+        CAPTURE(l);
+        const std::vector<int32_t> ids = routes(kStreamTokens, top_k, n_expert, rng);
+        upload_inputs(in, ids, kStreamTokens, top_k, n_embd, 4000 + uint64_t(l), stream);
+        const auto got = run(exec, l, in, kStreamTokens, true, n_embd, stream);
+        CHECK(same_bits(got, oracle(store.host_banks(l), in, kStreamTokens, true, stream)));
+    }
+    exec.end_prefill(stream.get());
+    stream.sync();
+
+    // Streamed prefill must not mutate decode cache stats or evict any decode working set!
+    const MoeCacheStats stats_after = exec.stats(stream.get());
+    for (int l : {0, 1, 2}) {
+        CHECK(stats_after.layers[size_t(l)].calls == stats_before.layers[size_t(l)].calls);
+        CHECK(stats_after.layers[size_t(l)].active == stats_before.layers[size_t(l)].active);
+        CHECK(stats_after.layers[size_t(l)].misses == stats_before.layers[size_t(l)].misses);
+    }
+
+    // Release elastic prefill workspace -> 100% of chunks returned to ChunkPool.
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+    CHECK(exec.mapped_prefill_bytes() == 0);
+    CHECK(pool.free_chunks() == free_before);
+    CHECK(exec.max_tokens() == 4);
+
+    // Subsequent decode on the warmed experts still has 0 misses!
+    for (int l : {0, 1, 2}) {
+        upload_inputs(in, {0, 1, 2, 3}, 1, top_k, n_embd, 5000 + uint64_t(l), stream);
+        CHECK(same_bits(run(exec, l, in, 1, true, n_embd, stream), oracle(store.host_banks(l), in, 1, true, stream)));
+    }
+    CHECK(misses(exec.stats(stream.get())) == misses(stats_before));
 }
