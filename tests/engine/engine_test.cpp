@@ -469,6 +469,22 @@ TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay acros
         CHECK(e.memory_plan().max_context == 512);
     }
 
+    SUBCASE("concurrent prompts whose combined pages exceed max_context defer admission and both finish normally") {
+        // max_context = 256 (4 pages); two 200-token prompts each need 4 pages (combined 8 > 4), so the second must
+        // wait in the queue until the first finishes and releases its pages.
+        Running r(fx.create({.max_seqs = 2, .max_context = 256, .kv_step_tokens = 128, .max_chunk = 32}));
+        auto a = r.submit(greedy(prompt_of(200, 10), 16));
+        auto b = r.submit(greedy(prompt_of(200, 20), 16));
+        const Output out_a = collect(*a);
+        const Output out_b = collect(*b);
+        CHECK(out_a.finish.reason == am::FinishReason::Length);
+        CHECK(out_a.finish.completion_tokens == 16);
+        CHECK(out_a.tokens.size() == 16);
+        CHECK(out_b.finish.reason == am::FinishReason::Length);
+        CHECK(out_b.finish.completion_tokens == 16);
+        CHECK(out_b.tokens.size() == 16);
+    }
+
     SUBCASE("grow at admission, shrink at idle, bit-identical graph replay across multiple cycles") {
         const auto wait_idle_shrink = [](const am::Engine& eng, int want_pages, int want_slots) {
             const auto deadline = std::chrono::steady_clock::now() + 10s;

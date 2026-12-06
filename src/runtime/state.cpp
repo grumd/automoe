@@ -234,6 +234,11 @@ size_t KvPool::page_bytes() const {
     return impl_->off.page_bytes;
 }
 
+size_t KvPool::page_stride_bytes(const KvGeometry& geometry) {
+    const Result<KvOffsets> off = compute_kv_offsets(geometry, 1);
+    return off ? off.value().page_stride_bytes : 0;
+}
+
 size_t KvPool::page_stride_bytes() const {
     return impl_->off.page_stride_bytes;
 }
@@ -259,8 +264,8 @@ Status KvPool::resize(int n_pages) {
         if (impl_->in_use[size_t(p)])
             return make_error("KvPool::resize({}): page {} is still in use", n_pages, p);
     }
-    std::erase_if(impl_->free_list, [n_pages](int p) { return p >= n_pages; });
     AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
+    std::erase_if(impl_->free_list, [n_pages](int p) { return p >= n_pages; });
     impl_->n_pages = n_pages;
     return {};
 }
@@ -512,8 +517,8 @@ Status StateSlots::resize(int n_slots) {
         if (impl_->in_use[size_t(s)])
             return make_error("StateSlots::resize({}): slot {} is still in use", n_slots, s);
     }
-    std::erase_if(impl_->free_list, [n_slots](int s) { return s >= n_slots; });
     AM_CHECK(impl_->buf.resize(size_t(n_slots) * impl_->slot_bytes()));
+    std::erase_if(impl_->free_list, [n_slots](int s) { return s >= n_slots; });
     impl_->n_slots = n_slots;
     return {};
 }

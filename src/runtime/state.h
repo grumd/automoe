@@ -36,6 +36,8 @@ public:
     static Result<KvPool> create(int device, const KvGeometry& geometry, int n_pages);
     // Elastic pool backed by `pool`: reserves VA for `max_pages` and maps `initial_pages`. `pool` must outlive KvPool.
     static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
+    // Bytes per page across all attention layers for `geometry`, or 0 on invalid geometry / overflow.
+    static size_t page_stride_bytes(const KvGeometry& geometry);
     KvPool(KvPool&&) noexcept;
     KvPool& operator=(KvPool&&) noexcept;
     ~KvPool();

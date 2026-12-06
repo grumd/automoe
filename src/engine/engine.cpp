@@ -56,17 +56,6 @@ size_t sampler_bytes(int n_seqs, int64_t n_vocab) {
            align_up(kernels::sample_workspace_bytes(n_seqs, n_vocab));
 }
 
-// Bytes per page across all attention layers, matching KvPool's 256-byte aligned page-major layout.
-size_t kv_page_stride_bytes_of(const KvGeometry& g) {
-    constexpr size_t kAlignHalves = 128;
-    const auto align_h = [](size_t n) { return ((n + kAlignHalves - 1) / kAlignHalves) * kAlignHalves; };
-    const size_t kv_raw = size_t(g.page_tokens) * size_t(g.n_kv_heads) * size_t(g.head_dim);
-    const size_t idx_raw = size_t(g.page_tokens) * size_t(g.idx_dim);
-    const size_t idx_pool = size_t(g.page_tokens / g.compress_ratio) * size_t(g.idx_dim);
-    const size_t per_layer = align_h(kv_raw) + align_h(kv_raw) + align_h(idx_raw) + align_h(idx_pool);
-    return per_layer * size_t(g.n_attn_layers) * sizeof(uint16_t);
-}
-
 struct Pending {
     Request request;
     std::shared_ptr<Channel> channel;
@@ -357,8 +346,10 @@ void Engine::Impl::record_snapshot() {
 // Grows KV and/or StateSlots to at least (needed_pages, needed_slots), shrinking MoeExecutor with hot-first compaction
 // if needed (never below cache_floor). Runs on the engine thread between fenced steps only.
 bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
-    needed_pages = std::clamp(needed_pages, kv->n_pages(), kv->max_pages());
-    needed_slots = std::clamp(needed_slots, states->n_slots(), states->max_slots());
+    if (needed_pages > kv->max_pages() || needed_slots > states->max_slots())
+        return false;
+    needed_pages = std::max(needed_pages, kv->n_pages());
+    needed_slots = std::max(needed_slots, states->n_slots());
     if (needed_pages == kv->n_pages() && needed_slots == states->n_slots())
         return true;
 
@@ -731,7 +722,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.max_chunk = o.max_chunk;
     m.max_step_tokens = std::max(o.max_chunk, o.max_seqs);
     const KvGeometry kvg = c.kv_geometry(kPageTokens);
-    const size_t kv_page_bytes = kv_page_stride_bytes_of(kvg);
+    const size_t kv_page_bytes = KvPool::page_stride_bytes(kvg);
+    if (kv_page_bytes == 0)
+        return make_error("Engine::create: invalid KV geometry");
     const size_t state_bytes = c.state_bytes_per_slot();
     plan.cache_floor = MoeExecutor::cache_floor_bytes(*m.store);
     const size_t floor_chunks = MoeExecutor::cache_chunks_for(*m.store, plan.cache_floor, unit);
@@ -1079,11 +1072,14 @@ void Engine::run() {
             }
             const int prompt_pages = (int(cand.request.prompt.size()) + kPageTokens - 1) / kPageTokens;
             const int min_pages = m.reserved_pages_running() + prompt_pages;
-            const int want_pages = std::min(
-                m.kv->max_pages(), ((min_pages + 1 + m.kv_step_pages - 1) / m.kv_step_pages) * m.kv_step_pages);
             const int needed_slots = int(m.running.size()) + 1;
-            const bool fits = m.ensure_elastic_capacity(want_pages, needed_slots) ||
-                              m.ensure_elastic_capacity(min_pages, needed_slots);
+            bool fits = false;
+            if (min_pages <= m.kv->max_pages()) {
+                const int want_pages = std::min(
+                    m.kv->max_pages(), ((min_pages + 1 + m.kv_step_pages - 1) / m.kv_step_pages) * m.kv_step_pages);
+                fits = m.ensure_elastic_capacity(want_pages, needed_slots) ||
+                       m.ensure_elastic_capacity(min_pages, needed_slots);
+            }
             if (!fits) {
                 if (m.running.empty()) {
                     cand.channel->finish({.reason = FinishReason::Error,
