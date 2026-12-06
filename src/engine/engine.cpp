@@ -382,7 +382,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     const float cfg_share = decode_share_cfg.load(std::memory_order_acquire);
     const bool use_cpu = decode && cpu_pool.has_value() && cfg_share >= 0.0f && dump == nullptr;
     const bool prefill_routed_cpu = !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr &&
-                                    int(step.tokens.size()) <= moe->stream_cutoff();
+                                    (int(step.tokens.size()) <= moe->stream_cutoff() || !cur_prefill_streamed);
     if (use_cpu && cfg_share != applied_decode_share) {
         moe->set_decode_fetch_share(cfg_share, stream->get());
         applied_decode_share = cfg_share;

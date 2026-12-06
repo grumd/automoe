@@ -756,6 +756,13 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
         return r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
     };
 
+    // Warm up 4 decode experts {0, 1, 2, 3} with plain decode so they have usage >= 2.
+    exec.set_decode_use_cpu(false);
+    upload_inputs(in, {0, 1, 2, 3}, 2, top_k, n_embd, ++seed, stream);
+    (void)run(exec, 0, in, 2, true, n_embd, stream);
+    const uint64_t misses_after_warm = misses(exec.stats(stream.get()));
+    CHECK(misses_after_warm == 4);
+
     for (float rshare : {0.0f, 0.35f, 1.0f}) {
         CAPTURE(rshare);
         exec.set_routed_fetch_share(rshare, stream.get());
@@ -763,12 +770,48 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
         stream.sync();
 
         constexpr int64_t T = 32;
-        const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+        // For rshare == 0.0, route only uncached experts {4..15} so 100% of routes run on CPU (exact check vs
+        // run_layer_sync); for 0.35 and 1.0, route across all 16 experts (mix of decode hits + misses).
+        std::vector<int32_t> ids(size_t(T * top_k));
+        if (rshare == 0.0f) {
+            std::uniform_int_distribution<int> dist(4, n_expert - 1);
+            for (int32_t& id : ids)
+                id = dist(rng);
+            for (int64_t t = 0; t < T; ++t)
+                if (ids[size_t(t * 2)] == ids[size_t(t * 2 + 1)])
+                    ids[size_t(t * 2 + 1)] = 4 + ((ids[size_t(t * 2)] - 4 + 1) % (n_expert - 4));
+        } else {
+            ids = routes(T, top_k, n_expert, rng);
+        }
         upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
         exec.begin_decode_step(++seq, /*use_cpu=*/true);
         const auto got = run(exec, 0, in, T, true, n_embd, stream);
         exec.end_decode_step();
         const auto ref = oracle(store.host_banks(0), in, T, true, stream);
         CHECK(rel_rms(got, ref) <= 0.08);
+
+        if (rshare == 0.0f) {
+            std::vector<float> hx(size_t(T * n_embd)), hw(size_t(T * top_k)), hsh(size_t(T * n_embd)),
+                hgl(size_t(T * kGateStride)), cpu_ref(size_t(T * n_embd));
+            gpu::copy_async(hx.data(), in.x.data(), hx.size() * sizeof(float), stream);
+            gpu::copy_async(hw.data(), in.w.data(), hw.size() * sizeof(float), stream);
+            gpu::copy_async(hsh.data(), in.sh.data(), hsh.size() * sizeof(float), stream);
+            gpu::copy_async(hgl.data(), in.gl.data(), hgl.size() * sizeof(float), stream);
+            stream.sync();
+            cpu_pool.run_layer_sync(0, hx.data(), ids.data(), hw.data(), int(T), cpu_ref.data());
+            for (int64_t t = 0; t < T; ++t) {
+                const float g = 1.0f / (1.0f + std::exp(-hgl[size_t(t * kGateStride)]));
+                for (int64_t c = 0; c < n_embd; ++c)
+                    cpu_ref[size_t(t * n_embd + c)] += g * hsh[size_t(t * n_embd + c)];
+            }
+            CHECK(rel_rms(got, cpu_ref) <= 1e-6);
+        }
     }
+
+    // Decode cache preservation: after hybrid routed prefills, the 4 warmed decode experts {0, 1, 2, 3} must still be
+    // cache hits (0 new misses).
+    const uint64_t misses_before_check = misses(exec.stats(stream.get()));
+    upload_inputs(in, {0, 1, 2, 3}, 2, top_k, n_embd, ++seed, stream);
+    (void)run(exec, 0, in, 2, true, n_embd, stream);
+    CHECK(misses(exec.stats(stream.get())) == misses_before_check);
 }

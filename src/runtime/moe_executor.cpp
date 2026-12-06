@@ -426,9 +426,11 @@ struct MoeExecutor::Impl {
             copy_stream->sync();
     }
 
-    Status ensure_prefill_mailbox(int n_tokens) {
+    Status ensure_prefill_mailbox(int n_tokens, cudaStream_t stream) {
         if (n_tokens <= prefill_cpu_tokens && prefill_mailbox != nullptr)
             return {};
+        if (prefill_cpu_io_buf.has_value())
+            gpu::sync_stream(stream);
         int max_top_k = 1;
         int64_t max_embd = 0;
         for (int l : moe_layers) {
@@ -1264,7 +1266,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     if (decode_cpu) {
         active_mb = impl_->mailbox;
     } else if (routed_cpu) {
-        if (Status st = impl_->ensure_prefill_mailbox(int(n_tokens)); !st)
+        if (Status st = impl_->ensure_prefill_mailbox(int(n_tokens), stream); !st)
             fatal("MoeExecutor::run: failed to allocate prefill CPU mailbox: {}", st.error().message);
         impl_->prefill_mailbox->step_seq = impl_->decode_step_seq;
         active_mb = impl_->prefill_mailbox;

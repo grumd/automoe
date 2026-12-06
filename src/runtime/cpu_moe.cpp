@@ -426,6 +426,7 @@ struct CpuMoePool::Impl {
                 continue;
             const int64_t elapsed = now_ns() - step_start_ns.load(std::memory_order_acquire);
             if (elapsed > kWatchdogTimeoutNs) {
+                std::lock_guard b_lock(bind_mu);
                 const auto* pmb = prefill_mailbox.load(std::memory_order_acquire);
                 const uint64_t preq =
                     pmb ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(pmb->req)).load(std::memory_order_acquire)
@@ -435,7 +436,6 @@ struct CpuMoePool::Impl {
                     "unblocking GPU doorbells and aborting",
                     seq, double(elapsed) / 1e9, preq, preq & 0xFFFFu, pmb ? pmb->n_tokens : -1,
                     pmb ? pmb->cpu_count : -1);
-                std::lock_guard b_lock(bind_mu);
                 for (const gpu::Doorbell* db : done_dbs) {
                     if (db != nullptr)
                         db->cpu_ring(seq);
