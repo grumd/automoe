@@ -22,6 +22,7 @@ struct DeviceInfo {
     size_t smem_per_block = 0;       // shared memory per block without opting in
     size_t smem_per_block_optin = 0; // max. shared memory per block after opting in (cudaFuncSetAttribute)
     size_t vram_total = 0;
+    size_t vram_granularity = 0; // allocations take whole units of this
     std::string pci_bus_id;
     PcieLink link_max;     // from sysfs max_link_speed; max_link_width can overstate the slot (measured), see link_now
     bool vmm = false;      // CUDA virtual memory management
@@ -43,6 +44,14 @@ void set_device(int device);
 // The current device's info, from list_devices() cached at first use. Kernels read device properties only
 // through this, never from CUDA. Calls fatal() if the device can't be queried.
 const DeviceInfo& current_device_info();
+
+// Free VRAM on `device` now, as the driver reports it. Creates the device's primary context on first use, so the
+// first call already sees the context's own memory as used. Calls fatal() on a CUDA error.
+size_t vram_free(int device);
+
+// The largest single allocation the driver grants on `device` now, found by trying, in whole granularity units.
+// The driver keeps part of what vram_free() reports for itself. Slow (large trial allocations): startup only.
+size_t vram_allocatable(int device);
 
 // Checks the last CUDA error and calls fatal() on any: CUDA errors are unrecoverable (ARCHITECTURE.md section 9).
 void check_last_error(const char* what);

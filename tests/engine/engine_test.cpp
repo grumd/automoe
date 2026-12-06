@@ -1,0 +1,393 @@
+// Engine on the tiny synthetic model: scheduling, stop conditions, cancellation, the channel under
+// concurrent use, deterministic sampling, the memory plan and no device allocation in steady state.
+#include "../gpu/gpu_test.h"
+#include "../model/tiny_model.h"
+#include "../support/ram_budget.h"
+#include "base/cpu.h"
+#include "engine/engine.h"
+#include "gpu/device.h"
+#include "gpu/memory.h"
+#include "gpu/stream.h"
+#include "kernels/kernels.h"
+#include "kernels/sampler.h"
+#include "model/qwen4.h"
+#include "runtime/moe.h"
+#include "runtime/state.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <doctest.h>
+#include <optional>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using am::test::must;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Output {
+    std::vector<int32_t> tokens;
+    am::Finish finish;
+};
+
+// Reads a channel to its finish event; fails the test if that takes longer than `limit`.
+Output collect(am::Channel& ch, std::chrono::seconds limit = 120s) {
+    Output out;
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        am::Channel::Events ev = ch.read(100ms);
+        out.tokens.insert(out.tokens.end(), ev.tokens.begin(), ev.tokens.end());
+        if (ev.finish) {
+            out.finish = *ev.finish;
+            return out;
+        }
+        if (std::chrono::steady_clock::now() > deadline)
+            FAIL("no finish event within the time limit");
+    }
+}
+
+// Reads until at least `n` tokens arrived; returns them.
+std::vector<int32_t> read_at_least(am::Channel& ch, size_t n) {
+    std::vector<int32_t> got;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (got.size() < n) {
+        am::Channel::Events ev = ch.read(100ms);
+        got.insert(got.end(), ev.tokens.begin(), ev.tokens.end());
+        REQUIRE_MESSAGE(!ev.finish, "the request finished early");
+        REQUIRE(std::chrono::steady_clock::now() < deadline);
+    }
+    return got;
+}
+
+// An engine with its run() thread.
+struct Running {
+    am::Engine engine;
+    std::thread thread;
+    explicit Running(am::Engine e) : engine(std::move(e)), thread([this] { engine.run(); }) {}
+    ~Running() {
+        engine.stop();
+        thread.join();
+    }
+    std::shared_ptr<am::Channel> submit(am::Request r) { return engine.submit(std::move(r)); }
+};
+
+struct TinyFixture {
+    am::test::TempDir dir;
+    std::string path;
+    std::optional<am::GgufModel> model;
+    TinyFixture() {
+        am::gpu::set_device(0);
+        must(am::kernels::init());
+        path = am::test::write_forward_tiny_gguf(dir);
+        const std::vector<std::string> paths{path};
+        model.emplace(must(am::GgufModel::open(paths)));
+    }
+    am::Engine create(am::EngineOptions o) { return must(am::Engine::create(*model, o)); }
+};
+
+std::vector<int32_t> prompt_of(int n, int salt = 0) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i)
+        p.push_back(int32_t((i * 7 + salt * 13 + 3) % am::test::kForwardTinyVocab));
+    return p;
+}
+
+am::Request greedy(std::vector<int32_t> prompt, int max_tokens, std::vector<int32_t> stops = {}) {
+    return {.prompt = std::move(prompt), .sampling = {}, .max_tokens = max_tokens, .stop_tokens = std::move(stops)};
+}
+
+} // namespace
+
+TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward loop with the same chunking") {
+    TinyFixture fx;
+    constexpr int kChunk = 8, kPage = 64, kGen = 12;
+    const std::vector<int32_t> prompt = prompt_of(21);
+
+    // The reference: Qwen4::forward + sample_greedy, chunks of 8, then one token per step.
+    std::vector<int32_t> expected;
+    {
+        am::Qwen4 q = must(am::Qwen4::load(*fx.model, 0));
+        const am::Qwen4Config& c = q.config();
+        am::ExpertStore store =
+            must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+        am::MoeExecutor moe =
+            must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
+        am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 1));
+        am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 1));
+        am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
+        must(q.reserve(
+            {.max_tokens = kChunk, .max_seqs = 1, .max_context = kPage, .max_logit_rows = 1, .page_tokens = kPage}));
+        const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+        am::gpu::PinnedBuffer id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)));
+        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+        const int slot = states.allocate();
+        const int32_t pages[1] = {kv.allocate()};
+        states.reset(slot, stream);
+
+        std::vector<int32_t> tokens = prompt;
+        const int n_prev = c.ple_ngram - 1;
+        const auto step = [&](int64_t start, int n, bool sample) {
+            std::vector<int32_t> prev;
+            for (int64_t p = start - n_prev; start > 0 && p < start; ++p)
+                prev.push_back(p < 0 ? -1 : tokens[size_t(p)]);
+            am::StepPlan plan;
+            plan.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
+            plan.seqs = {{.state_slot = slot,
+                          .first_token = 0,
+                          .n_tokens = n,
+                          .start_pos = start,
+                          .kv_pages = pages,
+                          .ple_prev_tokens = prev}};
+            const float* logits = must(q.forward(plan, rt, stream.get()));
+            if (sample)
+                am::kernels::sample_greedy(logits, 1, c.n_vocab, static_cast<int32_t*>(id.device_ptr()), stream.get());
+            stream.sync();
+            if (sample)
+                tokens.push_back(*static_cast<int32_t*>(id.host()));
+        };
+        const int64_t n_prompt = int64_t(prompt.size());
+        for (int64_t b = 0; b < n_prompt; b += kChunk)
+            step(b, int(std::min<int64_t>(kChunk, n_prompt - b)), b + kChunk >= n_prompt);
+        while (int(tokens.size()) < n_prompt + kGen)
+            step(int64_t(tokens.size()) - 1, 1, true);
+        expected.assign(tokens.begin() + n_prompt, tokens.end());
+    }
+
+    Running r(fx.create({.max_chunk = kChunk}));
+    const Output out = collect(*r.submit(greedy(prompt, kGen)));
+    CHECK(out.finish.reason == am::FinishReason::Length);
+    CHECK(out.finish.prompt_tokens == 21);
+    CHECK(out.finish.completion_tokens == kGen);
+    CHECK(out.tokens == expected);
+}
+
+TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budget") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 2, .kv_tokens = 256, .max_chunk = 8}));
+    const std::vector<int32_t> prompt = prompt_of(9, 1);
+
+    SUBCASE("max_tokens and an empty stop set run to max_tokens; a stop token ends it without being pushed") {
+        const Output five = collect(*r.submit(greedy(prompt, 5)));
+        CHECK(five.finish.reason == am::FinishReason::Length);
+        CHECK(five.tokens.size() == 5);
+        CHECK(five.finish.completion_tokens == 5);
+
+        const Output forty = collect(*r.submit(greedy(prompt, 40)));
+        CHECK(forty.finish.reason == am::FinishReason::Length);
+        REQUIRE(forty.tokens.size() == 40);
+        CHECK(std::equal(five.tokens.begin(), five.tokens.end(), forty.tokens.begin()));
+
+        // The stop token is the 11th token's value; the sequence stops at its first occurrence.
+        const int32_t stop = forty.tokens[10];
+        const size_t first = size_t(std::ranges::find(forty.tokens, stop) - forty.tokens.begin());
+        const Output stopped = collect(*r.submit(greedy(prompt, 40, {stop, am::test::kForwardTinyVocab + 5})));
+        CHECK(stopped.finish.reason == am::FinishReason::Stop);
+        CHECK(stopped.tokens == std::vector<int32_t>(forty.tokens.begin(), forty.tokens.begin() + long(first)));
+        CHECK(stopped.finish.completion_tokens == int(first) + 1);
+    }
+
+    SUBCASE("invalid requests are finished with an error at once") {
+        const auto check_error = [&](am::Request req, const char* what) {
+            CAPTURE(what);
+            const Output out = collect(*r.submit(std::move(req)), 1s);
+            CHECK(out.finish.reason == am::FinishReason::Error);
+            CHECK(out.tokens.empty());
+            CHECK(!out.finish.error.empty());
+            CHECK(out.finish.completion_tokens == 0);
+        };
+        check_error(greedy({}, 4), "empty prompt");
+        check_error(greedy(prompt_of(257), 4), "prompt longer than the KV budget");
+        check_error(greedy({1, 2, am::test::kForwardTinyVocab}, 4), "token outside the vocabulary");
+        check_error(greedy(prompt, 0), "max_tokens 0");
+        // A prompt of exactly the KV budget is accepted: it samples one token, then the KV is full.
+        const Output full = collect(*r.submit(greedy(prompt_of(256), 4)));
+        CHECK(full.finish.reason == am::FinishReason::Length);
+        CHECK(full.finish.completion_tokens == 1);
+    }
+
+    SUBCASE("a sequence that can't get a KV page finishes with length, and its pages are returned") {
+        const Output out = collect(*r.submit(greedy(prompt_of(200), 1000)));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        // Positions 200..255 are fed, each producing the next token, plus the token sampled by the prefill.
+        CHECK(out.finish.completion_tokens == 256 - 200 + 1);
+        CHECK(out.tokens.size() == 57);
+        // Every page is free again: a prompt of 250 tokens fits.
+        const Output again = collect(*r.submit(greedy(prompt_of(250), 3)));
+        CHECK(again.finish.reason == am::FinishReason::Length);
+        CHECK(again.tokens.size() == 3);
+    }
+}
+
+TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and the pages") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 1, .kv_tokens = 2048, .max_chunk = 8}));
+
+    // 2000 prompt tokens are 250 chunks: the cancel lands while it prefills, before its first token.
+    auto long_prefill = r.submit(greedy(prompt_of(2000), 4));
+    std::this_thread::sleep_for(50ms);
+    long_prefill->cancel();
+    const Output cancelled = collect(*long_prefill);
+    CHECK(cancelled.finish.reason == am::FinishReason::Cancelled);
+    CHECK(cancelled.finish.completion_tokens == 0);
+    // The only slot and the pages of its 2000 tokens are free again.
+    const Output after = collect(*r.submit(greedy(prompt_of(2040, 2), 2)));
+    CHECK(after.finish.reason == am::FinishReason::Length);
+    CHECK(after.tokens.size() == 2);
+
+    // With a cap of 1, a second request queues until the first is cancelled mid-decode.
+    auto a = r.submit(greedy(prompt_of(10), 100000));
+    auto b = r.submit(greedy(prompt_of(12, 3), 6));
+    const std::vector<int32_t> first = read_at_least(*a, 3);
+    const am::Channel::Events queued = b->read(0ms);
+    CHECK(queued.tokens.empty());
+    CHECK(!queued.finish);
+    a->cancel();
+    const Output a_out = collect(*a);
+    CHECK(a_out.finish.reason == am::FinishReason::Cancelled);
+    CHECK(a_out.finish.completion_tokens == int(first.size() + a_out.tokens.size()));
+    const Output b_out = collect(*b);
+    CHECK(b_out.finish.reason == am::FinishReason::Length);
+    CHECK(b_out.tokens.size() == 6);
+}
+
+TEST_CASE("engine: a prefill longer than one chunk alternates with decode steps of a running sequence") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 2, .kv_tokens = 4096, .max_chunk = 8}));
+    auto decoding = r.submit(greedy(prompt_of(5), 100000));
+    read_at_least(*decoding, 1);
+    decoding->read(0ms); // drain
+
+    constexpr int kChunks = 50;
+    auto prefilling = r.submit(greedy(prompt_of(8 * kChunks, 4), 2));
+    read_at_least(*prefilling, 1);
+    // Each of the 50 chunks but the last is followed by a decode step of the running sequence.
+    const am::Channel::Events during = decoding->read(0ms);
+    CHECK(during.tokens.size() >= kChunks - 1);
+    decoding->cancel();
+    CHECK(collect(*decoding).finish.reason == am::FinishReason::Cancelled);
+    CHECK(collect(*prefilling).finish.reason == am::FinishReason::Length);
+}
+
+TEST_CASE("engine: requests from many threads at once, more than the cap, all finish with their own counts") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 3, .kv_tokens = 4096, .max_chunk = 16}));
+    constexpr int kThreads = 6, kPerThread = 2;
+    std::vector<Output> outs(kThreads * kPerThread);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::vector<std::shared_ptr<am::Channel>> chs;
+            for (int k = 0; k < kPerThread; ++k) {
+                const int i = t * kPerThread + k;
+                chs.push_back(r.submit(greedy(prompt_of(5 + 3 * i, i), 3 + i)));
+            }
+            for (int k = 0; k < kPerThread; ++k)
+                outs[size_t(t * kPerThread + k)] = collect(*chs[size_t(k)]);
+        });
+    }
+    for (std::thread& th : threads)
+        th.join();
+    for (int i = 0; i < kThreads * kPerThread; ++i) {
+        CAPTURE(i);
+        CHECK(outs[size_t(i)].finish.reason == am::FinishReason::Length);
+        CHECK(outs[size_t(i)].finish.prompt_tokens == 5 + 3 * i);
+        CHECK(outs[size_t(i)].finish.completion_tokens == 3 + i);
+        CHECK(outs[size_t(i)].tokens.size() == size_t(3 + i));
+    }
+}
+
+TEST_CASE("engine: the same seed gives the same tokens") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 2, .kv_tokens = 1024, .max_chunk = 8}));
+    const auto sampled = [&](uint64_t seed) {
+        am::Request req = greedy(prompt_of(11, 5), 32);
+        req.sampling = {.temperature = 1.5f, .top_p = 0.95f, .seed = seed};
+        return collect(*r.submit(std::move(req))).tokens;
+    };
+    const std::vector<int32_t> a = sampled(1234);
+    CHECK(a.size() == 32);
+    CHECK(sampled(1234) == a);
+    CHECK(sampled(99) != a);
+}
+
+TEST_CASE("engine: channel and queue under many submitters and random cancels") {
+    TinyFixture fx;
+    Running r(fx.create({.max_seqs = 4, .kv_tokens = 8192, .max_chunk = 8}));
+    constexpr int kThreads = 8, kPerThread = 12;
+    std::atomic<int> finished{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::mt19937 rng(uint32_t(100 + t));
+            std::vector<std::pair<std::shared_ptr<am::Channel>, am::Request>> mine;
+            for (int k = 0; k < kPerThread; ++k) {
+                am::Request req = greedy(prompt_of(1 + int(rng() % 60), t * kPerThread + k), 1 + int(rng() % 30));
+                if (rng() % 3 == 0)
+                    req.stop_tokens = {int32_t(rng() % am::test::kForwardTinyVocab)};
+                auto ch = r.submit(req);
+                if (rng() % 4 == 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(rng() % 3000));
+                    ch->cancel();
+                }
+                mine.emplace_back(std::move(ch), std::move(req));
+            }
+            for (auto& [ch, req] : mine) {
+                const Output out = collect(*ch);
+                const am::Finish& f = out.finish;
+                CHECK(f.prompt_tokens == int(req.prompt.size()));
+                if (f.reason == am::FinishReason::Stop)
+                    CHECK(int(out.tokens.size()) == f.completion_tokens - 1);
+                else
+                    CHECK(int(out.tokens.size()) == f.completion_tokens);
+                if (f.reason == am::FinishReason::Length)
+                    CHECK(f.completion_tokens == req.max_tokens);
+                CHECK(f.completion_tokens <= req.max_tokens);
+                CHECK(f.reason != am::FinishReason::Error);
+                finished.fetch_add(1);
+            }
+        });
+    }
+    for (std::thread& th : threads)
+        th.join();
+    CHECK(finished.load() == kThreads * kPerThread);
+}
+
+TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and steps allocate nothing") {
+    TinyFixture fx;
+    const uint64_t total = am::gpu::current_device_info().vram_total;
+    am::MemoryPlan plan;
+    {
+        Running r(fx.create({}));
+        plan = r.engine.memory_plan();
+        CHECK(plan.max_seqs == 8);
+        CHECK(plan.kv_tokens == 65536);
+        CHECK(plan.budget <= plan.vram_free);
+        CHECK(plan.cache >= plan.cache_floor);
+        CHECK(int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.cache) + plan.unaccounted +
+                  plan.left ==
+              int64_t(plan.budget));
+        CHECK(plan.left >= 0);
+
+        // After create, a request with two full prefill chunks and decode steps at growing depth allocates nothing.
+        const size_t before = am::gpu::vram_free(0);
+        const Output out = collect(*r.submit(greedy(prompt_of(3000), 300)));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.tokens.size() == 300);
+        CHECK(am::gpu::vram_free(0) == before);
+    }
+
+    // A reserve that leaves less than the regions without the cache plus its floor fails, naming the reserve.
+    const int64_t without_cache = int64_t(plan.budget) - plan.left - int64_t(plan.cache);
+    const uint64_t short_budget = uint64_t(without_cache) + plan.cache_floor - (uint64_t(1) << 20);
+    for (const uint64_t keep_free : {total - short_budget, total - (uint64_t(1) << 20), total}) {
+        CAPTURE(keep_free);
+        const auto r = am::Engine::create(*fx.model, {.keep_free_vram_bytes = keep_free});
+        REQUIRE(!r);
+        CHECK(r.error().message.find("--keep-free-vram-mib") != std::string::npos);
+    }
+}

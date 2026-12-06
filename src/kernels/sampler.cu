@@ -46,11 +46,11 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-// Deterministic uniform draw strictly in (0, 1) keyed by (seed, step, seq).
-__device__ __forceinline__ float uniform_open_01(uint64_t seed, uint64_t step, uint64_t seq) {
+// Deterministic uniform draw strictly in (0, 1) keyed by (seed, step). Not by the row: a sequence draws the same
+// numbers whichever batch position it lands in.
+__device__ __forceinline__ float uniform_open_01(uint64_t seed, uint64_t step) {
     uint64_t h = splitmix64(seed);
     h = splitmix64(h ^ step);
-    h = splitmix64(h ^ seq);
     const uint32_t u24 = uint32_t(h >> 40);
     return (float(u24) + 0.5f) * (1.0f / 16777216.0f);
 }
@@ -195,7 +195,7 @@ __launch_bounds__(kBlockThreads, 1) __global__
             }
         }
         const float sum_p = block_sum(local_sum, s_reduce);
-        const float target = uniform_open_01(p.seed, p.step, uint64_t(seq)) * sum_p;
+        const float target = uniform_open_01(p.seed, p.step) * sum_p;
 
         float running = 0.0f;
         int32_t chosen = argmax_id;
@@ -423,7 +423,7 @@ __launch_bounds__(kBlockThreads, 1) __global__
     }
 
     // 8. Draw from the renormalized distribution using deterministic counter RNG.
-    const float target_u = uniform_open_01(p.seed, p.step, uint64_t(seq)) * final_sum;
+    const float target_u = uniform_open_01(p.seed, p.step) * final_sum;
     float running = 0.0f;
     for (int32_t tile = 0; tile < n_final; tile += kBlockThreads) {
         const int32_t idx = tile + tid;

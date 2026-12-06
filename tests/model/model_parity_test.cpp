@@ -1,6 +1,7 @@
 // Qwen4::load and ExpertStore::load on the reference file (UD-Q4_K_XL plus the engram PLE table), checked
 // against the inventory of tools/gguf_inventory.py. The files come from $AUTOMOE_TEST_MODEL_DIR, as in tools/kld.
 #include "../gpu/gpu_test.h"
+#include "../support/ram_budget.h"
 #include "base/cpu.h"
 #include "base/time.h"
 #include "gpu/memory.h"
@@ -163,7 +164,8 @@ TEST_CASE("the reference model loads as the inventory describes") {
     }
 
     const am::Stopwatch expert_timer;
-    const am::ExpertStore store = must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu()));
+    const am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
     const double expert_ms = expert_timer.elapsed_ms();
     REQUIRE(q.moe_layers().size() == 40);
     CHECK(store.bytes() == 21390950400);

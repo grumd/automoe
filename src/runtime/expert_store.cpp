@@ -19,8 +19,6 @@ namespace am {
 namespace {
 
 constexpr uint64_t kBankAlign = 256; // every bank starts 256-byte aligned in the pinned buffer
-// RAM left for the OS and the rest of the process once the banks are pinned: pinned pages can't be reclaimed.
-constexpr uint64_t kRamMargin = 2ull << 30;
 
 double gib(uint64_t bytes) {
     return double(bytes) / double(1ull << 30);
@@ -39,7 +37,8 @@ struct ExpertStore::Impl {
     std::vector<std::optional<LayerBanks>> layers; // indexed by model layer
 };
 
-Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu) {
+Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
+                                      uint64_t ram_budget_bytes) {
     const Stopwatch timer;
     auto impl = std::make_unique<Impl>();
     int max_layer = -1;
@@ -94,11 +93,15 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
         }
     }
 
+    // Pinned pages can't be reclaimed, so the banks must fit the RAM budget, capped by what is free now.
     AM_TRY(const uint64_t available, available_ram_bytes());
-    if (total + kRamMargin > available)
+    const uint64_t budget = std::min(ram_budget_bytes, available);
+    if (total > budget)
         return make_error("too little memory for the minimum configuration: the routed experts need {:.2f} GiB of "
-                          "pinned RAM plus a {:.2f} GiB margin, but only {:.2f} GiB is available",
-                          gib(total), gib(kRamMargin), gib(available));
+                          "pinned RAM, but the RAM budget is {:.2f} GiB ({}); lower --keep-free-ram-mib or free RAM",
+                          gib(total), gib(budget),
+                          budget < ram_budget_bytes ? std::format("{:.2f} GiB available now", gib(available))
+                                                    : "total RAM minus --keep-free-ram-mib");
     const Stopwatch alloc;
     auto buffer = gpu::PinnedBuffer::create(total);
     if (!buffer)
@@ -128,8 +131,10 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
         bytes = per_expert;
         ++n;
     }
-    log_info("experts: {} MoE layers, {} B ({:.2f} GiB) in pinned RAM; {:.2f} GiB was available", layers.size(), total,
-             gib(total), gib(available));
+    log_info("experts: {} MoE layers, {} B ({:.2f} GiB) in pinned RAM; RAM budget {:.2f} GiB ({}, {:.2f} GiB was "
+             "available)",
+             layers.size(), total, gib(total), gib(budget),
+             budget < ram_budget_bytes ? "capped by available RAM" : "total RAM minus the reserve", gib(available));
     for (const auto& [name, layout] : layouts)
         log_info("experts: layout {}: {} B per expert, {} layers", name, layout.first, layout.second);
     log_info("experts: pinned in {:.0f} ms, copied in {:.0f} ms ({:.1f} GB/s) by {} I/O threads (one per physical "

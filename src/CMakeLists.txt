@@ -16,6 +16,7 @@ automoe_module(runtime SOURCES runtime/expert_store.cpp runtime/moe_executor.cpp
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
   DEPS base gguf gpu kernels runtime)
+automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp DEPS base gguf gpu kernels runtime model)
 automoe_module(text SOURCES text/chat_template.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.

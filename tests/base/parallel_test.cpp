@@ -33,11 +33,16 @@ TEST_CASE("parallel_for runs on the calling thread when it has one thread") {
     CHECK(ids == std::set{std::this_thread::get_id()});
 }
 
-TEST_CASE("available RAM is positive and below the total") {
+TEST_CASE("total RAM matches sysinfo and available RAM is positive and below it") {
     auto available = am::available_ram_bytes();
     REQUIRE_MESSAGE(available.ok(), available.error().message);
     struct sysinfo info{};
     REQUIRE(sysinfo(&info) == 0);
     CHECK(available.value() > 0);
     CHECK(available.value() <= uint64_t(info.totalram) * info.mem_unit);
+
+    auto total = am::total_ram_bytes();
+    REQUIRE_MESSAGE(total.ok(), total.error().message);
+    CHECK(total.value() == uint64_t(info.totalram) * info.mem_unit);
+    CHECK(available.value() <= total.value());
 }

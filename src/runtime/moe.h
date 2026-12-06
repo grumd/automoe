@@ -30,8 +30,10 @@ struct MoeLayerDesc {
 class ExpertStore {
 public:
     // Copies every bank of `layers` from the GGUF mmap into one pinned buffer, on one I/O thread per physical
-    // core of `cpu`. Fails before allocating when MemAvailable can't hold the banks plus a margin.
-    static Result<ExpertStore> load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu);
+    // core of `cpu`. Fails before allocating when the banks don't fit `ram_budget_bytes` (total RAM minus the
+    // --keep-free-ram-mib reserve), capped by MemAvailable.
+    static Result<ExpertStore> load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
+                                    uint64_t ram_budget_bytes);
     ExpertStore(ExpertStore&&) noexcept;
     ExpertStore& operator=(ExpertStore&&) noexcept;
     ~ExpertStore();
@@ -82,11 +84,15 @@ public:
     static Result<MoeExecutor> create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes);
     // The smallest cache_bytes that create() accepts for `store`.
     static size_t cache_floor_bytes(const ExpertStore& store);
+    // The VRAM create() allocates, in one allocation, for these arguments; SIZE_MAX when create() would fail.
+    static size_t device_bytes(const ExpertStore& store, int max_tokens, size_t cache_bytes);
     MoeExecutor(MoeExecutor&&) noexcept;
     MoeExecutor& operator=(MoeExecutor&&) noexcept;
     ~MoeExecutor();
 
     int max_tokens() const;
+    size_t cache_bytes() const;   // VRAM of the slots
+    size_t scratch_bytes() const; // VRAM of the slot tables, counters and per-call buffers
 
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,

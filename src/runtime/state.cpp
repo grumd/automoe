@@ -188,6 +188,10 @@ KvPool::~KvPool() = default;
 Result<KvPool> KvPool::create(int device, const KvGeometry& geometry, int n_pages) {
     AM_TRY(const KvOffsets off, compute_kv_offsets(geometry, n_pages));
     AM_TRY(auto buf, gpu::DeviceBuffer::create(device, off.total_bytes));
+    // Zeroed once, so a read of a position no step wrote (the engine's warm-up at the deepest context) is finite.
+    AM_TRY(const gpu::Stream stream, gpu::Stream::create(device));
+    gpu::memset_async(buf.data(), 0, buf.bytes(), stream);
+    stream.sync();
     return KvPool(std::make_unique<Impl>(geometry, off, n_pages, std::move(buf)));
 }
 

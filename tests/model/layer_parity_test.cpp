@@ -7,6 +7,8 @@
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
 #include "../support/gguf_writer.h"
+#include "../support/ram_budget.h"
+#include "../support/reference_model.h"
 #include "base/cpu.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -36,23 +38,9 @@ using namespace am;
 using am::test::as;
 using am::test::DumpReader;
 using am::test::must;
+using am::test::reference_paths;
 
 namespace {
-
-std::vector<std::string> reference_paths() {
-    const char* env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
-    const std::filesystem::path dir =
-        env != nullptr && *env != '\0'
-            ? std::filesystem::path(env)
-            : std::filesystem::path("<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/"
-                                    "85a51187d937d87d799be9a10fa30732ee31432c");
-    std::vector<std::string> paths{(dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf").string(),
-                                   (dir / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file").string()};
-    for (const std::string& p : paths)
-        if (!std::filesystem::exists(p))
-            FAIL("reference model file not found: ", p, " (set AUTOMOE_TEST_MODEL_DIR to the Qwen4-35B-A3B-GGUF snapshot)");
-    return paths;
-}
 
 struct Metrics {
     double rel_rms = 0.0;
@@ -206,12 +194,17 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
     const Qwen4Config& c = q.config();
     REQUIRE(c.n_layer == 40);
 
-    ExpertStore store = must(ExpertStore::load(q.moe_layers(), detect_cpu()));
+    ExpertStore store = must(ExpertStore::load(q.moe_layers(), detect_cpu(), am::test::default_ram_budget()));
     constexpr int kMaxTokens = 64; // covers short (54) and code spot-check (64)
     // The expert cache at its floor, so every section below also runs through evictions.
     MoeExecutor moe = must(MoeExecutor::create(store, 0, kMaxTokens, MoeExecutor::cache_floor_bytes(store)));
     KvPool kv = must(KvPool::create(0, c.kv_geometry(64), 4));
     StateSlots states = must(StateSlots::create(0, c.state_layout(), 2));
+    must(q.reserve({.max_tokens = kMaxTokens,
+                    .max_seqs = 2,
+                    .max_context = 4 * 64,
+                    .max_logit_rows = kMaxTokens,
+                    .page_tokens = 64}));
     RowStore ple_rows = must(RowStore::open(*q.weights().global.ple_table, model_paths[1], 4));
 
     const ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};

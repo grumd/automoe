@@ -30,6 +30,16 @@ struct StepPlan {
     bool all_logits = false; // logits for every token (parity tests), else for each sequence's last token
 };
 
+// The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never
+// allocates; a step beyond these limits fails.
+struct StepLimits {
+    int max_tokens = 0;      // tokens in one step
+    int max_seqs = 0;        // sequences in one step
+    int64_t max_context = 0; // positions of the longest sequence, the step's own tokens included
+    int max_logit_rows = 0;  // logits per step: one per sequence, or one per token with all_logits
+    int page_tokens = 0;     // the KvPool's page size, which bounds the page table
+};
+
 // The services the model uses. Owned by the engine; the model holds no memory policy of its own.
 struct ModelRuntime {
     MoeExecutor* moe = nullptr;
@@ -51,6 +61,12 @@ public:
     const Qwen4Weights& weights() const;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const; // the VRAM arena, alignment padding included
+
+    // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
+    // first step: forward() and the *_for_test calls fail without it.
+    Status reserve(const StepLimits& limits);
+    // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
+    size_t step_bytes(const StepLimits& limits) const;
 
     // Enqueues one step on `stream` and returns device logits [n_out, n_vocab]. The pointer stays valid
     // until the next forward() call. When `dump_dir` is set, writes per-layer activations in the format of

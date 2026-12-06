@@ -15,6 +15,7 @@
 #include <doctest.h>
 #include <numeric>
 #include <random>
+#include <set>
 #include <vector>
 
 using namespace am;
@@ -343,5 +344,46 @@ TEST_CASE("sample_tokens stochastic: top_k=1, filtering vs CPU fp64, determinism
                                static_cast<const kernels::SamplingParams*>(d_params.data()),
                                static_cast<int32_t*>(d_out_eager.data()), d_ws.data(), ws_bytes, stream.get());
         CHECK(graph_step100 == download<int32_t>(d_out_eager, size_t(n_seqs), stream));
+    }
+
+    SUBCASE("a (seed, step) draws the same token in any batch row") {
+        // The engine batches whichever sequences are running, so a request's tokens must not depend on its row.
+        constexpr int64_t n_seqs = 8;
+        constexpr int64_t n_vocab = 1024;
+        std::mt19937 rng(4242);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> row(static_cast<size_t>(n_vocab));
+        for (float& v : row)
+            v = dist(rng);
+        std::vector<float> logits;
+        for (int64_t s = 0; s < n_seqs; ++s)
+            logits.insert(logits.end(), row.begin(), row.end());
+        auto d_logits = upload(logits, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+        const size_t ws_bytes = kernels::sample_workspace_bytes(n_seqs, n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+
+        std::set<int32_t> distinct_steps;
+        for (uint64_t step = 0; step < 16; ++step) {
+            CAPTURE(step);
+            for (const kernels::SamplingParams& base : {kernels::SamplingParams{.temperature = 1.5f},
+                                                        kernels::SamplingParams{.temperature = 1.0f, .top_p = 0.9f}}) {
+                std::vector<kernels::SamplingParams> params(size_t(n_seqs), base);
+                for (auto& p : params) {
+                    p.seed = 7;
+                    p.step = step;
+                }
+                auto d_params = upload(params, stream);
+                kernels::sample_tokens(static_cast<const float*>(d_logits.data()), n_seqs, n_vocab,
+                                       static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                       static_cast<int32_t*>(d_out.data()), d_ws.data(), ws_bytes, stream.get());
+                const auto out = download<int32_t>(d_out, size_t(n_seqs), stream);
+                for (int64_t s = 1; s < n_seqs; ++s)
+                    CHECK(out[size_t(s)] == out[0]);
+                distinct_steps.insert(out[0]);
+            }
+        }
+        // Different steps still draw different tokens.
+        CHECK(distinct_steps.size() > 4);
     }
 }

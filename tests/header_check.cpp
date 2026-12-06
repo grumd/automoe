@@ -5,6 +5,7 @@
 #include "base/parallel.h"
 #include "base/result.h"
 #include "base/time.h"
+#include "engine/engine.h"
 #include "gguf/gguf.h"
 #include "gguf/quant.h"
 #include "gpu/device.h"
