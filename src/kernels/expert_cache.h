@@ -12,11 +12,11 @@ namespace am::kernels {
 
 // One slot pool's tables in device memory. A key names an expert of the pool: pool_layer * n_expert + expert.
 struct ExpertCacheTables {
-    int32_t* slot_of = nullptr; // [n_pool_layers * n_expert]: the slot holding a key, or -1
-    int32_t* owner = nullptr;   // [n_slots]: the key held by a slot, or -1 when empty
-    uint64_t* usage = nullptr;  // [n_slots]: the step of a slot's last use, 0 when never used
-    uint64_t* step = nullptr;   // [1]: the number of classify calls on this pool
-    int n_slots = 0;
+    int32_t* slot_of = nullptr;       // [n_pool_layers * n_expert]: the slot holding a key, or -1
+    int32_t* owner = nullptr;         // [max_slots]: the key held by a slot, or -1 when empty
+    uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used
+    uint64_t* step = nullptr;         // [1]: the number of classify calls on this pool
+    const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_expert)
 };
 
 // What a classify call leaves for the fetch: experts[i] (a row of the layer's banks) goes into slots[i], i < *count.

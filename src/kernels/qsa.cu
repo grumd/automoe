@@ -750,9 +750,9 @@ size_t qsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_
 
     const int64_t max_blocks = max_context / compress_ratio;
     const size_t row_bytes = size_t(max_blocks) * sizeof(float);
-    const int64_t chunk_tokens =
-        std::max<int64_t>(1, std::min<int64_t>(n_tokens, int64_t(kMaxIndexerWorkspaceBytes / row_bytes)));
-    return align_up(size_t(chunk_tokens) * row_bytes, kWorkspaceAlign);
+    if (row_bytes > kMaxIndexerWorkspaceBytes / size_t(n_tokens))
+        return align_up(std::max(row_bytes, kMaxIndexerWorkspaceBytes), kWorkspaceAlign);
+    return align_up(size_t(n_tokens) * row_bytes, kWorkspaceAlign);
 }
 
 void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,

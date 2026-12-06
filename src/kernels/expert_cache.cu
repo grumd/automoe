@@ -109,11 +109,14 @@ __global__ void __launch_bounds__(kClassifyThreads)
     }
 
     // Every miss is fetched for now; a fetch credit could pick fewer and leaves the rest at slot -1 for the CPU.
+    const int n_slots = *t.n_slots;
+    if (tid == 0 && n_slots < n_expert)
+        __trap();
     const int n_fetch = n_miss;
     for (int i = 0; i < n_fetch; ++i) {
         uint64_t best_u = UINT64_MAX;
         int best_s = INT_MAX;
-        for (int s = tid; s < t.n_slots; s += kClassifyThreads) {
+        for (int s = tid; s < n_slots; s += kClassifyThreads) {
             const uint64_t u = t.usage[s];
             if (u < step && u < best_u) {
                 best_u = u;
@@ -200,8 +203,9 @@ void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int 
                            cudaStream_t stream) {
     if (n_routes <= 0)
         return;
-    if (n_expert < 1 || pool_layer < 0 || tables.n_slots < n_expert)
-        fatal("expert_cache_classify: {} slots for {} experts (pool layer {})", tables.n_slots, n_expert, pool_layer);
+    if (n_expert < 1 || pool_layer < 0 || tables.n_slots == nullptr)
+        fatal("expert_cache_classify: invalid arguments (n_expert={}, pool_layer={}, n_slots_ptr={})", n_expert,
+              pool_layer, static_cast<const void*>(tables.n_slots));
     const size_t smem = 3 * size_t(n_expert) * sizeof(int32_t);
     if (smem > gpu::current_device_info().smem_per_block)
         fatal("expert_cache_classify: {} experts need {} B of shared memory", n_expert, smem);

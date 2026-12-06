@@ -89,11 +89,11 @@ public:
     size_t max_bytes() const;
     size_t mapped_bytes() const;
 
-    // Maps or unmaps chunks so that at least `bytes` (rounded up to chunks) are mapped. Shrinking
-    // requires that no stream on any device can still touch the unmapped range: an unfenced unmap
-    // kills the process (measured). The engine guarantees this by resizing only between fenced steps.
-    // Fails without changing anything when `bytes` exceeds max_bytes() or the pool runs out of chunks;
-    // CUDA errors are fatal.
+    // Maps or unmaps chunks so that at least `bytes` (rounded up to chunks) are mapped. Newly mapped chunks are
+    // zeroed before returning so recycled chunks never leak stale bytes (ARCHITECTURE.md 4). Shrinking requires
+    // that no stream on any device can still touch the unmapped range: an unfenced unmap kills the process (measured).
+    // The engine guarantees this by resizing only between fenced steps. Fails without changing anything when
+    // `bytes` exceeds max_bytes() or the pool runs out of chunks; CUDA errors are fatal.
     Status resize(size_t bytes);
 
 private:

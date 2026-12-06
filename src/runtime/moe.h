@@ -3,6 +3,7 @@
 #include "base/cpu.h"
 #include "base/result.h"
 #include "gguf/gguf.h"
+#include "gpu/memory.h"
 #include "kernels/kernels.h"
 
 #include <memory>
@@ -79,20 +80,36 @@ struct MoeCacheStats {
 // An optional CPU pool takes a share; callers don't change. `store` must outlive the MoeExecutor.
 class MoeExecutor {
 public:
-    // Splits cache_bytes between the pools by layer count, rounded down to whole slots (at most one per expert).
-    // Fails when a pool gets fewer slots than its layers' n_expert (one call can route to every expert of a layer).
+    // Fixed-size standalone executor (owns a private ChunkPool). Splits cache_bytes between the pools by layer count,
+    // rounded down to whole slots (at most one per expert). Fails when a pool gets fewer slots than its layers'
+    // n_expert (one call can route to every expert of a layer).
     static Result<MoeExecutor> create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes);
-    // The smallest cache_bytes that create() accepts for `store`.
+    // Elastic executor backed by `pool`: reserves VA for `max_cache_bytes` and maps `initial_cache_bytes`. `pool` must
+    // outlive the MoeExecutor.
+    static Result<MoeExecutor> create(ExpertStore& store, gpu::ChunkPool& pool, int max_tokens, size_t max_cache_bytes,
+                                      size_t initial_cache_bytes);
+    // The smallest cache_bytes that create() or resize() accepts for `store`.
     static size_t cache_floor_bytes(const ExpertStore& store);
-    // The VRAM create() allocates, in one allocation, for these arguments; SIZE_MAX when create() would fail.
-    static size_t device_bytes(const ExpertStore& store, int max_tokens, size_t cache_bytes);
+    // The fixed DeviceBuffer bytes (tables, counters, per-call scratch) for `max_cache_bytes`; SIZE_MAX on error.
+    static size_t scratch_bytes_for(const ExpertStore& store, int max_tokens, size_t max_cache_bytes);
+    // Exact ChunkPool chunks needed for the slot arrays at `target_cache_bytes`; SIZE_MAX if below floor.
+    static size_t cache_chunks_for(const ExpertStore& store, size_t target_cache_bytes, size_t chunk_bytes);
     MoeExecutor(MoeExecutor&&) noexcept;
     MoeExecutor& operator=(MoeExecutor&&) noexcept;
     ~MoeExecutor();
 
     int max_tokens() const;
-    size_t cache_bytes() const;   // VRAM of the slots
-    size_t scratch_bytes() const; // VRAM of the slot tables, counters and per-call buffers
+    size_t cache_bytes() const;        // logical VRAM of the currently live slots
+    size_t max_cache_bytes() const;    // logical VRAM of the VA-reserved max slots
+    size_t mapped_cache_bytes() const; // physical bytes mapped in the underlying VirtualBuffers
+    size_t scratch_bytes() const;      // VRAM of the slot tables, counters and per-call buffers
+
+    // Exact ChunkPool chunks needed if resized to `target_cache_bytes` (clamped to max_slots); SIZE_MAX if below floor.
+    size_t chunks_needed_for(size_t target_cache_bytes) const;
+    // Grows or shrinks the expert cache between fenced steps on `stream`. Shrinking moves hot experts from retired
+    // slots into colder surviving slots, fences `stream`, then unmaps retired chunks. Fails if below floor or if
+    // ChunkPool lacks chunks on grow (rolling back on error).
+    Status resize(size_t target_cache_bytes, cudaStream_t stream);
 
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,

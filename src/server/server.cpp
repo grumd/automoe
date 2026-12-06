@@ -145,7 +145,7 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
     if (!prompt)
         return send_error(res, 400, prompt.error().message);
     std::vector<int32_t> ids = tokenizer.encode(prompt.value(), true);
-    const int context = engine.memory_plan().kv_tokens;
+    const int context = engine.memory_plan().max_context;
     if (ids.size() > size_t(context))
         return send_error(res, 400,
                           std::format("the prompt has {} tokens, more than the {}-token context", ids.size(), context));

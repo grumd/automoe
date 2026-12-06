@@ -211,3 +211,35 @@ TEST_CASE("a graph captured once over a VirtualBuffer replays across random rema
     must(vb.resize(0));
     CHECK(pool.free_chunks() == total);
 }
+
+TEST_CASE("VirtualBuffer::resize zeroes recycled chunks") {
+    ChunkPool pool = must(ChunkPool::create(0, size_t(4) << 20));
+    const size_t chunk = pool.chunk_bytes();
+    REQUIRE(pool.total_chunks() >= 2);
+    Stream s = must(Stream::create(0));
+    VirtualBuffer a = must(VirtualBuffer::reserve(pool, 2 * chunk, {0}));
+    VirtualBuffer b = must(VirtualBuffer::reserve(pool, 2 * chunk, {0}));
+    PinnedBuffer host = must(PinnedBuffer::create(2 * chunk));
+
+    must(a.resize(2 * chunk));
+    memset_async(a.data(), 0x5a, 2 * chunk, s);
+    s.sync();
+    must(a.resize(0));
+
+    // Recycled chunks mapped into another buffer must be zeroed.
+    must(b.resize(2 * chunk));
+    copy_async(host.host(), b.data(), 2 * chunk, s);
+    s.sync();
+    const auto* bytes = as<uint8_t>(host.host());
+    CHECK(std::all_of(bytes, bytes + 2 * chunk, [](uint8_t v) { return v == 0; }));
+
+    // Partial grow preserves existing chunks and zeroes only the newly mapped tail.
+    memset_async(b.data(), 0xab, 2 * chunk, s);
+    s.sync();
+    must(b.resize(chunk));
+    must(b.resize(2 * chunk));
+    copy_async(host.host(), b.data(), 2 * chunk, s);
+    s.sync();
+    CHECK(std::all_of(bytes, bytes + chunk, [](uint8_t v) { return v == 0xab; }));
+    CHECK(std::all_of(bytes + chunk, bytes + 2 * chunk, [](uint8_t v) { return v == 0; }));
+}

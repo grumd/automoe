@@ -456,3 +456,90 @@ TEST_CASE("MoeExecutor run replays from a CUDA graph like eager runs, through hi
     CHECK(g.layers[0].misses > 4);                  // layer 0 refetched after evictions
     CHECK(g.layers[0].misses < g.layers[0].active); // and hit sometimes
 }
+
+TEST_CASE("elastic MoeExecutor shrink preserves hot retired experts via compaction and keeps captured graphs valid") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    // 2 layers, 32 experts each, large enough matrices so 64 slots span multiple 2 MiB chunks.
+    constexpr int64_t n_embd = 512, n_ff = 512;
+    constexpr int n_expert = 32, top_k = 4;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 1200);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 1300);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store); // 32 slots
+    const size_t full = 2 * floor;                              // 64 slots (both layers fit)
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(64) << 20));
+    const size_t total_chunks = pool.total_chunks();
+
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_tokens=*/16, full, full));
+    CHECK(exec.stats(stream.get()).pools[0].slots == 2 * n_expert);
+    const size_t mapped_full = exec.mapped_cache_bytes();
+    const size_t free_full = pool.free_chunks();
+    CHECK(mapped_full > 0);
+    CHECK(free_full < total_chunks);
+
+    DeviceInputs in = device_inputs(16, top_k, n_embd);
+
+    // Capture a decode graph (T=1, layer 1) BEFORE any resize.
+    upload_inputs(in, {0, 1, 2, 3}, 1, top_k, n_embd, 10, stream);
+    gpu::Graph::begin_capture(stream);
+    exec.run(1, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()), 1, as<float>(in.out.data()),
+             stream.get(), as<float>(in.sh.data()), as<float>(in.gl.data()), kGateStride);
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+
+    // Step 1: load all 32 experts of layer 0 -> occupies slots [0, 32) at step 1 (cold).
+    std::vector<int32_t> all_e(n_expert);
+    std::iota(all_e.begin(), all_e.end(), 0);
+    upload_inputs(in, all_e, n_expert / top_k, top_k, n_embd, 20, stream);
+    CHECK(same_bits(run(exec, 0, in, n_expert / top_k, true, n_embd, stream),
+                    oracle(store.host_banks(0), in, n_expert / top_k, true, stream)));
+
+    // Step 2: load all 32 experts of layer 1 -> occupies slots [32, 64) at step 2 (hotter than layer 0!).
+    upload_inputs(in, all_e, n_expert / top_k, top_k, n_embd, 21, stream);
+    CHECK(same_bits(run(exec, 1, in, n_expert / top_k, true, n_embd, stream),
+                    oracle(store.host_banks(1), in, n_expert / top_k, true, stream)));
+    const uint64_t misses_before_shrink = misses(exec.stats(stream.get()));
+    CHECK(misses_before_shrink == 2 * n_expert);
+
+    // Failing resize below floor leaves state untouched.
+    CHECK(!exec.resize(floor - 1, stream.get()).ok());
+    CHECK(exec.stats(stream.get()).pools[0].slots == 2 * n_expert);
+
+    // Shrink to floor (32 slots): all 32 hot experts of layer 1 sit in retired range [32, 64) and must be compacted
+    // into [0, 32), evicting all 32 cold experts of layer 0.
+    must(exec.resize(floor, stream.get()));
+    CHECK(exec.stats(stream.get()).pools[0].slots == n_expert);
+    CHECK(exec.mapped_cache_bytes() < mapped_full);
+    CHECK(pool.free_chunks() > free_full);
+
+    // Re-route all 32 experts of layer 1: MUST have 0 misses and bit-identical output!
+    upload_inputs(in, all_e, n_expert / top_k, top_k, n_embd, 22, stream);
+    CHECK(same_bits(run(exec, 1, in, n_expert / top_k, true, n_embd, stream),
+                    oracle(store.host_banks(1), in, n_expert / top_k, true, stream)));
+    CHECK(misses(exec.stats(stream.get())) == misses_before_shrink);
+
+    // Replay the pre-shrink CUDA graph on layer 1: 0 misses and bit-identical output!
+    upload_inputs(in, {4, 5, 6, 7}, 1, top_k, n_embd, 23, stream);
+    graph.launch(stream, 1);
+    CHECK(same_bits(download(in.out, size_t(n_embd), stream), oracle(store.host_banks(1), in, 1, true, stream)));
+    CHECK(misses(exec.stats(stream.get())) == misses_before_shrink);
+
+    // Re-route 4 experts of layer 0 (which were evicted): MUST miss all 4 and still be bit-identical!
+    upload_inputs(in, {0, 1, 2, 3}, 1, top_k, n_embd, 24, stream);
+    CHECK(same_bits(run(exec, 0, in, 1, true, n_embd, stream), oracle(store.host_banks(0), in, 1, true, stream)));
+    CHECK(misses(exec.stats(stream.get())) == misses_before_shrink + 4);
+
+    // Grow back to full (64 slots) and replay the SAME CUDA graph + load layer 0 again.
+    must(exec.resize(full, stream.get()));
+    CHECK(exec.stats(stream.get()).pools[0].slots == 2 * n_expert);
+    CHECK(exec.mapped_cache_bytes() == mapped_full);
+    CHECK(pool.free_chunks() == free_full);
+
+    upload_inputs(in, {8, 9, 10, 11}, 1, top_k, n_embd, 25, stream);
+    graph.launch(stream, 2);
+    CHECK(same_bits(download(in.out, size_t(n_embd), stream), oracle(store.host_banks(1), in, 1, true, stream)));
+}

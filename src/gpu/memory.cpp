@@ -178,7 +178,13 @@ struct VirtualBuffer::Impl {
                 mapped.push_back(h);
             }
             // Access belongs to the mapping: every device is granted it again after a remap (measured).
-            AM_CUDA(cuMemSetAccess(chunk_va(have), (chunks - have) * pool->chunk_bytes, access.data(), access.size()));
+            const size_t added = (chunks - have) * pool->chunk_bytes;
+            AM_CUDA(cuMemSetAccess(chunk_va(have), added, access.data(), access.size()));
+            // Recycled chunks may hold stale bytes from another region (ARCHITECTURE.md 4). cuMemsetD8 is async on
+            // stream 0 for device memory, so sync stream 0 before returning so non-blocking streams see zeroes and
+            // an immediate unmap cannot race with the memset.
+            AM_CUDA(cuMemsetD8(chunk_va(have), 0, added));
+            AM_CUDA(cuStreamSynchronize(nullptr));
         }
         while (mapped.size() > chunks) {
             AM_CUDA(cuMemUnmap(chunk_va(mapped.size() - 1), pool->chunk_bytes));

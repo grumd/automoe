@@ -2,6 +2,7 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
+#include "gpu/memory.h"
 #include "gpu/stream.h"
 
 #include <cstddef>
@@ -31,14 +32,27 @@ enum class PageLocation : uint8_t { Vram, Host };
 
 class KvPool {
 public:
+    // Fixed-size standalone pool (owns a private ChunkPool); for unit tests and standalone callers.
     static Result<KvPool> create(int device, const KvGeometry& geometry, int n_pages);
+    // Elastic pool backed by `pool`: reserves VA for `max_pages` and maps `initial_pages`. `pool` must outlive KvPool.
+    static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
+    // Bytes per page across all attention layers for `geometry`, or 0 on invalid geometry / overflow.
+    static size_t page_stride_bytes(const KvGeometry& geometry);
     KvPool(KvPool&&) noexcept;
     KvPool& operator=(KvPool&&) noexcept;
     ~KvPool();
 
     const KvGeometry& geometry() const;
-    int n_pages() const;
-    size_t page_bytes() const; // total allocated bytes per page per layer (all 4 slabs)
+    int n_pages() const;              // currently mapped/usable pages
+    int max_pages() const;            // VA capacity in pages
+    int used_pages() const;           // currently allocated pages
+    size_t page_bytes() const;        // total allocated bytes per page per layer (all 4 slabs)
+    size_t page_stride_bytes() const; // bytes per page across all attention layers
+    size_t mapped_bytes() const;      // physical bytes mapped in the underlying VirtualBuffer
+
+    // Grows or shrinks the mapped prefix within [0, max_pages()]. Shrinking fails without mutating if any page
+    // >= n_pages is currently allocated.
+    Status resize(int n_pages);
 
     // Per-layer base pointers (F16 elements stored as uint16_t) and page strides in F16 elements.
     // Page p of layer l starts at *_base(l) + int64_t(p) * *_page_stride().
@@ -98,18 +112,28 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Fixed-size recurrent state pool per sequence in VRAM: GDN recurrent states, GDN conv histories, and
+// Recurrent state pool per sequence in VRAM: GDN recurrent states, GDN conv histories, and
 // PLE conv histories across all layers. A slot is a sequence's state; a snapshot is a saved copy of one.
 class StateSlots {
 public:
+    // Fixed-size standalone pool (owns a private ChunkPool).
     static Result<StateSlots> create(int device, const StateLayout& layout, int n_slots);
+    // Elastic pool backed by `pool`: reserves VA for `max_slots` and maps `initial_slots`. `pool` must outlive it.
+    static Result<StateSlots> create(gpu::ChunkPool& pool, const StateLayout& layout, int max_slots, int initial_slots);
     StateSlots(StateSlots&&) noexcept;
     StateSlots& operator=(StateSlots&&) noexcept;
     ~StateSlots();
 
     const StateLayout& layout() const;
     int n_slots() const;
+    int max_slots() const;
+    int used_slots() const;
     size_t bytes_per_slot() const;
+    size_t mapped_bytes() const;
+
+    // Grows or shrinks the mapped prefix within [0, max_slots()]. Shrinking fails without mutating if any slot
+    // >= n_slots is currently allocated.
+    Status resize(int n_slots);
 
     int allocate(); // -1 when full
     void release(int slot);

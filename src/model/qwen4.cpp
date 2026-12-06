@@ -294,9 +294,8 @@ size_t compute_step_ws(const Qwen4Config& c, const Qwen4Weights& w, const StepLi
             ws = std::max(ws, kernels::qsa_attend_workspace_bytes(t, c.n_head, c.n_head_kv, c.head_dim, n_sel_max));
     }
     if (has_qsa) {
-        for (int64_t ctx = 1; ctx <= L.max_context; ++ctx)
-            ws = std::max(
-                ws, kernels::qsa_indexer_workspace_bytes(L.max_tokens, ctx, c.index_compress_ratio, c.index_top_k));
+        ws = std::max(ws, kernels::qsa_indexer_workspace_bytes(L.max_tokens, L.max_context, c.index_compress_ratio,
+                                                               c.index_top_k));
     }
     return align_up(std::max(ws, kScratchAlign), kScratchAlign);
 }

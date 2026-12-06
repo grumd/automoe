@@ -31,6 +31,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --gpus LIST                CUDA device ordinals, comma separated (default 0; this version runs on one GPU)
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
   --keep-free-ram-mib N      RAM to leave free (default 2048)
+  --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --help                     this text
 )";
 
@@ -49,6 +50,7 @@ struct Cli {
     std::vector<int> gpus = {0};
     Reserve keep_free_vram{.mib = 0, .from_flag = false};
     Reserve keep_free_ram{.mib = 2048, .from_flag = false};
+    int max_context = 0; // 0 = auto
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
     bool debug_graphs = true;
@@ -143,6 +145,15 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
             AM_CHECK(mib(cli.keep_free_vram));
         } else if (arg == "--keep-free-ram-mib") {
             AM_CHECK(mib(cli.keep_free_ram));
+        } else if (arg == "--max-context") {
+            if (value == "auto") {
+                cli.max_context = 0;
+            } else {
+                const std::optional<int> ctx = to_number<int>(value);
+                if (!ctx || *ctx <= 0)
+                    return am::make_error("--max-context {}: expected 'auto' or a positive token count", value);
+                cli.max_context = *ctx;
+            }
         } else if (arg == "--debug") {
             AM_CHECK(parse_debug(value, cli));
         } else {
@@ -233,6 +244,7 @@ int run(int argc, char** argv) {
         am::Engine::create(model.value(), {.device = device,
                                            .keep_free_vram_bytes = cli.keep_free_vram.mib << 20,
                                            .keep_free_ram_bytes = cli.keep_free_ram.mib << 20,
+                                           .max_context = cli.max_context,
                                            .cache_bytes = cli.debug_cache_mib << 20,
                                            .dump_dir = cli.debug_dump,
                                            .decode_graphs = cli.debug_graphs});

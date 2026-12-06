@@ -1,10 +1,14 @@
 #include "runtime/state.h"
 
 #include "base/log.h"
+#include "gpu/device.h"
 #include "gpu/memory.h"
 #include "kernels/gdn.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -81,22 +85,33 @@ Result<SlotOffsets> compute_offsets(const StateLayout& layout) {
     return o;
 }
 
+Result<gpu::ChunkPool> create_private_pool(int device, size_t min_bytes) {
+    AM_TRY(const auto devices, gpu::list_devices());
+    if (device < 0 || device >= int(devices.size()))
+        return make_error("invalid CUDA device {} ({} visible)", device, devices.size());
+    const size_t gran = devices[size_t(device)].vram_granularity;
+    if (gran == 0 || min_bytes > SIZE_MAX - gran)
+        return make_error("ChunkPool size overflow ({} B, granularity {} B)", min_bytes, gran);
+    const size_t pool_bytes = std::max(gran, (min_bytes + gran - 1) / gran * gran);
+    return gpu::ChunkPool::create(device, pool_bytes);
+}
+
+// Page-major layout: page p holds all n_attn_layers contiguously in [p * page_stride, (p + 1) * page_stride),
+// so growing or shrinking maps/unmaps pages at the tail while keeping every layer base pointer and stride fixed.
 struct KvOffsets {
-    int64_t k_page_stride = 0;        // F16 elements per page of K (aligned to 256 B)
-    int64_t v_page_stride = 0;        // F16 elements per page of V (aligned to 256 B)
-    int64_t idx_raw_page_stride = 0;  // F16 elements per page of raw indexer K (aligned to 256 B)
-    int64_t idx_pool_page_stride = 0; // F16 elements per page of pooled indexer K (aligned to 256 B)
-    int64_t v_layer_off = 0;          // F16 offset from layer base to V slab
-    int64_t idx_raw_layer_off = 0;    // F16 offset from layer base to raw indexer K slab
-    int64_t idx_pool_layer_off = 0;   // F16 offset from layer base to pooled indexer K slab
-    int64_t layer_stride = 0;         // total F16 elements for all n_pages of one layer
-    size_t page_bytes = 0;            // total bytes per page per layer (all 4 slabs)
-    size_t total_bytes = 0;           // total allocation bytes across all layers and pages
+    int64_t v_off = 0;            // F16 offset from layer start to V within a page
+    int64_t idx_raw_off = 0;      // F16 offset from layer start to raw indexer K within a page
+    int64_t idx_pool_off = 0;     // F16 offset from layer start to pooled indexer K within a page
+    int64_t layer_stride = 0;     // F16 elements per page of one layer (all 4 slabs, 256-byte aligned)
+    int64_t page_stride = 0;      // F16 elements per page across all attention layers
+    size_t page_bytes = 0;        // bytes per page per layer (all 4 slabs)
+    size_t page_stride_bytes = 0; // bytes per page across all attention layers
+    size_t max_bytes = 0;         // total VA bytes for max_pages
 };
 
-Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int n_pages) {
-    if (n_pages <= 0)
-        return make_error("KvPool: n_pages ({}) must be positive", n_pages);
+Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages) {
+    if (max_pages <= 0)
+        return make_error("KvPool: max_pages ({}) must be positive", max_pages);
     if (g.n_attn_layers <= 0 || g.page_tokens <= 0 || g.n_kv_heads <= 0 || g.head_dim <= 0 || g.idx_dim <= 0 ||
         g.compress_ratio <= 0)
         return make_error("KvPool: geometry dimensions must all be positive");
@@ -110,38 +125,29 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int n_pages) {
     int64_t kv_page_raw = 0;
     int64_t idx_raw_page_raw = 0;
     int64_t idx_pool_page_raw = 0;
-    int64_t k_slab = 0;
-    int64_t v_slab = 0;
-    int64_t idx_raw_slab = 0;
-    int64_t idx_pool_slab = 0;
-    int64_t per_page_elems_0 = 0;
-    int64_t per_page_elems_1 = 0;
-    int64_t per_page_elems = 0;
+    int64_t k_elems = 0;
+    int64_t v_elems = 0;
+    int64_t idx_raw_elems = 0;
+    int64_t idx_pool_elems = 0;
     int64_t total_elems = 0;
 
     if (!checked_mul_i64(int64_t(g.n_kv_heads), int64_t(g.head_dim), kv_tok_elems) ||
         !checked_mul_i64(int64_t(g.page_tokens), kv_tok_elems, kv_page_raw) ||
         !checked_mul_i64(int64_t(g.page_tokens), int64_t(g.idx_dim), idx_raw_page_raw) ||
         !checked_mul_i64(blocks_per_page, int64_t(g.idx_dim), idx_pool_page_raw) ||
-        !checked_align_halves(kv_page_raw, o.k_page_stride) || !checked_align_halves(kv_page_raw, o.v_page_stride) ||
-        !checked_align_halves(idx_raw_page_raw, o.idx_raw_page_stride) ||
-        !checked_align_halves(idx_pool_page_raw, o.idx_pool_page_stride) ||
-        !checked_mul_i64(int64_t(n_pages), o.k_page_stride, k_slab) ||
-        !checked_mul_i64(int64_t(n_pages), o.v_page_stride, v_slab) ||
-        !checked_mul_i64(int64_t(n_pages), o.idx_raw_page_stride, idx_raw_slab) ||
-        !checked_mul_i64(int64_t(n_pages), o.idx_pool_page_stride, idx_pool_slab) ||
-        !checked_add_i64(k_slab, v_slab, o.idx_raw_layer_off) ||
-        !checked_add_i64(o.idx_raw_layer_off, idx_raw_slab, o.idx_pool_layer_off) ||
-        !checked_add_i64(o.idx_pool_layer_off, idx_pool_slab, o.layer_stride) ||
-        !checked_add_i64(o.k_page_stride, o.v_page_stride, per_page_elems_0) ||
-        !checked_add_i64(per_page_elems_0, o.idx_raw_page_stride, per_page_elems_1) ||
-        !checked_add_i64(per_page_elems_1, o.idx_pool_page_stride, per_page_elems) ||
-        !checked_mul_size(size_t(per_page_elems), sizeof(uint16_t), o.page_bytes) ||
-        !checked_mul_i64(int64_t(g.n_attn_layers), o.layer_stride, total_elems) ||
-        !checked_mul_size(size_t(total_elems), sizeof(uint16_t), o.total_bytes)) {
+        !checked_align_halves(kv_page_raw, k_elems) || !checked_align_halves(kv_page_raw, v_elems) ||
+        !checked_align_halves(idx_raw_page_raw, idx_raw_elems) ||
+        !checked_align_halves(idx_pool_page_raw, idx_pool_elems) || !checked_add_i64(k_elems, v_elems, o.idx_raw_off) ||
+        !checked_add_i64(o.idx_raw_off, idx_raw_elems, o.idx_pool_off) ||
+        !checked_add_i64(o.idx_pool_off, idx_pool_elems, o.layer_stride) ||
+        !checked_mul_size(size_t(o.layer_stride), sizeof(uint16_t), o.page_bytes) ||
+        !checked_mul_i64(int64_t(g.n_attn_layers), o.layer_stride, o.page_stride) ||
+        !checked_mul_size(size_t(o.page_stride), sizeof(uint16_t), o.page_stride_bytes) ||
+        !checked_mul_i64(int64_t(max_pages), o.page_stride, total_elems) ||
+        !checked_mul_size(size_t(total_elems), sizeof(uint16_t), o.max_bytes)) {
         return make_error("KvPool: allocation size overflow");
     }
-    o.v_layer_off = k_slab;
+    o.v_off = k_elems;
     return o;
 }
 
@@ -153,15 +159,20 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int n_pages) {
 struct KvPool::Impl {
     KvGeometry geometry{};
     KvOffsets off{};
+    int max_pages = 0;
     int n_pages = 0;
-    gpu::DeviceBuffer buf;
+    int used_pages = 0;
+    // Declaration order matters: buf must be destroyed (unmapping chunks) before owned_pool.
+    std::optional<gpu::ChunkPool> owned_pool;
+    gpu::VirtualBuffer buf;
     std::vector<int> free_list;
     std::vector<uint8_t> in_use;
 
-    Impl(KvGeometry g, KvOffsets o, int pages, gpu::DeviceBuffer b)
-        : geometry(g), off(o), n_pages(pages), buf(std::move(b)), in_use(size_t(pages), 0) {
-        free_list.reserve(size_t(pages));
-        for (int p = pages - 1; p >= 0; --p)
+    Impl(KvGeometry g, KvOffsets o, int max_p, int init_p, std::optional<gpu::ChunkPool> own, gpu::VirtualBuffer b)
+        : geometry(g), off(o), max_pages(max_p), n_pages(init_p), owned_pool(std::move(own)), buf(std::move(b)),
+          in_use(size_t(max_p), 0) {
+        free_list.reserve(size_t(max_p));
+        for (int p = init_p - 1; p >= 0; --p)
             free_list.push_back(p);
     }
 
@@ -185,14 +196,22 @@ KvPool::KvPool(KvPool&&) noexcept = default;
 KvPool& KvPool::operator=(KvPool&&) noexcept = default;
 KvPool::~KvPool() = default;
 
+Result<KvPool> KvPool::create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages) {
+    if (initial_pages < 0 || initial_pages > max_pages)
+        return make_error("KvPool: initial_pages ({}) out of range [0, {}]", initial_pages, max_pages);
+    AM_TRY(const KvOffsets off, compute_kv_offsets(geometry, max_pages));
+    AM_TRY(auto buf, gpu::VirtualBuffer::reserve(pool, off.max_bytes, {pool.device()}));
+    if (initial_pages > 0)
+        AM_CHECK(buf.resize(size_t(initial_pages) * off.page_stride_bytes));
+    return KvPool(std::make_unique<Impl>(geometry, off, max_pages, initial_pages, std::nullopt, std::move(buf)));
+}
+
 Result<KvPool> KvPool::create(int device, const KvGeometry& geometry, int n_pages) {
     AM_TRY(const KvOffsets off, compute_kv_offsets(geometry, n_pages));
-    AM_TRY(auto buf, gpu::DeviceBuffer::create(device, off.total_bytes));
-    // Zeroed once, so a read of a position no step wrote (the engine's warm-up at the deepest context) is finite.
-    AM_TRY(const gpu::Stream stream, gpu::Stream::create(device));
-    gpu::memset_async(buf.data(), 0, buf.bytes(), stream);
-    stream.sync();
-    return KvPool(std::make_unique<Impl>(geometry, off, n_pages, std::move(buf)));
+    AM_TRY(auto own, create_private_pool(device, off.max_bytes));
+    AM_TRY(auto buf, gpu::VirtualBuffer::reserve(own, off.max_bytes, {device}));
+    AM_CHECK(buf.resize(off.max_bytes));
+    return KvPool(std::make_unique<Impl>(geometry, off, n_pages, n_pages, std::move(own), std::move(buf)));
 }
 
 const KvGeometry& KvPool::geometry() const {
@@ -203,8 +222,52 @@ int KvPool::n_pages() const {
     return impl_->n_pages;
 }
 
+int KvPool::max_pages() const {
+    return impl_->max_pages;
+}
+
+int KvPool::used_pages() const {
+    return impl_->used_pages;
+}
+
 size_t KvPool::page_bytes() const {
     return impl_->off.page_bytes;
+}
+
+size_t KvPool::page_stride_bytes(const KvGeometry& geometry) {
+    const Result<KvOffsets> off = compute_kv_offsets(geometry, 1);
+    return off ? off.value().page_stride_bytes : 0;
+}
+
+size_t KvPool::page_stride_bytes() const {
+    return impl_->off.page_stride_bytes;
+}
+
+size_t KvPool::mapped_bytes() const {
+    return impl_->buf.mapped_bytes();
+}
+
+Status KvPool::resize(int n_pages) {
+    if (n_pages < 0 || n_pages > impl_->max_pages)
+        return make_error("KvPool::resize({}): out of range [0, {}]", n_pages, impl_->max_pages);
+    if (n_pages == impl_->n_pages)
+        return {};
+    if (n_pages > impl_->n_pages) {
+        AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
+        for (int p = impl_->n_pages; p < n_pages; ++p)
+            impl_->free_list.push_back(p);
+        std::ranges::sort(impl_->free_list, std::greater<>());
+        impl_->n_pages = n_pages;
+        return {};
+    }
+    for (int p = n_pages; p < impl_->n_pages; ++p) {
+        if (impl_->in_use[size_t(p)])
+            return make_error("KvPool::resize({}): page {} is still in use", n_pages, p);
+    }
+    AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
+    std::erase_if(impl_->free_list, [n_pages](int p) { return p >= n_pages; });
+    impl_->n_pages = n_pages;
+    return {};
 }
 
 uint16_t* KvPool::k_base(int attn_layer) const {
@@ -213,34 +276,34 @@ uint16_t* KvPool::k_base(int attn_layer) const {
 }
 
 int64_t KvPool::k_page_stride() const {
-    return impl_->off.k_page_stride;
+    return impl_->off.page_stride;
 }
 
 uint16_t* KvPool::v_base(int attn_layer) const {
     impl_->check_layer(attn_layer, "v_base");
-    return impl_->layer_ptr(attn_layer) + impl_->off.v_layer_off;
+    return impl_->layer_ptr(attn_layer) + impl_->off.v_off;
 }
 
 int64_t KvPool::v_page_stride() const {
-    return impl_->off.v_page_stride;
+    return impl_->off.page_stride;
 }
 
 uint16_t* KvPool::idx_raw_base(int attn_layer) const {
     impl_->check_layer(attn_layer, "idx_raw_base");
-    return impl_->layer_ptr(attn_layer) + impl_->off.idx_raw_layer_off;
+    return impl_->layer_ptr(attn_layer) + impl_->off.idx_raw_off;
 }
 
 int64_t KvPool::idx_raw_page_stride() const {
-    return impl_->off.idx_raw_page_stride;
+    return impl_->off.page_stride;
 }
 
 uint16_t* KvPool::idx_pool_base(int attn_layer) const {
     impl_->check_layer(attn_layer, "idx_pool_base");
-    return impl_->layer_ptr(attn_layer) + impl_->off.idx_pool_layer_off;
+    return impl_->layer_ptr(attn_layer) + impl_->off.idx_pool_off;
 }
 
 int64_t KvPool::idx_pool_page_stride() const {
-    return impl_->off.idx_pool_page_stride;
+    return impl_->off.page_stride;
 }
 
 int KvPool::allocate() {
@@ -249,6 +312,7 @@ int KvPool::allocate() {
     const int page = impl_->free_list.back();
     impl_->free_list.pop_back();
     impl_->in_use[size_t(page)] = 1;
+    ++impl_->used_pages;
     return page;
 }
 
@@ -257,6 +321,7 @@ void KvPool::release(int page) {
     if (!impl_->in_use[size_t(page)])
         fatal("KvPool::release: page {} is not allocated", page);
     impl_->in_use[size_t(page)] = 0;
+    --impl_->used_pages;
     impl_->free_list.push_back(page);
 }
 
@@ -346,17 +411,24 @@ const float* VerifyScratch::raw_base() const {
 struct StateSlots::Impl {
     StateLayout layout{};
     SlotOffsets off{};
+    int max_slots = 0;
     int n_slots = 0;
-    gpu::DeviceBuffer buf;
+    int used_slots = 0;
+    // Declaration order matters: buf must be destroyed (unmapping chunks) before owned_pool.
+    std::optional<gpu::ChunkPool> owned_pool;
+    gpu::VirtualBuffer buf;
     std::vector<int> free_list;
     std::vector<uint8_t> in_use;
 
-    Impl(StateLayout l, SlotOffsets o, int slots, gpu::DeviceBuffer b)
-        : layout(l), off(o), n_slots(slots), buf(std::move(b)), in_use(size_t(slots), 0) {
-        free_list.reserve(size_t(slots));
-        for (int s = slots - 1; s >= 0; --s)
+    Impl(StateLayout l, SlotOffsets o, int max_s, int init_s, std::optional<gpu::ChunkPool> own, gpu::VirtualBuffer b)
+        : layout(l), off(o), max_slots(max_s), n_slots(init_s), owned_pool(std::move(own)), buf(std::move(b)),
+          in_use(size_t(max_s), 0) {
+        free_list.reserve(size_t(max_s));
+        for (int s = init_s - 1; s >= 0; --s)
             free_list.push_back(s);
     }
+
+    size_t slot_bytes() const { return size_t(off.slot_stride) * sizeof(float); }
 
     void check_slot(int slot, const char* what) const {
         if (slot < 0 || slot >= n_slots)
@@ -369,6 +441,25 @@ StateSlots::StateSlots(StateSlots&&) noexcept = default;
 StateSlots& StateSlots::operator=(StateSlots&&) noexcept = default;
 StateSlots::~StateSlots() = default;
 
+Result<StateSlots> StateSlots::create(gpu::ChunkPool& pool, const StateLayout& layout, int max_slots,
+                                      int initial_slots) {
+    if (max_slots <= 0)
+        return make_error("StateSlots: max_slots ({}) must be positive", max_slots);
+    if (initial_slots < 0 || initial_slots > max_slots)
+        return make_error("StateSlots: initial_slots ({}) out of range [0, {}]", initial_slots, max_slots);
+    AM_TRY(const SlotOffsets off, compute_offsets(layout));
+
+    size_t total_floats = 0;
+    size_t max_bytes = 0;
+    if (!checked_mul_size(size_t(max_slots), size_t(off.slot_stride), total_floats) ||
+        !checked_mul_size(total_floats, sizeof(float), max_bytes))
+        return make_error("StateSlots: allocation size overflow");
+    AM_TRY(auto buf, gpu::VirtualBuffer::reserve(pool, max_bytes, {pool.device()}));
+    if (initial_slots > 0)
+        AM_CHECK(buf.resize(size_t(initial_slots) * size_t(off.slot_stride) * sizeof(float)));
+    return StateSlots(std::make_unique<Impl>(layout, off, max_slots, initial_slots, std::nullopt, std::move(buf)));
+}
+
 Result<StateSlots> StateSlots::create(int device, const StateLayout& layout, int n_slots) {
     if (n_slots <= 0)
         return make_error("StateSlots: n_slots ({}) must be positive", n_slots);
@@ -379,8 +470,10 @@ Result<StateSlots> StateSlots::create(int device, const StateLayout& layout, int
     if (!checked_mul_size(size_t(n_slots), size_t(off.slot_stride), total_floats) ||
         !checked_mul_size(total_floats, sizeof(float), total_bytes))
         return make_error("StateSlots: allocation size overflow");
-    AM_TRY(auto buf, gpu::DeviceBuffer::create(device, total_bytes));
-    return StateSlots(std::make_unique<Impl>(layout, off, n_slots, std::move(buf)));
+    AM_TRY(auto own, create_private_pool(device, total_bytes));
+    AM_TRY(auto buf, gpu::VirtualBuffer::reserve(own, total_bytes, {device}));
+    AM_CHECK(buf.resize(total_bytes));
+    return StateSlots(std::make_unique<Impl>(layout, off, n_slots, n_slots, std::move(own), std::move(buf)));
 }
 
 const StateLayout& StateSlots::layout() const {
@@ -391,8 +484,43 @@ int StateSlots::n_slots() const {
     return impl_->n_slots;
 }
 
+int StateSlots::max_slots() const {
+    return impl_->max_slots;
+}
+
+int StateSlots::used_slots() const {
+    return impl_->used_slots;
+}
+
 size_t StateSlots::bytes_per_slot() const {
-    return size_t(impl_->off.slot_stride) * sizeof(float);
+    return impl_->slot_bytes();
+}
+
+size_t StateSlots::mapped_bytes() const {
+    return impl_->buf.mapped_bytes();
+}
+
+Status StateSlots::resize(int n_slots) {
+    if (n_slots < 0 || n_slots > impl_->max_slots)
+        return make_error("StateSlots::resize({}): out of range [0, {}]", n_slots, impl_->max_slots);
+    if (n_slots == impl_->n_slots)
+        return {};
+    if (n_slots > impl_->n_slots) {
+        AM_CHECK(impl_->buf.resize(size_t(n_slots) * impl_->slot_bytes()));
+        for (int s = impl_->n_slots; s < n_slots; ++s)
+            impl_->free_list.push_back(s);
+        std::ranges::sort(impl_->free_list, std::greater<>());
+        impl_->n_slots = n_slots;
+        return {};
+    }
+    for (int s = n_slots; s < impl_->n_slots; ++s) {
+        if (impl_->in_use[size_t(s)])
+            return make_error("StateSlots::resize({}): slot {} is still in use", n_slots, s);
+    }
+    AM_CHECK(impl_->buf.resize(size_t(n_slots) * impl_->slot_bytes()));
+    std::erase_if(impl_->free_list, [n_slots](int s) { return s >= n_slots; });
+    impl_->n_slots = n_slots;
+    return {};
 }
 
 int StateSlots::allocate() {
@@ -401,6 +529,7 @@ int StateSlots::allocate() {
     const int slot = impl_->free_list.back();
     impl_->free_list.pop_back();
     impl_->in_use[size_t(slot)] = 1;
+    ++impl_->used_slots;
     return slot;
 }
 
@@ -409,6 +538,7 @@ void StateSlots::release(int slot) {
     if (!impl_->in_use[size_t(slot)])
         fatal("StateSlots::release: slot {} is not allocated", slot);
     impl_->in_use[size_t(slot)] = 0;
+    --impl_->used_slots;
     impl_->free_list.push_back(slot);
 }
 
