@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <doctest.h>
+#include <limits>
 #include <set>
 #include <vector>
 
@@ -83,6 +84,13 @@ TEST_CASE("StateSlots allocate, release, exhaustion, reset, and copy") {
     CHECK(!StateSlots::create(0, StateLayout{}, 4).ok());
     CHECK(!StateSlots::create(0, StateLayout{1, 64, 64, 0, 0}, 0).ok());
     CHECK(!VerifyScratch::create(0, StateLayout{1, 64, 64, 0, 0}, 0, 4).ok());
+
+    // Overflowing layouts / allocation sizes return errors rather than wrapping.
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    CHECK(!StateSlots::create(0, StateLayout{1, kMaxI64, 0, 0, 0}, 1).ok());
+    CHECK(!StateSlots::create(0, StateLayout{1000000, kMaxI64 / 100, 0, 0, 0}, 1).ok());
+    CHECK(!StateSlots::create(0, StateLayout{1, kMaxI64 / 4, 0, 0, 0}, 8).ok());
+    CHECK(!VerifyScratch::create(0, StateLayout{1, kMaxI64 / 4, 0, 0, 0}, 4, 4).ok());
 
     const StateLayout layout{
         .n_gdn_layers = 2,
@@ -324,5 +332,69 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
                                           size_t(layout.ple_conv_elems), stream);
         const auto& expected_ple = (L == 0) ? init_ple[size_t(s)] : ple_steps[size_t(s)][size_t(L - 1)];
         CHECK(got_ple == expected_ple);
+    }
+}
+
+TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 and rejects out-of-range L") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int n_seqs = 3;
+    constexpr int scratch_W = 6;
+    constexpr int call_W = 3;
+    const StateLayout layout{
+        .n_gdn_layers = 1,
+        .gdn_state_elems = 64,
+        .gdn_conv_elems = 64,
+        .n_ple_layers = 1,
+        .ple_conv_elems = 64,
+    };
+
+    StateSlots slots = must(StateSlots::create(0, layout, n_seqs));
+    VerifyScratch scratch = must(VerifyScratch::create(0, layout, n_seqs, scratch_W));
+
+    // Distinct initial values per slot so untouched slots are verifiable.
+    std::vector<std::vector<float>> init_vals(n_seqs);
+    for (int s = 0; s < n_seqs; ++s) {
+        init_vals[size_t(s)] = random_range(64, uint64_t(1000 + s), -1.0f, 1.0f);
+        gpu::copy_async(slots.gdn_state_base(0) + int64_t(s) * slots.gdn_state_slot_stride(),
+                        init_vals[size_t(s)].data(), 64 * sizeof(float), stream);
+        gpu::copy_async(slots.gdn_conv_base(0) + int64_t(s) * slots.gdn_conv_slot_stride(), init_vals[size_t(s)].data(),
+                        64 * sizeof(float), stream);
+        gpu::copy_async(slots.ple_conv_base(0) + int64_t(s) * slots.ple_conv_slot_stride(), init_vals[size_t(s)].data(),
+                        64 * sizeof(float), stream);
+    }
+
+    // Populate scratch entries indexed by (seq * scratch_W + w).
+    std::vector<std::vector<std::vector<float>>> stashed(n_seqs, std::vector<std::vector<float>>(scratch_W));
+    for (int s = 0; s < n_seqs; ++s) {
+        for (int w = 0; w < scratch_W; ++w) {
+            stashed[size_t(s)][size_t(w)] = random_range(64, uint64_t(2000 + s * 10 + w), -1.0f, 1.0f);
+            const int64_t off = int64_t(s * scratch_W + w) * scratch.entry_stride();
+            gpu::copy_async(scratch.gdn_state_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+                            stream);
+            gpu::copy_async(scratch.gdn_conv_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+                            stream);
+            gpu::copy_async(scratch.ple_conv_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+                            stream);
+        }
+    }
+
+    // seq 0: L = 2 (valid), seq 1: L = 3 (valid, at call_W), seq 2: L = 5 (> call_W, must be a no-op).
+    const std::vector<int32_t> slot_ids{0, 1, 2};
+    const std::vector<int32_t> accepted{2, 3, 5};
+    auto d_slots = upload(slot_ids, stream);
+    auto d_acc = upload(accepted, stream);
+
+    slots.commit(as<int32_t>(d_slots.data()), as<int32_t>(d_acc.data()), n_seqs, call_W, scratch, stream);
+
+    for (int s = 0; s < n_seqs; ++s) {
+        const auto& expected = (accepted[size_t(s)] <= call_W) ? stashed[size_t(s)][size_t(accepted[size_t(s)] - 1)]
+                                                               : init_vals[size_t(s)];
+        CHECK(download_ptr(slots.gdn_state_base(0) + int64_t(s) * slots.gdn_state_slot_stride(), 64, stream) ==
+              expected);
+        CHECK(download_ptr(slots.gdn_conv_base(0) + int64_t(s) * slots.gdn_conv_slot_stride(), 64, stream) == expected);
+        CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(s) * slots.ple_conv_slot_stride(), 64, stream) == expected);
     }
 }

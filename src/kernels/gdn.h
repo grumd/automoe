@@ -74,12 +74,13 @@ void gdn_chunked(const float* q, int64_t q_tok_stride, const float* k, int64_t k
                  int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads,
                  int64_t n_k_heads, int64_t head_dim, Workspace ws, cudaStream_t stream);
 
-// Copies stashed verify entries into committed slots on device (CUDA-graph capturable for any L in [0, max_width]).
-// For each seq in [0, n_seqs): if L = n_accepted_dev[seq] > 0, copies n_elems floats from
-// scratch_base + (seq * max_width + (L - 1)) * scratch_entry_stride to
-// dst_base + slot_ids_dev[seq] * dst_slot_stride. No-op when L <= 0.
-void gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, float* dst_base,
-                       int64_t dst_slot_stride, const int32_t* slot_ids_dev, const int32_t* n_accepted_dev,
-                       int64_t n_seqs, int64_t max_width, int64_t n_elems, cudaStream_t stream);
+// Copies stashed verify entries into committed slots on device (CUDA-graph capturable for any L in [0, max_accepted]).
+// For each seq in [0, n_seqs): if L = n_accepted_dev[seq] is in [1, max_accepted], copies n_elems floats from
+// scratch_base + (seq * scratch_max_width + (L - 1)) * scratch_entry_stride to
+// dst_base + slot_ids_dev[seq] * dst_slot_stride. No-op when L <= 0 or L > max_accepted.
+void gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, int64_t scratch_max_width,
+                       float* dst_base, int64_t dst_slot_stride, const int32_t* slot_ids_dev,
+                       const int32_t* n_accepted_dev, int64_t n_seqs, int64_t max_accepted, int64_t n_elems,
+                       cudaStream_t stream);
 
 } // namespace am::kernels

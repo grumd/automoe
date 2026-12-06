@@ -15,8 +15,24 @@ namespace {
 // Align every sub-buffer to 256 bytes (64 floats) so every slot and layer base is 256-byte aligned.
 constexpr int64_t kAlignFloats = 64;
 
-int64_t align_floats(int64_t n) {
-    return (n + kAlignFloats - 1) / kAlignFloats * kAlignFloats;
+bool checked_align_floats(int64_t n, int64_t& out) {
+    int64_t padded = 0;
+    if (__builtin_add_overflow(n, kAlignFloats - 1, &padded))
+        return false;
+    out = (padded / kAlignFloats) * kAlignFloats;
+    return true;
+}
+
+bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) {
+    return !__builtin_mul_overflow(a, b, &out);
+}
+
+bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
+    return !__builtin_add_overflow(a, b, &out);
+}
+
+bool checked_mul_size(size_t a, size_t b, size_t& out) {
+    return !__builtin_mul_overflow(a, b, &out);
 }
 
 struct SlotOffsets {
@@ -34,12 +50,22 @@ Result<SlotOffsets> compute_offsets(const StateLayout& layout) {
         return make_error("StateLayout: negative count or element size");
 
     SlotOffsets o{};
-    o.gdn_state_stride = align_floats(layout.gdn_state_elems);
-    o.gdn_conv_stride = align_floats(layout.gdn_conv_elems);
-    o.ple_conv_stride = align_floats(layout.ple_conv_elems);
-    o.gdn_conv_off = int64_t(layout.n_gdn_layers) * o.gdn_state_stride;
-    o.ple_conv_off = o.gdn_conv_off + int64_t(layout.n_gdn_layers) * o.gdn_conv_stride;
-    o.slot_stride = o.ple_conv_off + int64_t(layout.n_ple_layers) * o.ple_conv_stride;
+    int64_t gdn_state_total = 0;
+    int64_t gdn_conv_total = 0;
+    int64_t ple_conv_total = 0;
+    size_t slot_bytes = 0;
+    if (!checked_align_floats(layout.gdn_state_elems, o.gdn_state_stride) ||
+        !checked_align_floats(layout.gdn_conv_elems, o.gdn_conv_stride) ||
+        !checked_align_floats(layout.ple_conv_elems, o.ple_conv_stride) ||
+        !checked_mul_i64(int64_t(layout.n_gdn_layers), o.gdn_state_stride, gdn_state_total) ||
+        !checked_mul_i64(int64_t(layout.n_gdn_layers), o.gdn_conv_stride, gdn_conv_total) ||
+        !checked_mul_i64(int64_t(layout.n_ple_layers), o.ple_conv_stride, ple_conv_total) ||
+        !checked_add_i64(gdn_state_total, gdn_conv_total, o.ple_conv_off) ||
+        !checked_add_i64(o.ple_conv_off, ple_conv_total, o.slot_stride) ||
+        !checked_mul_size(size_t(o.slot_stride), sizeof(float), slot_bytes)) {
+        return make_error("StateLayout: slot size overflow");
+    }
+    o.gdn_conv_off = gdn_state_total;
     if (o.slot_stride == 0)
         return make_error("StateLayout: total slot size is zero");
     return o;
@@ -71,7 +97,13 @@ Result<VerifyScratch> VerifyScratch::create(int device, const StateLayout& layou
         return make_error("VerifyScratch: max_seqs ({}) and max_width ({}) must be positive", max_seqs, max_width);
     AM_TRY(const SlotOffsets off, compute_offsets(layout));
 
-    const size_t total_bytes = size_t(max_seqs) * size_t(max_width) * size_t(off.slot_stride) * sizeof(float);
+    size_t entries = 0;
+    size_t total_floats = 0;
+    size_t total_bytes = 0;
+    if (!checked_mul_size(size_t(max_seqs), size_t(max_width), entries) ||
+        !checked_mul_size(entries, size_t(off.slot_stride), total_floats) ||
+        !checked_mul_size(total_floats, sizeof(float), total_bytes))
+        return make_error("VerifyScratch: allocation size overflow");
     AM_TRY(auto buf, gpu::DeviceBuffer::create(device, total_bytes));
     return VerifyScratch(std::make_unique<Impl>(layout, off, max_seqs, max_width, std::move(buf)));
 }
@@ -150,7 +182,11 @@ Result<StateSlots> StateSlots::create(int device, const StateLayout& layout, int
         return make_error("StateSlots: n_slots ({}) must be positive", n_slots);
     AM_TRY(const SlotOffsets off, compute_offsets(layout));
 
-    const size_t total_bytes = size_t(n_slots) * size_t(off.slot_stride) * sizeof(float);
+    size_t total_floats = 0;
+    size_t total_bytes = 0;
+    if (!checked_mul_size(size_t(n_slots), size_t(off.slot_stride), total_floats) ||
+        !checked_mul_size(total_floats, sizeof(float), total_bytes))
+        return make_error("StateSlots: allocation size overflow");
     AM_TRY(auto buf, gpu::DeviceBuffer::create(device, total_bytes));
     return StateSlots(std::make_unique<Impl>(layout, off, n_slots, std::move(buf)));
 }
@@ -242,9 +278,9 @@ void StateSlots::commit(const int32_t* slot_ids_dev, const int32_t* n_accepted_d
         fatal("StateSlots::commit: (n_seqs={}, max_width={}) exceeds VerifyScratch ({}, {})", n_seqs, max_width,
               scratch.max_seqs(), scratch.max_width());
 
-    kernels::gdn_commit_verify(scratch.raw_base(), scratch.entry_stride(), static_cast<float*>(impl_->buf.data()),
-                               impl_->off.slot_stride, slot_ids_dev, n_accepted_dev, n_seqs, max_width,
-                               impl_->off.slot_stride, stream.get());
+    kernels::gdn_commit_verify(scratch.raw_base(), scratch.entry_stride(), scratch.max_width(),
+                               static_cast<float*>(impl_->buf.data()), impl_->off.slot_stride, slot_ids_dev,
+                               n_accepted_dev, n_seqs, max_width, impl_->off.slot_stride, stream.get());
 }
 
 } // namespace am

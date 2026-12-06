@@ -170,6 +170,8 @@ TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
                            0, 0, 0, 4, 8, 4, 64, stream.get());
     kernels::gdn_chunked(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, -1,
                          nullptr, 0, 1, 0, 8, 4, 64, {nullptr, 0}, stream.get());
-    kernels::gdn_commit_verify(nullptr, 0, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
+    kernels::gdn_commit_verify(nullptr, 0, 4, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
+    CHECK(kernels::gdn_chunked_workspace_bytes(1, 64, 0, 128) == 0);
+    CHECK(kernels::gdn_chunked_workspace_bytes(1, 64, 8, -1) == 0);
     stream.sync();
 }

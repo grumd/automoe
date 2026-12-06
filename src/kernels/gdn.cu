@@ -330,7 +330,7 @@ struct ChunkWorkspaceLayout {
 
 ChunkWorkspaceLayout chunk_workspace_layout(int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads, int64_t head_dim) {
     ChunkWorkspaceLayout l{};
-    if (n_seqs <= 0 || n_seq_tokens <= 0)
+    if (n_seqs <= 0 || n_seq_tokens <= 0 || n_v_heads <= 0 || head_dim <= 0)
         return l;
     const int64_t n_chunks = (n_seq_tokens + kChunkSize - 1) / kChunkSize;
     const int64_t n_sh = n_seqs * n_v_heads;
@@ -761,12 +761,12 @@ __global__ void k_gdn_chunk_state_out(const float* q, int64_t q_tok_stride, cons
 // ---------------------------------------------------------------------------------------------------------------------
 // gdn_commit_verify
 
-__global__ void k_gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, float* dst_base,
-                                    int64_t dst_slot_stride, const int32_t* __restrict__ slot_ids_dev,
-                                    const int32_t* __restrict__ n_accepted_dev, int64_t max_width, int64_t n_elems) {
+__global__ void k_gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, int64_t scratch_max_width,
+                                    float* dst_base, int64_t dst_slot_stride, const int32_t* __restrict__ slot_ids_dev,
+                                    const int32_t* __restrict__ n_accepted_dev, int64_t max_accepted, int64_t n_elems) {
     const int64_t seq = blockIdx.y;
     const int32_t accepted = n_accepted_dev[seq];
-    if (accepted <= 0)
+    if (accepted <= 0 || int64_t(accepted) > max_accepted)
         return;
 
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -775,7 +775,7 @@ __global__ void k_gdn_commit_verify(const float* scratch_base, int64_t scratch_e
 
     const int64_t slot = int64_t(slot_ids_dev[seq]);
     const int64_t w = int64_t(accepted - 1);
-    const float* src = scratch_base + (seq * max_width + w) * scratch_entry_stride;
+    const float* src = scratch_base + (seq * scratch_max_width + w) * scratch_entry_stride;
     float* dst = dst_base + slot * dst_slot_stride;
     dst[idx] = src[idx];
 }
@@ -854,9 +854,14 @@ void gdn_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t
     if (stash_state_out != nullptr && stash_max_width < n_seq_tokens)
         fatal("gdn_recurrent: stash_max_width {} < n_seq_tokens {}", stash_max_width, n_seq_tokens);
 
-    const int64_t q_s = (q_tok_stride == 0) ? (n_k_heads * head_dim) : q_tok_stride;
-    const int64_t k_s = (k_tok_stride == 0) ? (n_k_heads * head_dim) : k_tok_stride;
-    const int64_t v_s = (v_tok_stride == 0) ? (n_v_heads * head_dim) : v_tok_stride;
+    const int64_t min_qk_stride = n_k_heads * head_dim;
+    const int64_t min_v_stride = n_v_heads * head_dim;
+    const int64_t q_s = (q_tok_stride == 0) ? min_qk_stride : q_tok_stride;
+    const int64_t k_s = (k_tok_stride == 0) ? min_qk_stride : k_tok_stride;
+    const int64_t v_s = (v_tok_stride == 0) ? min_v_stride : v_tok_stride;
+    if (q_s < min_qk_stride || k_s < min_qk_stride || v_s < min_v_stride)
+        fatal("gdn_recurrent: invalid token strides q={}, k={} (min {}), v={} (min {})", q_s, k_s, min_qk_stride, v_s,
+              min_v_stride);
     const float scale = 1.0f / std::sqrt(float(head_dim));
 
     constexpr int kColsPerWarp = 4;
@@ -931,9 +936,14 @@ void gdn_chunked(const float* q, int64_t q_tok_stride, const float* k, int64_t k
     auto* w_ws = reinterpret_cast<float*>(ws_base + layout.w_off);
     auto* u_ws = reinterpret_cast<float*>(ws_base + layout.u_off);
 
-    const int64_t q_s = (q_tok_stride == 0) ? (n_k_heads * head_dim) : q_tok_stride;
-    const int64_t k_s = (k_tok_stride == 0) ? (n_k_heads * head_dim) : k_tok_stride;
-    const int64_t v_s = (v_tok_stride == 0) ? (n_v_heads * head_dim) : v_tok_stride;
+    const int64_t min_qk_stride = n_k_heads * head_dim;
+    const int64_t min_v_stride = n_v_heads * head_dim;
+    const int64_t q_s = (q_tok_stride == 0) ? min_qk_stride : q_tok_stride;
+    const int64_t k_s = (k_tok_stride == 0) ? min_qk_stride : k_tok_stride;
+    const int64_t v_s = (v_tok_stride == 0) ? min_v_stride : v_tok_stride;
+    if (q_s < min_qk_stride || k_s < min_qk_stride || v_s < min_v_stride)
+        fatal("gdn_chunked: invalid token strides q={}, k={} (min {}), v={} (min {})", q_s, k_s, min_qk_stride, v_s,
+              min_v_stride);
     const float scale = 1.0f / std::sqrt(float(head_dim));
     const int64_t n_chunks = (n_seq_tokens + kChunkSize - 1) / kChunkSize;
 
@@ -949,18 +959,19 @@ void gdn_chunked(const float* q, int64_t q_tok_stride, const float* k, int64_t k
     gpu::check_last_error("gdn_chunk_state_out");
 }
 
-void gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, float* dst_base,
-                       int64_t dst_slot_stride, const int32_t* slot_ids_dev, const int32_t* n_accepted_dev,
-                       int64_t n_seqs, int64_t max_width, int64_t n_elems, cudaStream_t stream) {
+void gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, int64_t scratch_max_width,
+                       float* dst_base, int64_t dst_slot_stride, const int32_t* slot_ids_dev,
+                       const int32_t* n_accepted_dev, int64_t n_seqs, int64_t max_accepted, int64_t n_elems,
+                       cudaStream_t stream) {
     if (n_seqs <= 0 || n_elems <= 0)
         return;
-    if (max_width <= 0)
-        fatal("gdn_commit_verify: invalid max_width {}", max_width);
+    if (scratch_max_width <= 0 || max_accepted <= 0 || max_accepted > scratch_max_width)
+        fatal("gdn_commit_verify: invalid max_accepted={} / scratch_max_width={}", max_accepted, scratch_max_width);
 
-    const dim3 grid(unsigned((n_elems + kGdnBlockSize - 1) / kGdnBlockSize), unsigned(n_seqs));
-    k_gdn_commit_verify<<<grid, kGdnBlockSize, 0, stream>>>(scratch_base, scratch_entry_stride, dst_base,
-                                                            dst_slot_stride, slot_ids_dev, n_accepted_dev, max_width,
-                                                            n_elems);
+    const dim3 grid{unsigned((n_elems + kGdnBlockSize - 1) / kGdnBlockSize), unsigned(n_seqs)};
+    k_gdn_commit_verify<<<grid, kGdnBlockSize, 0, stream>>>(scratch_base, scratch_entry_stride, scratch_max_width,
+                                                            dst_base, dst_slot_stride, slot_ids_dev, n_accepted_dev,
+                                                            max_accepted, n_elems);
     gpu::check_last_error("gdn_commit_verify");
 }
 
