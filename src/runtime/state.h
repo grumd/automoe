@@ -146,6 +146,7 @@ public:
     ~RowStore();
 
     uint64_t row_bytes() const;
+    int64_t n_rows() const;
     // Blocking gather of rows[i] into dst + i * row_bytes(). Run on an I/O thread, overlapped with GPU work.
     Status gather(std::span<const int64_t> rows, void* dst) const;
 

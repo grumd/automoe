@@ -14,9 +14,11 @@
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
 #include "kernels/norm.h"
+#include "kernels/ple.h"
 #include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
+#include "runtime/ple_hash.h"
 #include "runtime/state.h"
 
 #include <algorithm>
@@ -850,4 +852,182 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         std::printf("[parity] L%02d qsa_attn_out    rel_rms=%.3e max_abs=%.3e\n", il, ma.rel_rms, ma.max_abs);
         CHECK(ma.rel_rms < 5e-4);
     }
+}
+
+TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const std::filesystem::path dump_dir = am::test::fixture_dump_dir("short");
+    const DumpReader dump = must(DumpReader::open(dump_dir));
+    const int64_t T = dump.n_tokens();
+    REQUIRE(int64_t(dump.tokens().size()) == T);
+
+    const std::filesystem::path main_gguf = reference_gguf_path();
+    const std::filesystem::path engram_gguf =
+        main_gguf.parent_path().parent_path() / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file";
+    if (!std::filesystem::exists(engram_gguf))
+        FAIL("engram file not found: ", engram_gguf.string());
+
+    const std::vector<std::string> paths{main_gguf.string(), engram_gguf.string()};
+    const GgufModel model = must(GgufModel::open(paths));
+
+    // Read PLE hash config from GGUF metadata.
+    const int ngram = int(must(model.i64("qwen4exp.ple.ngram_size")));
+    const int heads_per_ngram = int(must(model.i64("qwen4exp.ple.heads_per_ngram")));
+    const int conv_kernel = int(must(model.i64("qwen4exp.ple.conv_kernel")));
+    const int head_dim = int(must(model.i64("qwen4exp.embedding_length_per_layer_input")));
+    const uint32_t eos = uint32_t(must(model.u64("qwen4exp.ple.eos_token_id")));
+    const auto mult_i64 = must(model.ints("qwen4exp.ple.layer_multipliers"));
+    const auto vocab_i64 = must(model.ints("qwen4exp.ple.head_vocab_sizes"));
+    const auto off_i64 = must(model.ints("qwen4exp.ple.head_offsets"));
+
+    std::vector<uint64_t> mult(mult_i64.size());
+    for (size_t i = 0; i < mult_i64.size(); ++i)
+        mult[i] = uint64_t(mult_i64[i]);
+    std::vector<uint32_t> vocab(vocab_i64.size());
+    std::vector<uint32_t> offs(off_i64.size());
+    for (size_t i = 0; i < vocab_i64.size(); ++i) {
+        vocab[i] = uint32_t(vocab_i64[i]);
+        offs[i] = uint32_t(off_i64[i]);
+    }
+    const PleHashConfig hcfg{
+        .ngram_size = ngram,
+        .heads_per_ngram = heads_per_ngram,
+        .eos_token_id = eos,
+        .multipliers = mult,
+        .head_vocab_sizes = vocab,
+        .head_offsets = offs,
+    };
+    const int64_t n_heads = hcfg.n_heads();
+    const int64_t emb_dim = n_heads * head_dim;
+    constexpr int64_t hc = 4;
+    constexpr int64_t n_embd = 2048;
+    constexpr int64_t hc_dim = hc * n_embd;
+
+    // 1. Prompt tokens -> ple_hash_tokens -> RowStore::gather -> byte parity vs mmap -> get_rows -> ple_embd.
+    const TensorInfo* ple_table = model.tensor("per_layer_token_embd.weight");
+    REQUIRE(ple_table != nullptr);
+    const std::string& ple_path = model.files()[size_t(ple_table->file_index)];
+    const RowStore store = must(RowStore::open(*ple_table, ple_path, 8));
+
+    std::vector<int64_t> row_ids(size_t(T * n_heads));
+    REQUIRE(ple_hash_tokens(hcfg, dump.tokens(), {}, row_ids).ok());
+
+    const uint64_t rb = store.row_bytes();
+    auto pinned = must(gpu::PinnedBuffer::create(size_t(T * n_heads) * size_t(rb)));
+    REQUIRE(store.gather(row_ids, pinned.host()).ok());
+
+    // Verify RowStore bytes match GgufModel mmap byte-for-byte.
+    size_t byte_mismatches = 0;
+    const auto* gathered_bytes = static_cast<const std::byte*>(pinned.host());
+    for (size_t i = 0; i < row_ids.size(); ++i) {
+        const std::byte* mmap_row = ple_table->data + uint64_t(row_ids[i]) * rb;
+        if (std::memcmp(gathered_bytes + i * size_t(rb), mmap_row, size_t(rb)) != 0)
+            ++byte_mismatches;
+    }
+    CHECK(byte_mismatches == 0);
+
+    // Dequant gathered rows from pinned host memory via kernels::get_rows with sequential indices 0..T*n_heads-1.
+    std::vector<int32_t> seq_ids(size_t(T * n_heads));
+    std::iota(seq_ids.begin(), seq_ids.end(), 0);
+    auto d_seq_ids = upload(seq_ids, stream);
+    auto d_ple_embd = must(gpu::DeviceBuffer::create(0, size_t(T * emb_dim) * sizeof(float)));
+    kernels::get_rows(ple_table->type, pinned.device_ptr(), rb, head_dim, as<int32_t>(d_seq_ids.data()), T * n_heads,
+                      as<float>(d_ple_embd.data()), stream.get());
+
+    const auto ref_embd = dump.read_f32("ple_embd");
+    const auto got_embd = download<float>(d_ple_embd, ref_embd.size(), stream);
+    const Metrics me = compare_f32(got_embd, ref_embd);
+    std::printf("[parity] PLE ple_embd        rel_rms=%.3e max_abs=%.3e bit_diffs=%zu (row_byte_diffs=%zu)\n",
+                me.rel_rms, me.max_abs, me.exact_mismatches, byte_mismatches);
+    CHECK(me.exact_mismatches == 0);
+
+    // 2. Dumped ple_embd + l_last-0 -> ple_key/ple_value BF16 matmul -> grouped RMS norm -> ple_gate ->
+    //    verify ple_gate-1 and ple_gated_value-1.
+    auto upload_raw = [&](std::string_view name) {
+        const TensorInfo* t = model.tensor(name);
+        REQUIRE(t != nullptr);
+        auto buf = must(gpu::DeviceBuffer::create(0, t->bytes));
+        gpu::copy_async(buf.data(), t->data, t->bytes, stream);
+        return std::pair{std::move(buf), t};
+    };
+
+    auto [d_w_key, t_w_key] = upload_raw("blk.1.ple_key.weight");
+    auto [d_w_val, t_w_val] = upload_raw("blk.1.ple_value.weight");
+    auto d_norm_key = upload_tensor_f32(model, "blk.1.ple_norm_key.weight", stream);
+    auto d_norm_qry = upload_tensor_f32(model, "blk.1.ple_norm_query.weight", stream);
+    auto d_norm_conv = upload_tensor_f32(model, "blk.1.ple_norm_conv.weight", stream);
+    auto [d_w_conv, t_w_conv] = upload_raw("blk.1.ple_conv1d.weight");
+    REQUIRE(t_w_conv->type == QuantType::F16);
+
+    const auto hidden_in = dump.read_f32("l_last-0");
+    auto d_embd = upload(ref_embd, stream);
+    auto d_hidden = upload(hidden_in, stream);
+    auto d_key = must(gpu::DeviceBuffer::create(0, size_t(T * hc_dim) * sizeof(float)));
+    auto d_val = must(gpu::DeviceBuffer::create(0, size_t(T * n_embd) * sizeof(float)));
+    auto d_qry = must(gpu::DeviceBuffer::create(0, size_t(T * hc_dim) * sizeof(float)));
+    auto d_gate = must(gpu::DeviceBuffer::create(0, size_t(T * hc) * sizeof(float)));
+    auto d_gated = must(gpu::DeviceBuffer::create(0, size_t(T * hc_dim) * sizeof(float)));
+
+    const kernels::WeightView wv_key{d_w_key.data(), t_w_key->type, t_w_key->ne[0], t_w_key->ne[1],
+                                     row_bytes(*quant_info(t_w_key->type), t_w_key->ne[0])};
+    const kernels::WeightView wv_val{d_w_val.data(), t_w_val->type, t_w_val->ne[0], t_w_val->ne[1],
+                                     row_bytes(*quant_info(t_w_val->type), t_w_val->ne[0])};
+    kernels::matmul(wv_key, as<float>(d_embd.data()), as<float>(d_key.data()), T, {}, stream.get());
+    kernels::matmul(wv_val, as<float>(d_embd.data()), as<float>(d_val.data()), T, {}, stream.get());
+
+    kernels::rms_norm(as<float>(d_key.data()), as<float>(d_norm_key.data()), as<float>(d_key.data()), T * hc, n_embd,
+                      hc, kRmsEps, stream.get());
+    kernels::rms_norm(as<float>(d_hidden.data()), as<float>(d_norm_qry.data()), as<float>(d_qry.data()), T * hc, n_embd,
+                      hc, kRmsEps, stream.get());
+    kernels::ple_gate(as<float>(d_key.data()), as<float>(d_qry.data()), as<float>(d_val.data()),
+                      as<float>(d_gated.data()), as<float>(d_gate.data()), T, hc, n_embd, stream.get());
+
+    const auto ref_gate = dump.read_f32("ple_gate-1");
+    const auto ref_gated = dump.read_f32("ple_gated_value-1");
+    const auto got_gate = download<float>(d_gate, ref_gate.size(), stream);
+    const auto got_gated = download<float>(d_gated, ref_gated.size(), stream);
+    const Metrics mg = compare_f32(got_gate, ref_gate);
+    const Metrics mgv = compare_f32(got_gated, ref_gated);
+    std::printf("[parity] L01 ple_gate        rel_rms=%.3e max_abs=%.3e\n", mg.rel_rms, mg.max_abs);
+    std::printf("[parity] L01 ple_gated_value rel_rms=%.3e max_abs=%.3e\n", mgv.rel_rms, mgv.max_abs);
+    CHECK(mg.rel_rms < 5e-4);
+    CHECK(mgv.rel_rms < 5e-4);
+
+    // 3. Dumped ple_gated_value-1 -> grouped RMS norm (ple_norm_conv) -> ple_conv_silu -> verify ple_conv_out-1.
+    auto d_gated_ref = upload(ref_gated, stream);
+    auto d_normed = must(gpu::DeviceBuffer::create(0, size_t(T * hc_dim) * sizeof(float)));
+    auto d_conv_out = must(gpu::DeviceBuffer::create(0, size_t(T * hc_dim) * sizeof(float)));
+
+    kernels::rms_norm(as<float>(d_gated_ref.data()), as<float>(d_norm_conv.data()), as<float>(d_normed.data()), T * hc,
+                      n_embd, hc, kRmsEps, stream.get());
+
+    const int64_t hist = int64_t(conv_kernel - 1) * int64_t(ngram);
+    const StateLayout layout{
+        .n_gdn_layers = 0,
+        .gdn_state_elems = 0,
+        .gdn_conv_elems = 0,
+        .n_ple_layers = 1,
+        .ple_conv_elems = hist * hc_dim,
+    };
+    StateSlots slots = must(StateSlots::create(0, layout, 1));
+    const int slot = slots.allocate();
+    REQUIRE(slot == 0);
+    slots.reset(slot, stream);
+    const std::vector<int32_t> slot_ids{slot};
+    auto d_slot_ids = upload(slot_ids, stream);
+
+    kernels::ple_conv_silu(as<float>(d_normed.data()), as<uint16_t>(d_w_conv.data()), slots.ple_conv_base(0),
+                           slots.ple_conv_slot_stride(), as<int32_t>(d_slot_ids.data()), as<float>(d_conv_out.data()),
+                           nullptr, nullptr, nullptr, 0, 0, 1, T, hc_dim, conv_kernel, ngram, stream.get());
+
+    const auto ref_conv = dump.read_f32("ple_conv_out-1");
+    const auto got_conv = download<float>(d_conv_out, ref_conv.size(), stream);
+    const Metrics mc = compare_f32(got_conv, ref_conv);
+    std::printf("[parity] L01 ple_conv_out    rel_rms=%.3e max_abs=%.3e\n", mc.rel_rms, mc.max_abs);
+    // llama.cpp runs im2col + ggml_mul_mat(F16, F32) which casts x to F16 for cuBLAS at T=54 (~2e-4);
+    // our kernel keeps x in fp32 (verified < 1e-6 against CPU fp64 in ple_test.cpp).
+    CHECK(mc.rel_rms < 5e-4);
 }
