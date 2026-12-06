@@ -48,6 +48,7 @@ automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
 automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model text LABELS gpu parity)
+automoe_test(engine_unit SOURCES engine/prefix_cache_test.cpp DEPS engine LABELS unit)
 automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine LABELS gpu)
 automoe_test(engine_parity SOURCES engine/engine_parity_test.cpp DEPS engine text LABELS gpu parity)
 automoe_test(text_unit SOURCES text/text_unit_test.cpp DEPS text LABELS unit)

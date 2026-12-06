@@ -502,8 +502,13 @@ TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay acros
 
         const auto run_cycles = [&](bool graphs) {
             // kv_step_tokens = 128 -> initial 2 pages (128 tokens), 1 state slot; grows on longer prompts / batches.
-            Running r(fx.create(
-                {.max_seqs = 4, .max_context = 2048, .kv_step_tokens = 128, .max_chunk = 32, .decode_graphs = graphs}));
+            // Without the prefix cache, which keeps pages and slots over idle (its own test below).
+            Running r(fx.create({.max_seqs = 4,
+                                 .max_context = 2048,
+                                 .kv_step_tokens = 128,
+                                 .max_chunk = 32,
+                                 .decode_graphs = graphs,
+                                 .prefix_cache = false}));
             const uint64_t captures_after = am::gpu::Graph::capture_count();
             const am::ElasticSnapshot init = r.engine.elastic_snapshot();
             CHECK(init.kv_pages == 2);
@@ -694,4 +699,215 @@ TEST_CASE("engine: auto-tuner explores decode share without graph re-capture") {
     CHECK(out.finish.reason == am::FinishReason::Length);
     CHECK(out.tokens.size() == 40);
     CHECK(am::gpu::Graph::capture_count() == captures_after_init);
+}
+
+// Prefix cache.
+namespace {
+
+// Two engines that differ only in the prefix cache, fed the same requests.
+struct CacheAB {
+    Running on;
+    Running off;
+    CacheAB(TinyFixture& fx, am::EngineOptions o) : on(fx.create(with(o, true))), off(fx.create(with(o, false))) {}
+    static am::EngineOptions with(am::EngineOptions o, bool cache) {
+        o.prefix_cache = cache;
+        return o;
+    }
+    // Runs `req` on both; the greedy tokens must agree. Returns the cache-on output.
+    Output run(const am::Request& req) {
+        const Output a = collect(*on.submit(req));
+        const Output b = collect(*off.submit(req));
+        CHECK(b.finish.cached_tokens == 0);
+        CHECK(a.finish.reason == b.finish.reason);
+        CHECK(a.finish.prompt_tokens == b.finish.prompt_tokens);
+        CHECK(a.tokens == b.tokens);
+        return a;
+    }
+};
+
+std::vector<int32_t> concat(std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+int floor64(int64_t n) {
+    return int(n / 64 * 64);
+}
+
+// Waits until the engine's idle snapshot satisfies `pred`.
+template <class Pred>
+am::ElasticSnapshot wait_snapshot(const am::Engine& e, Pred&& pred) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    am::ElasticSnapshot s = e.elastic_snapshot();
+    while (!pred(s) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+        s = e.elastic_snapshot();
+    }
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("engine prefix cache: the same prompt twice reuses floor64(n - 1) tokens and gives the same tokens") {
+    TinyFixture fx;
+    SUBCASE("one prefill chunk") {
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 1024});
+        const std::vector<int32_t> prompt = prompt_of(200, 3);
+        const Output first = ab.run(greedy(prompt, 20));
+        CHECK(first.finish.cached_tokens == 0);
+        const Output second = ab.run(greedy(prompt, 20));
+        CHECK(second.finish.cached_tokens == floor64(200 - 1));
+        CHECK(second.tokens == first.tokens);
+    }
+    SUBCASE("one-page chunks and a prompt ending on a page boundary") {
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 1024, .max_chunk = 64});
+        const std::vector<int32_t> prompt = prompt_of(192, 4);
+        const Output first = ab.run(greedy(prompt, 20));
+        const Output second = ab.run(greedy(prompt, 20));
+        CHECK(second.finish.cached_tokens == floor64(192 - 1));
+        CHECK(second.tokens == first.tokens);
+    }
+}
+
+TEST_CASE("engine prefix cache: a 6-turn agent-like script gives the cache-off tokens with the expected reuse") {
+    TinyFixture fx;
+    CacheAB ab(fx, {.max_seqs = 2, .max_context = 2048, .max_cached_snapshots = 16});
+    const uint64_t captures = am::gpu::Graph::capture_count();
+    // The cache's reuse points so far (candidate A, one prefill chunk per turn): the prompt's last page boundary, the
+    // reply's page boundaries, and the final state when it ends on one. The cap is high enough that none is evicted.
+    std::vector<std::vector<int32_t>> points;
+    std::vector<int32_t> history = prompt_of(150, 7);
+    for (int turn = 0; turn < 6; ++turn) {
+        CAPTURE(turn);
+        const int64_t n = int64_t(history.size());
+        int expected = 0;
+        for (const std::vector<int32_t>& p : points)
+            if (int64_t(p.size()) <= n - 1 && std::equal(p.begin(), p.end(), history.begin()))
+                expected = std::max(expected, int(p.size()));
+        const Output out = ab.run(greedy(history, 40));
+        CHECK(out.finish.cached_tokens == expected);
+
+        const std::vector<int32_t> seq = concat(history, out.tokens);
+        const int64_t n_done = n + int64_t(out.tokens.size()) - 1; // the last sampled token isn't fed
+        if (floor64(n) > expected)
+            points.emplace_back(seq.begin(), seq.begin() + floor64(n));
+        for (int64_t at = int64_t(floor64(n)) + 64; at <= n_done; at += 64)
+            points.emplace_back(seq.begin(), seq.begin() + at);
+        // The next prompt keeps the reply on even turns and drops it on odd ones, then adds new tokens.
+        if (turn % 2 == 0)
+            history = concat(history, out.tokens);
+        history = concat(history, prompt_of(50 + 13 * turn, 8 + turn));
+    }
+    CHECK(am::gpu::Graph::capture_count() == captures);
+}
+
+TEST_CASE("engine prefix cache: concurrent sequences sharing a prefix, cancels in prefill and decode, then hits") {
+    TinyFixture fx;
+    SUBCASE("two sequences sharing a prefix at once, then a third") {
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 2048, .max_chunk = 64});
+        const std::vector<int32_t> prefix = prompt_of(300, 9);
+        const auto suffixed = [&](int salt) { return concat(prefix, prompt_of(20, salt)); };
+        auto a_on = ab.on.submit(greedy(suffixed(1), 30));
+        auto b_on = ab.on.submit(greedy(suffixed(2), 30));
+        auto a_off = ab.off.submit(greedy(suffixed(1), 30));
+        auto b_off = ab.off.submit(greedy(suffixed(2), 30));
+        const Output a = collect(*a_on);
+        const Output b = collect(*b_on);
+        CHECK(a.tokens == collect(*a_off).tokens);
+        CHECK(b.tokens == collect(*b_off).tokens);
+        // Both were admitted before either inserted anything; the second inserts duplicates of the first's pages.
+        CHECK(a.finish.cached_tokens == 0);
+        CHECK(b.finish.cached_tokens == 0);
+        const Output c = ab.run(greedy(suffixed(3), 10));
+        CHECK(c.finish.cached_tokens == floor64(300));
+    }
+    SUBCASE("a prefill cancelled midway leaves its finished chunks cached") {
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 4096, .max_chunk = 64});
+        auto decoding = ab.on.submit(greedy(prompt_of(5), 100000));
+        read_at_least(*decoding, 1);
+        decoding->read(0ms);
+        const std::vector<int32_t> long_prompt = prompt_of(2000, 11);
+        auto long_prefill = ab.on.submit(greedy(long_prompt, 4));
+        read_at_least(*decoding, 5); // a few 64-token chunks, each followed by a decode step
+        long_prefill->cancel();
+        const Output cancelled = collect(*long_prefill);
+        CHECK(cancelled.finish.reason == am::FinishReason::Cancelled);
+        decoding->cancel();
+        CHECK(collect(*decoding).finish.reason == am::FinishReason::Cancelled);
+        const std::vector<int32_t> head(long_prompt.begin(), long_prompt.begin() + 1000);
+        const Output hit = ab.run(greedy(concat(head, prompt_of(10, 12)), 5));
+        CHECK(hit.finish.cached_tokens > 0);
+        CHECK(hit.finish.cached_tokens % 64 == 0);
+    }
+    SUBCASE("a decode cancelled midway leaves its latest decode snapshot (or final state) cached") {
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 4096});
+        const std::vector<int32_t> prompt = prompt_of(100, 13);
+        auto ch = ab.on.submit(greedy(prompt, 100000));
+        std::vector<int32_t> got = read_at_least(*ch, 100);
+        ch->cancel();
+        const Output rest = collect(*ch);
+        CHECK(rest.finish.reason == am::FinishReason::Cancelled);
+        got = concat(got, rest.tokens);
+        REQUIRE(int(got.size()) == rest.finish.completion_tokens);
+        const int64_t n_done = int64_t(prompt.size() + got.size()) - 1;
+        const Output hit = ab.run(greedy(concat(concat(prompt, got), prompt_of(5, 14)), 10));
+        CHECK(hit.finish.cached_tokens == floor64(n_done));
+    }
+}
+
+TEST_CASE("engine prefix cache: eviction under a tight KV pool and a low snapshot cap") {
+    TinyFixture fx;
+    // 8 pages of KV: each 400-token prompt needs 7, so every new one makes the cache give pages back.
+    CacheAB ab(fx, {.max_seqs = 2, .max_context = 512, .max_chunk = 64, .max_cached_snapshots = 2});
+    for (int i = 0; i < 5; ++i) {
+        CAPTURE(i);
+        const Output out = ab.run(greedy(prompt_of(400, 20 + i), 8));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.finish.cached_tokens == 0);
+        const am::ElasticSnapshot s =
+            wait_snapshot(ab.on.engine, [](const am::ElasticSnapshot& e) { return e.cached_snapshots == 2; });
+        CHECK(s.cached_snapshots == 2);
+        CHECK(s.cached_pages <= 6);
+    }
+    // The last prompt's two deepest snapshots survived.
+    const Output hit = ab.run(greedy(prompt_of(400, 24), 8));
+    CHECK(hit.finish.cached_tokens == floor64(400));
+}
+
+TEST_CASE("engine prefix cache: idle shrink keeps cached pages and slots, which stay valid") {
+    TinyFixture fx;
+    CacheAB ab(fx, {.max_seqs = 4, .max_context = 2048, .kv_step_tokens = 128, .max_chunk = 64});
+    const uint64_t captures = am::gpu::Graph::capture_count();
+    const std::vector<int32_t> prompt = prompt_of(200, 40);
+    ab.run(greedy(prompt, 20));
+    // The cache holds [0, 192) on the lowest pages 0-2 and snapshots at 64, 128 and 192 in slots 1-3 (slot 0 was the
+    // live state), so KV shrinks to 3 pages and the states to 4 slots, not to 2 and 1.
+    am::ElasticSnapshot s =
+        wait_snapshot(ab.on.engine, [](const am::ElasticSnapshot& e) { return e.kv_pages == 3 && e.state_slots == 4; });
+    CHECK(s.kv_pages == 3);
+    CHECK(s.state_slots == 4);
+    CHECK(s.cached_pages == 3);
+    CHECK(s.cached_snapshots == 3);
+    s = wait_snapshot(ab.off.engine,
+                      [](const am::ElasticSnapshot& e) { return e.kv_pages == 2 && e.state_slots == 1; });
+    CHECK(s.kv_pages == 2);
+    CHECK(s.state_slots == 1);
+
+    // Concurrent requests grow both regions again; one of them hits the cached prefix, decoding past page
+    // boundaries (decode snapshots) with the decode graphs.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        CAPTURE(cycle);
+        auto hit_on = ab.on.submit(greedy(concat(prompt, prompt_of(30, 41 + cycle)), 100));
+        auto other_on = ab.on.submit(greedy(prompt_of(300, 50 + cycle), 70));
+        auto hit_off = ab.off.submit(greedy(concat(prompt, prompt_of(30, 41 + cycle)), 100));
+        auto other_off = ab.off.submit(greedy(prompt_of(300, 50 + cycle), 70));
+        const Output hit = collect(*hit_on);
+        CHECK(hit.finish.cached_tokens >= 192);
+        CHECK(hit.tokens == collect(*hit_off).tokens);
+        CHECK(collect(*other_on).tokens == collect(*other_off).tokens);
+        s = wait_snapshot(ab.on.engine, [](const am::ElasticSnapshot& e) { return e.mapped_prefill_bytes == 0; });
+        CHECK(s.kv_pages >= s.cached_pages);
+        CHECK(s.state_slots >= s.cached_snapshots);
+    }
+    CHECK(am::gpu::Graph::capture_count() == captures);
 }

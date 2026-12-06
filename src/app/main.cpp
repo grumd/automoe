@@ -59,6 +59,7 @@ struct Cli {
     std::optional<float> debug_routed_share; // nullopt = auto; < 0 = GPU-only routed prefill
     std::optional<int> debug_stream_cutoff;  // nullopt = auto
     int debug_cpu_threads = 0;               // 0 = auto
+    bool debug_prefix_cache = true;
     bool help = false;
 };
 
@@ -121,6 +122,10 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             if (!n || *n < 1 || *n > 65536)
                 return am::make_error("--debug stream-cutoff={}: expected an integer in [1, 65536]", value);
             cli.debug_stream_cutoff = *n;
+        } else if (key == "prefix-cache") {
+            if (value != "on" && value != "off")
+                return am::make_error("--debug prefix-cache={}: expected on or off", value);
+            cli.debug_prefix_cache = value == "on";
         } else if (key == "cpu-threads") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 1024)
@@ -129,7 +134,7 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
         } else {
             return am::make_error(
                 "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, autotune=on|off, "
-                "decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, cpu-threads=N)",
+                "decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, cpu-threads=N, prefix-cache=on|off)",
                 key);
         }
     }
@@ -292,7 +297,8 @@ int run(int argc, char** argv) {
                                            .decode_fetch_share = cli.debug_decode_share,
                                            .routed_fetch_share = cli.debug_routed_share,
                                            .stream_cutoff = cli.debug_stream_cutoff,
-                                           .cpu_threads = cli.debug_cpu_threads});
+                                           .cpu_threads = cli.debug_cpu_threads,
+                                           .prefix_cache = cli.debug_prefix_cache});
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

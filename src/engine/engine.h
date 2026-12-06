@@ -31,6 +31,7 @@ struct Finish {
     std::string error; // set for Error
     int prompt_tokens = 0;
     int completion_tokens = 0; // a matched stop token counts, though it isn't pushed
+    int cached_tokens = 0;     // prompt tokens reused from the prefix cache, not computed again
 };
 
 // One request's token stream, shared by the thread that reads it (HTTP) and the engine thread. Thread-safe.
@@ -79,6 +80,8 @@ struct EngineOptions {
     std::optional<int> stream_cutoff = std::nullopt;        // --debug stream-cutoff=N: nullopt = auto
     int cpu_threads = 0;                                    // --debug cpu-threads=N: 0 = auto (physical cores - 1)
     double probe_min_h2d_s = 0.4; // H2D probe minimum duration (tests may pass 0.0 for fast startup)
+    bool prefix_cache = true;     // --debug prefix-cache=off: no prefix matching or inserting, for A/B
+    int max_cached_snapshots = 8; // the prefix cache's snapshot cap: a policy value (re-picks it)
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions
@@ -117,6 +120,8 @@ struct ElasticSnapshot {
     uint64_t mapped_cache_bytes = 0;
     uint64_t mapped_prefill_bytes = 0;
     uint64_t free_chunks = 0;
+    int cached_pages = 0; // KV pages and GDN snapshots the prefix cache holds
+    int cached_snapshots = 0;
 };
 
 // Serves requests on one GPU: a scheduler and step loop over the model (ARCHITECTURE.md 2, 5). Requests come in

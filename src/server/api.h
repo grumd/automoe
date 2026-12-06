@@ -86,6 +86,7 @@ private:
 struct Usage {
     int prompt_tokens = 0;
     int completion_tokens = 0;
+    int cached_tokens = 0; // prompt_tokens_details.cached_tokens: prompt tokens the prefix cache served
 };
 nlohmann::ordered_json chat_completion(const std::string& id, int64_t created, const std::string& model,
                                        const ParsedMessage& message, const std::string& finish_reason,

@@ -68,11 +68,15 @@ struct Reply {
                     return std::nullopt;
                 }
             }
-            if (stream.stopped())
+            if (stream.stopped()) {
+                // The engine finishes the cancelled request before its next step; its finish holds cached_tokens.
+                Finish f = ev.finish ? *ev.finish : wait_finish();
                 return Finish{.reason = FinishReason::Stop,
                               .error = {},
                               .prompt_tokens = prompt_tokens,
-                              .completion_tokens = tokens_read};
+                              .completion_tokens = tokens_read,
+                              .cached_tokens = f.cached_tokens};
+            }
             if (ev.finish)
                 return ev.finish;
             if (!alive()) {
@@ -80,6 +84,12 @@ struct Reply {
                 return std::nullopt;
             }
         }
+    }
+
+    Finish wait_finish() {
+        for (;;)
+            if (Channel::Events ev = channel->read(100ms); ev.finish)
+                return *ev.finish;
     }
 
     // The text held back at the end (an unfinished character, a possible stop string, a forming tag).
@@ -173,7 +183,8 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
             return send_error(res, 500, f->error);
         reply->tail();
         const Usage usage{.prompt_tokens = prompt_tokens,
-                          .completion_tokens = reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+                          .completion_tokens = reply->stream.stopped() ? reply->tokens_read : f->completion_tokens,
+                          .cached_tokens = f->cached_tokens};
         res.set_content(chat_completion(reply->id, reply->created, reply->model, reply->stream.message(),
                                         reply->finish_reason(*f), usage)
                             .dump(-1, ' ', false, Json::error_handler_t::replace),
@@ -215,7 +226,8 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
             if (include_usage) {
                 const Usage usage{.prompt_tokens = reply->prompt_tokens,
                                   .completion_tokens =
-                                      reply->stream.stopped() ? reply->tokens_read : f->completion_tokens};
+                                      reply->stream.stopped() ? reply->tokens_read : f->completion_tokens,
+                                  .cached_tokens = f->cached_tokens};
                 Json last = chunk(Json::object(), nullptr);
                 last["choices"] = Json::array();
                 last["usage"] = usage_json(usage);
