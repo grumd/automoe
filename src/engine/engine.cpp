@@ -30,6 +30,8 @@ namespace {
 
 // A multiple of the indexer's compress ratio, and the x64 boundary GDN snapshots use (ARCHITECTURE.md 4).
 constexpr int kPageTokens = 64;
+// Short decode graph bucket: avoids paying 500k+ indexer early-exit block-launch overhead at shallow depths.
+constexpr int kShortGraphContext = 65536;
 constexpr size_t kAlign = 256;
 
 double gib(int64_t bytes) {
@@ -44,10 +46,25 @@ size_t align_up(size_t n) {
     return (n + kAlign - 1) / kAlign * kAlign;
 }
 
+size_t ceil_div(size_t a, size_t b) {
+    return a == 0 ? 0 : (a - 1) / b + 1;
+}
+
 // The sampler's device buffers for up to n_seqs sequences: their parameters, then its workspace.
 size_t sampler_bytes(int n_seqs, int64_t n_vocab) {
     return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) +
            align_up(kernels::sample_workspace_bytes(n_seqs, n_vocab));
+}
+
+// Bytes per page across all attention layers, matching KvPool's 256-byte aligned page-major layout.
+size_t kv_page_stride_bytes_of(const KvGeometry& g) {
+    constexpr size_t kAlignHalves = 128;
+    const auto align_h = [](size_t n) { return ((n + kAlignHalves - 1) / kAlignHalves) * kAlignHalves; };
+    const size_t kv_raw = size_t(g.page_tokens) * size_t(g.n_kv_heads) * size_t(g.head_dim);
+    const size_t idx_raw = size_t(g.page_tokens) * size_t(g.idx_dim);
+    const size_t idx_pool = size_t(g.page_tokens / g.compress_ratio) * size_t(g.idx_dim);
+    const size_t per_layer = align_h(kv_raw) + align_h(kv_raw) + align_h(idx_raw) + align_h(idx_pool);
+    return per_layer * size_t(g.n_attn_layers) * sizeof(uint16_t);
 }
 
 struct Pending {
@@ -78,13 +95,18 @@ struct Engine::Impl {
     int64_t n_vocab = 0;
     int n_prev = 0; // PLE n-gram predecessors per token
     int max_step_tokens = 0;
-    std::string dump_dir; // --debug dump: served steps only, not the warm-up
+    int kv_step_pages = 0;
+    int initial_kv_pages = 0;
+    size_t cache_cap_bytes = 0; // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
+    std::string dump_dir;       // --debug dump: served steps only, not the warm-up
     std::optional<Qwen4> model;
     std::optional<ExpertStore> store;
     std::optional<RowStore> ple_rows;
+    // Declaration order matters: kv, states, moe hold VirtualBuffers into chunk_pool and must be destroyed before it.
+    std::optional<gpu::ChunkPool> chunk_pool;
     std::optional<KvPool> kv;
     std::optional<StateSlots> states;
-    std::optional<MoeExecutor> moe; // after store, which it points into
+    std::optional<MoeExecutor> moe; // after store and chunk_pool
     std::optional<gpu::Stream> stream;
     std::optional<gpu::Event> step_done;
     std::optional<gpu::DeviceBuffer> sampler_dev;  // [max_seqs] params, then the sampler workspace
@@ -95,13 +117,15 @@ struct Engine::Impl {
     kernels::SamplingParams* params_host = nullptr;
     int32_t* sampled_ids = nullptr;
     bool use_graphs = false;
-    std::vector<gpu::Graph> decode_graphs; // [n - 1]: a decode step of n sequences, sampling included
+    std::vector<int> graph_buckets;        // ascending max_context buckets, ending with max_context
+    std::vector<gpu::Graph> decode_graphs; // [bucket * max_seqs + (n - 1)]: decode step of n seqs in that bucket
 
-    // Shared with submit() and stop(), under mu.
-    std::mutex mu;
+    // Shared with submit(), stop(), and elastic_snapshot(), under mu.
+    mutable std::mutex mu;
     std::condition_variable cv;
     std::deque<Pending> queue;
     bool stopping = false;
+    ElasticSnapshot snapshot;
 
     // Engine thread only.
     std::vector<Sequence> running; // oldest first
@@ -115,29 +139,34 @@ struct Engine::Impl {
     ModelRuntime runtime() {
         return {.moe = &*moe, .kv = &*kv, .states = &*states, .ple_rows = ple_rows ? &*ple_rows : nullptr};
     }
-    StepLimits limits(int max_seqs) const {
+    StepLimits limits(int max_seqs, int max_context) const {
         return {.max_tokens = max_step_tokens,
                 .max_seqs = max_seqs,
-                .max_context = plan.kv_tokens,
+                .max_context = max_context,
                 .max_logit_rows = max_seqs,
                 .page_tokens = kPageTokens};
     }
-    // Decode steps are bounded by the KV budget, not their own depth, so one graph per sequence count serves them all.
-    StepShape decode_shape(int n_seqs) const {
-        return {.n_seqs = n_seqs, .n_seq_tokens = 1, .max_context = plan.kv_tokens, .all_logits = false};
+    StepShape decode_shape(int n_seqs, int max_context) const {
+        return {.n_seqs = n_seqs, .n_seq_tokens = 1, .max_context = max_context, .all_logits = false};
     }
     Status carve_sampler(int max_seqs);
     Status enqueue_step(const StepShape& shape, int n_sampled, const char* dump);
-    Status capture_decode_graphs();
+    Status capture_decode_graphs(int max_context);
     Result<std::span<const int32_t>> run_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
-                                              bool decode, bool served = true);
-    Status warm_up();
+                                              bool decode, int max_context, bool served = true);
+    Status warm_up(int max_context);
+
+    size_t cache_target_for_chunks(size_t budget_chunks) const;
+    void record_snapshot();
+    bool ensure_elastic_capacity(int needed_pages, int needed_slots);
+    void shrink_at_idle();
 
     std::span<const int32_t> predecessors(const Sequence& s, int64_t start, int32_t* out) const;
     bool grow_pages(Sequence& s, int64_t end_pos);
     void finish(Sequence& s, FinishReason reason, std::string error = {});
     void take_token(Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const Sequence& s) const;
+    int reserved_pages_running() const;
     void admit(Pending p);
     void prefill_step(Sequence& s);
     void decode_step();
@@ -175,21 +204,28 @@ Status Engine::Impl::enqueue_step(const StepShape& shape, int n_sampled, const c
     return {};
 }
 
-// A decode graph for every sequence count. They hold the executor's addresses, so they are captured again when it
-// is replaced. The driver keeps a destroyed graph's memory for the next one (a second capture takes no more VRAM), so
-// the first capture measures what the graphs cost.
-Status Engine::Impl::capture_decode_graphs() {
-    const bool first = decode_graphs.empty();
+// Decode graphs for every (context bucket, sequence count). They hold the VirtualBuffers' fixed addresses, so they
+// stay valid across elastic resizes. The driver keeps a destroyed graph's memory for the next one, so the first
+// capture measures what the graphs cost.
+Status Engine::Impl::capture_decode_graphs(int max_context) {
+    const bool first = plan.graphs == 0 && decode_graphs.empty();
     decode_graphs.clear();
+    graph_buckets.clear();
+    if (max_context > kShortGraphContext)
+        graph_buckets.push_back(kShortGraphContext);
+    graph_buckets.push_back(max_context);
+
     const int64_t free_before = int64_t(gpu::vram_free(device));
-    for (int n = 1; n <= plan.max_seqs; ++n) {
-        gpu::Graph::begin_capture(*stream);
-        const Status enqueued = enqueue_step(decode_shape(n), n, nullptr);
-        Result<gpu::Graph> graph = gpu::Graph::end_capture(*stream);
-        AM_CHECK(enqueued);
-        if (!graph)
-            return graph.error();
-        decode_graphs.push_back(std::move(graph).value());
+    for (int bucket_ctx : graph_buckets) {
+        for (int n = 1; n <= plan.max_seqs; ++n) {
+            gpu::Graph::begin_capture(*stream);
+            const Status enqueued = enqueue_step(decode_shape(n, bucket_ctx), n, nullptr);
+            Result<gpu::Graph> graph = gpu::Graph::end_capture(*stream);
+            AM_CHECK(enqueued);
+            if (!graph)
+                return graph.error();
+            decode_graphs.push_back(std::move(graph).value());
+        }
     }
     if (first)
         plan.graphs = uint64_t(std::max<int64_t>(0, free_before - int64_t(gpu::vram_free(device))));
@@ -200,17 +236,25 @@ Status Engine::Impl::capture_decode_graphs() {
 // graph's replay or the eager enqueue. Waits for the step: one sync per step.
 Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
                                                         std::span<const kernels::SamplingParams> params, bool decode,
-                                                        bool served) {
+                                                        int max_context, bool served) {
     const char* dump = served && !dump_dir.empty() ? dump_dir.c_str() : nullptr;
     AM_TRY(const StepShape shape, model->prepare(step, runtime()));
     if (decode && params.size() != size_t(shape.n_seqs))
         fatal("Engine: a decode step of {} sequences samples {} rows", shape.n_seqs, params.size());
     std::copy(params.begin(), params.end(), params_host);
     Status enqueued;
-    if (decode && use_graphs)
-        decode_graphs[size_t(shape.n_seqs - 1)].launch(*stream, 0);
-    else
-        enqueued = enqueue_step(decode ? decode_shape(shape.n_seqs) : shape, int(params.size()), dump);
+    if (decode && use_graphs) {
+        size_t bucket = graph_buckets.size() - 1;
+        for (size_t b = 0; b < graph_buckets.size(); ++b) {
+            if (shape.max_context <= graph_buckets[b]) {
+                bucket = b;
+                break;
+            }
+        }
+        decode_graphs[bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1)].launch(*stream, 0);
+    } else {
+        enqueued = enqueue_step(decode ? decode_shape(shape.n_seqs, max_context) : shape, int(params.size()), dump);
+    }
     model->fence_staging(stream->get());
     AM_CHECK(enqueued);
     step_done->record(*stream);
@@ -219,20 +263,21 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 }
 
 // The largest prefill chunk at position 0, then a decode step of every sequence count at the deepest positions with
-// greedy and stochastic rows, through the decode graphs when they are on. So every step buffer, graph and kernel
-// variant exists and the kernels' local memory is reserved before the plan is measured: it leaves no headroom.
-Status Engine::Impl::warm_up() {
+// greedy and stochastic rows, through the decode graphs when they are on. Uses mapped pages modulo kv->n_pages() so
+// warm-up exercises the full max_context indexer path without mapping the entire KV VA.
+Status Engine::Impl::warm_up(int max_context) {
     const int n_seqs = plan.max_seqs;
-    const int n_pages = kv->n_pages();
-    std::vector<int32_t> pages(static_cast<size_t>(n_pages));
-    std::iota(pages.begin(), pages.end(), 0);
+    const int mapped_pages = kv->n_pages();
+    const int total_pages = (max_context + kPageTokens - 1) / kPageTokens;
+    std::vector<int32_t> pages(static_cast<size_t>(total_pages));
+    for (int i = 0; i < total_pages; ++i)
+        pages[size_t(i)] = i % mapped_pages;
     for (int slot = 0; slot < n_seqs; ++slot)
         states->reset(slot, *stream);
 
-    const int n = std::min(plan.max_chunk, plan.kv_tokens);
+    const int n = std::min(plan.max_chunk, mapped_pages * kPageTokens);
     std::vector<int32_t> tokens(size_t(std::max(n, n_seqs)), 0);
     const std::vector<int32_t> prev(size_t(n_prev), 0);
-    // Every filter of the stochastic path on, in every other row.
     std::vector<kernels::SamplingParams> sampling(static_cast<size_t>(n_seqs));
     for (size_t i = 0; i < sampling.size(); i += 2)
         sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
@@ -245,12 +290,12 @@ Status Engine::Impl::warm_up() {
                .start_pos = 0,
                .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
                .ple_prev_tokens = {}}};
-    if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, /*served=*/false); !r)
+    if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
 
     if (use_graphs)
-        AM_CHECK(capture_decode_graphs());
-    // Distinct positions, so no two sequences write the same KV row.
+        AM_CHECK(capture_decode_graphs(max_context));
+    // Distinct positions in the last page, so no two sequences write the same KV row.
     for (int batch = 1; batch <= n_seqs; ++batch) {
         p.tokens = std::span(tokens).first(size_t(batch));
         p.seqs.clear();
@@ -258,13 +303,145 @@ Status Engine::Impl::warm_up() {
             p.seqs.push_back({.state_slot = i,
                               .first_token = i,
                               .n_tokens = 1,
-                              .start_pos = plan.kv_tokens - 1 - i,
+                              .start_pos = max_context - 1 - i,
                               .kv_pages = pages,
                               .ple_prev_tokens = prev});
-        if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, /*served=*/false); !r)
+        if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, max_context,
+                              /*served=*/false);
+            !r)
             return r.error();
     }
     return {};
+}
+
+// Largest target_cache_bytes <= cache cap whose chunk count fits within `budget_chunks`, or 0 if floor doesn't fit.
+size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
+    if (moe->chunks_needed_for(plan.cache_floor) > budget_chunks)
+        return 0;
+    const size_t cap = cache_cap_bytes > 0 ? std::min(cache_cap_bytes, moe->max_cache_bytes()) : moe->max_cache_bytes();
+    // Upper bound for the binary search: enough to reach max_slots in every pool.
+    size_t lo = plan.cache_floor;
+    size_t hi = std::max(lo, cap) + 1;
+    // Note: split_pool_slots takes cache_bytes as the total across pools, which can be larger than sum(slot_bytes) when
+    // pools have unequal slot sizes; double hi until chunks_needed_for(hi) hits the cap or exceeds budget_chunks.
+    if (cache_cap_bytes == 0) {
+        while (hi < (size_t(1) << 44) && moe->chunks_needed_for(hi) <= budget_chunks &&
+               moe->chunks_needed_for(hi) < moe->chunks_needed_for(size_t(1) << 44)) {
+            lo = hi;
+            hi *= 2;
+        }
+    }
+    if (moe->chunks_needed_for(hi - 1) <= budget_chunks)
+        return hi - 1;
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        (moe->chunks_needed_for(mid) <= budget_chunks ? lo : hi) = mid;
+    }
+    return lo;
+}
+
+void Engine::Impl::record_snapshot() {
+    const ElasticSnapshot s{
+        .kv_pages = kv->n_pages(),
+        .state_slots = states->n_slots(),
+        .cache_bytes = moe->cache_bytes(),
+        .mapped_kv_bytes = kv->mapped_bytes(),
+        .mapped_state_bytes = states->mapped_bytes(),
+        .mapped_cache_bytes = moe->mapped_cache_bytes(),
+        .free_chunks = chunk_pool->free_chunks(),
+    };
+    std::lock_guard lock(mu);
+    snapshot = s;
+}
+
+// Grows KV and/or StateSlots to at least (needed_pages, needed_slots), shrinking MoeExecutor with hot-first compaction
+// if needed (never below cache_floor). Runs on the engine thread between fenced steps only.
+bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
+    needed_pages = std::clamp(needed_pages, kv->n_pages(), kv->max_pages());
+    needed_slots = std::clamp(needed_slots, states->n_slots(), states->max_slots());
+    if (needed_pages == kv->n_pages() && needed_slots == states->n_slots())
+        return true;
+
+    const size_t chunk = chunk_pool->chunk_bytes();
+    const size_t total = chunk_pool->total_chunks();
+    const size_t kv_chunks = ceil_div(size_t(needed_pages) * kv->page_stride_bytes(), chunk);
+    const size_t st_chunks = ceil_div(size_t(needed_slots) * states->bytes_per_slot(), chunk);
+    if (kv_chunks + st_chunks > total)
+        return false;
+
+    const size_t avail_cache_chunks = total - kv_chunks - st_chunks;
+    const size_t cur_cache_chunks = moe->mapped_cache_bytes() / chunk;
+    size_t cache_target = 0;
+    const bool need_shrink = cur_cache_chunks > avail_cache_chunks;
+    if (need_shrink) {
+        cache_target = cache_target_for_chunks(avail_cache_chunks);
+        if (cache_target == 0)
+            return false;
+    }
+
+    const int old_pages = kv->n_pages();
+    const int old_slots = states->n_slots();
+    const uint64_t old_cache = moe->cache_bytes();
+
+    // Host-side fence before any VMM remap (ARCHITECTURE.md 4).
+    stream->sync();
+    if (need_shrink) {
+        if (Status st = moe->resize(cache_target, stream->get()); !st) {
+            log_error("elastic: expert cache shrink failed: {}", st.error().message);
+            return false;
+        }
+    }
+    if (needed_pages > old_pages) {
+        if (Status st = kv->resize(needed_pages); !st) {
+            log_error("elastic: KV grow to {} pages failed: {}", needed_pages, st.error().message);
+            return false;
+        }
+    }
+    if (needed_slots > old_slots) {
+        if (Status st = states->resize(needed_slots); !st) {
+            log_error("elastic: StateSlots grow to {} slots failed: {}", needed_slots, st.error().message);
+            return false;
+        }
+    }
+    record_snapshot();
+    log_info("elastic: grow kv {} -> {} pages ({} -> {} tokens), states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
+             old_pages, kv->n_pages(), old_pages * kPageTokens, kv->n_pages() * kPageTokens, old_slots,
+             states->n_slots(), gib(int64_t(old_cache)), gib(int64_t(moe->cache_bytes())));
+    return true;
+}
+
+// Shrinks KV and StateSlots back to their idle hysteresis floors and reclaims freed chunks into MoeExecutor.
+void Engine::Impl::shrink_at_idle() {
+    if (kv->n_pages() <= initial_kv_pages && states->n_slots() <= 1)
+        return;
+    const int old_pages = kv->n_pages();
+    const int old_slots = states->n_slots();
+    const uint64_t old_cache = moe->cache_bytes();
+
+    stream->sync();
+    if (kv->n_pages() > initial_kv_pages) {
+        if (Status st = kv->resize(initial_kv_pages); !st)
+            fatal("elastic: idle KV shrink failed: {}", st.error().message);
+    }
+    if (states->n_slots() > 1) {
+        if (Status st = states->resize(1); !st)
+            fatal("elastic: idle StateSlots shrink failed: {}", st.error().message);
+    }
+
+    const size_t chunk = chunk_pool->chunk_bytes();
+    const size_t kv_chunks = kv->mapped_bytes() / chunk;
+    const size_t st_chunks = states->mapped_bytes() / chunk;
+    const size_t avail_cache_chunks = chunk_pool->total_chunks() - kv_chunks - st_chunks;
+    const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
+    if (cache_target > 0) {
+        if (Status st = moe->resize(cache_target, stream->get()); !st)
+            fatal("elastic: idle expert cache grow failed: {}", st.error().message);
+    }
+    record_snapshot();
+    log_info("elastic: idle shrink kv {} -> {} pages ({} -> {} tokens), states {} -> {} slots, cache {:.2f} -> {:.2f} "
+             "GiB",
+             old_pages, kv->n_pages(), old_pages * kPageTokens, kv->n_pages() * kPageTokens, old_slots,
+             states->n_slots(), gib(int64_t(old_cache)), gib(int64_t(moe->cache_bytes())));
 }
 
 std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t start, int32_t* out) const {
@@ -278,8 +455,17 @@ std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t s
 }
 
 bool Engine::Impl::grow_pages(Sequence& s, int64_t end_pos) {
+    if (end_pos > plan.max_context)
+        return false;
     while (int64_t(s.pages.size()) * kPageTokens < end_pos) {
-        const int page = kv->allocate();
+        int page = kv->allocate();
+        if (page < 0 && kv->n_pages() < kv->max_pages()) {
+            const int need = kv->used_pages() + 1;
+            const int stepped = std::min(kv->max_pages(), ((need + kv_step_pages - 1) / kv_step_pages) * kv_step_pages);
+            if (!ensure_elastic_capacity(stepped, states->n_slots()))
+                (void)ensure_elastic_capacity(need, states->n_slots());
+            page = kv->allocate();
+        }
         if (page < 0)
             return false;
         s.pages.push_back(page);
@@ -316,6 +502,17 @@ kernels::SamplingParams Engine::Impl::sampling_of(const Sequence& s) const {
     return p;
 }
 
+int Engine::Impl::reserved_pages_running() const {
+    int sum = 0;
+    for (const Sequence& s : running) {
+        if (s.done)
+            continue;
+        const int prompt_pages = (s.n_prompt + kPageTokens - 1) / kPageTokens;
+        sum += std::max(int(s.pages.size()), prompt_pages);
+    }
+    return sum;
+}
+
 void Engine::Impl::admit(Pending p) {
     Sequence s;
     s.channel = std::move(p.channel);
@@ -326,8 +523,8 @@ void Engine::Impl::admit(Pending p) {
     if (s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
     states->reset(s.slot, *stream);
-    // No sequence outgrows the KV budget by more than its last sampled token.
-    s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.kv_tokens) + 1)));
+    // No sequence outgrows max_context by more than its last sampled token.
+    s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     running.push_back(std::move(s));
 }
 
@@ -348,7 +545,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .ple_prev_tokens = predecessors(s, start, step_prev.data())}};
     const bool last = start + n == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
-    auto ids = run_step(step_plan, step_params, /*decode=*/false);
+    auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context);
     if (!ids) {
         log_error("engine: prefill step failed: {}", ids.error().message);
         finish(s, FinishReason::Error, ids.error().message);
@@ -389,7 +586,7 @@ void Engine::Impl::decode_step() {
                                   .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
     }
     step_plan.tokens = step_tokens;
-    auto ids = run_step(step_plan, step_params, /*decode=*/true);
+    auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
     if (!ids) {
         log_error("engine: decode step failed: {}", ids.error().message);
         for (Sequence* s : batch)
@@ -438,13 +635,14 @@ void Engine::Impl::finish_all(const std::string& error) {
 Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options) {
     const Stopwatch timer;
     const EngineOptions& o = options;
-    if (o.max_seqs < 1 || o.max_chunk < 1 || o.kv_tokens < o.max_seqs ||
-        o.kv_tokens > std::numeric_limits<int>::max() - kPageTokens)
-        return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} KV tokens", o.max_seqs,
-                          o.max_chunk, o.kv_tokens);
+    if (o.max_seqs < 1 || o.max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
+        o.max_context > std::numeric_limits<int>::max() - kPageTokens)
+        return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
+                          o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
     if (o.device < 0 || o.device >= int(devices.size()))
         return make_error("Engine::create: device {} doesn't exist ({} visible)", o.device, devices.size());
+    const size_t unit = devices[size_t(o.device)].vram_granularity;
     gpu::set_device(o.device);
     AM_CHECK(kernels::init());
 
@@ -453,6 +651,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     MemoryPlan& plan = m.plan;
     m.device = o.device;
     m.dump_dir = o.dump_dir;
+    m.cache_cap_bytes = o.cache_bytes;
+    m.kv_step_pages = std::max(1, (o.kv_step_tokens + kPageTokens - 1) / kPageTokens);
 
     // 1. Budgets. The first query creates the CUDA context, so free VRAM is measured with it, and the
     // context counts inside the budget. The driver keeps part of the free VRAM back, so "what is free" is the largest
@@ -479,7 +679,6 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  : std::format("free VRAM bounds it (context plus what the driver grants), {:.2f} GiB short (the "
                                "driver, other processes)",
                                gib(int64_t(vram_by_reserve - vram_by_free))));
-    // The engine's own allocations: free VRAM at startup minus free VRAM now. The context is already in use then.
     const auto used = [&] { return int64_t(plan.vram_free) - int64_t(gpu::vram_free(o.device)); };
     const int64_t engine_budget = int64_t(plan.budget) - int64_t(plan.context);
 
@@ -510,59 +709,69 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         log_info("engine: PLE rows read from disk by {} I/O threads (one per physical core, from CpuInfo)", io_threads);
     }
 
-    // 3. The fixed KV budget, in whole pages.
+    // 3. Validate KV geometry and explicit --max-context against model limits.
     if (c.index_compress_ratio > 0 && kPageTokens % c.index_compress_ratio != 0)
         return make_error("Engine::create: KV pages of {} tokens are not a multiple of the compress ratio {}",
                           kPageTokens, c.index_compress_ratio);
-    const int n_pages = (o.kv_tokens + kPageTokens - 1) / kPageTokens;
-    plan.kv_tokens = n_pages * kPageTokens;
+    const int model_max_pages =
+        int(std::min<int64_t>(c.n_ctx_train, std::numeric_limits<int>::max() - kPageTokens) / kPageTokens);
+    if (model_max_pages < 1)
+        return make_error("Engine::create: model context length {} is smaller than one KV page ({})", c.n_ctx_train,
+                          kPageTokens);
+    if (o.max_context > 0) {
+        if (o.max_context < kPageTokens)
+            return make_error("--max-context {}: must be at least one KV page ({} tokens)", o.max_context, kPageTokens);
+        if (int64_t(o.max_context) > c.n_ctx_train)
+            return make_error("--max-context {}: exceeds the model's context length ({} tokens)", o.max_context,
+                              c.n_ctx_train);
+    }
+    const int est_max_pages = o.max_context > 0 ? o.max_context / kPageTokens : model_max_pages;
+    const int est_max_context = est_max_pages * kPageTokens;
+
     plan.max_chunk = o.max_chunk;
     m.max_step_tokens = std::max(o.max_chunk, o.max_seqs);
     const KvGeometry kvg = c.kv_geometry(kPageTokens);
-    AM_TRY(KvPool kv, KvPool::create(o.device, kvg, n_pages));
-    m.kv.emplace(std::move(kv));
-    plan.kv = uint64_t(m.kv->page_bytes()) * uint64_t(kvg.n_attn_layers) * uint64_t(n_pages);
-
-    // 4. The expert cache at its floor while the rest is measured.
-    plan.cache_floor = MoeExecutor::cache_floor_bytes(*m.store);
-    AM_TRY(MoeExecutor floor_moe, MoeExecutor::create(*m.store, o.device, m.max_step_tokens, plan.cache_floor));
-    m.moe.emplace(std::move(floor_moe));
-
-    // 5. The sequence cap: the default, lowered until its state slots and step buffers fit what is left.
+    const size_t kv_page_bytes = kv_page_stride_bytes_of(kvg);
     const size_t state_bytes = c.state_bytes_per_slot();
-    const int64_t left_for_seqs = engine_budget - used();
-    const auto seq_bytes = [&](int n) -> int64_t {
-        const size_t steps = m.model->step_bytes(m.limits(n));
+    plan.cache_floor = MoeExecutor::cache_floor_bytes(*m.store);
+    const size_t floor_chunks = MoeExecutor::cache_chunks_for(*m.store, plan.cache_floor, unit);
+    const size_t max_cache_req = o.cache_bytes > 0 ? o.cache_bytes : size_t(1) << 44;
+    if (o.cache_bytes > 0 && o.cache_bytes < plan.cache_floor)
+        return make_error("--debug cache-mib {}: below the expert cache floor ({:.0f} MiB)", o.cache_bytes >> 20,
+                          mib(int64_t(plan.cache_floor)));
+    const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.store, m.max_step_tokens, max_cache_req);
+    if (moe_scratch == SIZE_MAX || floor_chunks == SIZE_MAX)
+        return make_error("Engine::create: failed to size MoeExecutor");
+
+    // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + step buffers)
+    // fits the VRAM budget.
+    const int64_t left_after_dense = engine_budget - used();
+    const int warm_kv_pages = std::max(1, (std::min(plan.max_chunk, est_max_context) + kPageTokens - 1) / kPageTokens);
+    const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * kv_page_bytes, unit);
+    const auto min_needed_for_seqs = [&](int n) -> int64_t {
+        const size_t steps = m.model->step_bytes(m.limits(n, est_max_context));
+        const size_t st_chunks = ceil_div(size_t(n) * state_bytes, unit);
+        const size_t elastic_min = (floor_chunks + st_chunks + warm_kv_chunks) * unit;
         size_t total = 0;
-        if (steps == SIZE_MAX || __builtin_mul_overflow(size_t(n), state_bytes, &total) ||
-            __builtin_add_overflow(total, steps, &total) ||
-            __builtin_add_overflow(total, sampler_bytes(n, m.n_vocab), &total) ||
+        if (steps == SIZE_MAX || __builtin_add_overflow(steps, sampler_bytes(n, m.n_vocab), &total) ||
+            __builtin_add_overflow(total, moe_scratch, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
             total > size_t(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
         return int64_t(total);
     };
     int cap = o.max_seqs;
-    while (cap >= 1 && seq_bytes(cap) > left_for_seqs)
+    while (cap >= 1 && min_needed_for_seqs(cap) > left_after_dense)
         --cap;
     if (cap < 1)
         return make_error("too little memory for the minimum configuration: one sequence needs {:.0f} MiB of VRAM "
-                          "for its state and step buffers, but {:.0f} MiB of the {:.0f} MiB budget is left after the "
-                          "dense weights, the KV and the expert cache floor; lower --keep-free-vram-mib",
-                          mib(seq_bytes(1)), mib(left_for_seqs), mib(int64_t(plan.budget)));
+                          "for its step buffers, state, minimal KV and expert cache floor, but {:.0f} MiB of the "
+                          "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
+                          mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
-    log_info("engine: sequence cap {} ({}), {} KV tokens shared by all sequences ({} pages of {}), prefill chunks "
-             "of up to {} tokens",
-             cap,
-             cap == o.max_seqs ? std::format("the {}", o.max_seqs)
-                               : std::format("lowered from {}: the states and step buffers of more sequences "
-                                             "don't fit next to the expert cache floor",
-                                             o.max_seqs),
-             plan.kv_tokens, n_pages, kPageTokens, plan.max_chunk);
 
-    // 6. States, step buffers, the stream and the warm-up.
-    AM_TRY(StateSlots states, StateSlots::create(o.device, c.state_layout(), cap));
-    m.states.emplace(std::move(states));
-    AM_CHECK(m.model->reserve(m.limits(cap)));
+    // 5. Reserve fixed buffers (step buffers, sampler, stream) and run warm-up on a temporary minimal ChunkPool so
+    // kernel local memory and decode graph memory are reserved and measured before sizing the elastic ChunkPool.
+    AM_CHECK(m.model->reserve(m.limits(cap, est_max_context)));
     AM_CHECK(m.carve_sampler(cap));
     AM_TRY(gpu::Stream stream, gpu::Stream::create(o.device));
     m.stream.emplace(std::move(stream));
@@ -573,80 +782,193 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.step_tokens.reserve(size_t(cap));
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
-    // A dump syncs inside the step, which a graph can't hold.
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
-    const Stopwatch warm;
-    AM_CHECK(m.warm_up());
-    const double warm_ms = warm.elapsed_ms();
-    const int64_t used_warm = used();
 
-    // 7. The expert cache gets the rest of the budget: the largest whose executor, one allocation in whole
-    // granularity units, fits what the warm-up left.
-    const int64_t floor_cache = int64_t(m.moe->cache_bytes());
-    m.moe.reset();
-    const int64_t unit = int64_t(devices[size_t(o.device)].vram_granularity);
-    const int64_t room = std::max<int64_t>(0, engine_budget - used()) / unit * unit;
-    const auto fits = [&](size_t cache) {
-        return MoeExecutor::device_bytes(*m.store, m.max_step_tokens, cache) <= size_t(room);
-    };
-    if (!fits(plan.cache_floor))
-        return make_error("too little memory for the minimum configuration: the expert cache needs at least {:.0f} "
-                          "MiB of VRAM with its tables and scratch, but {:.0f} MiB of the {:.0f} MiB budget is left "
-                          "for it; lower --keep-free-vram-mib",
-                          mib(int64_t(MoeExecutor::device_bytes(*m.store, m.max_step_tokens, plan.cache_floor))),
-                          mib(room), mib(int64_t(plan.budget)));
-    size_t lo = plan.cache_floor; // fits
-    size_t hi = size_t(room) + 1; // a request above the room can't fit more slots
-    while (hi - lo > 1) {
-        const size_t mid = lo + (hi - lo) / 2;
-        (fits(mid) ? lo : hi) = mid;
+    const Stopwatch warm;
+    int64_t graph_reserve = 0;
+    {
+        const size_t warm_st_chunks = ceil_div(size_t(cap) * state_bytes, unit);
+        const size_t temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
+        AM_TRY(gpu::ChunkPool temp_pool, gpu::ChunkPool::create(o.device, temp_chunks * unit));
+        m.chunk_pool.emplace(std::move(temp_pool));
+        AM_TRY(KvPool temp_kv, KvPool::create(*m.chunk_pool, kvg, est_max_pages, warm_kv_pages));
+        m.kv.emplace(std::move(temp_kv));
+        AM_TRY(StateSlots temp_st, StateSlots::create(*m.chunk_pool, c.state_layout(), cap, cap));
+        m.states.emplace(std::move(temp_st));
+        AM_TRY(MoeExecutor temp_moe,
+               MoeExecutor::create(*m.store, *m.chunk_pool, m.max_step_tokens, plan.cache_floor, plan.cache_floor));
+        m.moe.emplace(std::move(temp_moe));
+        AM_CHECK(m.warm_up(est_max_context));
+        // Measure any VRAM that clearing the temporary decode graphs returns to the driver so the elastic ChunkPool
+        // leaves room to re-capture the permanent decode graphs.
+        const int64_t free_with_graphs = int64_t(gpu::vram_free(o.device));
+        m.decode_graphs.clear();
+        graph_reserve = std::max<int64_t>(0, int64_t(gpu::vram_free(o.device)) - free_with_graphs);
+        m.moe.reset();
+        m.states.reset();
+        m.kv.reset();
+        m.chunk_pool.reset();
+    }
+    const double warm_ms = warm.elapsed_ms();
+
+    // 6. Create the single elastic ChunkPool covering all remaining VRAM in the budget (leaving room for MoeExecutor's
+    // fixed tables/scratch and decode graph re-capture, and capped by the model's maximum useful elastic capacity).
+    const size_t moe_scratch_aligned = ceil_div(moe_scratch, unit) * unit;
+    const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
+    const int64_t avail_for_pool =
+        std::max<int64_t>(0, engine_budget - used() - int64_t(moe_scratch_aligned) - int64_t(graph_reserve_aligned));
+    const size_t max_useful_chunks = ceil_div(size_t(est_max_pages) * kv_page_bytes, unit) +
+                                     ceil_div(size_t(cap) * state_bytes, unit) +
+                                     MoeExecutor::cache_chunks_for(*m.store, max_cache_req, unit);
+    size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
+    const size_t one_state_chunks = ceil_div(state_bytes, unit);
+    const size_t min_kv_chunks = ceil_div(kv_page_bytes, unit);
+    const size_t min_pool_chunks = floor_chunks + one_state_chunks + min_kv_chunks;
+    if (pool_chunks < min_pool_chunks)
+        return make_error("too little memory for the minimum configuration: the elastic pool needs at least {:.0f} MiB "
+                          "(expert cache floor + 1 state slot + 1 KV page), but {:.0f} MiB of the {:.0f} MiB budget "
+                          "is left after dense weights, step buffers and warm-up; lower --keep-free-vram-mib",
+                          mib(int64_t(min_pool_chunks * unit)), mib(int64_t(pool_chunks * unit)),
+                          mib(int64_t(plan.budget)));
+
+    // cuMemCreate of thousands of 2 MiB chunks carries small driver page-table overhead; if the full budget OOMs or
+    // leaves less than moe_scratch + graph_reserve free, back off by small steps until it fits cleanly.
+    std::optional<gpu::ChunkPool> elastic_pool;
+    for (;;) {
+        auto res = gpu::ChunkPool::create(o.device, pool_chunks * unit);
+        if (res) {
+            const int64_t rem = engine_budget - used();
+            if (rem >= int64_t(moe_scratch_aligned + graph_reserve_aligned) || pool_chunks <= min_pool_chunks) {
+                elastic_pool.emplace(std::move(res).value());
+                break;
+            }
+            const size_t over = ceil_div(size_t(int64_t(moe_scratch_aligned + graph_reserve_aligned) - rem), unit);
+            res = make_error("over budget"); // release pool before retrying smaller
+            pool_chunks = pool_chunks > min_pool_chunks + over ? pool_chunks - over : min_pool_chunks;
+            continue;
+        }
+        if (pool_chunks <= min_pool_chunks)
+            return make_error("too little memory for the minimum configuration: elastic pool allocation ({:.0f} MiB) "
+                              "failed: {}; lower --keep-free-vram-mib",
+                              mib(int64_t(pool_chunks * unit)), res.error().message);
+        const size_t step = std::max<size_t>(1, std::min<size_t>(16, pool_chunks - min_pool_chunks));
+        pool_chunks -= step;
+    }
+    m.chunk_pool.emplace(std::move(*elastic_pool));
+    plan.elastic_pool = m.chunk_pool->total_chunks() * m.chunk_pool->chunk_bytes();
+
+    // 7. Determine max_context (auto or explicit --max-context) within the elastic pool.
+    const size_t avail_kv_chunks = pool_chunks - floor_chunks - one_state_chunks;
+    const int max_kv_pages_by_vram = int(std::min<uint64_t>(
+        (uint64_t(avail_kv_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes), uint64_t(model_max_pages)));
+    int max_pages = 0;
+    if (o.max_context > 0) {
+        const int req_pages = o.max_context / kPageTokens;
+        const size_t req_kv_chunks = ceil_div(size_t(req_pages) * kv_page_bytes, unit);
+        if (floor_chunks + one_state_chunks + req_kv_chunks > pool_chunks)
+            return make_error("--max-context {} ({} pages, {:.2f} GiB KV) does not fit in the {:.2f} GiB elastic "
+                              "VRAM pool alongside the {:.2f} GiB expert cache floor and 1 state slot (max fitting "
+                              "context: {} tokens); lower --max-context or --keep-free-vram-mib",
+                              o.max_context, req_pages, gib(int64_t(req_kv_chunks * unit)),
+                              gib(int64_t(plan.elastic_pool)), gib(int64_t(floor_chunks * unit)),
+                              max_kv_pages_by_vram * kPageTokens);
+        max_pages = req_pages;
+    } else {
+        if (max_kv_pages_by_vram < 1)
+            return make_error("too little memory for the minimum configuration: no KV page fits in the {:.2f} GiB "
+                              "elastic pool alongside the expert cache floor; lower --keep-free-vram-mib",
+                              gib(int64_t(plan.elastic_pool)));
+        max_pages = max_kv_pages_by_vram;
+    }
+    plan.max_context = max_pages * kPageTokens;
+    m.initial_kv_pages = std::min(m.kv_step_pages, max_pages);
+    plan.initial_kv_tokens = m.initial_kv_pages * kPageTokens;
+
+    // 8. Create elastic KvPool, StateSlots, and MoeExecutor on the single ChunkPool.
+    AM_TRY(KvPool kv, KvPool::create(*m.chunk_pool, kvg, max_pages, m.initial_kv_pages));
+    m.kv.emplace(std::move(kv));
+    AM_TRY(StateSlots states, StateSlots::create(*m.chunk_pool, c.state_layout(), cap, /*initial_slots=*/1));
+    m.states.emplace(std::move(states));
+
+    const size_t free_for_cache = m.chunk_pool->free_chunks();
+    if (MoeExecutor::cache_chunks_for(*m.store, plan.cache_floor, unit) > free_for_cache)
+        return make_error("too little memory for the minimum configuration: expert cache floor ({:.2f} GiB) does not "
+                          "fit in the {:.2f} GiB left in the elastic pool after initial KV and 1 state slot; lower "
+                          "--keep-free-vram-mib",
+                          gib(int64_t(floor_chunks * unit)), gib(int64_t(free_for_cache * unit)));
+
+    size_t init_cache_lo = plan.cache_floor;
+    size_t init_cache_hi = std::max(init_cache_lo, plan.elastic_pool * 2) + 1;
+    while (init_cache_hi - init_cache_lo > 1) {
+        const size_t mid = init_cache_lo + (init_cache_hi - init_cache_lo) / 2;
+        (MoeExecutor::cache_chunks_for(*m.store, mid, unit) <= free_for_cache ? init_cache_lo : init_cache_hi) = mid;
     }
     if (o.cache_bytes > 0) {
-        if (o.cache_bytes < plan.cache_floor || !fits(o.cache_bytes))
+        if (MoeExecutor::cache_chunks_for(*m.store, o.cache_bytes, unit) > free_for_cache)
             return make_error("--debug cache-mib {}: the expert cache must be between its floor {:.0f} MiB and the "
-                              "{:.0f} MiB that fit the budget",
-                              o.cache_bytes >> 20, mib(int64_t(plan.cache_floor)), mib(int64_t(lo)));
-        lo = o.cache_bytes;
+                              "{:.0f} MiB that fit the elastic pool",
+                              o.cache_bytes >> 20, mib(int64_t(plan.cache_floor)), mib(int64_t(init_cache_lo)));
+        init_cache_lo = o.cache_bytes;
     }
-    AM_TRY(MoeExecutor moe, MoeExecutor::create(*m.store, o.device, m.max_step_tokens, lo));
+    AM_TRY(MoeExecutor moe,
+           MoeExecutor::create(*m.store, *m.chunk_pool, m.max_step_tokens, max_cache_req, init_cache_lo));
     m.moe.emplace(std::move(moe));
+
+    // 9. Capture final decode graphs once over the permanent VirtualBuffer addresses.
     const Stopwatch capture;
     if (m.use_graphs)
-        AM_CHECK(m.capture_decode_graphs());
+        AM_CHECK(m.capture_decode_graphs(plan.max_context));
     const double capture_ms = capture.elapsed_ms();
 
-    // 8. The plan as measured.
-    plan.states = uint64_t(cap) * m.states->bytes_per_slot();
-    plan.workspace = m.model->step_bytes(m.limits(cap)) + m.moe->scratch_bytes() + m.sampler_dev->bytes();
+    // 10. Finalize and log the memory plan.
+    plan.kv = m.kv->mapped_bytes();
+    plan.states = m.states->mapped_bytes();
+    plan.workspace =
+        m.model->step_bytes(m.limits(cap, est_max_context)) + m.moe->scratch_bytes() + m.sampler_dev->bytes();
     plan.cache = m.moe->cache_bytes();
+    plan.cache_mapped = m.moe->mapped_cache_bytes();
     const int64_t used_final = used();
-    plan.unaccounted =
-        used_final - int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.graphs + plan.cache);
+    plan.unaccounted = used_final - int64_t(plan.dense + plan.elastic_pool + plan.workspace + plan.graphs);
     plan.left = engine_budget - used_final;
+    m.record_snapshot();
+
+    log_info("engine: sequence cap {} ({}), max_context {} ({}, {} pages of {}, initial {} tokens), prefill chunks "
+             "of up to {} tokens",
+             cap,
+             cap == o.max_seqs ? std::format("the {}", o.max_seqs)
+                               : std::format("lowered from {}: states and step buffers don't fit next to the cache "
+                                             "floor",
+                                             o.max_seqs),
+             plan.max_context, o.max_context > 0 ? "from --max-context" : "auto: largest fitting elastic pool",
+             max_pages, kPageTokens, plan.initial_kv_tokens, plan.max_chunk);
     if (m.use_graphs)
-        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{}, captured in {:.0f} ms; prefill "
-                 "chunks run eagerly",
-                 cap, capture_ms);
+        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s), "
+                 "captured in {:.0f} ms (valid across elastic resizes); prefill chunks run eagerly",
+                 cap, m.graph_buckets.size(), capture_ms);
     else
         log_info("engine: decode steps run eagerly ({})",
                  o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
     log_info("memory plan: CUDA context {:.2f} GiB (measured, see the budget)", gib(int64_t(plan.context)));
     log_info("memory plan: dense weights {:.2f} GiB (the model's dense tensors)", gib(int64_t(plan.dense)));
-    log_info("memory plan: KV {:.2f} GiB ({} tokens x {} QSA layers, the fixed budget)", gib(int64_t(plan.kv)),
-             plan.kv_tokens, kvg.n_attn_layers);
-    log_info("memory plan: states {:.2f} GiB ({} slots x {:.1f} MiB, one per sequence of the cap)",
-             gib(int64_t(plan.states)), cap, mib(int64_t(m.states->bytes_per_slot())));
     log_info("memory plan: workspace {:.2f} GiB (step buffers for {}-token steps of up to {} sequences at context {}: "
              "{:.0f} MiB; expert tables and scratch {:.0f} MiB; sampler {:.0f} MiB)",
-             gib(int64_t(plan.workspace)), m.max_step_tokens, cap, plan.kv_tokens,
-             mib(int64_t(m.model->step_bytes(m.limits(cap)))), mib(int64_t(m.moe->scratch_bytes())),
+             gib(int64_t(plan.workspace)), m.max_step_tokens, cap, plan.max_context,
+             mib(int64_t(m.model->step_bytes(m.limits(cap, est_max_context)))), mib(int64_t(m.moe->scratch_bytes())),
              mib(int64_t(m.sampler_dev->bytes())));
-    log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
-             mib(int64_t(plan.graphs)));
-    log_info("memory plan: expert cache {:.2f} GiB ({}: {:.2f} GiB was in use after a {:.0f} ms warm-up with the cache "
-             "at its {:.2f} GiB floor; floor {:.2f} GiB)",
-             gib(int64_t(plan.cache)), o.cache_bytes > 0 ? "set by --debug cache-mib" : "the rest of the budget",
-             gib(used_warm), warm_ms, gib(floor_cache), gib(int64_t(plan.cache_floor)));
+    if (m.use_graphs)
+        log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
+                 mib(int64_t(plan.graphs)));
+    log_info("memory plan: elastic pool {:.2f} GiB ({} chunks of {} MiB, sized after {:.0f} ms warm-up):",
+             gib(int64_t(plan.elastic_pool)), m.chunk_pool->total_chunks(), unit >> 20, warm_ms);
+    log_info("memory plan:   KV {:.2f} GiB mapped ({} / {} tokens, {} / {} pages x {} QSA layers)",
+             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, m.initial_kv_pages, max_pages,
+             kvg.n_attn_layers);
+    log_info("memory plan:   states {:.2f} GiB mapped (1 / {} slots x {:.1f} MiB)", gib(int64_t(plan.states)), cap,
+             mib(int64_t(m.states->bytes_per_slot())));
+    log_info("memory plan:   expert cache {:.2f} GiB logical, {:.2f} GiB mapped ({}; floor {:.2f} GiB); {} chunks free",
+             gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
+             o.cache_bytes > 0 ? "capped by --debug cache-mib" : "reclaims all remaining chunks",
+             gib(int64_t(plan.cache_floor)), m.chunk_pool->free_chunks());
     log_info("memory plan: unaccounted {:.0f} MiB (measured use minus the regions: kernel local memory, allocation "
              "rounding); {:.0f} MiB of the budget left free",
              mib(plan.unaccounted), mib(plan.left));
@@ -667,6 +989,11 @@ const MemoryPlan& Engine::memory_plan() const {
     return impl_->plan;
 }
 
+ElasticSnapshot Engine::elastic_snapshot() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->snapshot;
+}
+
 std::shared_ptr<Channel> Engine::submit(Request request) {
     auto channel = std::make_shared<Channel>();
     const Impl& m = *impl_;
@@ -680,9 +1007,9 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
     };
     if (request.prompt.empty())
         return reject("the prompt is empty");
-    if (request.prompt.size() > size_t(m.plan.kv_tokens))
+    if (request.prompt.size() > size_t(m.plan.max_context))
         return reject(std::format("the prompt has {} tokens, more than the {}-token context", request.prompt.size(),
-                                  m.plan.kv_tokens));
+                                  m.plan.max_context));
     for (int32_t t : request.prompt)
         if (t < 0 || t >= m.n_vocab)
             return reject(std::format("prompt token {} is outside the vocabulary [0, {})", t, m.n_vocab));
@@ -710,9 +1037,14 @@ void Engine::run() {
     Impl& m = *impl_;
     gpu::set_device(m.device);
     for (;;) {
-        std::vector<Pending> admitted;
+        // 1. Wait when idle; shrink elastic KV/states back to hysteresis floors before sleeping.
         {
             std::unique_lock lock(m.mu);
+            if (m.running.empty() && m.queue.empty() && !m.stopping) {
+                lock.unlock();
+                m.shrink_at_idle();
+                lock.lock();
+            }
             if (m.running.empty())
                 m.cv.wait(lock, [&] { return m.stopping || !m.queue.empty(); });
             if (m.stopping)
@@ -726,13 +1058,48 @@ void Engine::run() {
                                    .completion_tokens = 0});
                 return true;
             });
-            while (!m.queue.empty() && m.running.size() + admitted.size() < size_t(m.plan.max_seqs)) {
-                admitted.push_back(std::move(m.queue.front()));
+        }
+
+        // 2. Admit queued requests while sequence cap and elastic VRAM allow.
+        while (m.running.size() < size_t(m.plan.max_seqs)) {
+            Pending cand;
+            {
+                std::lock_guard lock(m.mu);
+                if (m.queue.empty())
+                    break;
+                cand = std::move(m.queue.front());
                 m.queue.pop_front();
             }
+            if (cand.channel->cancelled()) {
+                cand.channel->finish({.reason = FinishReason::Cancelled,
+                                      .error = {},
+                                      .prompt_tokens = int(cand.request.prompt.size()),
+                                      .completion_tokens = 0});
+                continue;
+            }
+            const int prompt_pages = (int(cand.request.prompt.size()) + kPageTokens - 1) / kPageTokens;
+            const int min_pages = m.reserved_pages_running() + prompt_pages;
+            const int want_pages = std::min(
+                m.kv->max_pages(), ((min_pages + 1 + m.kv_step_pages - 1) / m.kv_step_pages) * m.kv_step_pages);
+            const int needed_slots = int(m.running.size()) + 1;
+            const bool fits = m.ensure_elastic_capacity(want_pages, needed_slots) ||
+                              m.ensure_elastic_capacity(min_pages, needed_slots);
+            if (!fits) {
+                if (m.running.empty()) {
+                    cand.channel->finish({.reason = FinishReason::Error,
+                                          .error = "prompt does not fit in elastic VRAM",
+                                          .prompt_tokens = int(cand.request.prompt.size()),
+                                          .completion_tokens = 0});
+                    continue;
+                }
+                // Concurrent sequences exceed elastic VRAM: defer admission until a running sequence finishes.
+                std::lock_guard lock(m.mu);
+                m.queue.push_front(std::move(cand));
+                break;
+            }
+            m.admit(std::move(cand));
         }
-        for (Pending& p : admitted)
-            m.admit(std::move(p));
+
         for (Sequence& s : m.running)
             if (s.channel->cancelled())
                 m.finish(s, FinishReason::Cancelled);

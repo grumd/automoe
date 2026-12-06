@@ -280,7 +280,7 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         CHECK(rejected.body["error"]["param"] == "/n");
         CHECK(rejected.body["error"]["message"].get<std::string>().find("/n") != std::string::npos);
         std::string huge;
-        for (int i = 0; i < engine.memory_plan().kv_tokens + 100; ++i)
+        for (int i = 0; i < engine.memory_plan().max_context + 100; ++i)
             huge += " hello";
         const Reply too_long = post(cli, ask(huge.c_str()));
         CHECK(too_long.status == 400);

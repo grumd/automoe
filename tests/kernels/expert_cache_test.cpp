@@ -103,7 +103,8 @@ struct DeviceCache {
         t.owner = reinterpret_cast<int32_t*>(take(size_t(n_slots) * 4));
         t.usage = reinterpret_cast<uint64_t*>(take(size_t(n_slots) * 8));
         t.step = reinterpret_cast<uint64_t*>(take(8));
-        t.n_slots = n_slots;
+        auto* n_slots_dev = reinterpret_cast<int32_t*>(take(4));
+        t.n_slots = n_slots_dev;
         fetch.slots = reinterpret_cast<int32_t*>(take(size_t(n_expert) * 4));
         fetch.experts = reinterpret_cast<int32_t*>(take(size_t(n_expert) * 4));
         fetch.count = reinterpret_cast<int32_t*>(take(4));
@@ -112,6 +113,9 @@ struct DeviceCache {
         gpu::memset_async(buf.data(), 0, buf.bytes(), stream);
         gpu::memset_async(t.slot_of, 0xff, keys * 4, stream);
         gpu::memset_async(t.owner, 0xff, size_t(n_slots) * 4, stream);
+        const int32_t ns = n_slots;
+        gpu::copy_async(n_slots_dev, &ns, sizeof(ns), stream);
+        stream.sync();
     }
 };
 

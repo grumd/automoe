@@ -59,22 +59,24 @@ private:
     std::atomic<bool> cancelled_{false};
 };
 
-// What the CLI sets: the device and the reserves. The limits default to the engine policy values;
-// tests lower them, the CLI doesn't expose them.
+// What the CLI sets: the device, reserves, and optional --max-context. The remaining
+// limits default to the engine policy values; tests lower them, the CLI doesn't expose them.
 struct EngineOptions {
     int device = 0;
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
     int max_seqs = 8;                  // the cap, lowered at startup when the states don't fit
-    int kv_tokens = 65536;             // KV budget shared by all sequences
+    int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)
+    int kv_step_tokens = 16384;        // elastic KV growth/hysteresis step (not a CLI flag)
     int max_chunk = 2048;              // prefill chunk: Lowtide's standing prefill reserve
-    uint64_t cache_bytes = 0;          // --debug cache-mib: this expert cache instead of the rest of the budget
+    uint64_t cache_bytes = 0;          // --debug cache-mib: cap expert cache instead of using all remaining chunks
     std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
     bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
 };
 
-// The memory plan of the engine's GPU, split once at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the
-// regions and `unaccounted` are what the process uses, and that plus `left` is the budget.
+// The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions
+// (dense, workspace, graphs), the elastic ChunkPool, and `unaccounted` are what the process uses, and that plus
+// `left` is the budget. Inside `elastic_pool`, KV, state slots, and the expert cache grow and shrink dynamically.
 struct MemoryPlan {
     uint64_t vram_total = 0;
     uint64_t vram_free = 0;        // at startup, with the CUDA context, before the engine allocated anything
@@ -82,17 +84,31 @@ struct MemoryPlan {
     uint64_t context = 0;          // the CUDA context, measured with a second one (counts it in the budget)
     uint64_t budget = 0;           // min(vram_total - keep_free, context + vram_allocatable)
     uint64_t dense = 0;
-    uint64_t kv = 0;
-    uint64_t states = 0;
-    uint64_t workspace = 0; // step buffers, expert tables and scratch, sampler buffers
-    uint64_t graphs = 0;    // the decode graphs (measured: free VRAM before and after their first capture)
-    uint64_t cache = 0;     // expert cache slots
+    uint64_t elastic_pool = 0; // the single VMM ChunkPool backing KV, states, and expert cache
+    uint64_t kv = 0;           // initial mapped KV bytes inside elastic_pool
+    uint64_t states = 0;       // initial mapped state slot bytes inside elastic_pool
+    uint64_t workspace = 0;    // step buffers, expert tables and scratch, sampler buffers
+    uint64_t graphs = 0;       // the decode graphs (measured: free VRAM before and after their first capture)
+    uint64_t cache = 0;        // initial logical expert cache bytes inside elastic_pool
+    uint64_t cache_mapped = 0; // initial mapped expert cache bytes inside elastic_pool
     uint64_t cache_floor = 0;
     int64_t unaccounted = 0; // measured use minus the regions: kernel local memory, allocation rounding
     int64_t left = 0;        // budget minus measured use
     int max_seqs = 0;
-    int kv_tokens = 0; // whole pages
+    int max_context = 0;       // whole pages: VA capacity of KvPool and max prompt/context length
+    int initial_kv_tokens = 0; // whole pages: initially mapped KV (also the idle hysteresis floor)
     int max_chunk = 0;
+};
+
+// Live elastic VRAM residency snapshot, updated on the engine thread after every resize (thread-safe to read).
+struct ElasticSnapshot {
+    int kv_pages = 0;
+    int state_slots = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t mapped_kv_bytes = 0;
+    uint64_t mapped_state_bytes = 0;
+    uint64_t mapped_cache_bytes = 0;
+    uint64_t free_chunks = 0;
 };
 
 // Serves requests on one GPU: a scheduler and step loop over the model (ARCHITECTURE.md 2, 5). Requests come in
@@ -118,6 +134,7 @@ public:
     void stop();
 
     const MemoryPlan& memory_plan() const;
+    ElasticSnapshot elastic_snapshot() const;
 
 private:
     struct Impl;

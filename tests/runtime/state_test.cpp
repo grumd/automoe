@@ -431,17 +431,23 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
     CHECK(pool.geometry() == geom);
     CHECK(pool.page_bytes() >= size_t(16 * 2 * 64 * 2 + 16 * 32 + 4 * 32) * sizeof(uint16_t));
 
-    // Every per-layer slab base is 256-byte aligned and non-overlapping.
+    // Every per-layer slab base is 256-byte aligned and non-overlapping within page 0, and page_stride covers all
+    // layers of a page.
+    CHECK(pool.page_stride_bytes() == pool.page_bytes() * size_t(geom.n_attn_layers));
     for (int l = 0; l < 2; ++l) {
         CHECK((reinterpret_cast<uintptr_t>(pool.k_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.v_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.idx_raw_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.idx_pool_base(l)) & 255u) == 0);
-        CHECK(pool.v_base(l) >= pool.k_base(l) + int64_t(pool.n_pages()) * pool.k_page_stride());
-        CHECK(pool.idx_raw_base(l) >= pool.v_base(l) + int64_t(pool.n_pages()) * pool.v_page_stride());
-        CHECK(pool.idx_pool_base(l) >= pool.idx_raw_base(l) + int64_t(pool.n_pages()) * pool.idx_raw_page_stride());
+        CHECK(pool.v_base(l) > pool.k_base(l));
+        CHECK(pool.idx_raw_base(l) > pool.v_base(l));
+        CHECK(pool.idx_pool_base(l) > pool.idx_raw_base(l));
+        CHECK(pool.k_page_stride() == pool.v_page_stride());
+        CHECK(pool.k_page_stride() == pool.idx_raw_page_stride());
+        CHECK(pool.k_page_stride() == pool.idx_pool_page_stride());
     }
-    CHECK(pool.k_base(1) >= pool.idx_pool_base(0) + int64_t(pool.n_pages()) * pool.idx_pool_page_stride());
+    CHECK(pool.k_base(1) > pool.idx_pool_base(0));
+    CHECK(pool.k_base(0) + pool.k_page_stride() > pool.idx_pool_base(1));
 
     // Allocate until exhausted, verify PageLocation::Vram, release and re-allocate.
     std::vector<int> pages;
@@ -622,5 +628,128 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
                                           int64_t(ref_slot_ids[size_t(s)]) * ref_slots.ple_conv_slot_stride(),
                                       size_t(H * C), stream);
         CHECK(max_abs_diff(got, exp) == 0.0);
+    }
+}
+
+TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard in-use pages/slots") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    const size_t total_chunks = chunks.total_chunks();
+
+    SUBCASE("KvPool") {
+        // Large enough that 64 pages span multiple 2 MiB chunks (~4.1 MiB for 64 pages).
+        const KvGeometry geom{
+            .n_attn_layers = 2,
+            .page_tokens = 64,
+            .n_kv_heads = 2,
+            .head_dim = 128,
+            .idx_dim = 64,
+            .compress_ratio = 4,
+        };
+        KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/128, /*initial_pages=*/4));
+        CHECK(kv.n_pages() == 4);
+        CHECK(kv.max_pages() == 128);
+        CHECK(kv.used_pages() == 0);
+        const uint16_t* k0 = kv.k_base(0);
+        const uint16_t* v1 = kv.v_base(1);
+        const int64_t stride = kv.k_page_stride();
+
+        // Allocate page 0, write a pattern to it.
+        const int p0 = kv.allocate();
+        REQUIRE(p0 == 0);
+        CHECK(kv.used_pages() == 1);
+        std::vector<uint16_t> pat(256);
+        for (size_t i = 0; i < pat.size(); ++i)
+            pat[i] = uint16_t(0x1000 + i);
+        gpu::copy_async(kv.k_base(0) + int64_t(p0) * stride, pat.data(), pat.size() * sizeof(uint16_t), stream);
+        stream.sync();
+
+        // Grow to 64 pages: base pointers and strides stay fixed, more chunks mapped, live data preserved.
+        const size_t mapped_before = kv.mapped_bytes();
+        must(kv.resize(64));
+        CHECK(kv.n_pages() == 64);
+        CHECK(kv.k_base(0) == k0);
+        CHECK(kv.v_base(1) == v1);
+        CHECK(kv.k_page_stride() == stride);
+        CHECK(kv.mapped_bytes() > mapped_before);
+
+        // Allocate up to a high page (> 4) so shrinking across it must fail without mutating.
+        std::vector<int> extra;
+        for (int i = 0; i < 10; ++i)
+            extra.push_back(kv.allocate());
+        CHECK(kv.used_pages() == 11);
+        CHECK(!kv.resize(4).ok());
+        CHECK(kv.n_pages() == 64);
+
+        // Release the extra pages, shrink back to 4: chunks return to ChunkPool, page 0 data intact.
+        for (int p : extra)
+            kv.release(p);
+        CHECK(kv.used_pages() == 1);
+        must(kv.resize(4));
+        CHECK(kv.n_pages() == 4);
+        CHECK(kv.mapped_bytes() == mapped_before);
+        CHECK(kv.k_base(0) == k0);
+
+        std::vector<uint16_t> got(pat.size());
+        gpu::copy_async(got.data(), kv.k_base(0) + int64_t(p0) * stride, got.size() * sizeof(uint16_t), stream);
+        stream.sync();
+        CHECK(got == pat);
+
+        kv.release(p0);
+        must(kv.resize(0));
+        CHECK(kv.mapped_bytes() == 0);
+        CHECK(chunks.free_chunks() == total_chunks);
+    }
+
+    SUBCASE("StateSlots") {
+        // ~4 MiB per slot so each slot spans multiple 2 MiB chunks.
+        const StateLayout layout{
+            .n_gdn_layers = 4,
+            .gdn_state_elems = 16 * 128 * 128, // 1 MiB per layer -> 4 MiB per slot
+            .gdn_conv_elems = 3 * 256,
+            .n_ple_layers = 1,
+            .ple_conv_elems = 9 * 256,
+        };
+        StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/4, /*initial_slots=*/1));
+        CHECK(st.n_slots() == 1);
+        CHECK(st.max_slots() == 4);
+        CHECK(st.used_slots() == 0);
+        const float* base0 = st.gdn_state_base(0);
+        const int64_t stride = st.gdn_state_slot_stride();
+
+        const int s0 = st.allocate();
+        REQUIRE(s0 == 0);
+        CHECK(st.used_slots() == 1);
+        const auto pat = random_floats(256, 42);
+        gpu::copy_async(st.gdn_state_base(0), pat.data(), pat.size() * sizeof(float), stream);
+        stream.sync();
+
+        const size_t mapped_1 = st.mapped_bytes();
+        must(st.resize(3));
+        CHECK(st.n_slots() == 3);
+        CHECK(st.gdn_state_base(0) == base0);
+        CHECK(st.gdn_state_slot_stride() == stride);
+        CHECK(st.mapped_bytes() > mapped_1);
+
+        const int s1 = st.allocate();
+        const int s2 = st.allocate();
+        CHECK(s1 == 1);
+        CHECK(s2 == 2);
+        CHECK(st.used_slots() == 3);
+        CHECK(!st.resize(1).ok());
+        CHECK(st.n_slots() == 3);
+
+        st.release(s1);
+        st.release(s2);
+        must(st.resize(1));
+        CHECK(st.n_slots() == 1);
+        CHECK(st.mapped_bytes() == mapped_1);
+        CHECK(download_ptr(st.gdn_state_base(0), pat.size(), stream) == pat);
+
+        st.release(s0);
+        must(st.resize(0));
+        CHECK(st.mapped_bytes() == 0);
+        CHECK(chunks.free_chunks() == total_chunks);
     }
 }

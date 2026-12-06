@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -35,6 +36,10 @@ size_t checked_mul(size_t a, size_t b, const char* what) {
     if (__builtin_mul_overflow(a, b, &r))
         fatal("MoeExecutor: {} overflows ({} x {})", what, a, b);
     return r;
+}
+
+size_t ceil_div(size_t a, size_t b) {
+    return a == 0 ? 0 : (a - 1) / b + 1;
 }
 
 // Carves 256-byte aligned pieces out of one allocation.
@@ -119,9 +124,18 @@ size_t mul_div(size_t a, size_t b, size_t c) {
 size_t pool_floor_bytes(const PoolPlan& p) {
     return checked_mul(size_t(p.n_expert), p.slot_bytes, "the cache floor");
 }
+
 size_t cache_floor_for(const PoolPlan& p, size_t n_layers) {
     const size_t need = checked_mul(pool_floor_bytes(p), n_layers, "the cache floor");
     return (need + p.layers.size() - 1) / p.layers.size();
+}
+
+size_t cache_floor_from_plans(const std::vector<PoolPlan>& plans) {
+    const size_t n_layers = total_layers(plans);
+    size_t floor = 0;
+    for (const PoolPlan& p : plans)
+        floor = std::max(floor, cache_floor_for(p, n_layers));
+    return floor;
 }
 
 std::string layer_ranges(const std::vector<int>& layers) {
@@ -137,64 +151,80 @@ std::string layer_ranges(const std::vector<int>& layers) {
     return s;
 }
 
-// Where everything of one executor goes in its single allocation: the slot arrays (the cache), then the slot tables and
-// counters, then the per-call scratch. One allocation, so the driver rounds it up once.
-struct Layout {
+// Splits `cache_bytes` between pools by layer count, rounded down to whole slots, clamped to [n_expert, cap].
+Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, size_t cache_bytes,
+                                          const std::vector<int>* max_slots_cap = nullptr) {
+    const size_t n_layers = total_layers(plans);
+    std::vector<int> out;
+    out.reserve(plans.size());
+    for (size_t pi = 0; pi < plans.size(); ++pi) {
+        const PoolPlan& plan = plans[pi];
+        const size_t experts = checked_mul(plan.layers.size(), size_t(plan.n_expert), "the pool's expert count");
+        if (experts > size_t(std::numeric_limits<int32_t>::max()))
+            return make_error("MoeExecutor: pool {} has {} experts, more than int32 keys hold", plan.layout, experts);
+        const size_t cap = max_slots_cap ? std::min(size_t((*max_slots_cap)[pi]), experts) : experts;
+        const size_t slots = std::min(mul_div(cache_bytes, plan.layers.size(), n_layers) / plan.slot_bytes, cap);
+        if (slots < size_t(plan.n_expert))
+            return make_error("MoeExecutor: an expert cache of {} B is below the floor: pool {} (layers {}) "
+                              "gets {} slots but needs {} ({} B, one layer's experts); the cache needs at least {} B",
+                              cache_bytes, plan.layout, layer_ranges(plan.layers), slots, plan.n_expert,
+                              pool_floor_bytes(plan), cache_floor_from_plans(plans));
+        out.push_back(int(slots));
+    }
+    return out;
+}
+
+size_t chunks_for_slots(const std::vector<PoolPlan>& plans, const std::vector<int>& slots, size_t chunk_bytes) {
+    size_t total = 0;
+    for (size_t pi = 0; pi < plans.size(); ++pi) {
+        for (const MatrixShape& sh : plans[pi].shapes) {
+            if (!sh.present)
+                continue;
+            const size_t bytes = checked_mul(size_t(slots[pi]), sh.matrix_bytes, "a slot array");
+            total += ceil_div(bytes, chunk_bytes);
+        }
+    }
+    return total;
+}
+
+// Fixed DeviceBuffer layout: slot tables (sized for max_slots), counters, and per-call scratch.
+// Slot matrix arrays themselves live in per-matrix VirtualBuffers.
+struct ScratchLayout {
     struct Pool {
-        int n_slots = 0;
-        std::array<size_t, 4> slots{}; // gate, up, gate_up, down slot arrays
-        size_t slot_of = 0, owner = 0, usage = 0, step = 0;
+        int max_slots = 0;
+        size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
     };
     std::vector<PoolPlan> plans;
     std::vector<Pool> pools;
-    size_t cache_end = 0; // the slot arrays end here
     size_t stats = 0;
+    size_t tables_end = 0; // everything before this is zeroed at init
     size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, fetch_slots = 0, fetch_experts = 0, fetch_count = 0;
     size_t ws = 0, ws_bytes = 0;
     size_t total = 0;
 };
 
-Result<Layout> plan_layout(const ExpertStore& store, int max_tokens, size_t cache_bytes) {
+Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_tokens, size_t max_cache_bytes) {
     if (max_tokens <= 0)
         return make_error("MoeExecutor::create: max_tokens ({}) must be positive", max_tokens);
-    Layout lay;
+    ScratchLayout lay;
     lay.plans = plan_pools(store);
     if (lay.plans.empty())
         return make_error("MoeExecutor::create: ExpertStore has no layers");
-    const size_t n_layers = total_layers(lay.plans);
+    AM_TRY(const std::vector<int> max_slots, split_pool_slots(lay.plans, max_cache_bytes));
 
-    // Slots per pool: its share of cache_bytes by layer count, no more than its experts, no fewer than one layer's.
     Carver carve;
-    for (const PoolPlan& plan : lay.plans) {
-        const size_t experts = checked_mul(plan.layers.size(), size_t(plan.n_expert), "the pool's expert count");
-        if (experts > size_t(std::numeric_limits<int32_t>::max()))
-            return make_error("MoeExecutor::create: pool {} has {} experts, more than int32 keys hold", plan.layout,
-                              experts);
-        const size_t slots = std::min(mul_div(cache_bytes, plan.layers.size(), n_layers) / plan.slot_bytes, experts);
-        if (slots < size_t(plan.n_expert))
-            return make_error("MoeExecutor::create: an expert cache of {} B is below the floor: pool {} (layers {}) "
-                              "gets {} slots but needs {} ({} B, one layer's experts); the cache needs at least {} B",
-                              cache_bytes, plan.layout, layer_ranges(plan.layers), slots, plan.n_expert,
-                              pool_floor_bytes(plan), MoeExecutor::cache_floor_bytes(store));
-        Layout::Pool& pool = lay.pools.emplace_back();
-        pool.n_slots = int(slots);
-        // One array per matrix kind, so each is a BankView over the slots.
-        for (size_t i = 0; i < plan.shapes.size(); ++i) {
-            if (plan.shapes[i].present)
-                pool.slots[i] = carve.take(checked_mul(slots, plan.shapes[i].matrix_bytes, "a slot array"));
-        }
-    }
-    lay.cache_end = carve.total;
-
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
-        Layout::Pool& pool = lay.pools[pi];
+        ScratchLayout::Pool& pool = lay.pools.emplace_back();
+        pool.max_slots = max_slots[pi];
         const size_t keys = lay.plans[pi].layers.size() * size_t(lay.plans[pi].n_expert);
         pool.slot_of = carve.take(keys * sizeof(int32_t));
-        pool.owner = carve.take(size_t(pool.n_slots) * sizeof(int32_t));
-        pool.usage = carve.take(size_t(pool.n_slots) * sizeof(uint64_t));
+        pool.owner = carve.take(size_t(pool.max_slots) * sizeof(int32_t));
+        pool.usage = carve.take(size_t(pool.max_slots) * sizeof(uint64_t));
         pool.step = carve.take(sizeof(uint64_t));
+        pool.n_slots = carve.take(sizeof(int32_t));
     }
     lay.stats = carve.take(checked_mul(size_t(store.layer_end()), 3 * sizeof(uint64_t), "the counters"));
+    lay.tables_end = carve.total;
 
     // Per-call scratch: expert activations, the slot ids, the fetch list and the matmul workspace.
     size_t max_half_gu_bytes = 0;
@@ -204,7 +234,7 @@ Result<Layout> plan_layout(const ExpertStore& store, int max_tokens, size_t cach
     size_t ws_bytes = 0;
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
         const PoolPlan& plan = lay.plans[pi];
-        const int n_slots = lay.pools[pi].n_slots;
+        const int n_slots = lay.pools[pi].max_slots;
         for (int l : plan.layers) {
             const ExpertStore::LayerBanks& b = store.host_banks(l);
             const size_t n_rows = checked_mul(size_t(max_tokens), size_t(b.top_k), "the route count");
@@ -249,9 +279,13 @@ struct MoeExecutor::Impl {
         std::string layout;
         int n_expert = 0;
         int n_layers = 0;
+        int max_slots = 0;
         int n_slots = 0;
-        std::array<kernels::BankView, 4> slots{}; // gate, up, gate_up, down over the slot arrays
+        uint64_t slot_bytes = 0;
+        std::array<std::optional<gpu::VirtualBuffer>, 4> vbufs;
+        std::array<kernels::BankView, 4> slots{}; // gate, up, gate_up, down over the VirtualBuffers
         kernels::ExpertCacheTables tables;
+        int32_t* n_slots_dev = nullptr; // device storage for tables.n_slots
     };
     struct Layer {
         int pool = -1;
@@ -264,10 +298,16 @@ struct MoeExecutor::Impl {
     int device = 0;
     int max_tokens = 0;
     int fetch_blocks = 0;
+    // Declaration order matters: pools (holding VirtualBuffers) must be destroyed before owned_pool.
+    std::optional<gpu::ChunkPool> owned_pool;
+    gpu::ChunkPool* chunk_pool = nullptr;
+    size_t chunk_bytes = 0;
+    std::vector<PoolPlan> plans;
     std::vector<Pool> pools;
     std::vector<Layer> layers; // indexed by model layer
     std::optional<gpu::DeviceBuffer> memory;
     size_t cache_bytes = 0;
+    size_t max_cache_bytes = 0;
     uint64_t* stats = nullptr; // [layers.size()][3]
     float* gate_buf = nullptr;
     float* up_buf = nullptr; // also serves as the second half of gate_up when fused; gate_buf holds [2 * n_ff]
@@ -277,63 +317,103 @@ struct MoeExecutor::Impl {
     kernels::ExpertFetchList fetch;
     void* ws = nullptr;
     size_t ws_bytes = 0;
+
+    std::vector<int> max_slots_vec() const {
+        std::vector<int> v;
+        v.reserve(pools.size());
+        for (const Pool& p : pools)
+            v.push_back(p.max_slots);
+        return v;
+    }
+
+    void update_cache_bytes() {
+        size_t sum = 0;
+        for (const Pool& p : pools)
+            sum += size_t(p.n_slots) * size_t(p.slot_bytes);
+        cache_bytes = sum;
+    }
+
+    static Result<std::unique_ptr<Impl>> create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool,
+                                                gpu::ChunkPool* chunk_pool, int max_tokens, size_t max_cache_bytes,
+                                                size_t initial_cache_bytes);
 };
 
-size_t MoeExecutor::cache_floor_bytes(const ExpertStore& store) {
-    const std::vector<PoolPlan> pools = plan_pools(store);
-    size_t floor = 0;
-    for (const PoolPlan& p : pools)
-        floor = std::max(floor, cache_floor_for(p, total_layers(pools)));
-    return floor;
-}
+Result<std::unique_ptr<MoeExecutor::Impl>>
+MoeExecutor::Impl::create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool, gpu::ChunkPool* chunk_pool,
+                          int max_tokens, size_t max_cache_bytes, size_t initial_cache_bytes) {
+    const int device = owned_pool ? owned_pool->device() : chunk_pool->device();
+    AM_TRY(const ScratchLayout lay, plan_scratch_layout(store, max_tokens, max_cache_bytes));
+    std::vector<int> max_slots;
+    max_slots.reserve(lay.pools.size());
+    for (const ScratchLayout::Pool& p : lay.pools)
+        max_slots.push_back(p.max_slots);
+    AM_TRY(const std::vector<int> init_slots, split_pool_slots(lay.plans, initial_cache_bytes, &max_slots));
 
-size_t MoeExecutor::device_bytes(const ExpertStore& store, int max_tokens, size_t cache_bytes) {
-    const Result<Layout> lay = plan_layout(store, max_tokens, cache_bytes);
-    return lay ? lay.value().total : SIZE_MAX;
-}
-
-Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes) {
-    AM_TRY(const Layout lay, plan_layout(store, max_tokens, cache_bytes));
     gpu::set_device(device);
     auto impl = std::make_unique<Impl>();
     impl->store = &store;
     impl->device = device;
     impl->max_tokens = max_tokens;
+    impl->owned_pool = std::move(owned_pool);
+    impl->chunk_pool = impl->owned_pool ? &*impl->owned_pool : chunk_pool;
+    impl->chunk_bytes = impl->chunk_pool->chunk_bytes();
+    impl->plans = lay.plans;
     impl->layers.resize(size_t(store.layer_end()));
+
+    // Verify chunk availability before mapping any VirtualBuffer.
+    const size_t needed_chunks = chunks_for_slots(lay.plans, init_slots, impl->chunk_bytes);
+    if (needed_chunks > impl->chunk_pool->free_chunks())
+        return make_error("MoeExecutor::create: initial cache needs {} chunks ({:.2f} GiB), pool has {} free",
+                          needed_chunks, gib(needed_chunks * impl->chunk_bytes), impl->chunk_pool->free_chunks());
+
     AM_TRY(gpu::DeviceBuffer mem, gpu::DeviceBuffer::create(device, lay.total));
     auto* base = static_cast<std::byte*>(mem.data());
 
-    // Slots and tables are zeroed once: stale bytes past a slot's end can become NaN scales in MMQ tails
-    // (ARCHITECTURE.md section 4). Tables start -1 (absent, empty); usage, steps and counters 0.
     AM_TRY(const gpu::Stream init, gpu::Stream::create(device));
-    gpu::memset_async(base, 0, lay.gate, init);
+    gpu::memset_async(base, 0, lay.tables_end, init);
+
+    impl->pools.reserve(lay.plans.size());
+    size_t max_bytes_sum = 0;
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
         const PoolPlan& plan = lay.plans[pi];
-        const Layout::Pool& off = lay.pools[pi];
-        Impl::Pool& pool = impl->pools.emplace_back();
+        const ScratchLayout::Pool& off = lay.pools[pi];
+        MoeExecutor::Impl::Pool& pool = impl->pools.emplace_back();
         pool.layout = plan.layout;
         pool.n_expert = plan.n_expert;
         pool.n_layers = int(plan.layers.size());
-        pool.n_slots = off.n_slots;
+        pool.max_slots = off.max_slots;
+        pool.n_slots = init_slots[pi];
+        pool.slot_bytes = plan.slot_bytes;
+        max_bytes_sum += size_t(pool.max_slots) * size_t(pool.slot_bytes);
+
         const auto m = matrices(store.host_banks(plan.layers[0]));
         std::array<void*, 4> slot_data{};
         for (size_t i = 0; i < m.size(); ++i) {
             if (m[i]->data == nullptr)
                 continue;
-            slot_data[i] = base + off.slots[i];
+            const size_t max_mat_bytes = checked_mul(size_t(pool.max_slots), m[i]->matrix_bytes, "a slot array");
+            const size_t init_mat_bytes = checked_mul(size_t(pool.n_slots), m[i]->matrix_bytes, "a slot array");
+            AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, max_mat_bytes, {device}));
+            AM_CHECK(vb.resize(init_mat_bytes));
+            slot_data[i] = vb.data();
+            pool.vbufs[i].emplace(std::move(vb));
             pool.slots[i] = *m[i];
             pool.slots[i].data = slot_data[i];
-            pool.slots[i].n_matrices = pool.n_slots;
+            pool.slots[i].n_matrices = pool.max_slots;
         }
+
         const size_t keys = size_t(pool.n_layers) * size_t(pool.n_expert);
+        pool.n_slots_dev = reinterpret_cast<int32_t*>(base + off.n_slots);
         pool.tables = {reinterpret_cast<int32_t*>(base + off.slot_of), reinterpret_cast<int32_t*>(base + off.owner),
                        reinterpret_cast<uint64_t*>(base + off.usage), reinterpret_cast<uint64_t*>(base + off.step),
-                       pool.n_slots};
+                       pool.n_slots_dev};
         gpu::memset_async(pool.tables.slot_of, 0xff, keys * sizeof(int32_t), init);
-        gpu::memset_async(pool.tables.owner, 0xff, size_t(pool.n_slots) * sizeof(int32_t), init);
+        gpu::memset_async(pool.tables.owner, 0xff, size_t(pool.max_slots) * sizeof(int32_t), init);
+        static_assert(sizeof(pool.n_slots) == sizeof(int32_t));
+        gpu::copy_async(pool.n_slots_dev, &pool.n_slots, sizeof(int32_t), init);
 
         for (size_t k = 0; k < plan.layers.size(); ++k) {
-            Impl::Layer& layer = impl->layers[size_t(plan.layers[k])];
+            MoeExecutor::Impl::Layer& layer = impl->layers[size_t(plan.layers[k])];
             layer.pool = int(pi);
             layer.pool_layer = int(k);
             const auto lm = matrices(store.host_banks(plan.layers[k]));
@@ -344,7 +424,9 @@ Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_
         }
     }
     init.sync();
-    impl->cache_bytes = lay.cache_end;
+
+    impl->max_cache_bytes = max_bytes_sum;
+    impl->update_cache_bytes();
     impl->stats = reinterpret_cast<uint64_t*>(base + lay.stats);
     impl->gate_buf = reinterpret_cast<float*>(base + lay.gate);
     impl->up_buf = reinterpret_cast<float*>(base + lay.up);
@@ -362,21 +444,63 @@ Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_
     // PCIe 4.0 x8), so every SM gets one; the blocks share whatever the call misses.
     impl->fetch_blocks = gpu::current_device_info().sm_count;
 
-    log_info("expert cache: {} B ({:.2f} GiB) requested, {} B ({:.2f} GiB) in {} pools, split by layer count; floor {} "
-             "B ({:.2f} GiB); tables and scratch {:.0f} MiB",
-             cache_bytes, gib(cache_bytes), lay.cache_end, gib(lay.cache_end), lay.plans.size(),
-             cache_floor_bytes(store), gib(cache_floor_bytes(store)),
-             double(lay.total - lay.cache_end) / double(1 << 20));
+    log_info("expert cache: {} B ({:.2f} GiB) requested, {} B ({:.2f} GiB) in {} pools ({:.2f} GiB mapped), split by "
+             "layer count; floor {} B ({:.2f} GiB); tables and scratch {:.0f} MiB",
+             initial_cache_bytes, gib(initial_cache_bytes), impl->cache_bytes, gib(impl->cache_bytes), lay.plans.size(),
+             gib(needed_chunks * impl->chunk_bytes), cache_floor_from_plans(lay.plans),
+             gib(cache_floor_from_plans(lay.plans)), double(lay.total) / double(1 << 20));
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
-        const Impl::Pool& pool = impl->pools[pi];
+        const MoeExecutor::Impl::Pool& pool = impl->pools[pi];
         const size_t experts = size_t(pool.n_layers) * size_t(pool.n_expert);
-        log_info("expert cache: pool {}: layers {}, {} slots x {} B = {:.2f} GiB, {:.1f}% of its {} experts",
-                 pool.layout, layer_ranges(lay.plans[pi].layers), pool.n_slots, lay.plans[pi].slot_bytes,
-                 gib(uint64_t(pool.n_slots) * lay.plans[pi].slot_bytes), 100.0 * double(pool.n_slots) / double(experts),
-                 experts);
+        log_info("expert cache: pool {}: layers {}, {} slots (max {}) x {} B = {:.2f} GiB, {:.1f}% of its {} experts",
+                 pool.layout, layer_ranges(lay.plans[pi].layers), pool.n_slots, pool.max_slots,
+                 lay.plans[pi].slot_bytes, gib(uint64_t(pool.n_slots) * lay.plans[pi].slot_bytes),
+                 100.0 * double(pool.n_slots) / double(experts), experts);
     }
     log_info("expert cache: misses are fetched by {} blocks of 256 threads, one per SM (from the device)",
              impl->fetch_blocks);
+    return impl;
+}
+
+size_t MoeExecutor::cache_floor_bytes(const ExpertStore& store) {
+    return cache_floor_from_plans(plan_pools(store));
+}
+
+size_t MoeExecutor::scratch_bytes_for(const ExpertStore& store, int max_tokens, size_t max_cache_bytes) {
+    const Result<ScratchLayout> lay = plan_scratch_layout(store, max_tokens, max_cache_bytes);
+    return lay ? lay.value().total : SIZE_MAX;
+}
+
+size_t MoeExecutor::cache_chunks_for(const ExpertStore& store, size_t target_cache_bytes, size_t chunk_bytes) {
+    if (chunk_bytes == 0)
+        return SIZE_MAX;
+    const std::vector<PoolPlan> plans = plan_pools(store);
+    if (plans.empty())
+        return SIZE_MAX;
+    const Result<std::vector<int>> slots = split_pool_slots(plans, target_cache_bytes);
+    if (!slots)
+        return SIZE_MAX;
+    return chunks_for_slots(plans, slots.value(), chunk_bytes);
+}
+
+Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes) {
+    const std::vector<PoolPlan> plans = plan_pools(store);
+    if (plans.empty())
+        return make_error("MoeExecutor::create: ExpertStore has no layers");
+    AM_TRY(const std::vector<int> slots, split_pool_slots(plans, cache_bytes));
+    AM_TRY(const auto devices, gpu::list_devices());
+    if (device < 0 || device >= int(devices.size()))
+        return make_error("MoeExecutor::create: device {} doesn't exist ({} visible)", device, devices.size());
+    const size_t gran = devices[size_t(device)].vram_granularity;
+    const size_t chunks = chunks_for_slots(plans, slots, gran);
+    AM_TRY(auto own, gpu::ChunkPool::create(device, checked_mul(std::max<size_t>(1, chunks), gran, "private pool")));
+    AM_TRY(auto impl, Impl::create(store, std::move(own), nullptr, max_tokens, cache_bytes, cache_bytes));
+    return MoeExecutor(std::move(impl));
+}
+
+Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, gpu::ChunkPool& pool, int max_tokens,
+                                        size_t max_cache_bytes, size_t initial_cache_bytes) {
+    AM_TRY(auto impl, Impl::create(store, std::nullopt, &pool, max_tokens, max_cache_bytes, initial_cache_bytes));
     return MoeExecutor(std::move(impl));
 }
 
@@ -393,8 +517,184 @@ size_t MoeExecutor::cache_bytes() const {
     return impl_->cache_bytes;
 }
 
+size_t MoeExecutor::max_cache_bytes() const {
+    return impl_->max_cache_bytes;
+}
+
+size_t MoeExecutor::mapped_cache_bytes() const {
+    size_t sum = 0;
+    for (const Impl::Pool& p : impl_->pools)
+        for (const auto& vb : p.vbufs)
+            if (vb)
+                sum += vb->mapped_bytes();
+    return sum;
+}
+
 size_t MoeExecutor::scratch_bytes() const {
-    return impl_->memory->bytes() - impl_->cache_bytes;
+    return impl_->memory->bytes();
+}
+
+size_t MoeExecutor::chunks_needed_for(size_t target_cache_bytes) const {
+    const std::vector<int> max_slots = impl_->max_slots_vec();
+    const Result<std::vector<int>> slots = split_pool_slots(impl_->plans, target_cache_bytes, &max_slots);
+    if (!slots)
+        return SIZE_MAX;
+    return chunks_for_slots(impl_->plans, slots.value(), impl_->chunk_bytes);
+}
+
+Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
+    const std::vector<int> max_slots = impl_->max_slots_vec();
+    AM_TRY(const std::vector<int> new_slots, split_pool_slots(impl_->plans, target_cache_bytes, &max_slots));
+
+    bool any_change = false;
+    size_t cur_chunks = 0;
+    for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
+        if (new_slots[pi] != impl_->pools[pi].n_slots)
+            any_change = true;
+        for (const auto& vb : impl_->pools[pi].vbufs)
+            if (vb)
+                cur_chunks += vb->mapped_bytes() / impl_->chunk_bytes;
+    }
+    if (!any_change)
+        return {};
+
+    const size_t dst_chunks = chunks_for_slots(impl_->plans, new_slots, impl_->chunk_bytes);
+    if (dst_chunks > cur_chunks && dst_chunks - cur_chunks > impl_->chunk_pool->free_chunks())
+        return make_error("MoeExecutor::resize({}): needs {} more chunks, pool has {} free", target_cache_bytes,
+                          dst_chunks - cur_chunks, impl_->chunk_pool->free_chunks());
+
+    gpu::set_device(impl_->device);
+
+    // 1. Shrink pools first (hot-first compaction, fenced before unmap) so freed chunks are available to any grow.
+    for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
+        Impl::Pool& p = impl_->pools[pi];
+        const int old_s = p.n_slots;
+        const int new_s = new_slots[pi];
+        if (new_s >= old_s)
+            continue;
+
+        const size_t keys = size_t(p.n_layers) * size_t(p.n_expert);
+        std::vector<int32_t> slot_of(keys);
+        std::vector<int32_t> owner(static_cast<size_t>(old_s));
+        std::vector<uint64_t> usage(static_cast<size_t>(old_s));
+        gpu::copy_async(slot_of.data(), p.tables.slot_of, keys * sizeof(int32_t), stream);
+        gpu::copy_async(owner.data(), p.tables.owner, size_t(old_s) * sizeof(int32_t), stream);
+        gpu::copy_async(usage.data(), p.tables.usage, size_t(old_s) * sizeof(uint64_t), stream);
+        gpu::sync_stream(stream);
+
+        // Retired occupied slots sorted hottest first (descending usage).
+        std::vector<int> retired;
+        retired.reserve(size_t(old_s - new_s));
+        for (int s = new_s; s < old_s; ++s)
+            if (owner[size_t(s)] >= 0)
+                retired.push_back(s);
+        std::ranges::sort(retired, [&](int a, int b) {
+            return usage[size_t(a)] != usage[size_t(b)] ? usage[size_t(a)] > usage[size_t(b)] : a < b;
+        });
+
+        // Surviving slots sorted coldest first (empty slots first, then ascending usage).
+        std::vector<int> surviving(static_cast<size_t>(new_s));
+        std::iota(surviving.begin(), surviving.end(), 0);
+        std::ranges::sort(surviving, [&](int a, int b) {
+            const bool occ_a = owner[size_t(a)] >= 0;
+            const bool occ_b = owner[size_t(b)] >= 0;
+            if (occ_a != occ_b)
+                return !occ_a;
+            return usage[size_t(a)] != usage[size_t(b)] ? usage[size_t(a)] < usage[size_t(b)] : a < b;
+        });
+
+        const size_t pairs = std::min(retired.size(), surviving.size());
+        for (size_t i = 0; i < pairs; ++i) {
+            const int r = retired[i];
+            const int d = surviving[i];
+            if (owner[size_t(d)] >= 0 && usage[size_t(r)] <= usage[size_t(d)])
+                break;
+            for (size_t mi = 0; mi < p.slots.size(); ++mi) {
+                if (!p.vbufs[mi])
+                    continue;
+                const size_t mb = p.slots[mi].matrix_bytes;
+                auto* base = static_cast<std::byte*>(p.vbufs[mi]->data());
+                gpu::copy_async(base + size_t(d) * mb, base + size_t(r) * mb, mb, stream);
+            }
+            if (owner[size_t(d)] >= 0)
+                slot_of[size_t(owner[size_t(d)])] = -1;
+            const int32_t key = owner[size_t(r)];
+            owner[size_t(d)] = key;
+            usage[size_t(d)] = usage[size_t(r)];
+            slot_of[size_t(key)] = d;
+            owner[size_t(r)] = -1;
+            usage[size_t(r)] = 0;
+        }
+        // Any remaining retired slots are evicted.
+        for (int s = new_s; s < old_s; ++s) {
+            if (owner[size_t(s)] >= 0) {
+                slot_of[size_t(owner[size_t(s)])] = -1;
+                owner[size_t(s)] = -1;
+                usage[size_t(s)] = 0;
+            }
+        }
+
+        const int32_t ns = new_s;
+        gpu::copy_async(p.tables.slot_of, slot_of.data(), keys * sizeof(int32_t), stream);
+        gpu::copy_async(p.tables.owner, owner.data(), size_t(old_s) * sizeof(int32_t), stream);
+        gpu::copy_async(p.tables.usage, usage.data(), size_t(old_s) * sizeof(uint64_t), stream);
+        gpu::copy_async(p.n_slots_dev, &ns, sizeof(ns), stream);
+        // Host-side fence before cuMemUnmap (ARCHITECTURE.md 4).
+        gpu::sync_stream(stream);
+
+        for (size_t mi = 0; mi < p.vbufs.size(); ++mi) {
+            if (p.vbufs[mi])
+                AM_CHECK(p.vbufs[mi]->resize(size_t(new_s) * p.slots[mi].matrix_bytes));
+        }
+        p.n_slots = new_s;
+    }
+
+    // 2. Grow pools (roll back mapped VirtualBuffers on error).
+    struct Grown {
+        size_t pi;
+        size_t mi;
+        size_t old_bytes;
+    };
+    std::vector<Grown> grown;
+    bool any_grew = false;
+    for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
+        Impl::Pool& p = impl_->pools[pi];
+        const int old_s = p.n_slots;
+        const int new_s = new_slots[pi];
+        if (new_s <= old_s)
+            continue;
+        for (size_t mi = 0; mi < p.vbufs.size(); ++mi) {
+            if (!p.vbufs[mi])
+                continue;
+            const size_t old_bytes = size_t(old_s) * p.slots[mi].matrix_bytes;
+            const Status st = p.vbufs[mi]->resize(size_t(new_s) * p.slots[mi].matrix_bytes);
+            if (!st) {
+                for (const Grown& g : grown)
+                    (void)impl_->pools[g.pi].vbufs[g.mi]->resize(g.old_bytes);
+                return st.error();
+            }
+            grown.push_back({pi, mi, old_bytes});
+        }
+        any_grew = true;
+    }
+    if (any_grew) {
+        for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
+            Impl::Pool& p = impl_->pools[pi];
+            const int old_s = p.n_slots;
+            const int new_s = new_slots[pi];
+            if (new_s <= old_s)
+                continue;
+            const size_t added = size_t(new_s - old_s);
+            gpu::memset_async(p.tables.owner + old_s, 0xff, added * sizeof(int32_t), stream);
+            gpu::memset_async(p.tables.usage + old_s, 0, added * sizeof(uint64_t), stream);
+            p.n_slots = new_s;
+            gpu::copy_async(p.n_slots_dev, &p.n_slots, sizeof(int32_t), stream);
+        }
+        gpu::sync_stream(stream);
+    }
+
+    impl_->update_cache_bytes();
+    return {};
 }
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,

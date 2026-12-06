@@ -168,7 +168,7 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
 
 TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budget") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .kv_tokens = 256, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 2, .max_context = 256, .max_chunk = 8}));
     const std::vector<int32_t> prompt = prompt_of(9, 1);
 
     SUBCASE("max_tokens and an empty stop set run to max_tokens; a stop token ends it without being pushed") {
@@ -226,7 +226,7 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
 TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and the pages") {
     TinyFixture fx;
     {
-        Running r(fx.create({.max_seqs = 2, .kv_tokens = 4096, .max_chunk = 8}));
+        Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8}));
         auto decoding = r.submit(greedy(prompt_of(5), 100000));
         read_at_least(*decoding, 1);
         decoding->read(0ms); // drain
@@ -248,7 +248,7 @@ TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and 
     }
 
     // With a cap of 1, a second request queues until the first is cancelled mid-decode.
-    Running r(fx.create({.max_seqs = 1, .kv_tokens = 2048, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 1, .max_context = 2048, .max_chunk = 8}));
     auto a = r.submit(greedy(prompt_of(10), 100000));
     auto b = r.submit(greedy(prompt_of(12, 3), 6));
     const std::vector<int32_t> first = read_at_least(*a, 3);
@@ -266,7 +266,7 @@ TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and 
 
 TEST_CASE("engine: a prefill longer than one chunk alternates with decode steps of a running sequence") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .kv_tokens = 4096, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8}));
     auto decoding = r.submit(greedy(prompt_of(5), 100000));
     read_at_least(*decoding, 1);
     decoding->read(0ms); // drain
@@ -284,7 +284,7 @@ TEST_CASE("engine: a prefill longer than one chunk alternates with decode steps 
 
 TEST_CASE("engine: requests from many threads at once, more than the cap, all finish with their own counts") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 3, .kv_tokens = 4096, .max_chunk = 16}));
+    Running r(fx.create({.max_seqs = 3, .max_context = 4096, .max_chunk = 16}));
     constexpr int kThreads = 6, kPerThread = 2;
     std::vector<Output> outs(kThreads * kPerThread);
     std::vector<std::thread> threads;
@@ -312,7 +312,7 @@ TEST_CASE("engine: requests from many threads at once, more than the cap, all fi
 
 TEST_CASE("engine: the same seed gives the same tokens") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .kv_tokens = 1024, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 2, .max_context = 1024, .max_chunk = 8}));
     const auto sampled = [&](uint64_t seed) {
         am::Request req = greedy(prompt_of(11, 5), 32);
         req.sampling = {.temperature = 1.5f, .top_p = 0.95f, .seed = seed};
@@ -326,7 +326,7 @@ TEST_CASE("engine: the same seed gives the same tokens") {
 
 TEST_CASE("engine: channel and queue under many submitters and random cancels") {
     TinyFixture fx;
-    Running r(fx.create({.max_seqs = 4, .kv_tokens = 8192, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 4, .max_context = 4096, .max_chunk = 8}));
     constexpr int kThreads = 8, kPerThread = 12;
     std::atomic<int> finished{0};
     std::vector<std::thread> threads;
@@ -374,14 +374,15 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         Running r(fx.create({}));
         plan = r.engine.memory_plan();
         CHECK(plan.max_seqs == 8);
-        CHECK(plan.kv_tokens == 65536);
+        CHECK(plan.max_context == 4096); // tiny model's context_length (auto)
         // The context is in the budget; no CUDA context is below 64 MiB or above 1 GiB.
         CHECK(plan.context > (uint64_t(64) << 20));
         CHECK(plan.context < (uint64_t(1) << 30));
         CHECK(plan.budget == std::min(total, plan.context + plan.vram_allocatable));
         CHECK(plan.cache >= plan.cache_floor);
-        CHECK(int64_t(plan.context + plan.dense + plan.kv + plan.states + plan.workspace + plan.graphs + plan.cache) +
-                  plan.unaccounted + plan.left ==
+        CHECK(plan.kv + plan.states + plan.cache_mapped <= plan.elastic_pool);
+        CHECK(int64_t(plan.context + plan.dense + plan.elastic_pool + plan.workspace + plan.graphs) + plan.unaccounted +
+                  plan.left ==
               int64_t(plan.budget));
         CHECK(plan.left >= 0);
 
@@ -435,17 +436,93 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         CHECK(e.error().message.find("--debug cache-mib") != std::string::npos);
     }
 
-    // A reserve that leaves less than the regions without the cache plus its floor fails, naming the reserve. The
+    // A reserve that leaves less than the fixed regions plus the minimum elastic pool fails, naming the reserve. The
     // driver keeps a destroyed graph's memory, which moves a later engine's free-VRAM baseline, so this exact
     // boundary is measured and probed without graphs.
     const am::MemoryPlan eager = fx.create({.decode_graphs = false}).memory_plan();
-    const int64_t without_cache = int64_t(eager.budget) - eager.left - int64_t(eager.cache);
-    const uint64_t short_budget = uint64_t(without_cache) + plan.cache_floor - (uint64_t(1) << 20);
+    const int64_t fixed = int64_t(eager.budget) - eager.left - int64_t(eager.elastic_pool);
+    const uint64_t short_budget = uint64_t(fixed) + plan.cache_floor - (uint64_t(1) << 20);
     for (const uint64_t keep_free : {total - short_budget, total - (uint64_t(1) << 20), total}) {
         CAPTURE(keep_free);
         const auto r = am::Engine::create(*fx.model, {.keep_free_vram_bytes = keep_free, .decode_graphs = false});
         REQUIRE(!r);
         CHECK(r.error().message.find("--keep-free-vram-mib") != std::string::npos);
+    }
+}
+
+TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay across cycles, and --max-context") {
+    TinyFixture fx;
+
+    SUBCASE("--max-context validation at startup") {
+        // Too small (< one page of 64 tokens).
+        const auto small = am::Engine::create(*fx.model, {.max_context = 32});
+        REQUIRE(!small);
+        CHECK(small.error().message.find("--max-context") != std::string::npos);
+
+        // Larger than model context_length (4096).
+        const auto big = am::Engine::create(*fx.model, {.max_context = 8192});
+        REQUIRE(!big);
+        CHECK(big.error().message.find("--max-context") != std::string::npos);
+
+        // Valid explicit cap (rounded down to whole pages).
+        const am::Engine e = fx.create({.max_context = 512});
+        CHECK(e.memory_plan().max_context == 512);
+    }
+
+    SUBCASE("grow at admission, shrink at idle, bit-identical graph replay across multiple cycles") {
+        const auto wait_idle_shrink = [](const am::Engine& eng, int want_pages, int want_slots) {
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                const am::ElasticSnapshot s = eng.elastic_snapshot();
+                if (s.kv_pages == want_pages && s.state_slots == want_slots)
+                    return true;
+                std::this_thread::sleep_for(5ms);
+            }
+            return false;
+        };
+
+        const auto run_cycles = [&](bool graphs) {
+            // kv_step_tokens = 128 -> initial 2 pages (128 tokens), 1 state slot; grows on longer prompts / batches.
+            Running r(fx.create(
+                {.max_seqs = 4, .max_context = 2048, .kv_step_tokens = 128, .max_chunk = 32, .decode_graphs = graphs}));
+            const uint64_t captures_after = am::gpu::Graph::capture_count();
+            const am::ElasticSnapshot init = r.engine.elastic_snapshot();
+            CHECK(init.kv_pages == 2);
+            CHECK(init.state_slots == 1);
+
+            std::vector<Output> outs;
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                // Submit 3 concurrent requests whose combined prompts (> 500 tokens) force KV and StateSlots growth.
+                auto a = r.submit(greedy(prompt_of(220, cycle * 3 + 0), 20));
+                auto b = r.submit(greedy(prompt_of(180, cycle * 3 + 1), 15));
+                auto c = r.submit(greedy(prompt_of(140, cycle * 3 + 2), 25));
+
+                // Poll briefly during execution or check outputs; all 3 finish cleanly.
+                outs.push_back(collect(*a));
+                outs.push_back(collect(*b));
+                outs.push_back(collect(*c));
+
+                // Once idle, KV shrinks back to initial 2 pages and StateSlots back to 1 slot.
+                CHECK(wait_idle_shrink(r.engine, 2, 1));
+                const am::ElasticSnapshot after = r.engine.elastic_snapshot();
+                CHECK(after.cache_bytes == init.cache_bytes);
+                CHECK(after.free_chunks == init.free_chunks);
+            }
+            // Also verify a single request that crosses the initial 128-token KV boundary during decode grows KV.
+            outs.push_back(collect(*r.submit(greedy(prompt_of(120, 99), 20))));
+            CHECK(wait_idle_shrink(r.engine, 2, 1));
+            CHECK(am::gpu::Graph::capture_count() == captures_after);
+            return outs;
+        };
+
+        const std::vector<Output> eager = run_cycles(/*graphs=*/false);
+        const std::vector<Output> graphed = run_cycles(/*graphs=*/true);
+        REQUIRE(eager.size() == graphed.size());
+        for (size_t i = 0; i < eager.size(); ++i) {
+            CAPTURE(i);
+            CHECK(graphed[i].finish.reason == eager[i].finish.reason);
+            CHECK(graphed[i].tokens == eager[i].tokens);
+        }
     }
 }
 
