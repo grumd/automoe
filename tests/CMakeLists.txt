@@ -55,6 +55,12 @@ add_executable(automoe_kld kld/automoe_kld.cpp)
 automoe_warnings(automoe_kld)
 target_link_libraries(automoe_kld PRIVATE automoe_model automoe_text)
 
+# Decode benchmark: standalone like automoe_kld.
+add_executable(automoe_decode bench/automoe_decode.cpp)
+automoe_warnings(automoe_decode)
+target_link_libraries(automoe_decode PRIVATE automoe_model automoe_text)
+target_compile_definitions(automoe_decode PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
 if(AUTOMOE_BUILD_ORACLE)
   add_library(automoe_oracle STATIC oracle/ggml_oracle.cpp)
