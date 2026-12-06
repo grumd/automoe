@@ -53,7 +53,24 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
     for (const MoeLayerDesc& d : layers) {
         if (d.layer < 0 || impl->layers[size_t(d.layer)])
             return make_error("ExpertStore: layer {} is described twice or is negative", d.layer);
+        if (d.n_expert < 1)
+            return make_error("ExpertStore: layer {} has invalid n_expert {}", d.layer, d.n_expert);
+        if (d.top_k < 1 || d.top_k > d.n_expert)
+            return make_error("ExpertStore: layer {} has invalid top_k {} (n_expert {})", d.layer, d.top_k, d.n_expert);
+        const bool has_sep = d.gate != nullptr || d.up != nullptr;
+        const bool has_fused = d.gate_up != nullptr;
+        if (has_sep == has_fused || (has_sep && (d.gate == nullptr || d.up == nullptr)) || d.down == nullptr)
+            return make_error("ExpertStore: layer {} must provide either (gate, up, down) or (gate_up, down)", d.layer);
+        if (has_sep) {
+            if (d.gate->ne[0] != d.up->ne[0] || d.gate->ne[1] != d.up->ne[1] || d.down->ne[0] != d.gate->ne[1])
+                return make_error("ExpertStore: layer {} gate/up/down shapes do not match", d.layer);
+        } else {
+            if (d.gate_up->ne[1] != 2 * d.down->ne[0])
+                return make_error("ExpertStore: layer {} gate_up n_out {} != 2 * down n_in {}", d.layer,
+                                  d.gate_up->ne[1], d.down->ne[0]);
+        }
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
+        banks.top_k = d.top_k;
         const std::pair<const TensorInfo*, kernels::BankView*> parts[] = {
             {d.gate, &banks.gate}, {d.up, &banks.up}, {d.gate_up, &banks.gate_up}, {d.down, &banks.down}};
         for (const auto& [t, view] : parts) {
@@ -126,8 +143,16 @@ ExpertStore::ExpertStore(ExpertStore&&) noexcept = default;
 ExpertStore& ExpertStore::operator=(ExpertStore&&) noexcept = default;
 ExpertStore::~ExpertStore() = default;
 
+bool ExpertStore::has_layer(int layer) const {
+    return layer >= 0 && size_t(layer) < impl_->layers.size() && impl_->layers[size_t(layer)].has_value();
+}
+
+int ExpertStore::layer_end() const {
+    return int(impl_->layers.size());
+}
+
 const ExpertStore::LayerBanks& ExpertStore::host_banks(int layer) const {
-    if (layer < 0 || size_t(layer) >= impl_->layers.size() || !impl_->layers[size_t(layer)])
+    if (!has_layer(layer))
         fatal("ExpertStore::host_banks: layer {} has no expert banks", layer);
     return *impl_->layers[size_t(layer)];
 }

@@ -19,8 +19,9 @@ struct SeqSlice {
     int state_slot = 0;  // StateSlots index
     int first_token = 0; // into StepPlan::tokens
     int n_tokens = 0;
-    int64_t start_pos = 0;             // position of the first token
-    std::span<const int32_t> kv_pages; // pages covering [0, start_pos + n_tokens)
+    int64_t start_pos = 0;                    // position of the first token
+    std::span<const int32_t> kv_pages;        // pages covering [0, start_pos + n_tokens)
+    std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at pos 0)
 };
 
 struct StepPlan {
@@ -52,10 +53,21 @@ public:
     size_t dense_bytes() const; // the VRAM arena, alignment padding included
 
     // Enqueues one step on `stream` and returns device logits [n_out, n_vocab]. The pointer stays valid
-    // until the next forward() call. When `dump` is set, writes per-layer activations in the format of
+    // until the next forward() call. When `dump_dir` is set, writes per-layer activations in the format of
     // the llama.cpp reference fixtures (--debug dump=layers).
     Result<const float*> forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                  const char* dump_dir = nullptr);
+
+    // Runs a single trunk layer `layer` in isolation, updating device residual `residual_dev`
+    // [n_tokens, hc_count, n_embd] in place to the layer's output residual (`l_last`).
+    // Optional `router_ids_out` / `router_weights_out` receive [n_tokens, n_expert_used] on device.
+    Status forward_layer_for_test(int layer, const StepPlan& plan, const ModelRuntime& rt, float* residual_dev,
+                                  cudaStream_t stream, int32_t* router_ids_out = nullptr,
+                                  float* router_weights_out = nullptr);
+
+    // Runs the final HC mixer and LM head on device residual `residual_dev` [n_tokens, hc_count, n_embd],
+    // returning device logits [n_out, n_vocab].
+    Result<const float*> forward_head_for_test(const StepPlan& plan, const float* residual_dev, cudaStream_t stream);
 
 private:
     struct Impl;

@@ -60,8 +60,16 @@ void copy_async(void* dst, const void* src, size_t bytes, const Stream& stream) 
     AM_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream.get()));
 }
 
+void copy_async(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
+    AM_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream));
+}
+
 void memset_async(void* dst, int value, size_t bytes, const Stream& stream) {
     AM_CUDA(cudaMemsetAsync(dst, value, bytes, stream.get()));
+}
+
+void memset_async(void* dst, int value, size_t bytes, cudaStream_t stream) {
+    AM_CUDA(cudaMemsetAsync(dst, value, bytes, stream));
 }
 
 struct ChunkPool::Impl {

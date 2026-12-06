@@ -82,6 +82,7 @@ struct Qwen4Config {
     KvGeometry kv_geometry(int page_tokens) const;
     // Recurrent state of one sequence at fp32: per GDN layer the delta-rule state and the conv history,
     // plus the PLE conv history of each PLE layer.
+    StateLayout state_layout() const;
     size_t state_bytes_per_slot() const;
 
     // Validates everything the forward pass relies on and fails with the offending key.

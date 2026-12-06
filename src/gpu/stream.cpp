@@ -37,6 +37,10 @@ void Stream::sync() const {
     AM_CUDA(cudaStreamSynchronize(stream_));
 }
 
+void sync_stream(cudaStream_t stream) {
+    AM_CUDA(cudaStreamSynchronize(stream));
+}
+
 Result<Event> Event::create(int device, bool timing) {
     AM_CHECK(detail::init());
     detail::DeviceGuard guard(device);
@@ -63,7 +67,11 @@ Event::~Event() {
 }
 
 void Event::record(const Stream& stream) {
-    AM_CUDA(cudaEventRecord(event_, stream.get()));
+    record(stream.get());
+}
+
+void Event::record(cudaStream_t stream) {
+    AM_CUDA(cudaEventRecord(event_, stream));
 }
 
 void Event::make_wait(const Stream& stream) const {

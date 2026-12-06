@@ -9,12 +9,21 @@
 namespace am::kernels {
 
 struct RmsNormEpilogue {
-    // Optional [n_rows, row_size] contiguous gate: multiply the normed output by sigmoid(gate).
+    // Optional [n_rows, row_size] gate: multiply the normed output by sigmoid(gate).
     const float* gate = nullptr;
     // Optional constant output scale (e.g. 1/sqrt(G) for the GDN q/k L2 norm).
     float scale = 1.0f;
     // Element stride between rows of x; 0 means contiguous (row_size).
     int64_t x_stride = 0;
+    // Optional 2D outer stride for x and gate when rows are packed in groups of `group_rows`
+    // (e.g. n_k_heads Q/K rows inside [T, conv_dim], or n_v_heads Z rows inside [T, conv_dim + value_dim]):
+    // for group g = row / group_rows and inner r = row % group_rows:
+    //   x_row    = x    + g * x_group_stride    + r * x_stride
+    //   gate_row = gate + g * gate_group_stride + r * row_size
+    // When group_rows == 0, indexing is flat: x + row * x_stride, gate + row * row_size.
+    int64_t group_rows = 0;
+    int64_t x_group_stride = 0;
+    int64_t gate_group_stride = 0;
 };
 
 // RMS norm over n_rows rows of length row_size:

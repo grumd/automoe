@@ -47,7 +47,9 @@ private:
 
 // Unified addressing: host, pinned and device pointers of any device, in any direction.
 void copy_async(void* dst, const void* src, size_t bytes, const Stream& stream);
+void copy_async(void* dst, const void* src, size_t bytes, cudaStream_t stream);
 void memset_async(void* dst, int value, size_t bytes, const Stream& stream);
+void memset_async(void* dst, int value, size_t bytes, cudaStream_t stream);
 
 // All physical VRAM chunks of one device, created and pre-touched once at startup. At run time
 // chunks are only mapped and unmapped (~40 us per 2 MiB vs ~100 us with create/release).

@@ -35,8 +35,11 @@ public:
     ~ExpertStore();
 
     struct LayerBanks {
+        int top_k = 0;
         kernels::BankView gate, up, gate_up, down; // views into pinned host memory, zero-copy readable
     };
+    bool has_layer(int layer) const;
+    int layer_end() const;                         // one past the highest layer index (0 when empty)
     const LayerBanks& host_banks(int layer) const; // calls fatal() for a layer that has no banks
     size_t bytes() const;                          // the pinned buffer, alignment padding included
 
@@ -48,7 +51,9 @@ private:
 
 // Computes one MoE layer's routed experts, wherever they live:
 //   out[t] = sum_j topk_weights[t, j] * down_e(silu(gate_e(x[t])) * up_e(x[t])),  e = topk_ids[t, j]
+//          + sigmoid(shared_gate_logits[t * shared_gate_stride]) * shared_out[t]  (when shared_out != nullptr)
 // Reads every expert zero-copy from pinned RAM; a VRAM cache and a CPU share can come without changing callers.
+// `store` must outlive the MoeExecutor.
 class MoeExecutor {
 public:
     static Result<MoeExecutor> create(ExpertStore& store, int device, int max_tokens);
@@ -56,8 +61,11 @@ public:
     MoeExecutor& operator=(MoeExecutor&&) noexcept;
     ~MoeExecutor();
 
+    int max_tokens() const;
+
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
-             float* out, cudaStream_t stream);
+             float* out, cudaStream_t stream, const float* shared_out = nullptr,
+             const float* shared_gate_logits = nullptr, int64_t shared_gate_stride = 0);
 
 private:
     struct Impl;

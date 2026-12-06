@@ -288,6 +288,19 @@ KvGeometry Qwen4Config::kv_geometry(int page_tokens) const {
     return g;
 }
 
+StateLayout Qwen4Config::state_layout() const {
+    StateLayout s;
+    for (const LayerConfig& l : layers) {
+        s.n_gdn_layers += l.mixer == MixerKind::Gdn ? 1 : 0;
+        s.n_ple_layers += l.ple ? 1 : 0;
+    }
+    const int64_t conv_channels = 2 * int64_t(ssm_n_k_head) * ssm_state + ssm_inner;
+    s.gdn_state_elems = s.n_gdn_layers > 0 ? int64_t(ssm_n_v_head) * ssm_state * ssm_state : 0;
+    s.gdn_conv_elems = s.n_gdn_layers > 0 ? int64_t(ssm_conv_kernel - 1) * conv_channels : 0;
+    s.ple_conv_elems = s.n_ple_layers > 0 ? int64_t(ple_conv_kernel - 1) * ple_ngram * hc_count * n_embd : 0;
+    return s;
+}
+
 size_t Qwen4Config::state_bytes_per_slot() const {
     constexpr size_t f32 = 4;
     const size_t conv_channels = 2 * size_t(ssm_n_k_head) * size_t(ssm_state) + size_t(ssm_inner); // q, k, v

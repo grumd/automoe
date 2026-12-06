@@ -25,6 +25,8 @@ private:
     int device_ = -1;
 };
 
+void sync_stream(cudaStream_t stream);
+
 class Event {
 public:
     // Timing events cost more to record; step phase timings use them, fences don't.
@@ -34,6 +36,7 @@ public:
     ~Event();
 
     void record(const Stream& stream);
+    void record(cudaStream_t stream);
     void make_wait(const Stream& stream) const; // `stream` waits for this event
     bool done() const;
     void sync() const;
