@@ -6,6 +6,7 @@
 #include "../gpu/gpu_test.h"
 #include "../kernels/matmul_test_util.h"
 #include "gpu/device.h"
+#include "gpu/doorbell.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/gdn.h"
@@ -15,11 +16,16 @@
 #include "runtime/state.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <doctest.h>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <set>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace am;
@@ -751,5 +757,90 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         must(st.resize(0));
         CHECK(st.mapped_bytes() == 0);
         CHECK(chunks.free_chunks() == total_chunks);
+    }
+}
+
+TEST_CASE("RowStore: async doorbell ring on completion, I/O error, and watchdog timeout") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t kCols = 128; // Q8_0: 136 B/row
+    constexpr int64_t kRows = 64;
+    const uint64_t rb = row_bytes(*quant_info(QuantType::Q8_0), kCols);
+    std::vector<uint8_t> file_bytes(size_t(uint64_t(kRows) * rb));
+    for (size_t i = 0; i < file_bytes.size(); ++i)
+        file_bytes[i] = uint8_t((i * 17 + 3) & 0xFF);
+
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / ("automoe_row_store_gpu_" + std::to_string(::getpid()) + ".bin");
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(f.good());
+        f.write(reinterpret_cast<const char*>(file_bytes.data()), std::streamsize(file_bytes.size()));
+    }
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } rm{path};
+
+    TensorInfo info{};
+    info.name = "per_layer_token_embd.weight";
+    info.type = QuantType::Q8_0;
+    info.n_dims = 2;
+    info.ne = {kCols, kRows, 1, 1};
+    info.bytes = file_bytes.size();
+    info.file_offset = 0;
+
+    gpu::Doorbell db = must(gpu::Doorbell::create());
+    const std::vector<int64_t> rows{3, 1, 3, 15, 63, 1};
+    const size_t out_bytes = rows.size() * size_t(rb);
+    gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(out_bytes));
+    gpu::DeviceBuffer dev = must(gpu::DeviceBuffer::create(0, out_bytes));
+
+    // 1. Normal completion: GPU waits on doorbell 1, copies from pinned buffer, sees exact bytes.
+    {
+        RowStore store = must(RowStore::open(info, path.string(), 2));
+        std::memset(pinned.host(), 0, out_bytes);
+        must(store.start_async(rows, pinned.host(), &db, 1));
+        db.gpu_wait(stream.get(), 1);
+        gpu::copy_async(dev.data(), pinned.host(), out_bytes, stream);
+        must(store.wait_async());
+        stream.sync();
+        CHECK(db.load() == 1);
+
+        std::vector<uint8_t> got(out_bytes);
+        gpu::copy_async(got.data(), dev.data(), out_bytes, stream);
+        stream.sync();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const uint8_t* exp = file_bytes.data() + size_t(rows[i]) * size_t(rb);
+            CHECK(std::memcmp(got.data() + i * size_t(rb), exp, size_t(rb)) == 0);
+        }
+    }
+
+    // 2. Watchdog timeout: rings doorbell 2 so waiting GPU stream unblocks cleanly before failing.
+    {
+        RowStore store = must(RowStore::open(info, path.string(), 1));
+        store.set_io_delay_for_test(std::chrono::milliseconds(150));
+        must(store.start_async(rows, pinned.host(), &db, 2));
+        db.gpu_wait(stream.get(), 2);
+        const Status st = store.wait_async(std::chrono::milliseconds(20));
+        CHECK(!st.ok());
+        CHECK(db.load() == 2);
+        stream.sync(); // unblocked by watchdog ring
+    }
+
+    // 3. I/O error (truncated file): still rings doorbell 3 so waiting GPU stream unblocks cleanly.
+    {
+        RowStore store = must(RowStore::open(info, path.string(), 2));
+        REQUIRE(::truncate(path.c_str(), 0) == 0);
+        must(store.start_async(rows, pinned.host(), &db, 3));
+        db.gpu_wait(stream.get(), 3);
+        const Status st = store.wait_async();
+        CHECK(!st.ok());
+        CHECK(db.load() == 3);
+        stream.sync(); // unblocked by error ring
     }
 }

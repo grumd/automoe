@@ -55,6 +55,9 @@ struct ModelRuntime {
     KvPool* kv = nullptr;
     StateSlots* states = nullptr;
     RowStore* ple_rows = nullptr;
+    const gpu::Doorbell* ple_ready = nullptr;
+    uint64_t ple_wait_seq = 0;
+    const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
 };
 
 class Qwen4 {

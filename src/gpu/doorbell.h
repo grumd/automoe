@@ -19,15 +19,21 @@ public:
     ~Doorbell();
 
     void gpu_ring(const Stream& stream, uint64_t value) const;
+    void gpu_ring(cudaStream_t stream, uint64_t value) const;
     void gpu_wait(const Stream& stream, uint64_t value) const;
+    void gpu_wait(cudaStream_t stream, uint64_t value) const;
 
     void cpu_ring(uint64_t value) const;
     void cpu_wait(uint64_t value) const; // spins with pause: callers sleep on a futex between steps instead
     uint64_t load() const;
 
 private:
+    friend Status probe_memops(int device);
     explicit Doorbell(uint64_t* counter) : counter_(counter) {}
     uint64_t* counter_ = nullptr;
 };
+
+// Functional probe verifying CUDA stream memory operations (wait + write) on `device` at startup (ARCHITECTURE.md 9).
+Status probe_memops(int device);
 
 } // namespace am::gpu

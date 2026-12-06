@@ -560,9 +560,9 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         if (rt->states->layout() != c.state_layout())
             return make_error("Qwen4::forward: StateSlots layout does not match Qwen4Config");
 
-        if (has_ple && rt->ple_rows == nullptr)
+        if (has_ple && rt->ple_rows == nullptr && rt->ple_prefetched_raw == nullptr)
             return make_error("Qwen4::forward: model has PLE layers but rt.ple_rows is null");
-        if (has_ple && rt->ple_rows->row_bytes() != scratch.ple_row_bytes)
+        if (has_ple && rt->ple_rows != nullptr && rt->ple_rows->row_bytes() != scratch.ple_row_bytes)
             return make_error("Qwen4::forward: rt.ple_rows reads {} B rows, the PLE table has {} B rows",
                               rt->ple_rows->row_bytes(), scratch.ple_row_bytes);
 
@@ -609,8 +609,9 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             std::memcpy(h_pt + s_idx * pt_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
     }
 
-    // The PLE rows of every token, read from disk; PLE layers read them from the pinned staging.
-    if (rt != nullptr && has_ple) {
+    // The PLE rows of every token, read from disk; PLE layers read them from the pinned staging (or a
+    // caller-provided read-ahead buffer).
+    if (rt != nullptr && has_ple && rt->ple_prefetched_raw == nullptr) {
         const PleHashConfig hcfg{
             .ngram_size = c.ple_ngram,
             .heads_per_ngram = c.ple_heads_per_ngram,
@@ -627,7 +628,12 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
                 std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
             AM_CHECK(ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
         }
-        AM_CHECK(rt->ple_rows->gather(scratch.ple_row_ids, scratch.b.ple_raw));
+        if (rt->ple_ready != nullptr) {
+            AM_CHECK(
+                rt->ple_rows->start_async(scratch.ple_row_ids, scratch.b.ple_raw, rt->ple_ready, rt->ple_wait_seq));
+        } else {
+            AM_CHECK(rt->ple_rows->gather(scratch.ple_row_ids, scratch.b.ple_raw));
+        }
     }
     return shape;
 }
@@ -663,7 +669,10 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     const int64_t hc_dim = hc * c.n_embd;
     const int n_heads = c.ple_n_heads();
 
-    kernels::get_rows(weights.global.ple_table->type, b.ple_raw, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
+    if (ple_idx == 0 && rt.ple_ready != nullptr && rt.ple_prefetched_raw == nullptr)
+        rt.ple_ready->gpu_wait(stream, rt.ple_wait_seq);
+    const void* ple_src = rt.ple_prefetched_raw != nullptr ? rt.ple_prefetched_raw : b.ple_raw;
+    kernels::get_rows(weights.global.ple_table->type, ple_src, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
                       T * n_heads, b.ple_embd, stream);
     if (dumper != nullptr)
         dumper->write_f32("ple_embd", b.ple_embd, {int64_t(n_heads) * c.ple_head_dim, T, 1, 1}, stream);
@@ -1153,12 +1162,16 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
             __builtin_mul_overflow(size_t(max_tok) * size_t(m.config.ple_n_heads()), size_t(ple_row_bytes), &raw_bytes))
             return make_error("Qwen4::reserve_elastic: PLE host staging overflows");
         dec_b.ple_raw = has_ple ? ch.take_bytes(raw_bytes) : nullptr;
-        if (ch.failed() || ch.used() > host.bytes()) {
+        if (ch.failed())
+            return make_error("Qwen4::reserve_elastic: host staging overflows");
+        if (ch.used() > host.bytes()) {
             // Reallocate host staging to exact combined size if decode had more seqs and prefill had more tokens.
             AM_TRY(host, gpu::PinnedBuffer::create(ch.used()));
             Carver ch2(static_cast<std::byte*>(host.host()));
             dec_b.meta_host = static_cast<std::byte*>(ch2.take_bytes(max_meta));
             dec_b.ple_raw = has_ple ? ch2.take_bytes(raw_bytes) : nullptr;
+            if (ch2.failed())
+                return make_error("Qwen4::reserve_elastic: host staging overflows");
         }
     }
     if (dec_b.ple_iota != nullptr) {

@@ -3,6 +3,7 @@
 #include "gguf/quant.h"
 #include "runtime/state.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <doctest.h>
@@ -111,5 +112,89 @@ TEST_CASE("RowStore: open validation, dedupe, multi-threaded gather, and out-of-
         const std::vector<int64_t> oob_row{0, kRows};
         CHECK(!store.gather(oob_row, dst.data()).ok());
         CHECK(!store.gather(small_rows, nullptr).ok());
+    }
+}
+
+TEST_CASE("RowStore: start_async + wait_async parity, io_threads=1 non-blocking, I/O error, and watchdog") {
+    constexpr int64_t kCols = 128;
+    constexpr int64_t kRows = 256;
+    constexpr uint64_t kFileOff = 137;
+    const QuantInfo* qi = quant_info(QuantType::Q8_0);
+    REQUIRE(qi != nullptr);
+    const uint64_t rb = row_bytes(*qi, kCols);
+
+    std::vector<uint8_t> file_bytes(size_t(kFileOff + uint64_t(kRows) * rb), 0xAA);
+    for (int64_t r = 0; r < kRows; ++r) {
+        for (uint64_t b = 0; b < rb; ++b)
+            file_bytes[size_t(kFileOff + uint64_t(r) * rb + b)] = uint8_t((r * 29 + int64_t(b) * 11 + 5) & 0xFF);
+    }
+
+    TensorInfo info{};
+    info.name = "per_layer_token_embd.weight";
+    info.type = QuantType::Q8_0;
+    info.n_dims = 2;
+    info.ne = {kCols, kRows, 1, 1};
+    info.bytes = uint64_t(kRows) * rb;
+    info.file_offset = kFileOff;
+
+    SUBCASE("parity with gather for io_threads=1 and 4, including duplicates and empty") {
+        TempFile tf("async_parity", file_bytes);
+        const std::vector<int64_t> rows{5, 0, 5, 255, 17, 0, 5, 17, 42, 100, 42};
+        std::vector<uint8_t> ref(rows.size() * size_t(rb), 0);
+
+        for (int threads : {1, 4}) {
+            auto res = RowStore::open(info, tf.path.string(), threads);
+            REQUIRE(res.ok());
+            RowStore store = std::move(res.value());
+            REQUIRE(store.gather(rows, ref.data()).ok());
+
+            // Empty async gather is a no-op.
+            REQUIRE(store.start_async({}, nullptr).ok());
+            REQUIRE(store.wait_async().ok());
+
+            std::vector<uint8_t> got(rows.size() * size_t(rb), 0xFF);
+            REQUIRE(store.start_async(rows, got.data()).ok());
+            REQUIRE(store.wait_async().ok());
+            CHECK(got == ref);
+
+            // Invalid inputs fail upfront without starting a job.
+            CHECK(!store.start_async({0, kRows}, got.data()).ok());
+            CHECK(!store.start_async(rows, nullptr).ok());
+            CHECK(store.wait_async().ok());
+        }
+    }
+
+    SUBCASE("io_threads=1 is non-blocking and watchdog timeout fires cleanly") {
+        TempFile tf("async_watchdog", file_bytes);
+        const std::vector<int64_t> rows{1, 2, 3};
+        std::vector<uint8_t> dst(rows.size() * size_t(rb), 0); // outlives store so ~RowStore() joins before free
+        auto res = RowStore::open(info, tf.path.string(), 1);
+        REQUIRE(res.ok());
+        RowStore store = std::move(res.value());
+        store.set_io_delay_for_test(std::chrono::milliseconds(150));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(store.start_async(rows, dst.data()).ok());
+        const auto start_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(start_ms < 80); // returned without waiting for the 150 ms worker delay
+
+        // Watchdog triggers with a short timeout; ~RowStore() drains the worker cleanly on scope exit.
+        const Status st = store.wait_async(std::chrono::milliseconds(20));
+        CHECK(!st.ok());
+    }
+
+    SUBCASE("pread error (truncated file) is reported by wait_async") {
+        TempFile tf("async_err", file_bytes);
+        auto res = RowStore::open(info, tf.path.string(), 2);
+        REQUIRE(res.ok());
+        RowStore store = std::move(res.value());
+
+        // Truncate the backing file so pread hits unexpected EOF.
+        REQUIRE(::truncate(tf.path.c_str(), 0) == 0);
+        std::vector<uint8_t> dst(2 * size_t(rb), 0);
+        REQUIRE(store.start_async({0, 1}, dst.data()).ok());
+        const Status st = store.wait_async();
+        CHECK(!st.ok());
     }
 }
