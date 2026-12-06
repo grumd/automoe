@@ -121,8 +121,9 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     const am::GgufModel model = must(am::GgufModel::open(am::test::reference_paths()));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
-    am::Engine engine =
-        must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = kCap}));
+    // Disable online auto-tuning so non-streaming and streaming greedy runs execute on the same backend.
+    am::Engine engine = must(
+        am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = kCap, .autotune = false}));
     REQUIRE(engine.memory_plan().max_seqs == kCap);
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,

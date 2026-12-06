@@ -3,6 +3,7 @@
 #include "base/cpu.h"
 #include "ggml_oracle.h"
 #include "gguf/quant.h"
+#include "gpu/device.h"
 #include "kernels/cpu_quant.h"
 #include "kernels/quant/quant_types.h"
 
@@ -89,6 +90,8 @@ std::vector<CpuIsa> supported_isas() {
 } // namespace
 
 TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_mat") {
+    // Initialize the gpu module before ggml_cuda_init() so CUDA_MODULE_LOADING=EAGER is set for the whole binary.
+    gpu::set_device(0);
     const std::vector<CpuIsa> isas = supported_isas();
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);

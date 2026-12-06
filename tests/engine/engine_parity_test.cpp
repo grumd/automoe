@@ -71,7 +71,9 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
     std::vector<int32_t> graph_a;
     std::vector<int32_t> graph_b;
     {
-        am::Engine engine = must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20}));
+        // Disable online auto-tuning so graph and eager runs both stay on the GPU-only path for exact parity.
+        am::Engine engine =
+            must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .autotune = false}));
         const am::MemoryPlan& plan = engine.memory_plan();
         CHECK(plan.max_seqs == 8);
         CHECK(plan.left >= 0);
@@ -116,11 +118,13 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
     }
 
     // Eager decode (--debug graphs=off) must produce bit-identical tokens for the same batched run.
-    // Keep 512 MiB free on the second engine in the same process: CUDA retains destroyed graph pools from the first.
+    // Keep 1024 MiB free on the second engine in the same process: CUDA retains destroyed plain+split graph pools
+    // (~464 MiB) from the first engine.
     {
-        am::Engine eager = must(am::Engine::create(model, {.keep_free_vram_bytes = uint64_t(512) << 20,
+        am::Engine eager = must(am::Engine::create(model, {.keep_free_vram_bytes = uint64_t(1024) << 20,
                                                            .keep_free_ram_bytes = uint64_t(2048) << 20,
-                                                           .decode_graphs = false}));
+                                                           .decode_graphs = false,
+                                                           .autotune = false}));
         std::thread runner([&] { eager.run(); });
         auto a = eager.submit({.prompt = france, .sampling = {}, .max_tokens = 64, .stop_tokens = {}});
         auto b = eager.submit({.prompt = planet, .sampling = {}, .max_tokens = 32, .stop_tokens = {}});
