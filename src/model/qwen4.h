@@ -30,6 +30,15 @@ struct StepPlan {
     bool all_logits = false; // logits for every token (parity tests), else for each sequence's last token
 };
 
+// What fixes a step's launch configuration. enqueue() reads everything else (tokens, positions, slots, pages, PLE
+// rows) from the staging prepare() wrote, so one capture of a shape replays for every step that fits it.
+struct StepShape {
+    int n_seqs = 0;
+    int n_seq_tokens = 0;
+    int64_t max_context = 0; // bound for context-sized launches (the indexer): at least every sequence's context
+    bool all_logits = false;
+};
+
 // The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never
 // allocates; a step beyond these limits fails.
 struct StepLimits {
@@ -68,11 +77,24 @@ public:
     // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
     size_t step_bytes(const StepLimits& limits) const;
 
-    // Enqueues one step on `stream` and returns device logits [n_out, n_vocab]. The pointer stays valid
-    // until the next forward() call. When `dump_dir` is set, writes per-layer activations in the format of
-    // the llama.cpp reference fixtures (--debug dump=layers).
+    // prepare() + enqueue() + fence_staging() for eager callers. Returns device logits [n_out, n_vocab], valid until
+    // the next step. When `dump_dir` is set, writes per-layer activations in the format of the llama.cpp reference
+    // fixtures (--debug dump=layers).
     Result<const float*> forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                  const char* dump_dir = nullptr);
+
+    // A step's host work: validates `plan` against the reserved limits, waits until the GPU has read the previous
+    // step's staging (fence_staging), and writes the step metadata and PLE rows into the pinned staging at fixed
+    // addresses. Returns the plan's shape, with its exact context.
+    Result<StepShape> prepare(const StepPlan& plan, const ModelRuntime& rt);
+    // Capturable: copies the staging to the device and enqueues the whole step on `stream`; returns device logits.
+    // The staged step must have the shape's n_seqs, n_seq_tokens and all_logits and a context of at most
+    // shape.max_context. `dump_dir` syncs, so it is for eager steps only.
+    Result<const float*> enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
+                                 const char* dump_dir = nullptr);
+    // Marks the work enqueued on `stream` so far (enqueue, or a graph launch of it) as reading the staging: the next
+    // prepare() waits for it.
+    void fence_staging(cudaStream_t stream);
 
     // Runs a single trunk layer `layer` in isolation, updating device residual `residual_dev`
     // [n_tokens, hc_count, n_embd] in place to the layer's output residual (`l_last`).

@@ -55,7 +55,10 @@ class Graph {
 public:
     // Thread-local capture mode: other threads' CUDA calls neither join nor break the capture.
     static void begin_capture(const Stream& stream);
+    // Instantiates the capture and uploads it on `stream`, so its device memory is allocated here, not at a launch.
     static Result<Graph> end_capture(const Stream& stream);
+    // Captures begun in this process so far.
+    static uint64_t capture_count();
     Graph(Graph&&) noexcept;
     Graph& operator=(Graph&&) noexcept;
     ~Graph();

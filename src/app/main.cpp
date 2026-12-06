@@ -51,6 +51,7 @@ struct Cli {
     Reserve keep_free_ram{.mib = 2048, .from_flag = false};
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
+    bool debug_graphs = true;
     bool help = false;
 };
 
@@ -82,8 +83,12 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             if (value.empty())
                 return am::make_error("--debug dump=DIR: the directory is missing");
             cli.debug_dump = value;
+        } else if (key == "graphs") {
+            if (value != "on" && value != "off")
+                return am::make_error("--debug graphs={}: expected on or off", value);
+            cli.debug_graphs = value == "on";
         } else {
-            return am::make_error("--debug: unknown key '{}' (known: cache-mib=N, dump=DIR)", key);
+            return am::make_error("--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off)", key);
         }
     }
     return {};
@@ -229,7 +234,8 @@ int run(int argc, char** argv) {
                                            .keep_free_vram_bytes = cli.keep_free_vram.mib << 20,
                                            .keep_free_ram_bytes = cli.keep_free_ram.mib << 20,
                                            .cache_bytes = cli.debug_cache_mib << 20,
-                                           .dump_dir = cli.debug_dump});
+                                           .dump_dir = cli.debug_dump,
+                                           .decode_graphs = cli.debug_graphs});
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

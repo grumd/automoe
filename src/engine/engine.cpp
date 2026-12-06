@@ -94,6 +94,8 @@ struct Engine::Impl {
     size_t sample_ws_bytes = 0;
     kernels::SamplingParams* params_host = nullptr;
     int32_t* sampled_ids = nullptr;
+    bool use_graphs = false;
+    std::vector<gpu::Graph> decode_graphs; // [n - 1]: a decode step of n sequences, sampling included
 
     // Shared with submit() and stop(), under mu.
     std::mutex mu;
@@ -104,6 +106,7 @@ struct Engine::Impl {
     // Engine thread only.
     std::vector<Sequence> running; // oldest first
     bool last_was_prefill = false;
+    std::vector<Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
     std::vector<int32_t> step_prev;
     std::vector<kernels::SamplingParams> step_params;
@@ -119,9 +122,15 @@ struct Engine::Impl {
                 .max_logit_rows = max_seqs,
                 .page_tokens = kPageTokens};
     }
+    // Decode steps are bounded by the KV budget, not their own depth, so one graph per sequence count serves them all.
+    StepShape decode_shape(int n_seqs) const {
+        return {.n_seqs = n_seqs, .n_seq_tokens = 1, .max_context = plan.kv_tokens, .all_logits = false};
+    }
     Status carve_sampler(int max_seqs);
-    Result<std::span<const int32_t>> launch_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
-                                                 bool served = true);
+    Status enqueue_step(const StepShape& shape, int n_sampled, const char* dump);
+    Status capture_decode_graphs();
+    Result<std::span<const int32_t>> run_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
+                                              bool decode, bool served = true);
     Status warm_up();
 
     std::span<const int32_t> predecessors(const Sequence& s, int64_t start, int32_t* out) const;
@@ -154,26 +163,64 @@ Status Engine::Impl::carve_sampler(int max_seqs) {
     return {};
 }
 
-// One forward on the engine's stream and, with params, one sampled token per sequence. Waits for the step: decode
-// graphs and overlapping the next step's host work come with .
-Result<std::span<const int32_t>>
-Engine::Impl::launch_step(const StepPlan& step, std::span<const kernels::SamplingParams> params, bool served) {
-    const char* dump = served && !dump_dir.empty() ? dump_dir.c_str() : nullptr;
-    AM_TRY(const float* logits, model->forward(step, runtime(), stream->get(), dump));
-    if (!params.empty()) {
-        std::copy(params.begin(), params.end(), params_host);
-        gpu::copy_async(params_dev, params_host, params.size_bytes(), *stream);
-        kernels::sample_tokens(logits, int64_t(params.size()), n_vocab, params_dev, sampled_ids, sample_ws,
-                               sample_ws_bytes, stream->get());
+// The capturable part of a step: the model, then one token per sampled row, from the pinned parameters into the
+// mapped id buffer. Eager steps and the decode graphs both run this.
+Status Engine::Impl::enqueue_step(const StepShape& shape, int n_sampled, const char* dump) {
+    AM_TRY(const float* logits, model->enqueue(shape, runtime(), stream->get(), dump));
+    if (n_sampled > 0) {
+        gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *stream);
+        kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
+                               stream->get());
     }
+    return {};
+}
+
+// A decode graph for every sequence count. They hold the executor's addresses, so they are captured again when it
+// is replaced. The driver keeps a destroyed graph's memory for the next one (a second capture takes no more VRAM), so
+// the first capture measures what the graphs cost.
+Status Engine::Impl::capture_decode_graphs() {
+    const bool first = decode_graphs.empty();
+    decode_graphs.clear();
+    const int64_t free_before = int64_t(gpu::vram_free(device));
+    for (int n = 1; n <= plan.max_seqs; ++n) {
+        gpu::Graph::begin_capture(*stream);
+        const Status enqueued = enqueue_step(decode_shape(n), n, nullptr);
+        Result<gpu::Graph> graph = gpu::Graph::end_capture(*stream);
+        AM_CHECK(enqueued);
+        if (!graph)
+            return graph.error();
+        decode_graphs.push_back(std::move(graph).value());
+    }
+    if (first)
+        plan.graphs = uint64_t(std::max<int64_t>(0, free_before - int64_t(gpu::vram_free(device))));
+    return {};
+}
+
+// One step on the engine's stream and, with params, one sampled token per sequence: the host work, then a decode
+// graph's replay or the eager enqueue. Waits for the step: one sync per step.
+Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
+                                                        std::span<const kernels::SamplingParams> params, bool decode,
+                                                        bool served) {
+    const char* dump = served && !dump_dir.empty() ? dump_dir.c_str() : nullptr;
+    AM_TRY(const StepShape shape, model->prepare(step, runtime()));
+    if (decode && params.size() != size_t(shape.n_seqs))
+        fatal("Engine: a decode step of {} sequences samples {} rows", shape.n_seqs, params.size());
+    std::copy(params.begin(), params.end(), params_host);
+    Status enqueued;
+    if (decode && use_graphs)
+        decode_graphs[size_t(shape.n_seqs - 1)].launch(*stream, 0);
+    else
+        enqueued = enqueue_step(decode ? decode_shape(shape.n_seqs) : shape, int(params.size()), dump);
+    model->fence_staging(stream->get());
+    AM_CHECK(enqueued);
     step_done->record(*stream);
     step_done->sync();
     return std::span<const int32_t>(sampled_ids, params.size());
 }
 
-// The largest prefill chunk at position 0, then a decode step over every state slot at the deepest positions, with
-// greedy and stochastic sampling rows, so every step buffer exists and the kernels' local memory has been reserved
-// before the plan is measured: the plan leaves no headroom for a lazy allocation later.
+// The largest prefill chunk at position 0, then a decode step of every sequence count at the deepest positions with
+// greedy and stochastic rows, through the decode graphs when they are on. So every step buffer, graph and kernel
+// variant exists and the kernels' local memory is reserved before the plan is measured: it leaves no headroom.
 Status Engine::Impl::warm_up() {
     const int n_seqs = plan.max_seqs;
     const int n_pages = kv->n_pages();
@@ -198,21 +245,25 @@ Status Engine::Impl::warm_up() {
                .start_pos = 0,
                .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
                .ple_prev_tokens = {}}};
-    if (auto r = launch_step(p, std::span(sampling).first(1), false); !r)
+    if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, /*served=*/false); !r)
         return r.error();
 
+    if (use_graphs)
+        AM_CHECK(capture_decode_graphs());
     // Distinct positions, so no two sequences write the same KV row.
-    p.tokens = std::span(tokens).first(size_t(n_seqs));
-    p.seqs.clear();
-    for (int i = 0; i < n_seqs; ++i)
-        p.seqs.push_back({.state_slot = i,
-                          .first_token = i,
-                          .n_tokens = 1,
-                          .start_pos = plan.kv_tokens - 1 - i,
-                          .kv_pages = pages,
-                          .ple_prev_tokens = prev});
-    if (auto r = launch_step(p, sampling, false); !r)
-        return r.error();
+    for (int batch = 1; batch <= n_seqs; ++batch) {
+        p.tokens = std::span(tokens).first(size_t(batch));
+        p.seqs.clear();
+        for (int i = 0; i < batch; ++i)
+            p.seqs.push_back({.state_slot = i,
+                              .first_token = i,
+                              .n_tokens = 1,
+                              .start_pos = plan.kv_tokens - 1 - i,
+                              .kv_pages = pages,
+                              .ple_prev_tokens = prev});
+        if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, /*served=*/false); !r)
+            return r.error();
+    }
     return {};
 }
 
@@ -297,7 +348,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .ple_prev_tokens = predecessors(s, start, step_prev.data())}};
     const bool last = start + n == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
-    auto ids = launch_step(step_plan, step_params);
+    auto ids = run_step(step_plan, step_params, /*decode=*/false);
     if (!ids) {
         log_error("engine: prefill step failed: {}", ids.error().message);
         finish(s, FinishReason::Error, ids.error().message);
@@ -309,7 +360,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
 }
 
 void Engine::Impl::decode_step() {
-    std::vector<Sequence*> batch;
+    std::vector<Sequence*>& batch = step_batch;
+    batch.clear();
     for (Sequence& s : running) {
         if (s.done || s.prefilling())
             continue;
@@ -337,7 +389,7 @@ void Engine::Impl::decode_step() {
                                   .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
     }
     step_plan.tokens = step_tokens;
-    auto ids = launch_step(step_plan, step_params);
+    auto ids = run_step(step_plan, step_params, /*decode=*/true);
     if (!ids) {
         log_error("engine: decode step failed: {}", ids.error().message);
         for (Sequence* s : batch)
@@ -517,9 +569,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     AM_TRY(gpu::Event done, gpu::Event::create(o.device, /*timing=*/false));
     m.step_done.emplace(std::move(done));
     m.running.reserve(size_t(cap));
+    m.step_batch.reserve(size_t(cap));
     m.step_tokens.reserve(size_t(cap));
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
+    // A dump syncs inside the step, which a graph can't hold.
+    m.use_graphs = o.decode_graphs && o.dump_dir.empty();
     const Stopwatch warm;
     AM_CHECK(m.warm_up());
     const double warm_ms = warm.elapsed_ms();
@@ -555,14 +610,26 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     }
     AM_TRY(MoeExecutor moe, MoeExecutor::create(*m.store, o.device, m.max_step_tokens, lo));
     m.moe.emplace(std::move(moe));
+    const Stopwatch capture;
+    if (m.use_graphs)
+        AM_CHECK(m.capture_decode_graphs());
+    const double capture_ms = capture.elapsed_ms();
 
     // 8. The plan as measured.
     plan.states = uint64_t(cap) * m.states->bytes_per_slot();
     plan.workspace = m.model->step_bytes(m.limits(cap)) + m.moe->scratch_bytes() + m.sampler_dev->bytes();
     plan.cache = m.moe->cache_bytes();
     const int64_t used_final = used();
-    plan.unaccounted = used_final - int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.cache);
+    plan.unaccounted =
+        used_final - int64_t(plan.dense + plan.kv + plan.states + plan.workspace + plan.graphs + plan.cache);
     plan.left = engine_budget - used_final;
+    if (m.use_graphs)
+        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{}, captured in {:.0f} ms; prefill "
+                 "chunks run eagerly",
+                 cap, capture_ms);
+    else
+        log_info("engine: decode steps run eagerly ({})",
+                 o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
     log_info("memory plan: CUDA context {:.2f} GiB (measured, see the budget)", gib(int64_t(plan.context)));
     log_info("memory plan: dense weights {:.2f} GiB (the model's dense tensors)", gib(int64_t(plan.dense)));
     log_info("memory plan: KV {:.2f} GiB ({} tokens x {} QSA layers, the fixed budget)", gib(int64_t(plan.kv)),
@@ -574,6 +641,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              gib(int64_t(plan.workspace)), m.max_step_tokens, cap, plan.kv_tokens,
              mib(int64_t(m.model->step_bytes(m.limits(cap)))), mib(int64_t(m.moe->scratch_bytes())),
              mib(int64_t(m.sampler_dev->bytes())));
+    log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
+             mib(int64_t(plan.graphs)));
     log_info("memory plan: expert cache {:.2f} GiB ({}: {:.2f} GiB was in use after a {:.0f} ms warm-up with the cache "
              "at its {:.2f} GiB floor; floor {:.2f} GiB)",
              gib(int64_t(plan.cache)), o.cache_bytes > 0 ? "set by --debug cache-mib" : "the rest of the budget",
