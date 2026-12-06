@@ -304,6 +304,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         return {};
     };
     moe->set_routed_use_cpu(false);
+    moe->set_prefill_streamed(false);
     AM_CHECK(capture_arm(false, decode_graphs));
     if (cpu_pool.has_value())
         AM_CHECK(capture_arm(true, decode_split_graphs));
@@ -406,8 +407,9 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
     const bool use_cpu = decode && cpu_pool.has_value() && chosen_share >= 0.0f && dump == nullptr;
-    const bool prefill_routed_cpu = !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr &&
-                                    (int(step.tokens.size()) <= moe->stream_cutoff() || !cur_prefill_streamed);
+    const bool prefill_routed_cpu =
+        !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr && !cur_prefill_streamed;
+    moe->set_prefill_streamed(!decode && cur_prefill_streamed);
     if (use_cpu && chosen_share != applied_decode_share) {
         moe->set_decode_fetch_share(chosen_share, stream->get());
         applied_decode_share = chosen_share;
@@ -1453,7 +1455,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.stream->sync();
 
     log_info(
-        "autotune: decode={}, routed prefill={}, stream cutoff={} tokens (cache residency {:.0f}%)",
+        "autotune: decode={}, routed prefill={}, stream cutoff={} tokens ({}, cache residency {:.0f}%)",
         o.decode_fetch_share
             ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug decode-share)")
                                             : std::format("split {:.2f} (--debug decode-share)", *o.decode_fetch_share))
@@ -1461,12 +1463,18 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                    ? std::format("online A/B seeded at {}",
                                  tp.decode_share ? std::format("split {:.2f}", *tp.decode_share) : std::string("plain"))
                    : std::string("plain (autotune off)")),
-        o.routed_fetch_share ? (*o.routed_fetch_share < 0.0f
-                                    ? std::string("GPU-only (--debug routed-share)")
-                                    : std::format("hybrid {:.2f} (--debug routed-share)", *o.routed_fetch_share))
-                             : (m.routed_use_cpu ? std::format("hybrid {:.2f} (from HostProfile)", *tp.routed_share)
-                                                 : std::string("GPU-only (high cache residency)")),
-        init_cutoff, init_residency * 100.0);
+        o.routed_fetch_share
+            ? (*o.routed_fetch_share < 0.0f
+                   ? std::string("GPU-only (--debug routed-share)")
+                   : std::format("hybrid {:.2f} (--debug routed-share)", *o.routed_fetch_share))
+            : (!run_probe || !m.host_profile
+                   ? std::string("GPU-only (autotune off)")
+                   : (m.routed_use_cpu ? std::format("hybrid {:.2f} (from HostProfile)", *tp.routed_share)
+                                       : std::string("GPU-only (high cache residency)"))),
+        init_cutoff,
+        o.stream_cutoff ? "--debug stream-cutoff"
+                        : (m.tune_cutoff ? "online CutoffTuner seeded from HostProfile" : "default, autotune off"),
+        init_residency * 100.0);
 
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
     const Stopwatch capture;

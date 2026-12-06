@@ -398,6 +398,7 @@ struct MoeExecutor::Impl {
     CallScratch prefill_scratch;
 
     // Active double-buffered streaming state across layers of one forward pass.
+    bool force_streamed = false;
     bool stream_active = false;
     int stream_prefetched_layer = -1;
     int stream_prefetched_buf = 0;
@@ -1131,6 +1132,10 @@ int MoeExecutor::stream_cutoff() const {
     return impl_->stream_cutoff;
 }
 
+void MoeExecutor::set_prefill_streamed(bool streamed) {
+    impl_->force_streamed = streamed;
+}
+
 void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
     impl_->decode_use_cpu = use_cpu && impl_->cpu_pool != nullptr;
 }
@@ -1151,7 +1156,8 @@ void MoeExecutor::end_decode_step() {
 }
 
 void MoeExecutor::begin_prefill(int64_t n_tokens, cudaStream_t stream) {
-    if (n_tokens <= impl_->stream_cutoff || !impl_->stream_buf_mapped || impl_->moe_layers.empty())
+    const bool use_streamed = impl_->stream_buf_mapped && (impl_->force_streamed || n_tokens > impl_->stream_cutoff);
+    if (!use_streamed || impl_->moe_layers.empty())
         return;
     impl_->prefill_fence->record(stream);
     impl_->prefill_fence->make_wait(*impl_->copy_stream);
@@ -1195,7 +1201,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
 
     // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with hit-D2D + H2D misses).
     // Never mutates the decode expert cache tables.
-    if (n_tokens > impl_->stream_cutoff && impl_->stream_buf_mapped) {
+    if (impl_->stream_buf_mapped && (impl_->force_streamed || n_tokens > impl_->stream_cutoff)) {
         int cur = 0;
         if (impl_->stream_active && impl_->stream_prefetched_layer == layer) {
             cur = impl_->stream_prefetched_buf;

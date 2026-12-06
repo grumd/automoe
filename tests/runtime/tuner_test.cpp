@@ -165,4 +165,50 @@ TEST_CASE("tuner: CutoffTuner converges to linear crossover and respects warmup 
 
     // Subsequent observation at the same lines hits the 5% deadband -> no churn.
     CHECK(!tuner.observe_chunk(512, true, routed_ms(512)));
+
+    // Large streamed chunks (> hi_, e.g. 16384) must be accepted for fitting while cutoff stays clamped to [lo, hi].
+    am::CutoffTuner large(2048, 512, 4096);
+    CHECK(!large.observe_chunk(16384, false, streamed_ms(16384))); // warmup
+    large.observe_chunk(4096, false, streamed_ms(4096));
+    large.observe_chunk(16384, false, streamed_ms(16384));
+    // With a fitted streamed line, use_routed(1536) no longer needs to probe streamed below cutoff.
+    CHECK(large.use_routed(1536));
+}
+
+TEST_CASE("tuner: ShareTuner RECHECK backoff doubles up to 8x when settled") {
+    // Plain is always fastest (7.0 ms vs 10.0 ms for any split), so search settles quickly.
+    auto latency = [](std::optional<float> arm) -> double { return !arm.has_value() ? 7.0 : 10.0; };
+    am::ShareTuner tuner(am::ShareTuner::kPlainIndex);
+
+    // Exhaust initial 3 candidates (0.25, 0.12, 0.50); fast-fail triggers on block 1 (10.0 > 1.2 * 7.0), 16 steps each.
+    run_share_steps(tuner, 48, latency);
+    CHECK(!tuner.current().has_value());
+
+    // Measure idle steps until each recheck triggers (arm() switches away from plain during probe block 1).
+    auto steps_until_recheck = [&]() -> int {
+        int idle = 0;
+        // Wait until a probe arm (!= plain) appears.
+        while (idle < 20000) {
+            if (tuner.arm().has_value())
+                break;
+            tuner.observe_step(7.0);
+            ++idle;
+        }
+        // Finish the 3 fast-fail candidates (minus the 8 cur steps already observed before arm() switched).
+        // Run until we've stepped past all 3 candidates (3 * 16 - 8 = 40 steps).
+        run_share_steps(tuner, 40, latency);
+        return idle;
+    };
+
+    // Wait intervals double: 1024, 2048, 4096, 8192, then cap at 8 * 1024 = 8192.
+    const int w1 = steps_until_recheck();
+    const int w2 = steps_until_recheck();
+    const int w3 = steps_until_recheck();
+    const int w4 = steps_until_recheck();
+    const int w5 = steps_until_recheck();
+    CHECK(w1 == am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
+    CHECK(w2 == 2 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
+    CHECK(w3 == 4 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
+    CHECK(w4 == 8 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
+    CHECK(w5 == 8 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
 }

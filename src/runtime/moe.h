@@ -142,6 +142,8 @@ public:
     // Token threshold above which prefill switches from routed to double-buffered streaming.
     void set_stream_cutoff(int cutoff);
     int stream_cutoff() const;
+    // Forces double-buffered streaming on the next prefill step (e.g. when CutoffTuner probes streamed below cutoff).
+    void set_prefill_streamed(bool streamed);
     // Selects whether decode steps (n_tokens <= max_decode_tokens) enqueue the CPU-split arm or plain arm.
     void set_decode_use_cpu(bool use_cpu);
     // Prepares the CPU mailbox(es) for a step (`step_seq` >= 1) and wakes the CPU pool if `use_cpu` is true.

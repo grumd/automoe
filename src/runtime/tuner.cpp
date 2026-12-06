@@ -163,8 +163,6 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     double conc_h2d_us = prof.fetch_us;
     double conc_cpu_us = prof.cpu_us;
     {
-        for (int j = 0; j < top_k; ++j)
-            ids[size_t(j)] = (cursor + j) % n_expert;
         std::thread cpu_t([&] {
             const Stopwatch sw;
             for (int r = 0; r < 4; ++r) {
@@ -400,7 +398,7 @@ bool CutoffTuner::use_routed(int tokens) {
 }
 
 bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
-    if (tokens < lo_ || tokens > hi_)
+    if (tokens <= 0)
         return false;
     bool& warm = routed ? warm_routed_ : warm_streamed_;
     if (!warm) {
