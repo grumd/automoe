@@ -610,3 +610,42 @@ TEST_CASE("engine: elastic prefill borrow returns 100% of chunks before decode a
     const Output graphed = run_case(/*graphs=*/true);
     CHECK(graphed.tokens == eager.tokens);
 }
+
+TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk and eager decode") {
+    TinyFixture fx;
+    // Prompt of 95 tokens:
+    // - single-chunk engine (max_chunk = 128) runs 1 prefill chunk (no read-ahead)
+    // - multi-chunk engine (max_chunk = 16) runs 6 prefill chunks (exercises ping-pong ple_ahead_buf[0/1])
+    //   both with decode_graphs = true (in-graph PLE doorbell wait) and decode_graphs = false.
+    const std::vector<int32_t> prompt = prompt_of(95, 11);
+    const std::vector<int32_t> second = prompt_of(45, 29);
+
+    const auto run_single = [&](const std::vector<int32_t>& p, int max_chunk, bool graphs) {
+        Running r(fx.create({.max_seqs = 2, .max_context = 512, .max_chunk = max_chunk, .decode_graphs = graphs}));
+        const Output out = collect(*r.submit(greedy(p, 20)));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.tokens.size() == 20);
+        return out.tokens;
+    };
+
+    const auto ref_single_chunk = run_single(prompt, /*max_chunk=*/128, /*graphs=*/false);
+    const auto multi_chunk_eager = run_single(prompt, /*max_chunk=*/16, /*graphs=*/false);
+    const auto multi_chunk_graph = run_single(prompt, /*max_chunk=*/16, /*graphs=*/true);
+    CHECK(multi_chunk_eager == ref_single_chunk);
+    CHECK(multi_chunk_graph == ref_single_chunk);
+
+    // Concurrent multi-chunk prefill interleaved with decode steps: read-ahead must survive decode interleaving
+    // and produce bit-identical tokens to eager.
+    const auto run_concurrent = [&](bool graphs) {
+        Running r(fx.create(
+            {.max_seqs = 2, .max_context = 512, .max_chunk = 16, .concurrent_max_chunk = 16, .decode_graphs = graphs}));
+        auto a = r.submit(greedy(prompt, 16));
+        auto b = r.submit(greedy(second, 16));
+        return std::pair{collect(*a).tokens, collect(*b).tokens};
+    };
+    const auto [ea, eb] = run_concurrent(/*graphs=*/false);
+    const auto [ga, gb] = run_concurrent(/*graphs=*/true);
+    CHECK(ga == ea);
+    CHECK(gb == eb);
+    CHECK(ga == std::vector<int32_t>(ref_single_chunk.begin(), ref_single_chunk.begin() + 16));
+}

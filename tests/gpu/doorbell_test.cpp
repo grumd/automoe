@@ -107,3 +107,46 @@ TEST_CASE("doorbell: graph replays get the step sequence patched in") {
     CHECK(to_cpu.load() == kSteps);
     CHECK(to_gpu.load() == kSteps);
 }
+
+TEST_CASE("doorbell: probe_memops succeeds on device 0") {
+    CHECK(probe_memops(0).ok());
+}
+
+TEST_CASE("doorbell: cudaStream_t gpu_wait overload inside captured graph patches across replays") {
+    constexpr size_t n = 1024;
+    Doorbell db = must(Doorbell::create());
+    Stream s = must(Stream::create(0));
+    PinnedBuffer in_buf = must(PinnedBuffer::create(n * sizeof(uint32_t)));
+    PinnedBuffer out_buf = must(PinnedBuffer::create(n * sizeof(uint32_t)));
+    DeviceBuffer tmp = must(DeviceBuffer::create(0, n * sizeof(uint32_t)));
+    auto* in = as<uint32_t>(in_buf.host());
+    auto* out = as<uint32_t>(out_buf.host());
+    std::fill(in, in + n, 0);
+    std::fill(out, out + n, 0);
+
+    // Capture using the raw cudaStream_t overload (as Qwen4::enqueue does for PLE).
+    Graph::begin_capture(s);
+    db.gpu_wait(s.get(), 1);
+    am::test::copy_u32(s.get(), as<uint32_t>(tmp.data()), as<uint32_t>(in_buf.device_ptr()), n);
+    copy_async(out_buf.host(), tmp.data(), n * sizeof(uint32_t), s);
+    Graph graph = must(Graph::end_capture(s));
+
+    for (uint64_t seq : {uint64_t(1), uint64_t(2), uint64_t(3)}) {
+        Event done = must(Event::create(0, false));
+        graph.launch(s, seq);
+        done.record(s);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_FALSE(done.done()); // blocked on doorbell seq
+
+        for (size_t i = 0; i < n; ++i)
+            in[i] = uint32_t(seq * 10000 + i);
+        db.cpu_ring(seq);
+        done.sync();
+
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i)
+            bad += out[i] != uint32_t(seq * 10000 + i);
+        CHECK(bad == 0);
+    }
+    CHECK(db.load() == 3);
+}
