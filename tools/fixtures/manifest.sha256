@@ -30,5 +30,14 @@ b04b2743697b248ec69dd1fb84203464b7613f782f054993e527b21a0839125b  fixtures/qwen4
 f843ab6a0b01b5263d0fcfd9da641a2023e313533b71ea81ba4eed6baf1698e5  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/run.txt
 53c8b0d1ae7fd7282a94ca1959e9f282dff55eadd311a2696a49c739b9396a93  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/tensors.bin
 0284fd0adf100333779f78679a46023841c50eb092036abeba74ef4679186b42  fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/short/tokens.txt
+7b3020a3c6a26bd3917d651d94686a9b7b7329820763a94780f65ebf6ab68e95  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/reasoning_low.json
+fb50ad505ab70c3b0499bfee18b98236a915ad962b96b36cb7a7ab026ea359c5  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/reasoning_off.json
+ab5cc4915281af7a980baafcc4ba278b840aa95b6348abf6ea7653796d4828a9  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/reasoning_on.json
+aaff1a8e199649dba38e51f2746419a6d88aae6914894c6180b31e518d5b18af  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/run.txt
+630ea1112bbb48bd72c5d5fbffdb050c84418a10b848bbc848466bc9a7d99a0f  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/tool_after_reasoning.json
+1de1c1b84ada106b8d8049fac250f87eb3f3ea0361aee18b5ccceef165f8ca4b  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/tool_multiline.json
+71f633b1c7b1ad99b896bedc81dc009ddb2323b5d209936ff49c529f58506bbe  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/tool_parallel.json
+cb93ccffbd06cb753c306f24dbe818f0d1640ac6230175b6a4edd32b83180657  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/tool_single.json
+316494463be93538dd3ff02b0ad09a1eb24b72f6f5732b7d6b28555bc03f6040  fixtures/qwen4-35b-a3b-ud-q4_k_xl/parser/tool_typed.json
 a3b68af659632da7ec5cb7fc29f6ee6345635d96364d217eff53ca0b83a98593  fixtures/qwen4-35b-a3b-ud-q4_k_xl/tokenizer/tokens_plain.txt
 047edd1b63f042bf7df892deba63832523839ad2b76174cae9754201d3835039  fixtures/qwen4-35b-a3b-ud-q4_k_xl/tokenizer/tokens_special.txt

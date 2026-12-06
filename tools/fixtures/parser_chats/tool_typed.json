@@ -1,0 +1,49 @@
+{
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "set_alarm",
+        "description": "Set an alarm.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "hour": {
+              "type": "integer",
+              "description": "Hour, 0-23"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "options": {
+              "type": "object",
+              "description": "Extra options",
+              "properties": {
+                "snooze_minutes": {
+                  "type": "integer"
+                },
+                "label": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": [
+            "hour",
+            "enabled",
+            "options"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Set an enabled alarm for 7 in the morning with a 5 minute snooze, labelled work."
+    }
+  ]
+}
