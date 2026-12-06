@@ -22,6 +22,11 @@ struct SeqSlice {
     int64_t start_pos = 0;                    // position of the first token
     std::span<const int32_t> kv_pages;        // pages covering [0, start_pos + n_tokens)
     std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at pos 0)
+    // Prefill only (prefix cache): the GDN and PLE state after the tokens before position snapshot_pos also goes to
+    // snapshot_slot. A chunk of one sequence with at least 64 tokens, snapshot_pos - start_pos a multiple of 64 in
+    // (0, n_tokens] (ARCHITECTURE.md 4). -1 when unused.
+    int snapshot_slot = -1;
+    int64_t snapshot_pos = -1;
 };
 
 struct StepPlan {
@@ -37,6 +42,8 @@ struct StepShape {
     int n_seq_tokens = 0;
     int64_t max_context = 0; // bound for context-sized launches (the indexer): at least every sequence's context
     bool all_logits = false;
+    int snapshot_slot = -1;       // the staged prefill's snapshot slot (SeqSlice), -1 for none and in decode graphs
+    int64_t snapshot_tokens = -1; // the snapshot position, in tokens into the step
 };
 
 // The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never

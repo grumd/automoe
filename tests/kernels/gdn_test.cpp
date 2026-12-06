@@ -1,6 +1,7 @@
 // GDN kernel functional tests:
-// - gdn_chunked snapshot_pos at x64 boundaries (64 and 128 inside a 192-token chunk) matches running a 64- or
-//   128-token prefix alone.
+// - gdn_chunked snapshot_pos at x64 boundaries (64 and 128 inside a 192-token chunk, and 192 at its end) matches
+//   running that prefix alone.
+// - gdn_conv_silu's snapshot is bit-identical to the history after a chunk ending at the snapshot.
 // - Zero-token / zero-seq guards on all GDN entry points.
 
 #include "../gpu/gpu_test.h"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <doctest.h>
+#include <utility>
 #include <vector>
 
 using namespace am;
@@ -74,7 +76,7 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 
 } // namespace
 
-TEST_CASE("gdn_chunked snapshot_pos at 64 and 128 inside a 192-token chunk matches prefix-only run") {
+TEST_CASE("gdn_chunked snapshot_pos at 64, 128 and 192 of a 192-token chunk matches prefix-only run") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -107,7 +109,7 @@ TEST_CASE("gdn_chunked snapshot_pos at 64 and 128 inside a 192-token chunk match
     auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
     auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * n_v_heads * head_dim) * sizeof(float)));
 
-    for (int64_t snap_pos : {int64_t(64), int64_t(128)}) {
+    for (int64_t snap_pos : {int64_t(64), int64_t(128), int64_t(192)}) {
         CAPTURE(snap_pos);
 
         // Full 192-token run with snapshot at snap_pos.
@@ -156,16 +158,84 @@ TEST_CASE("gdn_chunked snapshot_pos at 64 and 128 inside a 192-token chunk match
     }
 }
 
+TEST_CASE("gdn_conv_silu snapshot at P is bit-identical to the history after a chunk ending at P") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_seqs = 2;
+    constexpr int64_t conv_dim = 384;
+    constexpr int64_t in_stride = conv_dim + 32; // strided [QKV | Z] input
+    const std::vector<int32_t> slot_ids{2, 0};
+    auto d_slots = upload(slot_ids, stream);
+
+    // T > 32 runs the long prefill kernels, T <= 32 the short one; d_conv 3 runs the general kernel.
+    const std::pair<int64_t, int64_t> shapes[] = {{96, 4}, {20, 4}, {40, 3}};
+    for (const auto& shape : shapes) {
+        const int64_t T = shape.first;
+        const int64_t d_conv = shape.second;
+        const int64_t hist = d_conv - 1;
+        const int64_t slot_stride = hist * conv_dim + 64;
+        const auto x = random_range(size_t(n_seqs * T * in_stride), 201 + T, -1.0f, 1.0f);
+        const auto w = random_range(size_t(conv_dim * d_conv), 202, -1.0f, 1.0f);
+        const auto init_state = random_range(size_t(3 * slot_stride), 203, -1.0f, 1.0f);
+        auto d_x = upload(x, stream);
+        auto d_w = upload(w, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * conv_dim) * sizeof(float)));
+
+        // The chunk without a snapshot: its outputs and final history must not change when one is taken.
+        auto d_state_plain = upload(init_state, stream);
+        kernels::gdn_conv_silu(as<float>(d_x.data()), in_stride, as<float>(d_w.data()), as<float>(d_state_plain.data()),
+                               slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, 0, 0, -1,
+                               nullptr, 0, n_seqs, T, conv_dim, d_conv, stream.get());
+        const auto out_plain = download<float>(d_out, size_t(n_seqs * T * conv_dim), stream);
+        const auto state_plain = download<float>(d_state_plain, init_state.size(), stream);
+
+        // At the chunk end, deep inside it, and closer to the chunk start than the history (old history mixed in).
+        for (const int64_t P : {T, T / 2 + 1, int64_t(1), hist - 1}) {
+            CAPTURE(T);
+            CAPTURE(d_conv);
+            CAPTURE(P);
+            const int64_t snap_stride = hist * conv_dim + 128;
+            auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * snap_stride) * sizeof(float)));
+            auto d_state = upload(init_state, stream);
+            kernels::gdn_conv_silu(as<float>(d_x.data()), in_stride, as<float>(d_w.data()), as<float>(d_state.data()),
+                                   slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, 0, 0, P,
+                                   as<float>(d_snap.data()), snap_stride, n_seqs, T, conv_dim, d_conv, stream.get());
+            CHECK(download<float>(d_out, size_t(n_seqs * T * conv_dim), stream) == out_plain);
+            CHECK(download<float>(d_state, init_state.size(), stream) == state_plain);
+            const auto snap = download<float>(d_snap, size_t(n_seqs * snap_stride), stream);
+
+            // The reference: a chunk of the first P tokens, then the slot's history.
+            std::vector<float> x_p(size_t(n_seqs * P * in_stride));
+            for (int64_t s = 0; s < n_seqs; ++s)
+                std::memcpy(x_p.data() + s * P * in_stride, x.data() + s * T * in_stride,
+                            size_t(P * in_stride) * sizeof(float));
+            auto d_xp = upload(x_p, stream);
+            auto d_ref = upload(init_state, stream);
+            kernels::gdn_conv_silu(as<float>(d_xp.data()), in_stride, as<float>(d_w.data()), as<float>(d_ref.data()),
+                                   slot_stride, as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr, 0, 0, -1,
+                                   nullptr, 0, n_seqs, P, conv_dim, d_conv, stream.get());
+            const auto ref = download<float>(d_ref, init_state.size(), stream);
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const auto* got = snap.data() + s * snap_stride;
+                const auto* want = ref.data() + slot_ids[size_t(s)] * slot_stride;
+                CHECK(std::equal(got, got + hist * conv_dim, want));
+            }
+        }
+    }
+}
+
 TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     kernels::gdn_gates(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0, 32, stream.get());
-    kernels::gdn_conv_silu(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 4, 128, 4,
-                           stream.get());
-    kernels::gdn_conv_silu(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 2, 0, 128, 4,
-                           stream.get());
+    kernels::gdn_conv_silu(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 0, 4, 128,
+                           4, stream.get());
+    kernels::gdn_conv_silu(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 2, 0, 128,
+                           4, stream.get());
     kernels::gdn_recurrent(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                            0, 0, 0, 4, 8, 4, 64, stream.get());
     kernels::gdn_chunked(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, -1,

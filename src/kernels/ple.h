@@ -36,9 +36,13 @@ void ple_gate(const float* key, const float* query, const float* value, float* g
 // - Verify mode (stash_conv_out != nullptr): leaves conv_state untouched and writes the post-step [hist, channels]
 //   history after each token w in [0, n_seq_tokens) into
 //   stash_conv_out + (seq * stash_max_width + w) * stash_entry_stride.
+// - Optional snapshot (prefix cache): when snapshot_pos is in (0, n_seq_tokens], writes the [hist, channels] history
+//   at snapshot_pos tokens into each seq's chunk (the inputs before it, older ones from the slot's history before the
+//   chunk) into snapshot_out + seq * snapshot_slot_stride. Pass snapshot_pos = -1 when unused.
 void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, int64_t conv_state_slot_stride,
                    const int32_t* slot_ids, float* conv_out, const float* gated, float* residual, float* stash_conv_out,
-                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens,
-                   int64_t channels, int64_t kernel_size, int64_t dilation, cudaStream_t stream);
+                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
+                   int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t channels,
+                   int64_t kernel_size, int64_t dilation, cudaStream_t stream);
 
 } // namespace am::kernels

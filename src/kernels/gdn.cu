@@ -9,6 +9,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/conv_history.cuh"
 #include "kernels/gdn.h"
 #include "kernels/quant/common.cuh"
 
@@ -801,8 +802,9 @@ void gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride, c
 
 void gdn_conv_silu(const float* qkv_in, int64_t qkv_in_stride, const float* weight, float* conv_state,
                    int64_t conv_state_slot_stride, const int32_t* slot_ids, float* qkv_out, float* stash_conv_out,
-                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens,
-                   int64_t conv_dim, int64_t d_conv, cudaStream_t stream) {
+                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
+                   int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t conv_dim, int64_t d_conv,
+                   cudaStream_t stream) {
     if (n_seqs <= 0 || n_seq_tokens <= 0)
         return;
     if (conv_dim <= 0 || d_conv < 2)
@@ -812,6 +814,12 @@ void gdn_conv_silu(const float* qkv_in, int64_t qkv_in_stride, const float* weig
         fatal("gdn_conv_silu: qkv_in_stride {} < conv_dim {}", in_stride, conv_dim);
     if (stash_conv_out != nullptr && stash_max_width < n_seq_tokens)
         fatal("gdn_conv_silu: stash_max_width {} < n_seq_tokens {}", stash_max_width, n_seq_tokens);
+
+    // Before the conv kernels below, which overwrite the slot's history.
+    if (snapshot_pos != -1)
+        conv_history_snapshot("gdn_conv_silu snapshot", qkv_in, in_stride, conv_state, conv_state_slot_stride, slot_ids,
+                              snapshot_out, snapshot_slot_stride, n_seqs, n_seq_tokens, snapshot_pos, conv_dim,
+                              d_conv - 1, stream);
 
     const unsigned ch_blocks = unsigned((conv_dim + kConvBlockSize - 1) / kConvBlockSize);
 

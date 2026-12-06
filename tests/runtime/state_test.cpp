@@ -251,8 +251,8 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
     // 1. Run non-mutating verify pass (conv + recurrent) into scratch.
     kernels::gdn_conv_silu(as<float>(d_qkv_in.data()), conv_dim, as<float>(d_conv_w.data()), slots.gdn_conv_base(0),
                            slots.gdn_conv_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_qkv_out.data()),
-                           scratch.gdn_conv_base(0), scratch.entry_stride(), W, n_seqs, W, conv_dim, d_conv,
-                           stream.get());
+                           scratch.gdn_conv_base(0), scratch.entry_stride(), W, -1, nullptr, 0, n_seqs, W, conv_dim,
+                           d_conv, stream.get());
 
     // Normalize q and k slices of qkv_out on host for simplicity (same q, k fed to step-by-step reference).
     auto qkv_post = download_ptr(as<float>(d_qkv_out.data()), size_t(n_seqs * W * conv_dim), stream);
@@ -304,8 +304,8 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
             const int64_t tok = int64_t(s) * W + w;
             kernels::gdn_conv_silu(as<float>(d_qkv_in.data()) + tok * conv_dim, conv_dim, as<float>(d_conv_w.data()),
                                    ref_slots.gdn_conv_base(0), ref_slots.gdn_conv_slot_stride(),
-                                   as<int32_t>(d_one_slot.data()), as<float>(d_ref_qkv_out.data()), nullptr, 0, 0, 1, 1,
-                                   conv_dim, d_conv, stream.get());
+                                   as<int32_t>(d_one_slot.data()), as<float>(d_ref_qkv_out.data()), nullptr, 0, 0, -1,
+                                   nullptr, 0, 1, 1, conv_dim, d_conv, stream.get());
             kernels::gdn_recurrent(as<float>(d_q.data()) + tok * key_dim, 0, as<float>(d_k.data()) + tok * key_dim, 0,
                                    as<float>(d_v.data()) + tok * value_dim, 0, as<float>(d_g.data()) + tok * n_v_heads,
                                    as<float>(d_beta.data()) + tok * n_v_heads, ref_slots.gdn_state_base(0),
@@ -602,8 +602,8 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
     // Verify pass: must NOT mutate committed slots.
     kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), slots.ple_conv_base(0),
                            slots.ple_conv_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr,
-                           nullptr, scratch.ple_conv_base(0), scratch.entry_stride(), scratch.max_width(), n_seqs, W, C,
-                           K, D, stream.get());
+                           nullptr, scratch.ple_conv_base(0), scratch.entry_stride(), scratch.max_width(), -1, nullptr,
+                           0, n_seqs, W, C, K, D, stream.get());
 
     for (int s = 0; s < n_seqs; ++s) {
         const auto cur =
@@ -624,8 +624,8 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
             const float* xt = as<float>(d_x.data()) + (int64_t(s) * W + t) * C;
             kernels::ple_conv_silu(xt, as<uint16_t>(d_w.data()), ref_slots.ple_conv_base(0),
                                    ref_slots.ple_conv_slot_stride(), as<int32_t>(d_one_slot.data()),
-                                   as<float>(d_ref_out.data()), nullptr, nullptr, nullptr, 0, 0, 1, 1, C, K, D,
-                                   stream.get());
+                                   as<float>(d_ref_out.data()), nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, 1,
+                                   C, K, D, stream.get());
         }
         const auto got =
             download_ptr(slots.ple_conv_base(0) + int64_t(slot_ids[size_t(s)]) * slots.ple_conv_slot_stride(),
@@ -757,6 +757,51 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         must(st.resize(0));
         CHECK(st.mapped_bytes() == 0);
         CHECK(chunks.free_chunks() == total_chunks);
+    }
+}
+
+TEST_CASE("KvPool and StateSlots allocate the lowest free id, so held ids pack low and an idle shrink stops above "
+          "the highest one") {
+    gpu::set_device(0);
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    const KvGeometry geom{
+        .n_attn_layers = 1, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
+    KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/64, /*initial_pages=*/8));
+    const StateLayout layout{
+        .n_gdn_layers = 1, .gdn_state_elems = 4096, .gdn_conv_elems = 64, .n_ple_layers = 1, .ple_conv_elems = 64};
+    StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/16, /*initial_slots=*/8));
+
+    const auto check_pool = [](auto& pool, int n) {
+        std::vector<int> ids;
+        for (int i = 0; i < n; ++i)
+            ids.push_back(pool.allocate());
+        for (int i = 0; i < n; ++i)
+            CHECK(ids[size_t(i)] == i);
+        // Released in any order, ids come back lowest first.
+        for (int id : {5, 1, 6, 3})
+            pool.release(id);
+        CHECK(pool.allocate() == 1);
+        CHECK(pool.allocate() == 3);
+        pool.release(0);
+        CHECK(pool.allocate() == 0);
+        CHECK(pool.allocate() == 5);
+        CHECK(pool.allocate() == 6);
+        // Hold only ids 0 and 2: the pool shrinks to 3, not below, and then grows back with ids 3.. reused in order.
+        for (int id : {1, 3, 4, 5, 6, 7})
+            pool.release(id);
+        CHECK(!pool.resize(2).ok());
+        must(pool.resize(3));
+        CHECK(pool.allocate() == 1);
+        CHECK(pool.allocate() == -1);
+        must(pool.resize(6));
+        CHECK(pool.allocate() == 3);
+        CHECK(pool.allocate() == 4);
+    };
+    SUBCASE("KvPool") {
+        check_pool(kv, 8);
+    }
+    SUBCASE("StateSlots") {
+        check_pool(st, 8);
     }
 }
 

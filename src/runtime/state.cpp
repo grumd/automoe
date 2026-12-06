@@ -85,6 +85,12 @@ Result<SlotOffsets> compute_offsets(const StateLayout& layout) {
     return o;
 }
 
+// Free lists are sorted descending, so allocate() pops the lowest free id: held ids pack low and an idle shrink can
+// stop just above the highest one (ARCHITECTURE.md 4, prefix cache).
+void insert_free(std::vector<int>& free_list, int id) {
+    free_list.insert(std::upper_bound(free_list.begin(), free_list.end(), id, std::greater<>()), id);
+}
+
 Result<gpu::ChunkPool> create_private_pool(int device, size_t min_bytes) {
     AM_TRY(const auto devices, gpu::list_devices());
     if (device < 0 || device >= int(devices.size()))
@@ -322,7 +328,7 @@ void KvPool::release(int page) {
         fatal("KvPool::release: page {} is not allocated", page);
     impl_->in_use[size_t(page)] = 0;
     --impl_->used_pages;
-    impl_->free_list.push_back(page);
+    insert_free(impl_->free_list, page);
 }
 
 PageLocation KvPool::location(int page) const {
@@ -539,7 +545,7 @@ void StateSlots::release(int slot) {
         fatal("StateSlots::release: slot {} is not allocated", slot);
     impl_->in_use[size_t(slot)] = 0;
     --impl_->used_slots;
-    impl_->free_list.push_back(slot);
+    insert_free(impl_->free_list, slot);
 }
 
 float* StateSlots::gdn_state_base(int gdn_layer) const {

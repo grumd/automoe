@@ -40,6 +40,8 @@ namespace {
 
 constexpr uint64_t kTensorAlign = 256; // every dense tensor starts 256-byte aligned in the arena
 constexpr size_t kScratchAlign = 256;
+// gdn_chunked's chunk: it runs for one sequence of at least this many tokens, and its snapshots land on multiples.
+constexpr int64_t kGdnChunkTokens = 64;
 
 double gib(uint64_t bytes) {
     return double(bytes) / double(1ull << 30);
@@ -240,6 +242,8 @@ struct StepMeta {
     const int32_t* d_seq_ids = nullptr;
     const int32_t* d_slot_ids = nullptr;
     const int32_t* d_page_table = nullptr;
+    int snapshot_slot = -1;
+    int64_t snapshot_tokens = -1;
 };
 
 // Matmul workspaces cover every call with up to n_tokens tokens (kernels.h).
@@ -293,7 +297,7 @@ size_t compute_step_ws(const Qwen4Config& c, const Qwen4Weights& w, const StepLi
     const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
     size_t ws = compute_max_matmul_ws(c, w, L.max_tokens);
     for (int64_t t = 1; t <= L.max_tokens; ++t) {
-        if (has_gdn && t >= 64) // gdn_chunked runs for one sequence of at least 64 tokens
+        if (has_gdn && t >= kGdnChunkTokens) // gdn_chunked runs for one sequence of at least one chunk
             ws = std::max(ws, kernels::gdn_chunked_workspace_bytes(1, t, c.ssm_n_v_head, c.ssm_state));
         if (has_qsa)
             ws = std::max(ws, kernels::qsa_attend_workspace_bytes(t, c.n_head, c.n_head_kv, c.head_dim, n_sel_max));
@@ -530,10 +534,26 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         return make_error("Qwen4::forward: sum of seq n_tokens ({}) != plan.tokens.size() ({})", n_seqs * n_seq_tokens,
                           T);
     const StepLimits& lim = scratch.limits;
-    const StepShape shape{.n_seqs = int(n_seqs),
-                          .n_seq_tokens = int(n_seq_tokens),
-                          .max_context = max_context,
-                          .all_logits = plan.all_logits};
+    StepShape shape{.n_seqs = int(n_seqs),
+                    .n_seq_tokens = int(n_seq_tokens),
+                    .max_context = max_context,
+                    .all_logits = plan.all_logits};
+    for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
+        const SeqSlice& sl = plan.seqs[size_t(s_idx)];
+        if (sl.snapshot_slot < 0 && sl.snapshot_pos < 0)
+            continue;
+        const int64_t at = sl.snapshot_pos - sl.start_pos;
+        if (n_seqs != 1 || n_seq_tokens < kGdnChunkTokens || at <= 0 || at > n_seq_tokens ||
+            at % kGdnChunkTokens != 0 || sl.snapshot_slot < 0 || sl.snapshot_slot == sl.state_slot ||
+            (rt != nullptr && sl.snapshot_slot >= rt->states->n_slots()))
+            return make_error(
+                "Qwen4::forward: a snapshot at position {} into slot {} needs one sequence of at least {} "
+                "tokens, a position a multiple of {} into its chunk [{}, {}), and another valid slot",
+                sl.snapshot_pos, sl.snapshot_slot, kGdnChunkTokens, kGdnChunkTokens, sl.start_pos,
+                sl.start_pos + n_seq_tokens);
+        shape.snapshot_slot = sl.snapshot_slot;
+        shape.snapshot_tokens = at;
+    }
     if (page_table_stride > scratch.max_pages)
         return make_error("Qwen4::forward: step needs {} KV pages, reserved max_pages is {}", page_table_stride,
                           scratch.max_pages);
@@ -648,6 +668,8 @@ StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, 
     meta.page_table_stride = scratch.max_pages;
     meta.n_out = shape.all_logits ? meta.T : meta.n_seqs;
     meta.all_logits = shape.all_logits;
+    meta.snapshot_slot = shape.snapshot_slot;
+    meta.snapshot_tokens = shape.snapshot_tokens;
     int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
     const size_t bytes =
         layout_meta(b.meta_dev, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &pos, &seq, &slot, &pt);
@@ -684,10 +706,13 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     kernels::rms_norm(residual, pw.norm_query.f32(), b.ple_qry, T * hc, c.n_embd, hc, c.rms_eps, stream);
     kernels::ple_gate(b.ple_key, b.ple_qry, b.ple_val, b.ple_gated, nullptr, T, hc, c.n_embd, stream);
     kernels::rms_norm(b.ple_gated, pw.norm_conv.f32(), b.ple_conv_in, T * hc, c.n_embd, hc, c.rms_eps, stream);
+    float* conv_snap = meta.snapshot_slot < 0
+                           ? nullptr
+                           : rt.states->ple_conv_base(ple_idx) + meta.snapshot_slot * rt.states->ple_conv_slot_stride();
     kernels::ple_conv_silu(b.ple_conv_in, static_cast<const uint16_t*>(pw.conv1d.data),
                            rt.states->ple_conv_base(ple_idx), rt.states->ple_conv_slot_stride(), meta.d_slot_ids,
-                           nullptr, b.ple_gated, residual, nullptr, 0, 0, meta.n_seqs, meta.n_seq_tokens, hc_dim,
-                           c.ple_conv_kernel, c.ple_ngram, stream);
+                           nullptr, b.ple_gated, residual, nullptr, 0, 0, meta.snapshot_tokens, conv_snap, 0,
+                           meta.n_seqs, meta.n_seq_tokens, hc_dim, c.ple_conv_kernel, c.ple_ngram, stream);
 }
 
 void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_idx, const ModelRuntime& rt,
@@ -723,9 +748,13 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
         kernels::matmul(gw.beta_alpha.view(), b.x, b.gdn_ba, T, ws, stream);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
+        float* conv_snap = meta.snapshot_slot < 0 ? nullptr
+                                                  : rt.states->gdn_conv_base(gdn_idx) +
+                                                        meta.snapshot_slot * rt.states->gdn_conv_slot_stride();
         kernels::gdn_conv_silu(b.gdn_qkvz, qkvz_stride, gw.conv1d.f32(), rt.states->gdn_conv_base(gdn_idx),
                                rt.states->gdn_conv_slot_stride(), meta.d_slot_ids, b.gdn_conv, nullptr, 0, 0,
-                               meta.n_seqs, meta.n_seq_tokens, conv_dim, c.ssm_conv_kernel, stream);
+                               meta.snapshot_tokens, conv_snap, 0, meta.n_seqs, meta.n_seq_tokens, conv_dim,
+                               c.ssm_conv_kernel, stream);
 
         // q/k L2 norm directly from strided [Q | K | V] per token
         const float eps_l2 = c.rms_eps / float(c.ssm_state);
@@ -739,11 +768,14 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
                           stream);
 
         const float* v_ptr = b.gdn_conv + 2 * key_dim;
-        if (meta.n_seqs == 1 && meta.n_seq_tokens >= 64) {
+        if (meta.n_seqs == 1 && meta.n_seq_tokens >= kGdnChunkTokens) {
+            float* state_snap = meta.snapshot_slot < 0 ? nullptr
+                                                       : rt.states->gdn_state_base(gdn_idx) +
+                                                             meta.snapshot_slot * rt.states->gdn_state_slot_stride();
             kernels::gdn_chunked(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
                                  rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),
-                                 meta.d_slot_ids, b.gdn_out, -1, nullptr, 0, meta.n_seqs, meta.n_seq_tokens,
-                                 c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, ws, stream);
+                                 meta.d_slot_ids, b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
+                                 meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, ws, stream);
         } else {
             kernels::gdn_recurrent(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
                                    rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),

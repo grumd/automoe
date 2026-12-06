@@ -68,7 +68,7 @@ public:
     uint16_t* idx_pool_base(int attn_layer) const;
     int64_t idx_pool_page_stride() const;
 
-    int allocate(); // -1 when full
+    int allocate(); // the lowest free page, -1 when full
     void release(int page);
     PageLocation location(int page) const;
 
@@ -138,7 +138,7 @@ public:
     // >= n_slots is currently allocated.
     Status resize(int n_slots);
 
-    int allocate(); // -1 when full
+    int allocate(); // the lowest free slot, -1 when full
     void release(int slot);
 
     // Typed per-layer base pointers; slot s is at base(l) + s * *_slot_stride().
