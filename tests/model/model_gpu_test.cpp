@@ -150,6 +150,42 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
         bad_rt.moe = nullptr;
         CHECK(!q.forward(bad, bad_rt, stream.get()));
         CHECK(!q.forward(bad, rt, stream.get())); // missing KV page
+
+        // Without reserve(), and beyond the reserved limits: an error, never an allocation.
+        const int32_t page[1] = {0};
+        bad.seqs[0].kv_pages = page;
+        am::Qwen4 unreserved = must(am::Qwen4::load(model, 0));
+        const auto no_reserve = unreserved.forward(bad, rt, stream.get());
+        REQUIRE(!no_reserve);
+        CHECK(no_reserve.error().message.find("reserve() was not called") != std::string::npos);
+        const auto exceeds = [&](const am::StepPlan& p) {
+            const auto r = q.forward(p, rt, stream.get());
+            REQUIRE(!r);
+            CHECK(r.error().message.find("exceeds the reserved limits") != std::string::npos);
+        };
+        const std::vector<int32_t> many(17, 1);
+        am::StepPlan big;
+        big.tokens = many;
+        big.seqs = {{.state_slot = 0,
+                     .first_token = 0,
+                     .n_tokens = 17,
+                     .start_pos = 0,
+                     .kv_pages = page,
+                     .ple_prev_tokens = {}}};
+        exceeds(big); // 17 tokens, 16 reserved
+        am::StepPlan deep = bad;
+        deep.seqs[0].start_pos = 128;
+        exceeds(deep); // context 129, 128 reserved
+        am::StepPlan wide;
+        wide.tokens = std::span(many).first(3);
+        for (int s = 0; s < 3; ++s)
+            wide.seqs.push_back({.state_slot = s,
+                                 .first_token = s,
+                                 .n_tokens = 1,
+                                 .start_pos = 0,
+                                 .kv_pages = page,
+                                 .ple_prev_tokens = {}});
+        exceeds(wide); // 3 sequences, 2 reserved
     }
 
     // 1. Single-shot prefill with dump_dir

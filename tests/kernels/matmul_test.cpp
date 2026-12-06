@@ -4,11 +4,13 @@
 #include "gpu/device.h"
 #include "matmul_test_util.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <cuda_fp16.h>
 #include <doctest.h>
 #include <tuple>
+#include <utility>
 
 using namespace am;
 using am::test::as;
@@ -88,6 +90,73 @@ TEST_CASE("matmul and matmul_ids give the same result when captured in a graph")
         stream.sync();
         CHECK(std::equal(eager.begin(), eager.end(), got.begin()));
         CHECK(std::equal(eager_ids.begin(), eager_ids.end(), got.begin() + std::ptrdiff_t(y_floats)));
+    }
+}
+
+namespace {
+
+// Random blocks of `type` whose fp16 scales are a small finite value, so every product is finite.
+std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t seed) {
+    struct Layout {
+        size_t values, bytes;
+        std::vector<size_t> scales; // byte offsets of the fp16 scales in a block
+    };
+    const Layout l = type == QuantType::Q8_0   ? Layout{32, 34, {0}}
+                     : type == QuantType::Q4_K ? Layout{256, 144, {0, 2}}
+                     : type == QuantType::Q5_K ? Layout{256, 176, {0, 2}}
+                                               : Layout{256, 210, {208}};
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> data(n_values / l.values * l.bytes);
+    for (uint8_t& b : data)
+        b = uint8_t(rng());
+    const __half d = __float2half(0.001f);
+    for (size_t at = 0; at < data.size(); at += l.bytes)
+        for (size_t s : l.scales)
+            std::memcpy(data.data() + at + s, &d, sizeof(d));
+    return data;
+}
+
+} // namespace
+
+// MoeExecutor puts the slot tables, filled with 0xff, right after the last slot array: no matmul path
+// may use a byte past its matrix or bank. n_in is a multiple of 256, so MMQ's K tiles end inside each row, and rows
+// past n_out in a tile are clamped. 0xff after the end (NaN scales) must change nothing.
+TEST_CASE("the matmuls use no byte past the last matrix") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_out = 320, n_matrices = 4;
+    constexpr int n_routes = 2;
+    constexpr size_t kTail = 1 << 16;
+    std::mt19937 rng(5);
+    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K}) {
+        // mmvq, the few-row MMQ, MMQ with small and large tiles.
+        for (const auto [n_in, n_tokens] :
+             {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
+            INFO(quant_info(type)->name, ", n_in ", n_in, ", tokens ", n_tokens);
+            const std::vector<uint8_t> q = random_blocks(type, size_t(n_matrices * n_out * n_in), uint64_t(n_in));
+            const uint64_t row_bytes = q.size() / size_t(n_matrices * n_out);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
+            std::vector<int32_t> ids = test::random_ids(n_tokens, n_matrices, n_routes, rng);
+            ids[0] = int32_t(n_matrices - 1); // the last matrix, whose end is the bank's
+            std::vector<float> results[2];
+            for (int poisoned = 0; poisoned < 2; ++poisoned) {
+                std::vector<uint8_t> bytes = q;
+                bytes.resize(q.size() + kTail, poisoned ? 0xff : 0);
+                gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, bytes.size()));
+                gpu::copy_async(wd.data(), bytes.data(), bytes.size(), stream);
+                // The last matrix alone, as a dense weight, and the whole bank.
+                const uint64_t last = row_bytes * uint64_t(n_out) * uint64_t(n_matrices - 1);
+                const kernels::WeightView w{static_cast<const uint8_t*>(wd.data()) + last, type, n_in, n_out,
+                                            row_bytes};
+                const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, row_bytes * n_out, n_matrices};
+                results[poisoned] = test::run_matmul(w, x, n_tokens, stream);
+                const std::vector<float> y_ids = test::run_matmul_ids(bank, x, ids, n_tokens, n_routes, stream);
+                results[poisoned].insert(results[poisoned].end(), y_ids.begin(), y_ids.end());
+            }
+            CHECK(std::all_of(results[1].begin(), results[1].end(), [](float v) { return std::isfinite(v); }));
+            CHECK(results[0] == results[1]);
+        }
     }
 }
 

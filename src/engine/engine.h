@@ -68,15 +68,18 @@ struct EngineOptions {
     int max_seqs = 8;                  // the cap, lowered at startup when the states don't fit
     int kv_tokens = 65536;             // KV budget shared by all sequences
     int max_chunk = 2048;              // prefill chunk: Lowtide's standing prefill reserve
+    uint64_t cache_bytes = 0;          // --debug cache-mib: this expert cache instead of the rest of the budget
+    std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir)
 };
 
-// The memory plan of the engine's GPU, split once at startup (ARCHITECTURE.md 4). Bytes; the regions plus
-// `unaccounted` are what the process uses, and that plus `left` is the budget.
+// The memory plan of the engine's GPU, split once at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the
+// regions and `unaccounted` are what the process uses, and that plus `left` is the budget.
 struct MemoryPlan {
     uint64_t vram_total = 0;
-    uint64_t vram_free = 0;        // at startup, before the engine allocated anything
+    uint64_t vram_free = 0;        // at startup, with the CUDA context, before the engine allocated anything
     uint64_t vram_allocatable = 0; // of that, the largest allocation the driver grants (measured)
-    uint64_t budget = 0;           // min(vram_total - keep_free, vram_allocatable)
+    uint64_t context = 0;          // the CUDA context, measured with a second one (counts it in the budget)
+    uint64_t budget = 0;           // min(vram_total - keep_free, context + vram_allocatable)
     uint64_t dense = 0;
     uint64_t kv = 0;
     uint64_t states = 0;
