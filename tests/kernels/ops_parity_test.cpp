@@ -9,6 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/gdn.h"
 #include "kernels/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/moe_combine.h"
@@ -502,4 +503,172 @@ TEST_CASE("HC ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QS
     check_hc_post("L39 ffn", "hc_combine-39", "ffn_out-39", "hc_inject-39#1", "l_last-39", "output_hc_norm.weight",
                   "hc_norm");
     check_hc_pre("head pre", "hc_norm", "hc_gate", "result_norm");
+}
+
+TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const DumpReader dump = must(DumpReader::open(am::test::fixture_dump_dir("short")));
+    const std::vector<std::string> model_paths{reference_gguf_path().string()};
+    const GgufModel model = must(GgufModel::open(model_paths));
+    const int64_t T = dump.n_tokens();
+    REQUIRE(T == 54);
+
+    constexpr int64_t n_v_heads = 32;
+    constexpr int64_t n_k_heads = 16;
+    constexpr int64_t head_dim = 128;
+    constexpr int64_t key_dim = n_k_heads * head_dim;
+    constexpr int64_t value_dim = n_v_heads * head_dim;
+    constexpr int64_t conv_dim = 2 * key_dim + value_dim; // 8192
+    constexpr int64_t qkvz_stride = conv_dim + value_dim; // 12288
+    constexpr int64_t d_conv = 4;
+    constexpr int64_t state_elems = n_v_heads * head_dim * head_dim;
+
+    const std::vector<int32_t> slot0{0};
+    auto d_slot0 = upload(slot0, stream);
+    const size_t ws_bytes = kernels::gdn_chunked_workspace_bytes(1, T, n_v_heads, head_dim);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+
+    for (int il : {0, 1, 38}) {
+        CAPTURE(il);
+
+        // 1. gdn_gates: strided beta_alpha [64, T] -> beta_sigmoid [32, T], gate [32, T]
+        {
+            const auto ba = dump.read_f32(std::format("beta_alpha-{}", il));
+            const auto ref_beta = dump.read_f32(std::format("beta_sigmoid-{}", il));
+            const auto ref_g = dump.read_f32(std::format("gate-{}", il));
+
+            auto d_ba = upload(ba, stream);
+            auto d_dt = upload_tensor_f32(model, std::format("blk.{}.ssm_dt.bias", il), stream);
+            auto d_a = upload_tensor_f32(model, std::format("blk.{}.ssm_a", il), stream);
+            auto d_beta = must(gpu::DeviceBuffer::create(0, ref_beta.size() * sizeof(float)));
+            auto d_g = must(gpu::DeviceBuffer::create(0, ref_g.size() * sizeof(float)));
+
+            kernels::gdn_gates(as<float>(d_ba.data()), as<float>(d_ba.data()) + n_v_heads, 2 * n_v_heads,
+                               as<float>(d_dt.data()), as<float>(d_a.data()), as<float>(d_beta.data()),
+                               as<float>(d_g.data()), T, n_v_heads, stream.get());
+            const auto got_beta = download<float>(d_beta, ref_beta.size(), stream);
+            const auto got_g = download<float>(d_g, ref_g.size(), stream);
+
+            const Metrics mb = compare_f32(got_beta, ref_beta);
+            const Metrics mg = compare_f32(got_g, ref_g);
+            std::printf("[parity] L%02d gdn_beta        rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, mb.rel_rms,
+                        mb.max_abs, mb.exact_mismatches);
+            std::printf("[parity] L%02d gdn_gate        rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, mg.rel_rms,
+                        mg.max_abs, mg.exact_mismatches);
+            CHECK(mb.rel_rms < 1e-6);
+            CHECK(mg.rel_rms < 1e-6);
+        }
+
+        // 2. gdn_conv_silu: strided linear_attn_qkvz [12288, T] -> conv_output_silu [8192, T]
+        {
+            const auto qkvz = dump.read_f32(std::format("linear_attn_qkvz-{}", il));
+            const auto ref_conv = dump.read_f32(std::format("conv_output_silu-{}", il));
+
+            auto d_qkvz = upload(qkvz, stream);
+            auto d_w = upload_tensor_f32(model, std::format("blk.{}.ssm_conv1d.weight", il), stream);
+            auto d_cstate = must(gpu::DeviceBuffer::create(0, size_t((d_conv - 1) * conv_dim) * sizeof(float)));
+            gpu::memset_async(d_cstate.data(), 0, size_t((d_conv - 1) * conv_dim) * sizeof(float), stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, ref_conv.size() * sizeof(float)));
+
+            kernels::gdn_conv_silu(as<float>(d_qkvz.data()), qkvz_stride, as<float>(d_w.data()),
+                                   as<float>(d_cstate.data()), (d_conv - 1) * conv_dim, as<int32_t>(d_slot0.data()),
+                                   as<float>(d_out.data()), nullptr, 0, 0, 1, T, conv_dim, d_conv, stream.get());
+            const auto got = download<float>(d_out, ref_conv.size(), stream);
+            const Metrics m = compare_f32(got, ref_conv);
+            std::printf("[parity] L%02d gdn_conv_silu   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, m.rel_rms,
+                        m.max_abs, m.exact_mismatches);
+            CHECK(m.rel_rms < 1e-6);
+        }
+
+        // 3. q/k L2 norm: q_conv -> q_conv_predelta, k_conv -> k_conv_predelta
+        {
+            const float eps_l2 = kRmsEps / float(head_dim);
+            const float scale_l2 = 1.0f / std::sqrt(float(head_dim));
+            for (const char* kind : {"q", "k"}) {
+                const auto in = dump.read_f32(std::format("{}_conv-{}", kind, il));
+                const auto ref = dump.read_f32(std::format("{}_conv_predelta-{}", kind, il));
+                auto d_in = upload(in, stream);
+                auto d_out = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
+                kernels::rms_norm(as<float>(d_in.data()), nullptr, as<float>(d_out.data()), T * n_k_heads, head_dim, 0,
+                                  eps_l2, kernels::RmsNormEpilogue{nullptr, scale_l2, 0}, stream.get());
+                const auto got = download<float>(d_out, ref.size(), stream);
+                const Metrics m = compare_f32(got, ref);
+                std::printf("[parity] L%02d gdn_%s_l2        rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, kind,
+                            m.rel_rms, m.max_abs, m.exact_mismatches);
+                CHECK(m.rel_rms < 1e-6);
+            }
+        }
+
+        // 4. GDN core (both gdn_recurrent and gdn_chunked): output + final state
+        {
+            const auto q = dump.read_f32(std::format("q_conv_predelta-{}", il));
+            const auto k = dump.read_f32(std::format("k_conv_predelta-{}", il));
+            const auto v = dump.read_f32(std::format("v_conv_predelta-{}", il));
+            const auto g = dump.read_f32(std::format("gate-{}", il));
+            const auto beta = dump.read_f32(std::format("beta_sigmoid-{}", il));
+            const auto s0 = dump.read_f32(std::format("state_predelta-{}", il));
+            const auto ref_out = dump.read_f32(std::format("attn_output-{}", il));
+            const auto ref_st = dump.read_f32(std::format("new_state-{}", il));
+
+            auto d_q = upload(q, stream);
+            auto d_k = upload(k, stream);
+            auto d_v = upload(v, stream);
+            auto d_g = upload(g, stream);
+            auto d_beta = upload(beta, stream);
+
+            // gdn_recurrent
+            auto d_s_rec = upload(s0, stream);
+            auto d_o_rec = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
+            kernels::gdn_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_s_rec.data()),
+                                   state_elems, as<int32_t>(d_slot0.data()), as<float>(d_o_rec.data()), nullptr, 0, 0,
+                                   1, T, n_v_heads, n_k_heads, head_dim, stream.get());
+            const auto got_o_rec = download<float>(d_o_rec, ref_out.size(), stream);
+            const auto got_s_rec = download<float>(d_s_rec, ref_st.size(), stream);
+            const Metrics m_ro = compare_f32(got_o_rec, ref_out);
+            const Metrics m_rs = compare_f32(got_s_rec, ref_st);
+            std::printf("[parity] L%02d gdn_rec_out     rel_rms=%.3e max_abs=%.3e\n", il, m_ro.rel_rms, m_ro.max_abs);
+            std::printf("[parity] L%02d gdn_rec_state   rel_rms=%.3e max_abs=%.3e\n", il, m_rs.rel_rms, m_rs.max_abs);
+            CHECK(m_ro.rel_rms < 1e-4);
+            CHECK(m_rs.rel_rms < 1e-4);
+
+            // gdn_chunked
+            auto d_s_chk = upload(s0, stream);
+            auto d_o_chk = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
+            kernels::gdn_chunked(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                 as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_s_chk.data()),
+                                 state_elems, as<int32_t>(d_slot0.data()), as<float>(d_o_chk.data()), -1, nullptr, 0, 1,
+                                 T, n_v_heads, n_k_heads, head_dim, {d_ws.data(), ws_bytes}, stream.get());
+            const auto got_o_chk = download<float>(d_o_chk, ref_out.size(), stream);
+            const auto got_s_chk = download<float>(d_s_chk, ref_st.size(), stream);
+            const Metrics m_co = compare_f32(got_o_chk, ref_out);
+            const Metrics m_cs = compare_f32(got_s_chk, ref_st);
+            std::printf("[parity] L%02d gdn_chk_out     rel_rms=%.3e max_abs=%.3e\n", il, m_co.rel_rms, m_co.max_abs);
+            std::printf("[parity] L%02d gdn_chk_state   rel_rms=%.3e max_abs=%.3e\n", il, m_cs.rel_rms, m_cs.max_abs);
+            CHECK(m_co.rel_rms < 1e-4);
+            CHECK(m_cs.rel_rms < 1e-4);
+        }
+
+        // 5. Gated out norm: attn_output + ssm_norm.weight + z -> final_output
+        {
+            const auto x = dump.read_f32(std::format("attn_output-{}", il));
+            const auto z = dump.read_f32(std::format("z-{}", il));
+            const auto ref = dump.read_f32(std::format("final_output-{}", il));
+            auto d_x = upload(x, stream);
+            auto d_z = upload(z, stream);
+            auto d_gamma = upload_tensor_f32(model, std::format("blk.{}.ssm_norm.weight", il), stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
+            kernels::rms_norm(as<float>(d_x.data()), as<float>(d_gamma.data()), as<float>(d_out.data()), T * n_v_heads,
+                              head_dim, 1, kRmsEps, kernels::RmsNormEpilogue{as<float>(d_z.data()), 1.0f, 0},
+                              stream.get());
+            const auto got = download<float>(d_out, ref.size(), stream);
+            const Metrics m = compare_f32(got, ref);
+            std::printf("[parity] L%02d gdn_out_norm    rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, m.rel_rms,
+                        m.max_abs, m.exact_mismatches);
+            CHECK(m.rel_rms < 1e-6);
+        }
+    }
 }
