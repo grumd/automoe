@@ -52,7 +52,7 @@ automoe_test(model_tp_multigpu SOURCES model/model_tp_test.cpp DEPS model LABELS
 set_tests_properties(model_tp_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(model_parity SOURCES model/model_parity_test.cpp DEPS model LABELS gpu parity)
 automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model text LABELS gpu parity)
-automoe_test(engine_unit SOURCES engine/prefix_cache_test.cpp DEPS engine LABELS unit)
+automoe_test(engine_unit SOURCES engine/prefix_cache_test.cpp engine/spec_test.cpp DEPS engine LABELS unit)
 automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine LABELS gpu)
 automoe_test(engine_tp_multigpu SOURCES engine/engine_tp_test.cpp DEPS engine LABELS gpu multigpu)
 set_tests_properties(engine_tp_multigpu PROPERTIES TIMEOUT 300)

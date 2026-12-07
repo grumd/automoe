@@ -40,4 +40,10 @@ void hc_post_rms_norm(float* residual, const float* block_out, const float* inje
                       float inject_scale, const float* gamma, float eps, float* xn_out, int64_t n_embd, int64_t hc,
                       int64_t n_tokens, cudaStream_t stream);
 
+// Builds MTP eh_proj input [n_tokens * hc, 2 * n_embd]:
+//   out[(t * hc + s) * 2 * n_embd + i]          = e_norm[t * n_embd + i]
+//   out[(t * hc + s) * 2 * n_embd + n_embd + i] = h_norm[(t * hc + s) * n_embd + i]
+void mtp_concat_eh(const float* e_norm, const float* h_norm, float* out, int64_t n_embd, int64_t hc, int64_t n_tokens,
+                   cudaStream_t stream);
+
 } // namespace am::kernels

@@ -127,9 +127,9 @@ Status bind_hc(Binder& b, HcWeights& w, const Qwen4Config& c, int il, std::strin
     return {};
 }
 
-Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, const Qwen4Config& c, int il) {
+Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, const Qwen4Config& c, int il,
+                  const LayerConfig& lc) {
     const auto name = [&](std::string_view part) { return std::format("blk.{}.{}", il, part); };
-    const LayerConfig& lc = c.layers[size_t(il)];
     const int64_t n_embd = c.n_embd;
     const int64_t hc_dim = int64_t(c.hc_count) * c.n_embd;
     AM_CHECK(bind_hc(b, w.hc_attn, c, il, "attn"));
@@ -200,7 +200,8 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
 
 } // namespace
 
-Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, const Qwen4Config& c, Qwen4Weights& w) {
+Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, const Qwen4Config& c, Qwen4Weights& w,
+                                                     bool load_mtp) {
     if (c.n_expert == 0)
         return make_error("dense qwen4exp models (expert_count 0) are not supported yet");
     std::vector<DenseWeight*> dense;
@@ -228,8 +229,24 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
 
     w.layers.assign(size_t(c.n_layer), {});
     w.moe.clear();
+    w.has_mtp = false;
     for (int il = 0; il < c.n_layer; ++il)
-        AM_CHECK(bind_layer(b, w.layers[size_t(il)], w.moe, c, il));
+        AM_CHECK(bind_layer(b, w.layers[size_t(il)], w.moe, c, il, c.layers[size_t(il)]));
+
+    if (load_mtp && c.has_mtp) {
+        const int il = c.n_layer;
+        const auto name = [&](std::string_view part) { return std::format("blk.{}.{}", il, part); };
+        const LayerConfig mtp_lc = mtp_layer_config();
+        AM_CHECK(bind_layer(b, w.mtp.layer, w.moe, c, il, mtp_lc));
+        AM_CHECK(b.dense(w.mtp.eh_proj, name("nextn.eh_proj.weight"), Role::Matrix, {2 * int64_t(c.n_embd), c.n_embd}));
+        AM_CHECK(b.dense(w.mtp.enorm, name("nextn.enorm.weight"), Role::F32, {c.n_embd}));
+        AM_CHECK(b.dense(w.mtp.hnorm, name("nextn.hnorm.weight"), Role::F32, {hc_dim}));
+        AM_CHECK(b.dense(w.mtp.hc_head_norm, name("nextn.hc_head_norm.weight"), Role::F32, {hc_dim}));
+        AM_CHECK(b.dense(w.mtp.hc_head_down, name("nextn.hc_head_down.weight"), Role::Matrix, {hc_dim, c.hc_rank}));
+        AM_CHECK(b.dense(w.mtp.hc_head_up, name("nextn.hc_head_up.weight"), Role::Matrix, {c.hc_rank, hc_dim}));
+        w.has_mtp = true;
+    }
+
     AM_CHECK(b.check_all_bound(c));
     return dense;
 }

@@ -387,3 +387,60 @@ TEST_CASE("sample_tokens stochastic: top_k=1, filtering vs CPU fp64, determinism
         CHECK(distinct_steps.size() > 4);
     }
 }
+
+TEST_CASE("speculative_accept: greedy exact acceptance, bonus token, and W=1") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_vocab = 16;
+    constexpr int64_t n_seqs = 1;
+
+    // Rows are one verify window: row j is the model's distribution at position step+j.
+    // argmax of each row is picked so a draft either matches (accepted) or misses (bonus there).
+    const auto run = [&](int64_t W, const std::vector<int32_t>& draft_ids, const std::vector<int32_t>& argmax_rows) {
+        REQUIRE(argmax_rows.size() == size_t(W));
+        std::vector<float> logits;
+        for (int64_t j = 0; j < W; ++j) {
+            for (int64_t v = 0; v < n_vocab; ++v)
+                logits.push_back(v == argmax_rows[size_t(j)] ? 4.0f : 0.0f - 0.1f * float(v));
+        }
+        auto d_logits = upload(logits, stream);
+        auto d_drafts = upload(draft_ids, stream);
+        const kernels::SamplingParams p{.temperature = 0.0f};
+        auto d_params = upload(std::vector<kernels::SamplingParams>{p}, stream);
+        auto d_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * size_t(W) * sizeof(int32_t)));
+        auto d_nacc = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+        const size_t ws_bytes = kernels::speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+        kernels::speculative_accept(static_cast<const float*>(d_logits.data()), n_seqs, W, n_vocab,
+                                    static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                    W > 1 ? static_cast<const int32_t*>(d_drafts.data()) : nullptr,
+                                    static_cast<int32_t*>(d_tokens.data()),
+                                    static_cast<int32_t*>(d_nacc.data()), d_ws.data(), ws_bytes, stream.get());
+        const int32_t L = download<int32_t>(d_nacc, 1, stream)[0];
+        const auto tokens = download<int32_t>(d_tokens, size_t(W), stream);
+        return std::pair{L, tokens};
+    };
+
+    SUBCASE("every draft matches: L = W, bonus is the last row's argmax") {
+        const auto [L, tok] = run(3, {2, 5}, {2, 5, 7});
+        CHECK(L == 3);
+        CHECK(tok[0] == 2);
+        CHECK(tok[1] == 5);
+        CHECK(tok[2] == 7);
+    }
+    SUBCASE("second draft misses: stop at the miss and take its argmax as the bonus") {
+        const auto [L, tok] = run(3, {2, 5}, {2, 9, 7});
+        CHECK(L == 2);
+        CHECK(tok[0] == 2);
+        CHECK(tok[1] == 9);
+    }
+    SUBCASE("first draft misses: L = 1, only the bonus") {
+        const auto [L, tok] = run(3, {3, 5}, {2, 9, 7});
+        CHECK(L == 1);
+        CHECK(tok[0] == 2);
+    }
+    SUBCASE("W = 1 has no drafts and commits one token") {
+        const auto [L, tok] = run(1, {}, {6});
+        CHECK(L == 1);
+        CHECK(tok[0] == 6);
+    }
+}

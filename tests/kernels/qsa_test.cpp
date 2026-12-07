@@ -412,3 +412,102 @@ TEST_CASE("QSA decode CUDA graph capture and replay (n_seqs = 1..8)") {
         CHECK(graphed == eager);
     }
 }
+
+TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, invalidate drops them") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t page_tokens = 64, compress = 4;
+    constexpr int64_t n_kv_heads = 1, head_dim = 8;
+    constexpr int64_t tok_elems = n_kv_heads * head_dim;
+    constexpr int64_t block_elems = compress * tok_elems; // 32 halves = 4 uint4
+    constexpr int64_t blocks_per_page = page_tokens / compress;
+    constexpr int64_t n_pages = 2, n_slots = 4;
+    constexpr int64_t k_page_stride = page_tokens * tok_elems;
+
+    std::vector<uint16_t> host_k(size_t(n_pages * k_page_stride)), host_v(size_t(n_pages * k_page_stride));
+    for (int64_t p = 0; p < n_pages; ++p)
+        for (int64_t t = 0; t < page_tokens; ++t)
+            for (int64_t d = 0; d < tok_elems; ++d) {
+                host_k[size_t(p * k_page_stride + t * tok_elems + d)] = uint16_t(1000 + p * 100 + t * 8 + d);
+                host_v[size_t(p * k_page_stride + t * tok_elems + d)] = uint16_t(5000 + p * 100 + t * 8 + d);
+            }
+    auto d_k_host = upload(host_k, stream);
+    auto d_v_host = upload(host_v, stream);
+    auto d_k_vram = must(gpu::DeviceBuffer::create(0, size_t(n_slots * block_elems) * sizeof(uint16_t)));
+    auto d_v_vram = must(gpu::DeviceBuffer::create(0, size_t(n_slots * block_elems) * sizeof(uint16_t)));
+
+    std::vector<int32_t> b2s(size_t(n_pages * blocks_per_page), -1);
+    std::vector<int32_t> slot_block(size_t(n_slots), -1), slot_stamp(size_t(n_slots), 0), slot_ref(size_t(n_slots), 0);
+    std::vector<int32_t> ctl(2, 0), miss_block(size_t(n_slots), -1), miss_slot(size_t(n_slots), -1);
+    auto d_b2s = upload(b2s, stream);
+    auto d_slot_block = upload(slot_block, stream);
+    auto d_slot_stamp = upload(slot_stamp, stream);
+    auto d_slot_ref = upload(slot_ref, stream);
+    auto d_ctl = upload(ctl, stream);
+    auto d_miss_block = upload(miss_block, stream);
+    auto d_miss_slot = upload(miss_slot, stream);
+
+    const std::vector<int32_t> positions{0, 1, 2, 3}; // first 4 tokens of page 0, all in block 0
+    const std::vector<int32_t> page_table{0, 1};      // seq 0 uses page 0, seq 1 page 1
+    auto d_positions = upload(positions, stream);
+    auto d_page_table = upload(page_table, stream);
+    std::vector<int32_t> sel_pos{0, 1, 2, 3};
+    auto d_sel_pos = upload(sel_pos, stream);
+    auto d_sel_cache = upload(sel_pos, stream);
+
+    const auto mirror = [&] {
+        kernels::qsa_kv_tier_mirror(static_cast<const uint16_t*>(d_k_host.data()), k_page_stride,
+                                    static_cast<const uint16_t*>(d_v_host.data()), k_page_stride,
+                                    static_cast<const int32_t*>(d_positions.data()), nullptr,
+                                    static_cast<const int32_t*>(d_page_table.data()), 2,
+                                    static_cast<const int32_t*>(d_b2s.data()),
+                                    static_cast<uint16_t*>(d_k_vram.data()), static_cast<uint16_t*>(d_v_vram.data()),
+                                    4, page_tokens, compress, n_kv_heads, head_dim, stream.get());
+    };
+    const auto resolve = [&] {
+        kernels::qsa_kv_tier_resolve(static_cast<const uint16_t*>(d_k_host.data()), k_page_stride,
+                                     static_cast<const uint16_t*>(d_v_host.data()), k_page_stride,
+                                     static_cast<const int32_t*>(d_sel_pos.data()), nullptr,
+                                     static_cast<const int32_t*>(d_page_table.data()), 2,
+                                     static_cast<int32_t*>(d_b2s.data()), static_cast<int32_t*>(d_slot_block.data()),
+                                     static_cast<int32_t*>(d_slot_stamp.data()),
+                                     static_cast<int32_t*>(d_slot_ref.data()), static_cast<int32_t*>(d_ctl.data()),
+                                     static_cast<int32_t*>(d_miss_block.data()),
+                                     static_cast<int32_t*>(d_miss_slot.data()), static_cast<uint16_t*>(d_k_vram.data()),
+                                     static_cast<uint16_t*>(d_v_vram.data()), static_cast<int32_t*>(d_sel_cache.data()),
+                                     1, 4, page_tokens, compress, n_slots, n_kv_heads, head_dim, stream.get());
+    };
+
+    mirror(); // no resident block yet: nothing to copy
+    CHECK(download<int32_t>(d_b2s, b2s.size(), stream)[0] == -1);
+
+    resolve(); // claims a slot, fetches block 0, rewrites the selection
+    const auto b2s_after = download<int32_t>(d_b2s, b2s.size(), stream);
+    const auto slot_block_after = download<int32_t>(d_slot_block, size_t(n_slots), stream);
+    const auto cache_pos = download<int32_t>(d_sel_cache, 4, stream);
+    REQUIRE(b2s_after[0] >= 0);
+    CHECK(b2s_after[0] < n_slots);
+    CHECK(slot_block_after[size_t(b2s_after[0])] == 0);
+    for (int64_t t = 0; t < 4; ++t)
+        CHECK(cache_pos[size_t(t)] == b2s_after[0] * compress + t);
+
+    // The fetched block matches the host page's first 4 tokens.
+    const auto k_vram = download<uint16_t>(d_k_vram, size_t(n_slots * block_elems), stream);
+    const auto v_vram = download<uint16_t>(d_v_vram, size_t(n_slots * block_elems), stream);
+    for (int64_t t = 0; t < 4; ++t)
+        for (int64_t d = 0; d < tok_elems; ++d) {
+            CHECK(k_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] ==
+                  host_k[size_t(t * tok_elems + d)]);
+            CHECK(v_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] ==
+                  host_v[size_t(t * tok_elems + d)]);
+        }
+
+    // Invalidating page 0 drops the mapping and frees the slot for reuse.
+    for (int32_t page : {0})
+        kernels::qsa_kv_tier_invalidate_page(page, blocks_per_page, static_cast<int32_t*>(d_b2s.data()),
+                                             static_cast<int32_t*>(d_slot_block.data()), stream.get());
+    const auto b2s_inv = download<int32_t>(d_b2s, b2s.size(), stream);
+    const auto slot_block_inv = download<int32_t>(d_slot_block, size_t(n_slots), stream);
+    CHECK(b2s_inv[0] == -1);
+    CHECK(slot_block_inv[size_t(b2s_after[0])] == -1);
+    CHECK(b2s_inv[size_t(blocks_per_page)] == -1); // page 1's block 0 is untouched (never cached)
+}

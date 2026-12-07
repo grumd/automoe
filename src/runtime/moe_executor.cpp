@@ -112,13 +112,6 @@ std::vector<PoolPlan> plan_pools(const ExpertStore& store) {
     return pools;
 }
 
-size_t total_layers(const std::vector<PoolPlan>& pools) {
-    size_t n = 0;
-    for (const PoolPlan& p : pools)
-        n += p.layers.size();
-    return n;
-}
-
 // floor(a * b / c) without forming a * b.
 size_t mul_div(size_t a, size_t b, size_t c) {
     return checked_mul(a / c, b, "the pool split") + (a % c) * b / c;
@@ -129,16 +122,10 @@ size_t pool_floor_bytes(const PoolPlan& p) {
     return checked_mul(size_t(p.n_expert), p.slot_bytes, "the cache floor");
 }
 
-size_t cache_floor_for(const PoolPlan& p, size_t n_layers) {
-    const size_t need = checked_mul(pool_floor_bytes(p), n_layers, "the cache floor");
-    return (need + p.layers.size() - 1) / p.layers.size();
-}
-
 size_t cache_floor_from_plans(const std::vector<PoolPlan>& plans) {
-    const size_t n_layers = total_layers(plans);
     size_t floor = 0;
     for (const PoolPlan& p : plans)
-        floor = std::max(floor, cache_floor_for(p, n_layers));
+        floor += pool_floor_bytes(p);
     return floor;
 }
 
@@ -155,10 +142,20 @@ std::string layer_ranges(const std::vector<int>& layers) {
     return s;
 }
 
-// Splits `cache_bytes` between pools by layer count, rounded down to whole slots, clamped to [n_expert, cap].
+// Reserves each pool's 1-layer floor (n_expert slots), then splits any remaining budget proportionally
+// by each pool's remaining uncached layers, rounded down to whole slots and clamped to [n_expert, cap].
 Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, size_t cache_bytes,
                                           const std::vector<int>* max_slots_cap = nullptr) {
-    const size_t n_layers = total_layers(plans);
+    const size_t floor_total = cache_floor_from_plans(plans);
+    if (cache_bytes < floor_total) {
+        return make_error("MoeExecutor: an expert cache of {} B is below the floor ({} B across {} pools)", cache_bytes,
+                          floor_total, plans.size());
+    }
+    size_t rem_layers = 0;
+    for (const PoolPlan& p : plans)
+        rem_layers += p.layers.size() > 1 ? (p.layers.size() - 1) : 0;
+    const size_t extra_bytes = cache_bytes - floor_total;
+
     std::vector<int> out;
     out.reserve(plans.size());
     for (size_t pi = 0; pi < plans.size(); ++pi) {
@@ -167,12 +164,10 @@ Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, si
         if (experts > size_t(std::numeric_limits<int32_t>::max()))
             return make_error("MoeExecutor: pool {} has {} experts, more than int32 keys hold", plan.layout, experts);
         const size_t cap = max_slots_cap ? std::min(size_t((*max_slots_cap)[pi]), experts) : experts;
-        const size_t slots = std::min(mul_div(cache_bytes, plan.layers.size(), n_layers) / plan.slot_bytes, cap);
-        if (slots < size_t(plan.n_expert))
-            return make_error("MoeExecutor: an expert cache of {} B is below the floor: pool {} (layers {}) "
-                              "gets {} slots but needs {} ({} B, one layer's experts); the cache needs at least {} B",
-                              cache_bytes, plan.layout, layer_ranges(plan.layers), slots, plan.n_expert,
-                              pool_floor_bytes(plan), cache_floor_from_plans(plans));
+        const size_t pool_rem = plan.layers.size() > 1 ? (plan.layers.size() - 1) : 0;
+        const size_t extra_slots =
+            (rem_layers > 0 && pool_rem > 0) ? (mul_div(extra_bytes, pool_rem, rem_layers) / plan.slot_bytes) : 0;
+        const size_t slots = std::min(size_t(plan.n_expert) + extra_slots, cap);
         out.push_back(int(slots));
     }
     return out;

@@ -81,10 +81,10 @@ struct TinyFixture {
     am::test::TempDir dir;
     std::string path;
     std::optional<am::GgufModel> model;
-    TinyFixture() {
+    explicit TinyFixture(bool with_mtp = false) {
         am::gpu::set_device(0);
         must(am::kernels::init());
-        path = am::test::write_forward_tiny_gguf(dir);
+        path = am::test::write_forward_tiny_gguf(dir, 1, with_mtp);
         const std::vector<std::string> paths{path};
         model.emplace(must(am::GgufModel::open(paths)));
     }
@@ -985,4 +985,104 @@ TEST_CASE("engine prefix cache: concurrent sequences sharing a prefix, and cance
         CHECK(collect(*ch).finish.reason == am::FinishReason::Cancelled);
         CHECK(ab.run(greedy(concat(prompt, prompt_of(5, 14)), 10)).finish.cached_tokens == floor64(100 - 16));
     }
+}
+
+TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exactly") {
+    TinyFixture fx;
+    // Repeating prompt triggers n-gram lookup matches during greedy decode.
+    std::vector<int32_t> prompt;
+    for (int rep = 0; rep < 6; ++rep)
+        for (int i = 1; i <= 16; ++i)
+            prompt.push_back(i);
+
+    am::EngineOptions base_opt{.max_seqs = 2,
+                               .max_context = 512,
+                               .max_chunk = 128,
+                               .autotune = false,
+                               .probe_min_h2d_s = 0.0,
+                               .prefix_cache = true,
+                               .spec_mtp = false,
+                               .spec_ngram = false,
+                               .kv_ram_offload = am::KvRamOffload::Off};
+    am::EngineOptions ngram_opt = base_opt;
+    ngram_opt.spec_ngram = true;
+    am::EngineOptions kv_tier_opt = base_opt;
+    kv_tier_opt.spec_ngram = true;
+    kv_tier_opt.kv_ram_offload = am::KvRamOffload::On;
+
+    const auto run_with = [&](const am::EngineOptions& opt) {
+        auto eng = am::Engine::create(*fx.model, opt);
+        REQUIRE(eng.ok());
+        std::thread th([&] { eng.value().run(); });
+        auto ch1 = eng.value().submit(greedy(prompt, 32));
+        Output out1 = collect(*ch1);
+        // Second turn reuses prefix cache (exercises tiered KV + prefix cache together).
+        auto prompt2 = concat(prompt, prompt_of(12, 3));
+        auto ch2 = eng.value().submit(greedy(prompt2, 24));
+        Output out2 = collect(*ch2);
+        eng.value().stop();
+        th.join();
+        return std::pair{out1, out2};
+    };
+
+    const auto [ref1, ref2] = run_with(base_opt);
+    const auto [ng1, ng2] = run_with(ngram_opt);
+    const auto [kt1, kt2] = run_with(kv_tier_opt);
+    CHECK(ng1.tokens == ref1.tokens);
+    CHECK(ng2.tokens == ref2.tokens);
+    CHECK(kt1.tokens == ref1.tokens);
+    CHECK(kt2.tokens == ref2.tokens);
+    CHECK(kt2.finish.cached_tokens == ref2.finish.cached_tokens);
+}
+
+TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
+    TinyFixture fx(/*with_mtp=*/true);
+
+    std::vector<int32_t> prompt;
+    for (int i = 1; i <= 24; ++i)
+        prompt.push_back(i % am::test::kForwardTinyVocab);
+
+    am::EngineOptions base_opt{.max_seqs = 2,
+                               .max_context = 512,
+                               .max_chunk = 128,
+                               .autotune = false,
+                               .probe_min_h2d_s = 0.0,
+                               .prefix_cache = true,
+                               .spec_mtp = false,
+                               .spec_ngram = false,
+                               .kv_ram_offload = am::KvRamOffload::Off};
+    am::EngineOptions mtp_opt = base_opt;
+    mtp_opt.spec_mtp = true;
+    mtp_opt.spec_mtp_n_max = 2;
+    am::EngineOptions both_opt = mtp_opt;
+    both_opt.spec_ngram = true;
+
+    const auto run_with = [&](const am::EngineOptions& opt) {
+        auto eng = fx.create(opt);
+        std::thread th([&] { eng.run(); });
+        auto ch = eng.submit(greedy(prompt, 32));
+        Output out = collect(*ch);
+        eng.stop();
+        th.join();
+        return out;
+    };
+
+    const Output ref = run_with(base_opt);
+    const Output mtp = run_with(mtp_opt);
+    const Output both = run_with(both_opt);
+    CHECK(mtp.tokens == ref.tokens);
+    CHECK(both.tokens == ref.tokens);
+}
+
+TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
+    TinyFixture fx; // no nextn block
+    am::EngineOptions opt{.max_seqs = 2,
+                          .max_context = 256,
+                          .max_chunk = 128,
+                          .autotune = false,
+                          .probe_min_h2d_s = 0.0,
+                          .spec_mtp = true};
+    const auto eng = am::Engine::create(*fx.model, opt);
+    REQUIRE(!eng);
+    CHECK(eng.error().message.find("no MTP") != std::string::npos);
 }

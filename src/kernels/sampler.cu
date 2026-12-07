@@ -148,9 +148,11 @@ __launch_bounds__(kBlockThreads, 1) __global__
         out_ids[seq] = best.id;
 }
 
+template <bool Spec>
 __launch_bounds__(kBlockThreads, 1) __global__
     void k_sample_tokens(const float* __restrict__ logits, int64_t n_vocab, const SamplingParams* __restrict__ params,
-                         int32_t* __restrict__ out_ids, uint8_t* __restrict__ workspace, size_t arr_bytes) {
+                         int32_t* __restrict__ out_ids, uint8_t* __restrict__ workspace, size_t arr_bytes, int64_t W,
+                         const int32_t* __restrict__ draft_ids, int32_t* __restrict__ row_accepted) {
     __shared__ float s_reduce[kNumWarps];
     __shared__ int32_t s_ids_red[kNumWarps];
     __shared__ float s_tile_p[kBlockThreads];
@@ -165,15 +167,24 @@ __launch_bounds__(kBlockThreads, 1) __global__
     const int tid = int(threadIdx.x);
     const int lane = tid & (WARP_SIZE - 1);
     const int warp = tid >> 5;
-    const int64_t seq = int64_t(blockIdx.x);
-    const float* row = logits + seq * n_vocab;
-    const SamplingParams p = params[seq];
+    const int64_t r = int64_t(blockIdx.x);
+    const int64_t seq = Spec ? (r / W) : r;
+    const int64_t j = Spec ? (r % W) : 0;
+    const float* row = logits + r * n_vocab;
+    SamplingParams p = params[seq];
+    if constexpr (Spec)
+        p.step += uint64_t(j);
+    const bool has_draft = Spec && (j < W - 1);
+    const int32_t draft_id = has_draft ? draft_ids[seq * (W - 1) + j] : -1;
 
     // 1. Exact argmax (ties -> lower id).
     const MaxPair best = block_argmax(row, n_vocab, s_reduce, s_ids_red);
     if (p.temperature <= 0.0f || p.top_k == 1 || p.top_p <= 0.0f) {
-        if (tid == 0)
-            out_ids[seq] = best.id;
+        if (tid == 0) {
+            out_ids[r] = best.id;
+            if constexpr (Spec)
+                row_accepted[r] = (has_draft && best.id == draft_id) ? 1 : 0;
+        }
         return;
     }
 
@@ -194,15 +205,50 @@ __launch_bounds__(kBlockThreads, 1) __global__
                     local_sum += prob;
             }
         }
-        const float sum_p = block_sum(local_sum, s_reduce);
-        const float target = uniform_open_01(p.seed, p.step) * sum_p;
+        float sum_p = block_sum(local_sum, s_reduce);
+        int32_t exclude_id = -1;
+        uint64_t draw_seed = p.seed;
+        if constexpr (Spec) {
+            if (has_draft) {
+                float p_draft = 0.0f;
+                if (draft_id >= 0 && draft_id < n_vocab) {
+                    const float vd = row[draft_id];
+                    if (!is_nan_bits(vd)) {
+                        const float pr = expf((vd - max_logit) * inv_temp);
+                        if (!use_min_p || draft_id == argmax_id || pr >= p.min_p)
+                            p_draft = pr;
+                    }
+                }
+                if (uniform_open_01(p.seed, p.step) * sum_p < p_draft) {
+                    if (tid == 0) {
+                        row_accepted[r] = 1;
+                        out_ids[r] = draft_id;
+                    }
+                    return;
+                }
+                if (tid == 0)
+                    row_accepted[r] = 0;
+                const float res_sum = sum_p - p_draft;
+                if (res_sum <= 0.0f) {
+                    if (tid == 0)
+                        out_ids[r] = draft_id;
+                    return;
+                }
+                exclude_id = draft_id;
+                sum_p = res_sum;
+                draw_seed = p.seed ^ 0x9e3779b97f4a7c15ULL;
+            } else if (tid == 0) {
+                row_accepted[r] = 0;
+            }
+        }
+        const float target = uniform_open_01(draw_seed, p.step) * sum_p;
 
         float running = 0.0f;
         int32_t chosen = argmax_id;
         for (int64_t tile = 0; tile < n_vocab; tile += kBlockThreads) {
             const int64_t idx = tile + tid;
             float prob = 0.0f;
-            if (idx < n_vocab) {
+            if (idx < n_vocab && int32_t(idx) != exclude_id) {
                 const float v = row[idx];
                 if (!is_nan_bits(v)) {
                     const float pr = expf((v - max_logit) * inv_temp);
@@ -226,7 +272,7 @@ __launch_bounds__(kBlockThreads, 1) __global__
                                 break;
                         }
                     }
-                    out_ids[seq] = pick;
+                    out_ids[r] = pick;
                 }
                 return;
             }
@@ -234,12 +280,12 @@ __launch_bounds__(kBlockThreads, 1) __global__
             __syncthreads();
         }
         if (tid == 0)
-            out_ids[seq] = chosen;
+            out_ids[r] = chosen;
         return;
     }
 
     // 3. Sorted path (top_k and/or top_p): compact survivors into workspace and build all 8 4-bit histograms.
-    uint8_t* seq_ws = workspace + size_t(seq) * (4 * arr_bytes);
+    uint8_t* seq_ws = workspace + size_t(r) * (4 * arr_bytes);
     uint32_t* keys_a = reinterpret_cast<uint32_t*>(seq_ws);
     int32_t* ids_a = reinterpret_cast<int32_t*>(seq_ws + arr_bytes);
     uint32_t* keys_b = reinterpret_cast<uint32_t*>(seq_ws + 2 * arr_bytes);
@@ -299,8 +345,12 @@ __launch_bounds__(kBlockThreads, 1) __global__
     __syncthreads();
     int32_t n_kept = n_kept_raw;
     if (n_kept <= 1) {
-        if (tid == 0)
-            out_ids[seq] = n_kept == 1 ? ids_a[0] : argmax_id;
+        if (tid == 0) {
+            const int32_t pick = n_kept == 1 ? ids_a[0] : argmax_id;
+            out_ids[r] = pick;
+            if constexpr (Spec)
+                row_accepted[r] = (has_draft && pick == draft_id) ? 1 : 0;
+        }
         return;
     }
 
@@ -423,12 +473,45 @@ __launch_bounds__(kBlockThreads, 1) __global__
     }
 
     // 8. Draw from the renormalized distribution using deterministic counter RNG.
-    const float target_u = uniform_open_01(p.seed, p.step) * final_sum;
+    int32_t exclude_id = -1;
+    uint64_t draw_seed = p.seed;
+    if constexpr (Spec) {
+        if (has_draft) {
+            float local_pd = 0.0f;
+            for (int32_t i = tid; i < n_final; i += kBlockThreads) {
+                if (src_ids[i] == draft_id)
+                    local_pd = expf((row[draft_id] - max_logit) * inv_temp);
+            }
+            const float p_draft = block_sum(local_pd, s_reduce);
+            if (uniform_open_01(p.seed, p.step) * final_sum < p_draft) {
+                if (tid == 0) {
+                    row_accepted[r] = 1;
+                    out_ids[r] = draft_id;
+                }
+                return;
+            }
+            if (tid == 0)
+                row_accepted[r] = 0;
+            const float res_sum = final_sum - p_draft;
+            if (res_sum <= 0.0f) {
+                if (tid == 0)
+                    out_ids[r] = draft_id;
+                return;
+            }
+            exclude_id = draft_id;
+            final_sum = res_sum;
+            draw_seed = p.seed ^ 0x9e3779b97f4a7c15ULL;
+        } else if (tid == 0) {
+            row_accepted[r] = 0;
+        }
+    }
+
+    const float target_u = uniform_open_01(draw_seed, p.step) * final_sum;
     float running = 0.0f;
     for (int32_t tile = 0; tile < n_final; tile += kBlockThreads) {
         const int32_t idx = tile + tid;
         const int32_t id = idx < n_final ? src_ids[idx] : argmax_id;
-        const float prob = idx < n_final ? expf((row[id] - max_logit) * inv_temp) : 0.0f;
+        const float prob = (idx < n_final && id != exclude_id) ? expf((row[id] - max_logit) * inv_temp) : 0.0f;
         s_tile_p[tid] = prob;
         s_tile_id[tid] = id;
         const float tile_sum = block_sum(prob, s_reduce);
@@ -438,20 +521,36 @@ __launch_bounds__(kBlockThreads, 1) __global__
                 float acc = running;
                 const int lim = int(min(int32_t(kBlockThreads), n_final - tile));
                 int32_t pick = s_tile_id[lim - 1];
-                for (int j = 0; j < lim; ++j) {
-                    acc += s_tile_p[j];
-                    if (acc >= target_u) {
-                        pick = s_tile_id[j];
-                        break;
+                for (int k = 0; k < lim; ++k) {
+                    if (s_tile_p[k] > 0.0f) {
+                        acc += s_tile_p[k];
+                        pick = s_tile_id[k];
+                        if (acc >= target_u)
+                            break;
                     }
                 }
-                out_ids[seq] = pick;
+                out_ids[r] = pick;
             }
             return;
         }
         running += tile_sum;
         __syncthreads();
     }
+}
+
+__global__ void k_spec_finalize(int64_t n_seqs, int64_t W, const int32_t* __restrict__ draft_ids,
+                                const int32_t* __restrict__ row_accepted, const int32_t* __restrict__ row_bonus,
+                                int32_t* __restrict__ out_tokens, int32_t* __restrict__ out_n_accepted) {
+    const int64_t seq = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (seq >= n_seqs)
+        return;
+    int64_t acc = 0;
+    while (acc < W - 1 && row_accepted[seq * W + acc] != 0) {
+        out_tokens[seq * W + acc] = draft_ids[seq * (W - 1) + acc];
+        ++acc;
+    }
+    out_tokens[seq * W + acc] = row_bonus[seq * W + acc];
+    out_n_accepted[seq] = int32_t(acc + 1);
 }
 
 } // namespace
@@ -473,8 +572,8 @@ void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const S
         fatal("sample_tokens: workspace {} bytes < required {}", workspace_bytes, need);
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
-    k_sample_tokens<<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(logits, n_vocab, params_dev, out_ids,
-                                                                    static_cast<uint8_t*>(workspace), arr_bytes);
+    k_sample_tokens<false><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
+        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr);
     gpu::check_last_error("sample_tokens");
 }
 
@@ -486,6 +585,44 @@ void sample_greedy(const float* logits, int64_t n_seqs, int64_t n_vocab, int32_t
 
     k_sample_greedy<<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(logits, n_vocab, out_ids);
     gpu::check_last_error("sample_greedy");
+}
+
+size_t speculative_accept_workspace_bytes(int64_t n_seqs, int64_t W, int64_t n_vocab) {
+    if (n_seqs <= 0 || W <= 0 || n_vocab <= 0)
+        return 0;
+    const int64_t rows = n_seqs * W;
+    const size_t meta = align_up(size_t(rows) * sizeof(int32_t), kWsAlign);
+    return sample_workspace_bytes(rows, n_vocab) + 2 * meta;
+}
+
+void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t n_vocab,
+                        const SamplingParams* params_dev, const int32_t* draft_ids_dev, int32_t* out_tokens_dev,
+                        int32_t* out_n_accepted_dev, void* workspace, size_t workspace_bytes, cudaStream_t stream) {
+    if (n_seqs <= 0)
+        return;
+    if (W <= 0 || n_vocab <= 0)
+        fatal("speculative_accept: invalid W={} n_vocab={}", W, n_vocab);
+    const size_t need = speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
+    if (workspace_bytes < need || (need > 0 && workspace == nullptr))
+        fatal("speculative_accept: workspace {} bytes < required {}", workspace_bytes, need);
+
+    const int64_t rows = n_seqs * W;
+    const size_t sample_ws = sample_workspace_bytes(rows, n_vocab);
+    const size_t meta = align_up(size_t(rows) * sizeof(int32_t), kWsAlign);
+    auto* ws_bytes = static_cast<uint8_t*>(workspace);
+    auto* row_accepted = reinterpret_cast<int32_t*>(ws_bytes + sample_ws);
+    auto* row_bonus = reinterpret_cast<int32_t*>(ws_bytes + sample_ws + meta);
+
+    const size_t arr_bytes = per_seq_array_bytes(n_vocab);
+    k_sample_tokens<true><<<unsigned(rows), kBlockThreads, 0, stream>>>(
+        logits, n_vocab, params_dev, row_bonus, ws_bytes, arr_bytes, W, draft_ids_dev, row_accepted);
+    gpu::check_last_error("speculative_accept(sample)");
+
+    const unsigned threads = unsigned(n_seqs < 32 ? 32 : (n_seqs < 256 ? n_seqs : 256));
+    const unsigned blocks = unsigned((n_seqs + threads - 1) / threads);
+    k_spec_finalize<<<blocks, threads, 0, stream>>>(n_seqs, W, draft_ids_dev, row_accepted, row_bonus, out_tokens_dev,
+                                                    out_n_accepted_dev);
+    gpu::check_last_error("speculative_accept(finalize)");
 }
 
 } // namespace am::kernels

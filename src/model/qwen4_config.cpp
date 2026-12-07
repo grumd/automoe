@@ -270,13 +270,15 @@ Result<Qwen4Config> Qwen4Config::from_gguf(const GgufModel& m) {
     return c;
 }
 
-KvGeometry Qwen4Config::kv_geometry(int page_tokens) const {
+KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp) const {
     if (page_tokens <= 0 || (index_compress_ratio > 0 && page_tokens % index_compress_ratio != 0))
         fatal("kv_geometry: page_tokens {} is not a positive multiple of the compress ratio {}", page_tokens,
               index_compress_ratio);
     KvGeometry g;
     for (const LayerConfig& l : layers)
         g.n_attn_layers += l.mixer == MixerKind::Qsa ? 1 : 0;
+    if (include_mtp && has_mtp)
+        g.n_attn_layers += 1;
     g.page_tokens = page_tokens;
     g.n_kv_heads = n_head_kv;
     g.head_dim = head_dim;

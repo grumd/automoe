@@ -269,10 +269,15 @@ TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to
             exec.run(0, nullptr, nullptr, nullptr, 0, nullptr, stream.get()); // T = 0 is a no-op
             const MoeCacheStats s0 = exec.stats(stream.get());
             REQUIRE(s0.pools.size() == 3);
-            CHECK(s0.pools[0].slots == 2 * n_expert);
+            CHECK(s0.pools[0].slots >= n_expert);
+            CHECK(s0.pools[0].slots <= 2 * n_expert);
             CHECK(s0.pools[1].slots == n_expert);
-            CHECK(s0.pools[2].slots > n_expert);
+            CHECK(s0.pools[2].slots >= n_expert);
             CHECK(s0.pools[2].slots < 2 * n_expert);
+            if (cache_bytes > floor) {
+                CHECK(s0.pools[0].slots > n_expert);
+                CHECK(s0.pools[2].slots > n_expert);
+            }
 
             std::mt19937 rng(42);
             uint64_t seed = 1000;
@@ -371,9 +376,9 @@ TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails bel
         return size_t(b.gate.matrix_bytes + b.up.matrix_bytes + b.down.matrix_bytes);
     };
     const size_t sa = expert_bytes(0), sb = expert_bytes(3);
-    // The one-layer pool binds: it gets a quarter of the cache and must hold E experts.
+    // Floor is 1 full layer (n_expert) per pool; any extra budget above floor goes to pools with >1 layer.
     const size_t floor = MoeExecutor::cache_floor_bytes(store);
-    CHECK(floor == std::max((n_expert * sa * 4 + 2) / 3, n_expert * sb * 4));
+    CHECK(floor == size_t(n_expert) * sa + size_t(n_expert) * sb);
 
     for (const size_t cache : {floor, 3 * floor, size_t(1) << 40}) {
         CAPTURE(cache);
@@ -384,15 +389,15 @@ TEST_CASE("MoeExecutor splits slots between layouts by layer count and fails bel
         CHECK(s.pools[1].layout == "Q5_K/Q5_K/Q6_K");
         CHECK(s.pools[0].experts == 3 * n_expert);
         CHECK(s.pools[1].experts == n_expert);
-        CHECK(size_t(s.pools[0].slots) == std::min((cache / 4 * 3 + cache % 4 * 3 / 4) / sa, size_t(3 * n_expert)));
-        CHECK(size_t(s.pools[1].slots) == std::min(cache / 4 / sb, size_t(n_expert)));
+        CHECK(size_t(s.pools[0].slots) == std::min(size_t(n_expert) + (cache - floor) / sa, size_t(3 * n_expert)));
+        CHECK(size_t(s.pools[1].slots) == size_t(n_expert));
         CHECK((s.layers[0].pool == 0 && s.layers[2].pool == 0 && s.layers[3].pool == 1));
     }
 
     const auto below = MoeExecutor::create(store, 0, 4, floor - 1);
     REQUIRE(!below.ok());
     CAPTURE(below.error().message);
-    CHECK(below.error().message.find("pool Q5_K/Q5_K/Q6_K (layers 3)") != std::string::npos);
+    CHECK(below.error().message.find("below the floor") != std::string::npos);
     CHECK(below.error().message.find(std::to_string(floor) + " B") != std::string::npos);
 
     // Banks larger than the RAM budget fail before pinning, naming the reserve to lower.

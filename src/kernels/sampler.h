@@ -35,4 +35,18 @@ void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const S
 // requiring no device SamplingParams buffer or workspace.
 void sample_greedy(const float* logits, int64_t n_seqs, int64_t n_vocab, int32_t* out_ids, cudaStream_t stream);
 
+// Scratch bytes needed by speculative_accept() for n_seqs sequences, verify width W >= 1 (1 pending + W-1 drafts).
+size_t speculative_accept_workspace_bytes(int64_t n_seqs, int64_t W, int64_t n_vocab);
+
+// Exact speculative acceptance (greedy + rejection sampling for point-mass drafts) over logits [n_seqs * W, n_vocab].
+// - params_dev: [n_seqs] per-sequence SamplingParams (position j uses step + j).
+// - draft_ids_dev: [n_seqs * (W - 1)] candidate draft token ids (may be nullptr when W == 1).
+// - out_tokens_dev: [n_seqs * W] committed tokens per sequence (first out_n_accepted[seq] entries are valid:
+//   L - 1 accepted drafts followed by 1 bonus token).
+// - out_n_accepted_dev: [n_seqs] number of committed tokens L in [1, W] per sequence (feeds StateSlots::commit).
+// CUDA-graph capturable with no host sync.
+void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t n_vocab,
+                        const SamplingParams* params_dev, const int32_t* draft_ids_dev, int32_t* out_tokens_dev,
+                        int32_t* out_n_accepted_dev, void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
 } // namespace am::kernels
