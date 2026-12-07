@@ -809,7 +809,8 @@ TEST_CASE("engine prefix cache: rewinds and branches resume from the older snaps
         CHECK(ab.run(greedy(head(n), 8)).finish.cached_tokens == tip);
         tip = floor64(n - 16);
     }
-    am::ElasticSnapshot s = wait_snapshot(ab.on.engine, [](const am::ElasticSnapshot& e) { return e.ram_snapshots == 1; });
+    am::ElasticSnapshot s =
+        wait_snapshot(ab.on.engine, [](const am::ElasticSnapshot& e) { return e.ram_snapshots == 1; });
     CHECK(s.cached_snapshots == 1);
     CHECK(s.ram_snapshots == 1);
     CHECK(s.ram_pages == 0); // the tip at 1152 still needs [0, 576) in VRAM
@@ -921,7 +922,8 @@ TEST_CASE("engine prefix cache: idle shrink keeps the VRAM tips, which stay vali
     CHECK(s.state_slots == 2);
     CHECK(s.cached_pages == 2);
     CHECK(s.cached_snapshots == 1);
-    s = wait_snapshot(ab.off.engine, [](const am::ElasticSnapshot& e) { return e.kv_pages == 2 && e.state_slots == 1; });
+    s = wait_snapshot(ab.off.engine,
+                      [](const am::ElasticSnapshot& e) { return e.kv_pages == 2 && e.state_slots == 1; });
     CHECK(s.state_slots == 1);
 
     // Concurrent requests grow both regions again; one of them resumes from the tip, decoding with the graphs.
@@ -1080,6 +1082,43 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     CHECK(both2.tokens == ref2.tokens);
     CHECK(mtp2.finish.cached_tokens == ref2.finish.cached_tokens);
     CHECK(mtp2.finish.cached_tokens > 0);
+}
+
+TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
+    TinyFixture fx(/*with_mtp=*/true);
+    std::vector<int32_t> prompt;
+    for (int i = 1; i <= 48; ++i)
+        prompt.push_back(i % am::test::kForwardTinyVocab);
+
+    am::EngineOptions opt{.max_seqs = 2,
+                          .max_context = 512,
+                          .max_chunk = 128,
+                          .autotune = false,
+                          .probe_min_h2d_s = 0.0,
+                          .prefix_cache = true,
+                          .spec_mtp = true,
+                          .spec_ngram = false,
+                          .spec_mtp_n_max = 2,
+                          .kv_ram_offload = am::KvRamOffload::Off};
+
+    const auto run_with = [&](uint64_t seed) {
+        auto eng = fx.create(opt);
+        std::thread th([&] { eng.run(); });
+        am::Request req = greedy(prompt, 32);
+        req.sampling = {.temperature = 1.0f, .top_p = 0.95f, .seed = seed};
+        Output out = collect(*eng.submit(std::move(req)));
+        eng.stop();
+        th.join();
+        return out;
+    };
+
+    const Output a = run_with(7);
+    const Output b = run_with(7);
+    const Output c = run_with(8);
+    CHECK(a.finish.reason == am::FinishReason::Length);
+    CHECK(a.tokens.size() == 32);
+    CHECK(a.tokens == b.tokens);
+    CHECK(a.tokens != c.tokens);
 }
 
 TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {

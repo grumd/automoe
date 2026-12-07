@@ -15,7 +15,9 @@
 #include <doctest.h>
 #include <numeric>
 #include <random>
+#include <ranges>
 #include <set>
+#include <utility>
 #include <vector>
 
 using namespace am;
@@ -404,6 +406,15 @@ TEST_CASE("speculative_accept: greedy exact acceptance, bonus token, and W=1") {
         }
         auto d_logits = upload(logits, stream);
         auto d_drafts = upload(draft_ids, stream);
+        const size_t cand_rows = std::max<size_t>(1, size_t(W - 1));
+        std::vector<int32_t> cand_ids(cand_rows, -1);
+        std::vector<float> cand_q(cand_rows, 0.0f);
+        for (int64_t j = 0; j < W - 1; ++j) {
+            cand_ids[size_t(j)] = draft_ids[size_t(j)];
+            cand_q[size_t(j)] = 1.0f;
+        }
+        auto d_cand_ids = upload(cand_ids, stream);
+        auto d_cand_q = upload(cand_q, stream);
         const kernels::SamplingParams p{.temperature = 0.0f};
         auto d_params = upload(std::vector<kernels::SamplingParams>{p}, stream);
         auto d_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * size_t(W) * sizeof(int32_t)));
@@ -413,8 +424,9 @@ TEST_CASE("speculative_accept: greedy exact acceptance, bonus token, and W=1") {
         kernels::speculative_accept(static_cast<const float*>(d_logits.data()), n_seqs, W, n_vocab,
                                     static_cast<const kernels::SamplingParams*>(d_params.data()),
                                     W > 1 ? static_cast<const int32_t*>(d_drafts.data()) : nullptr,
-                                    static_cast<int32_t*>(d_tokens.data()),
-                                    static_cast<int32_t*>(d_nacc.data()), d_ws.data(), ws_bytes, stream.get());
+                                    static_cast<int32_t*>(d_cand_ids.data()), static_cast<float*>(d_cand_q.data()), 1,
+                                    static_cast<int32_t*>(d_tokens.data()), static_cast<int32_t*>(d_nacc.data()),
+                                    d_ws.data(), ws_bytes, stream.get());
         const int32_t L = download<int32_t>(d_nacc, 1, stream)[0];
         const auto tokens = download<int32_t>(d_tokens, size_t(W), stream);
         return std::pair{L, tokens};
@@ -442,5 +454,138 @@ TEST_CASE("speculative_accept: greedy exact acceptance, bonus token, and W=1") {
         const auto [L, tok] = run(1, {}, {6});
         CHECK(L == 1);
         CHECK(tok[0] == 6);
+    }
+}
+
+TEST_CASE("sample_draft: top candidates, normalized q, greedy one-hot") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_vocab = 8;
+    constexpr int n_cand = 4;
+    // Top ids by logit: 5, 2, 7, 0; the rest are far below and must not be candidates.
+    const std::vector<float> logits = {0.5f, -3.0f, 2.0f, -2.5f, -2.0f, 3.0f, -4.0f, 1.0f};
+    auto d_logits = upload(logits, stream);
+    const size_t ws_bytes = kernels::draft_sample_workspace_bytes(1, n_vocab);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+    auto d_out = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+    auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(n_cand) * sizeof(int32_t)));
+    auto d_q = must(gpu::DeviceBuffer::create(0, size_t(n_cand) * sizeof(float)));
+
+    const auto run = [&](const kernels::SamplingParams& p) {
+        auto d_params = upload(std::vector<kernels::SamplingParams>{p}, stream);
+        kernels::sample_draft(static_cast<const float*>(d_logits.data()), 1, n_vocab,
+                              static_cast<const kernels::SamplingParams*>(d_params.data()),
+                              static_cast<int32_t*>(d_out.data()), static_cast<int32_t*>(d_ids.data()),
+                              static_cast<float*>(d_q.data()), n_cand, d_ws.data(), ws_bytes, stream.get());
+        const int32_t token = download<int32_t>(d_out, 1, stream)[0];
+        return std::pair{token, std::pair{download<int32_t>(d_ids, size_t(n_cand), stream),
+                                          download<float>(d_q, size_t(n_cand), stream)}};
+    };
+
+    SUBCASE("sampled: the candidates are the top ids and q is normalized") {
+        const auto [token, cand] = run(kernels::SamplingParams{.temperature = 1.0f});
+        const auto& [ids, q] = cand;
+        CHECK(ids == std::vector<int32_t>{5, 2, 7, 0});
+        double sum = 0.0;
+        for (float v : q)
+            sum += double(v);
+        CHECK(std::abs(sum - 1.0) < 1e-5);
+        CHECK(std::ranges::find(ids, token) != ids.end());
+    }
+
+    SUBCASE("greedy: argmax with a one-hot q") {
+        const auto [token, cand] = run(kernels::SamplingParams{.temperature = 0.0f});
+        const auto& [ids, q] = cand;
+        CHECK(token == 5);
+        CHECK(ids[0] == 5);
+        CHECK(q[0] == 1.0f);
+        for (int i = 1; i < n_cand; ++i) {
+            CHECK(ids[size_t(i)] == -1);
+            CHECK(q[size_t(i)] == 0.0f);
+        }
+    }
+}
+
+TEST_CASE("speculative_accept: sampled drafts keep the target distribution") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_vocab = 8;
+    constexpr int n_cand = 4;
+    constexpr int64_t n_seqs = 4096;
+    constexpr uint64_t kSeed = 1234;
+
+    // A proposal close to (but not equal to) the target, so rejections happen.
+    const std::vector<float> target = {2.0f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f, -1.5f};
+    const std::vector<float> proposal = {0.0f, 2.5f, 1.0f, 0.5f, -1.0f, 0.25f, -0.5f, 1.75f};
+
+    const auto check = [&](const kernels::SamplingParams& sampling) {
+        std::vector<float> prop_logits;
+        std::vector<float> target_logits;
+        std::vector<kernels::SamplingParams> propose_params;
+        std::vector<kernels::SamplingParams> verify_params;
+        propose_params.resize(size_t(n_seqs));
+        verify_params.resize(size_t(n_seqs));
+        for (int64_t i = 0; i < n_seqs; ++i) {
+            prop_logits.insert(prop_logits.end(), proposal.begin(), proposal.end());
+            propose_params[size_t(i)] = sampling;
+            propose_params[size_t(i)].seed = kSeed;
+            propose_params[size_t(i)].step = uint64_t(i);
+            verify_params[size_t(i)] = propose_params[size_t(i)];
+            // One verify window per sequence: the draft position then its bonus position.
+            target_logits.insert(target_logits.end(), target.begin(), target.end());
+            target_logits.insert(target_logits.end(), target.begin(), target.end());
+        }
+
+        auto d_prop_logits = upload(prop_logits, stream);
+        auto d_prop_params = upload(propose_params, stream);
+        auto d_draft_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+        auto d_cand_ids = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * size_t(n_cand) * sizeof(int32_t)));
+        auto d_cand_q = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * size_t(n_cand) * sizeof(float)));
+        const size_t draft_ws_bytes = kernels::draft_sample_workspace_bytes(n_seqs, n_vocab);
+        auto d_draft_ws = must(gpu::DeviceBuffer::create(0, draft_ws_bytes));
+        kernels::sample_draft(static_cast<const float*>(d_prop_logits.data()), n_seqs, n_vocab,
+                              static_cast<const kernels::SamplingParams*>(d_prop_params.data()),
+                              static_cast<int32_t*>(d_draft_tokens.data()), static_cast<int32_t*>(d_cand_ids.data()),
+                              static_cast<float*>(d_cand_q.data()), n_cand, d_draft_ws.data(), draft_ws_bytes,
+                              stream.get());
+
+        auto d_logits = upload(target_logits, stream);
+        auto d_params = upload(verify_params, stream);
+        auto d_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * 2 * sizeof(int32_t)));
+        auto d_nacc = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+        constexpr int64_t W = 2;
+        const size_t ws_bytes = kernels::speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+        kernels::speculative_accept(static_cast<const float*>(d_logits.data()), n_seqs, W, n_vocab,
+                                    static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                    static_cast<const int32_t*>(d_draft_tokens.data()),
+                                    static_cast<int32_t*>(d_cand_ids.data()), static_cast<float*>(d_cand_q.data()),
+                                    n_cand, static_cast<int32_t*>(d_tokens.data()),
+                                    static_cast<int32_t*>(d_nacc.data()), d_ws.data(), ws_bytes, stream.get());
+
+        const auto tokens = download<int32_t>(d_tokens, size_t(n_seqs) * 2, stream);
+        const auto nacc = download<int32_t>(d_nacc, size_t(n_seqs), stream);
+        std::vector<int> hist(size_t(n_vocab), 0);
+        int64_t accepted = 0;
+        for (size_t i = 0; i < size_t(n_seqs); ++i) {
+            ++hist[size_t(tokens[i * 2])];
+            accepted += nacc[i] == 2 ? 1 : 0;
+        }
+        const std::vector<double> want = cpu_ref_probs(target, sampling);
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            const double freq = double(hist[size_t(v)]) / double(n_seqs);
+            CAPTURE(v);
+            CAPTURE(freq);
+            CAPTURE(want[size_t(v)]);
+            CHECK(std::abs(freq - want[size_t(v)]) < 0.03);
+        }
+        // Rejection is exercised, and the proposal is good enough to accept a substantial share.
+        CHECK(accepted > 0);
+        CHECK(accepted < n_seqs);
+    };
+
+    SUBCASE("fast path: temperature only") {
+        check({.temperature = 1.0f});
+    }
+    SUBCASE("sorted path: top_k and top_p") {
+        check({.temperature = 1.0f, .top_k = 4, .top_p = 0.95f});
     }
 }
