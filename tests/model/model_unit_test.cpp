@@ -293,7 +293,7 @@ TEST_CASE("dense FFN models parse but don't load") {
     GgufModel m = open_model(tiny.write(dir));
     auto q = am::Qwen4::load(m, 0);
     REQUIRE_FALSE(q.ok());
-    CHECK(q.error().message.find("not supported yet") != std::string::npos);
+    CHECK(q.error().message.find("dense qwen4exp models") != std::string::npos);
 }
 
 TEST_CASE("every tensor is bound to one role or ignored") {

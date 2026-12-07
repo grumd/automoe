@@ -2880,7 +2880,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     log_info("engine: {} GPU(s), sequence cap {} ({}), max_context {} ({}, {} pages of {}, initial {} tokens), prefill "
              "chunks of up to {} tokens (solo) / {} tokens (concurrent)",
              tp_size, cap,
-             cap == o.max_seqs ? std::format("the {}", o.max_seqs)
+             cap == o.max_seqs ? std::to_string(o.max_seqs)
                                : std::format("lowered from {}: states and step buffers don't fit next to the cache "
                                              "floor",
                                              o.max_seqs),
