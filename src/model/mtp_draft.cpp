@@ -3,18 +3,21 @@
 #include "gpu/device.h"
 #include "kernels/sampler.h"
 
+#include <algorithm>
 #include <thread>
 #include <utility>
 
 namespace am {
 
-Result<MtpDraft> MtpDraft::create(std::vector<Rank> ranks, int max_seqs, int short_tokens) {
+Result<MtpDraft> MtpDraft::create(std::vector<Rank> ranks, int max_seqs, int short_tokens, int max_drafts) {
     if (ranks.empty() || ranks.size() > 2)
         return make_error("MtpDraft::create: expected 1 or 2 ranks, got {}", ranks.size());
     if (max_seqs < 1 || max_seqs > 64)
         return make_error("MtpDraft::create: max_seqs {} outside [1, 64]", max_seqs);
     if (short_tokens < 1)
         return make_error("MtpDraft::create: short_tokens {} must be positive", short_tokens);
+    if (max_drafts < 1 || max_drafts > 8)
+        return make_error("MtpDraft::create: max_drafts {} outside [1, 8]", max_drafts);
     for (const Rank& r : ranks)
         if (r.model == nullptr || r.stream == nullptr)
             return make_error("MtpDraft::create: a rank has no model or stream");
@@ -25,6 +28,8 @@ Result<MtpDraft> MtpDraft::create(std::vector<Rank> ranks, int max_seqs, int sho
     MtpDraft out;
     out.hc_dim_ = int(size_t(c.hc_count) * size_t(c.n_embd));
     out.short_tokens_ = short_tokens;
+    out.max_drafts_ = max_drafts;
+    out.n_cand_ = std::min(kernels::kDraftCandidates, int(c.n_vocab));
     out.n_vocab_ = c.n_vocab;
     out.slots_.resize(size_t(max_seqs));
     const size_t h_bytes = size_t(out.hc_dim_) * sizeof(float);
@@ -47,6 +52,17 @@ Result<MtpDraft> MtpDraft::create(std::vector<Rank> ranks, int max_seqs, int sho
     }
     AM_TRY(gpu::PinnedBuffer draft_id, gpu::PinnedBuffer::create(sizeof(int32_t)));
     out.draft_id_.emplace(std::move(draft_id));
+    AM_TRY(gpu::PinnedBuffer draft_params, gpu::PinnedBuffer::create(sizeof(kernels::SamplingParams)));
+    out.draft_params_.emplace(std::move(draft_params));
+    const size_t n_cand = size_t(out.n_cand_);
+    AM_TRY(gpu::PinnedBuffer draft_cands,
+           gpu::PinnedBuffer::create(size_t(max_drafts) * n_cand * (sizeof(int32_t) + sizeof(float))));
+    out.cand_ids_ = static_cast<int32_t*>(draft_cands.host());
+    out.cand_q_ = reinterpret_cast<float*>(out.cand_ids_ + size_t(max_drafts) * n_cand);
+    out.draft_cands_.emplace(std::move(draft_cands));
+    AM_TRY(gpu::DeviceBuffer draft_ws,
+           gpu::DeviceBuffer::create(ranks[0].device, kernels::draft_sample_workspace_bytes(1, c.n_vocab)));
+    out.draft_ws_.emplace(std::move(draft_ws));
     return out;
 }
 
@@ -84,7 +100,7 @@ void MtpDraft::invalidate(int slot) {
 }
 
 Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
-                          int32_t* out_token, std::span<const ModelRuntime> rts) {
+                          int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts) {
     if (!valid_rts(rts))
         return make_error("MtpDraft::run_step: {} runtimes for {} ranks", rts.size(), ranks_.size());
     if (h_in.size() != ranks_.size())
@@ -92,6 +108,8 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
     for (const ModelRuntime& rt : rts)
         if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
             return make_error("MtpDraft::run_step: a runtime has no moe, kv or states");
+    if (sample != nullptr && (sample->params == nullptr || sample->cand_ids == nullptr || sample->cand_q == nullptr))
+        return make_error("MtpDraft::run_step: a sample target is missing params or candidate buffers");
     auto launch = [&](size_t r) -> Status {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
@@ -100,9 +118,14 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
         float* h_out = write_draft_h ? static_cast<float*>(rk.draft_h.data()) : nullptr;
         AM_TRY(const float* logits,
                rk.rank.model->mtp_forward(plan, h_in[r], rts[r], rk.rank.stream->get(), need_logits, h_out));
-        if (r == 0 && need_logits && out_token != nullptr)
-            kernels::sample_greedy(logits, 1, n_vocab_, static_cast<int32_t*>(draft_id_->device_ptr()),
-                                   rk.rank.stream->get());
+        if (r == 0 && need_logits && out_token != nullptr) {
+            auto* id = static_cast<int32_t*>(draft_id_->device_ptr());
+            if (sample != nullptr)
+                kernels::sample_draft(logits, 1, n_vocab_, sample->params, id, sample->cand_ids, sample->cand_q,
+                                      n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.rank.stream->get());
+            else
+                kernels::sample_greedy(logits, 1, n_vocab_, id, rk.rank.stream->get());
+        }
         return {};
     };
     Status st0;
@@ -168,7 +191,7 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                 .start_pos = start,
                 .kv_pages = chunk.seqs[0].kv_pages,
                 .ple_prev_tokens = {}}};
-    AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, rts));
+    AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
     if (n > 1) {
         StepPlan p2;
@@ -179,7 +202,7 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                     .start_pos = start + 1,
                     .kv_pages = chunk.seqs[0].kv_pages,
                     .ple_prev_tokens = {}}};
-        AM_CHECK(run_step(p2, h_rest, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, rts));
+        AM_CHECK(run_step(p2, h_rest, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
     }
 
     Slot& st = slots_[size_t(slot)];
@@ -249,7 +272,7 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
                             .start_pos = C,
                             .kv_pages = pages,
                             .ple_prev_tokens = {}}};
-                if (run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, rts).ok())
+                if (run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
                     st.kv_len = C + 1;
             }
         }
@@ -258,9 +281,10 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
 }
 
 bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-                     int state_slot, std::vector<int32_t>& out, std::span<const ModelRuntime> rts) {
-    out.clear();
-    if (!valid(slot) || !valid_rts(rts) || k < 1 || n_done < 1 || size_t(n_done) >= tokens.size())
+                     int state_slot, const kernels::SamplingParams& sampling, Proposal& out,
+                     std::span<const ModelRuntime> rts) {
+    out = {};
+    if (!valid(slot) || !valid_rts(rts) || k < 1 || k > max_drafts_ || n_done < 1 || size_t(n_done) >= tokens.size())
         return false;
     Slot& st = slots_[size_t(slot)];
 
@@ -277,14 +301,14 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
                     .start_pos = n_done - 1,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
-        if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, rts).ok())
+        if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
             st.kv_len = n_done;
     }
     if (st.kv_len != n_done)
         return false;
 
     for (int j = 0; j < k; ++j) {
-        const int32_t tok = (j == 0) ? tokens[size_t(n_done)] : out[size_t(j - 1)];
+        const int32_t tok = (j == 0) ? tokens[size_t(n_done)] : out.tokens[size_t(j - 1)];
         std::vector<const float*> h_in(ranks_.size());
         for (size_t r = 0; r < ranks_.size(); ++r)
             h_in[r] = (j == 0) ? h(r, slot) : static_cast<const float*>(ranks_[r].draft_h.data());
@@ -296,14 +320,23 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
                     .start_pos = n_done + j,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
+        auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
+        *params = sampling;
+        params->step += uint64_t(j);
+        SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
+                            .cand_ids = cand_ids_ + size_t(j) * size_t(n_cand_),
+                            .cand_q = cand_q_ + size_t(j) * size_t(n_cand_)};
         int32_t next_tok = 0;
-        if (!run_step(dp, h_in, /*need_logits=*/true, /*write_draft_h=*/j + 1 < k, &next_tok, rts).ok()) {
-            out.clear();
+        if (!run_step(dp, h_in, /*need_logits=*/true, /*write_draft_h=*/j + 1 < k, &next_tok, &sample, rts).ok()) {
+            out = {};
             return false;
         }
-        out.push_back(next_tok);
+        out.tokens.push_back(next_tok);
         st.kv_len = n_done + j + 1;
     }
+    out.cand_ids = cand_ids_;
+    out.cand_q = cand_q_;
+    out.n_cand = n_cand_;
     return true;
 }
 
@@ -315,7 +348,14 @@ Status MtpDraft::warm_up(const StepPlan& plan, bool zero_h, bool need_logits, bo
     for (size_t r = 0; r < ranks_.size(); ++r)
         h_in[r] = zero_h ? static_cast<const float*>(ranks_[r].zero_h.data()) : ranks_[r].rank.model->residual_ptr();
     int32_t sampled = 0;
-    return run_step(plan, h_in, need_logits, write_draft_h, need_logits ? &sampled : nullptr, rts);
+    if (!need_logits)
+        return run_step(plan, h_in, /*need_logits=*/false, write_draft_h, nullptr, nullptr, rts);
+    auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
+    *params = kernels::SamplingParams{.temperature = 0.0f};
+    const SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
+                              .cand_ids = cand_ids_,
+                              .cand_q = cand_q_};
+    return run_step(plan, h_in, /*need_logits=*/true, write_draft_h, &sampled, &sample, rts);
 }
 
 } // namespace am

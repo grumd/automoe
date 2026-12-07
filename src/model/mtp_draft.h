@@ -2,6 +2,7 @@
 
 #include "base/result.h"
 #include "gpu/memory.h"
+#include "kernels/sampler.h"
 #include "model/qwen4.h"
 
 #include <cstdint>
@@ -24,9 +25,19 @@ public:
         int device = 0;
     };
 
-    // Allocates `max_seqs` chains and the residual scratch on every rank. `short_tokens` is the largest prefill
-    // chunk that still uses the fixed decode step buffers (the model's decode token limit).
-    static Result<MtpDraft> create(std::vector<Rank> ranks, int max_seqs, int short_tokens);
+    // One draft round's proposal. `tokens` are the draft ids; `cand_ids`/`cand_q` are mapped-pinned host memory,
+    // row-major [tokens.size(), n_cand], valid until the next draft() call. Greedy drafts carry a one-hot q.
+    struct Proposal {
+        std::vector<int32_t> tokens;
+        const int32_t* cand_ids = nullptr;
+        const float* cand_q = nullptr;
+        int n_cand = 0;
+    };
+
+    // Allocates `max_seqs` chains, the residual scratch and the rank-0 proposal scratch on every rank.
+    // `short_tokens` is the largest prefill chunk that still uses the fixed decode step buffers (the model's decode
+    // token limit); `max_drafts` bounds the drafts per round (`--spec-mtp-n-max`).
+    static Result<MtpDraft> create(std::vector<Rank> ranks, int max_seqs, int short_tokens, int max_drafts);
     MtpDraft(MtpDraft&&) noexcept;
     MtpDraft& operator=(MtpDraft&&) noexcept;
     ~MtpDraft();
@@ -53,10 +64,11 @@ public:
                         bool from_ngram, std::span<const int32_t> pages, int state_slot,
                         std::span<const ModelRuntime> rts);
 
-    // Runs up to `k` draft steps from `n_done`, appending the greedy tokens to `out`. Returns false and clears
-    // `out` if a step fails or the chain is not ready; the caller then runs a plain step.
+    // Runs up to `k` draft steps from `n_done`, appending the sampled tokens and their proposal q to `out`. Returns
+    // false and clears `out` if a step fails or the chain is not ready; the caller then runs a plain step.
     bool draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-               int state_slot, std::vector<int32_t>& out, std::span<const ModelRuntime> rts);
+               int state_slot, const kernels::SamplingParams& sampling, Proposal& out,
+               std::span<const ModelRuntime> rts);
 
     // Warm-up only: runs the MTP block once on `plan`, using the trunk residual (or a zero h) as input. Touches no
     // chain state.
@@ -64,6 +76,12 @@ public:
                    std::span<const ModelRuntime> rts);
 
 private:
+    // One draft step's sampling: the request's params at the draft position and where its proposal lands.
+    struct SampleTarget {
+        const kernels::SamplingParams* params = nullptr; // device-visible
+        int32_t* cand_ids = nullptr;
+        float* cand_q = nullptr;
+    };
     struct Slot {
         int64_t kv_len = 0;    // MTP QSA KV written for [0, kv_len)
         bool has_h = false;    // h(slot) holds the trunk residual at n_done - 1
@@ -88,13 +106,20 @@ private:
     }
 
     Status run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
-                    int32_t* out_token, std::span<const ModelRuntime> rts);
+                    int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts);
 
     std::vector<RankState> ranks_;
     std::vector<Slot> slots_;
-    std::optional<gpu::PinnedBuffer> draft_id_; // mapped-pinned, one int32
+    std::optional<gpu::PinnedBuffer> draft_id_;     // mapped-pinned, one int32
+    std::optional<gpu::PinnedBuffer> draft_params_; // mapped-pinned, one SamplingParams
+    std::optional<gpu::PinnedBuffer> draft_cands_;  // mapped-pinned, ids then q, [max_drafts, n_cand]
+    std::optional<gpu::DeviceBuffer> draft_ws_;     // rank 0 draft-sampler workspace
+    int32_t* cand_ids_ = nullptr;                   // mapped-pinned host view of draft_cands_
+    float* cand_q_ = nullptr;                       // mapped-pinned host view of draft_cands_
     int hc_dim_ = 0;
     int short_tokens_ = 0;
+    int max_drafts_ = 0;
+    int n_cand_ = 0;
     int n_vocab_ = 0;
     uint64_t used_ = 0;
 };

@@ -136,6 +136,37 @@ __device__ float block_sum(float val, float* s_buf) {
     return out;
 }
 
+// Separates the draft proposal draw from the acceptance and residual draws, which share (seed, step).
+constexpr uint64_t kDraftSeedSalt = 0x243f6a8885a308d3ULL;
+constexpr uint64_t kResidualSeedSalt = 0x9e3779b97f4a7c15ULL;
+
+// Draft proposals (sampled or point-mass) carry their candidates sparsely. The acceptance path needs a dense q
+// only for the target's support, and it builds one in a per-row workspace array.
+__device__ __forceinline__ void build_dense_q(const int32_t* __restrict__ ids, const float* __restrict__ q, int n_cand,
+                                              float* __restrict__ dense, int64_t n_vocab) {
+    for (int64_t i = int64_t(threadIdx.x); i < n_vocab; i += blockDim.x)
+        dense[i] = 0.0f;
+    __syncthreads();
+    for (int c = int(threadIdx.x); c < n_cand; c += int(blockDim.x)) {
+        const int32_t id = ids[c];
+        if (id >= 0 && id < n_vocab)
+            dense[id] = q[c];
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void write_one_hot_q(int32_t* __restrict__ ids, float* __restrict__ q, int n_cand,
+                                                int32_t token) {
+    for (int c = 0; c < n_cand; ++c) {
+        ids[c] = c == 0 ? token : -1;
+        q[c] = c == 0 ? 1.0f : 0.0f;
+    }
+}
+
+// Sampling modes share the truncation and sort: plain decode, point-mass speculation, sparse-q speculation, and
+// the draft head's proposal sample.
+enum class SampleMode : int { kPlain, kSpec, kDraft };
+
 __launch_bounds__(kBlockThreads, 1) __global__
     void k_sample_greedy(const float* __restrict__ logits, int64_t n_vocab, int32_t* __restrict__ out_ids) {
     __shared__ float s_vals[kNumWarps];
@@ -148,11 +179,12 @@ __launch_bounds__(kBlockThreads, 1) __global__
         out_ids[seq] = best.id;
 }
 
-template <bool Spec>
+template <SampleMode Mode>
 __launch_bounds__(kBlockThreads, 1) __global__
     void k_sample_tokens(const float* __restrict__ logits, int64_t n_vocab, const SamplingParams* __restrict__ params,
                          int32_t* __restrict__ out_ids, uint8_t* __restrict__ workspace, size_t arr_bytes, int64_t W,
-                         const int32_t* __restrict__ draft_ids, int32_t* __restrict__ row_accepted) {
+                         const int32_t* __restrict__ draft_ids, int32_t* __restrict__ row_accepted,
+                         int32_t* __restrict__ cand_ids, float* __restrict__ cand_q, int64_t n_cand) {
     __shared__ float s_reduce[kNumWarps];
     __shared__ int32_t s_ids_red[kNumWarps];
     __shared__ float s_tile_p[kBlockThreads];
@@ -164,6 +196,7 @@ __launch_bounds__(kBlockThreads, 1) __global__
     __shared__ int32_t s_scalar;
     __shared__ float s_scalar_f;
 
+    constexpr bool Spec = Mode == SampleMode::kSpec;
     const int tid = int(threadIdx.x);
     const int lane = tid & (WARP_SIZE - 1);
     const int warp = tid >> 5;
@@ -176,6 +209,8 @@ __launch_bounds__(kBlockThreads, 1) __global__
         p.step += uint64_t(j);
     const bool has_draft = Spec && (j < W - 1);
     const int32_t draft_id = has_draft ? draft_ids[seq * (W - 1) + j] : -1;
+    const int64_t cand_base =
+        Mode == SampleMode::kSpec ? (seq * (W - 1) + j) * n_cand : (Mode == SampleMode::kDraft ? r * n_cand : 0);
 
     // 1. Exact argmax (ties -> lower id).
     const MaxPair best = block_argmax(row, n_vocab, s_reduce, s_ids_red);
@@ -184,6 +219,8 @@ __launch_bounds__(kBlockThreads, 1) __global__
             out_ids[r] = best.id;
             if constexpr (Spec)
                 row_accepted[r] = (has_draft && best.id == draft_id) ? 1 : 0;
+            else if constexpr (Mode == SampleMode::kDraft)
+                write_one_hot_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), best.id);
         }
         return;
     }
@@ -192,7 +229,13 @@ __launch_bounds__(kBlockThreads, 1) __global__
     const float max_logit = best.val;
     const int32_t argmax_id = best.id;
     const bool use_min_p = p.min_p > 0.0f;
-    const bool need_sort = (p.top_k > 0 && p.top_k < n_vocab) || (p.top_p < 1.0f);
+    const bool need_sort = Mode == SampleMode::kDraft || (p.top_k > 0 && p.top_k < n_vocab) || (p.top_p < 1.0f);
+
+    uint8_t* seq_ws = workspace + size_t(r) * (4 * arr_bytes);
+    uint32_t* keys_a = reinterpret_cast<uint32_t*>(seq_ws);
+    int32_t* ids_a = reinterpret_cast<int32_t*>(seq_ws + arr_bytes);
+    uint32_t* keys_b = reinterpret_cast<uint32_t*>(seq_ws + 2 * arr_bytes);
+    int32_t* ids_b = reinterpret_cast<int32_t*>(seq_ws + 3 * arr_bytes);
 
     // 2. Fast path: temperature (+ optional min_p) with no top_k or top_p -> no sort needed.
     if (!need_sort) {
@@ -205,9 +248,12 @@ __launch_bounds__(kBlockThreads, 1) __global__
                     local_sum += prob;
             }
         }
-        float sum_p = block_sum(local_sum, s_reduce);
+        const float support_sum = block_sum(local_sum, s_reduce);
+        float sample_sum = support_sum;
+        bool subtract_q = false;
         int32_t exclude_id = -1;
         uint64_t draw_seed = p.seed;
+        [[maybe_unused]] float* q_dense = reinterpret_cast<float*>(keys_b);
         if constexpr (Spec) {
             if (has_draft) {
                 float p_draft = 0.0f;
@@ -219,7 +265,18 @@ __launch_bounds__(kBlockThreads, 1) __global__
                             p_draft = pr;
                     }
                 }
-                if (uniform_open_01(p.seed, p.step) * sum_p < p_draft) {
+                // A one-hot q (greedy MTP and n-gram) takes the point-mass residual below.
+                bool point_q = true;
+                float q_draft = 1.0f;
+                point_q = cand_ids[cand_base] == draft_id && cand_q[cand_base] == 1.0f &&
+                          (n_cand == 1 || cand_ids[cand_base + 1] < 0);
+                if (!point_q) {
+                    q_draft = 0.0f;
+                    for (int c = 0; c < int(n_cand); ++c)
+                        if (cand_ids[cand_base + c] == draft_id)
+                            q_draft = cand_q[cand_base + c];
+                }
+                if (uniform_open_01(p.seed, p.step) * q_draft * support_sum < p_draft) {
                     if (tid == 0) {
                         row_accepted[r] = 1;
                         out_ids[r] = draft_id;
@@ -228,32 +285,52 @@ __launch_bounds__(kBlockThreads, 1) __global__
                 }
                 if (tid == 0)
                     row_accepted[r] = 0;
-                const float res_sum = sum_p - p_draft;
-                if (res_sum <= 0.0f) {
-                    if (tid == 0)
-                        out_ids[r] = draft_id;
-                    return;
+                if (!point_q) {
+                    build_dense_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), q_dense, n_vocab);
+                    float local_res = 0.0f;
+                    for (int64_t i = tid; i < n_vocab; i += kBlockThreads) {
+                        const float v = row[i];
+                        if (is_nan_bits(v))
+                            continue;
+                        const float w = expf((v - max_logit) * inv_temp);
+                        if (use_min_p && int32_t(i) != argmax_id && w < p.min_p)
+                            continue;
+                        local_res += fmaxf(w - q_dense[i] * support_sum, 0.0f);
+                    }
+                    const float res_sum = block_sum(local_res, s_reduce);
+                    // A zero residual means q >= p over the support, where a rejection cannot occur.
+                    subtract_q = res_sum > 0.0f;
+                    sample_sum = subtract_q ? res_sum : support_sum;
+                } else {
+                    const float res_sum = support_sum - p_draft;
+                    if (res_sum <= 0.0f) {
+                        if (tid == 0)
+                            out_ids[r] = draft_id;
+                        return;
+                    }
+                    exclude_id = draft_id;
+                    sample_sum = res_sum;
                 }
-                exclude_id = draft_id;
-                sum_p = res_sum;
-                draw_seed = p.seed ^ 0x9e3779b97f4a7c15ULL;
+                draw_seed = p.seed ^ kResidualSeedSalt;
             } else if (tid == 0) {
                 row_accepted[r] = 0;
             }
         }
-        const float target = uniform_open_01(draw_seed, p.step) * sum_p;
+        const float target = uniform_open_01(draw_seed, p.step) * sample_sum;
 
         float running = 0.0f;
         int32_t chosen = argmax_id;
         for (int64_t tile = 0; tile < n_vocab; tile += kBlockThreads) {
             const int64_t idx = tile + tid;
             float prob = 0.0f;
-            if (idx < n_vocab && int32_t(idx) != exclude_id) {
+            if (idx < n_vocab) {
                 const float v = row[idx];
                 if (!is_nan_bits(v)) {
-                    const float pr = expf((v - max_logit) * inv_temp);
-                    if (!use_min_p || int32_t(idx) == argmax_id || pr >= p.min_p)
-                        prob = pr;
+                    const float w = expf((v - max_logit) * inv_temp);
+                    if (!use_min_p || int32_t(idx) == argmax_id || w >= p.min_p) {
+                        prob = subtract_q ? fmaxf(w - q_dense[idx] * support_sum, 0.0f)
+                                          : (int32_t(idx) != exclude_id ? w : 0.0f);
+                    }
                 }
             }
             s_tile_p[tid] = prob;
@@ -285,11 +362,6 @@ __launch_bounds__(kBlockThreads, 1) __global__
     }
 
     // 3. Sorted path (top_k and/or top_p): compact survivors into workspace and build all 8 4-bit histograms.
-    uint8_t* seq_ws = workspace + size_t(r) * (4 * arr_bytes);
-    uint32_t* keys_a = reinterpret_cast<uint32_t*>(seq_ws);
-    int32_t* ids_a = reinterpret_cast<int32_t*>(seq_ws + arr_bytes);
-    uint32_t* keys_b = reinterpret_cast<uint32_t*>(seq_ws + 2 * arr_bytes);
-    int32_t* ids_b = reinterpret_cast<int32_t*>(seq_ws + 3 * arr_bytes);
 
     if (tid < 128)
         s_all_hist[tid >> 4][tid & 15] = 0u;
@@ -350,6 +422,8 @@ __launch_bounds__(kBlockThreads, 1) __global__
             out_ids[r] = pick;
             if constexpr (Spec)
                 row_accepted[r] = (has_draft && pick == draft_id) ? 1 : 0;
+            else if constexpr (Mode == SampleMode::kDraft)
+                write_one_hot_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), pick);
         }
         return;
     }
@@ -472,9 +546,45 @@ __launch_bounds__(kBlockThreads, 1) __global__
         }
     }
 
+    if constexpr (Mode == SampleMode::kDraft) {
+        const int32_t n_out = min(n_final, int32_t(n_cand));
+        float local_q = 0.0f;
+        for (int32_t i = tid; i < n_out; i += kBlockThreads)
+            local_q += expf((row[src_ids[i]] - max_logit) * inv_temp);
+        const float q_sum = block_sum(local_q, s_reduce);
+        if (tid == 0) {
+            const float target = uniform_open_01(p.seed ^ kDraftSeedSalt, p.step) * q_sum;
+            float acc = 0.0f;
+            int32_t pick = src_ids[0];
+            bool chosen = false;
+            for (int32_t i = 0; i < n_out; ++i) {
+                const float w = expf((row[src_ids[i]] - max_logit) * inv_temp);
+                cand_ids[cand_base + i] = src_ids[i];
+                cand_q[cand_base + i] = w / q_sum;
+                if (!chosen) {
+                    acc += w;
+                    if (acc >= target) {
+                        pick = src_ids[i];
+                        chosen = true;
+                    }
+                }
+            }
+            for (int32_t i = n_out; i < n_cand; ++i) {
+                cand_ids[cand_base + i] = -1;
+                cand_q[cand_base + i] = 0.0f;
+            }
+            out_ids[r] = pick;
+        }
+        return;
+    }
+
     // 8. Draw from the renormalized distribution using deterministic counter RNG.
     int32_t exclude_id = -1;
     uint64_t draw_seed = p.seed;
+    const float support_sum = final_sum;
+    float sample_sum = final_sum;
+    bool subtract_q = false;
+    [[maybe_unused]] float* q_dense = reinterpret_cast<float*>(dst_keys);
     if constexpr (Spec) {
         if (has_draft) {
             float local_pd = 0.0f;
@@ -483,7 +593,17 @@ __launch_bounds__(kBlockThreads, 1) __global__
                     local_pd = expf((row[draft_id] - max_logit) * inv_temp);
             }
             const float p_draft = block_sum(local_pd, s_reduce);
-            if (uniform_open_01(p.seed, p.step) * final_sum < p_draft) {
+            bool point_q = true;
+            float q_draft = 1.0f;
+            point_q = cand_ids[cand_base] == draft_id && cand_q[cand_base] == 1.0f &&
+                      (n_cand == 1 || cand_ids[cand_base + 1] < 0);
+            if (!point_q) {
+                q_draft = 0.0f;
+                for (int c = 0; c < int(n_cand); ++c)
+                    if (cand_ids[cand_base + c] == draft_id)
+                        q_draft = cand_q[cand_base + c];
+            }
+            if (uniform_open_01(p.seed, p.step) * q_draft * support_sum < p_draft) {
                 if (tid == 0) {
                     row_accepted[r] = 1;
                     out_ids[r] = draft_id;
@@ -492,26 +612,44 @@ __launch_bounds__(kBlockThreads, 1) __global__
             }
             if (tid == 0)
                 row_accepted[r] = 0;
-            const float res_sum = final_sum - p_draft;
-            if (res_sum <= 0.0f) {
-                if (tid == 0)
-                    out_ids[r] = draft_id;
-                return;
+            if (!point_q) {
+                build_dense_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), q_dense, n_vocab);
+                float local_res = 0.0f;
+                for (int32_t i = tid; i < n_final; i += kBlockThreads) {
+                    const int32_t id = src_ids[i];
+                    const float w = expf((row[id] - max_logit) * inv_temp);
+                    local_res += fmaxf(w - q_dense[id] * support_sum, 0.0f);
+                }
+                const float res_sum = block_sum(local_res, s_reduce);
+                // A zero residual means q >= p over the support, where a rejection cannot occur.
+                subtract_q = res_sum > 0.0f;
+                sample_sum = subtract_q ? res_sum : support_sum;
+            } else {
+                const float res_sum = support_sum - p_draft;
+                if (res_sum <= 0.0f) {
+                    if (tid == 0)
+                        out_ids[r] = draft_id;
+                    return;
+                }
+                exclude_id = draft_id;
+                sample_sum = res_sum;
             }
-            exclude_id = draft_id;
-            final_sum = res_sum;
-            draw_seed = p.seed ^ 0x9e3779b97f4a7c15ULL;
+            draw_seed = p.seed ^ kResidualSeedSalt;
         } else if (tid == 0) {
             row_accepted[r] = 0;
         }
     }
 
-    const float target_u = uniform_open_01(draw_seed, p.step) * final_sum;
+    const float target_u = uniform_open_01(draw_seed, p.step) * sample_sum;
     float running = 0.0f;
     for (int32_t tile = 0; tile < n_final; tile += kBlockThreads) {
         const int32_t idx = tile + tid;
         const int32_t id = idx < n_final ? src_ids[idx] : argmax_id;
-        const float prob = (idx < n_final && id != exclude_id) ? expf((row[id] - max_logit) * inv_temp) : 0.0f;
+        float prob = 0.0f;
+        if (idx < n_final) {
+            const float w = expf((row[id] - max_logit) * inv_temp);
+            prob = subtract_q ? fmaxf(w - q_dense[id] * support_sum, 0.0f) : (id != exclude_id ? w : 0.0f);
+        }
         s_tile_p[tid] = prob;
         s_tile_id[tid] = id;
         const float tile_sum = block_sum(prob, s_reduce);
@@ -561,6 +699,10 @@ size_t sample_workspace_bytes(int64_t n_seqs, int64_t n_vocab) {
     return size_t(n_seqs) * 4 * per_seq_array_bytes(n_vocab);
 }
 
+size_t draft_sample_workspace_bytes(int64_t n_seqs, int64_t n_vocab) {
+    return sample_workspace_bytes(n_seqs, n_vocab);
+}
+
 void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const SamplingParams* params_dev,
                    int32_t* out_ids, void* workspace, size_t workspace_bytes, cudaStream_t stream) {
     if (n_seqs <= 0)
@@ -572,9 +714,32 @@ void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const S
         fatal("sample_tokens: workspace {} bytes < required {}", workspace_bytes, need);
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
-    k_sample_tokens<false><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
-        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr);
+    k_sample_tokens<SampleMode::kPlain><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
+        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr, nullptr,
+        nullptr, 0);
     gpu::check_last_error("sample_tokens");
+}
+
+void sample_draft(const float* logits, int64_t n_seqs, int64_t n_vocab, const SamplingParams* params_dev,
+                  int32_t* out_ids, int32_t* cand_ids, float* cand_q, int n_cand, void* workspace,
+                  size_t workspace_bytes, cudaStream_t stream) {
+    if (n_seqs <= 0)
+        return;
+    if (n_vocab <= 0)
+        fatal("sample_draft: n_vocab {} must be > 0", n_vocab);
+    if (n_cand < 1 || n_cand > kDraftCandidates)
+        fatal("sample_draft: n_cand {} outside [1, {}]", n_cand, kDraftCandidates);
+    if (cand_ids == nullptr || cand_q == nullptr)
+        fatal("sample_draft: candidate outputs must be non-null");
+    const size_t need = draft_sample_workspace_bytes(n_seqs, n_vocab);
+    if (workspace_bytes < need || (need > 0 && workspace == nullptr))
+        fatal("sample_draft: workspace {} bytes < required {}", workspace_bytes, need);
+
+    const size_t arr_bytes = per_seq_array_bytes(n_vocab);
+    k_sample_tokens<SampleMode::kDraft><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
+        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr,
+        cand_ids, cand_q, n_cand);
+    gpu::check_last_error("sample_draft");
 }
 
 void sample_greedy(const float* logits, int64_t n_seqs, int64_t n_vocab, int32_t* out_ids, cudaStream_t stream) {
@@ -596,12 +761,17 @@ size_t speculative_accept_workspace_bytes(int64_t n_seqs, int64_t W, int64_t n_v
 }
 
 void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t n_vocab,
-                        const SamplingParams* params_dev, const int32_t* draft_ids_dev, int32_t* out_tokens_dev,
-                        int32_t* out_n_accepted_dev, void* workspace, size_t workspace_bytes, cudaStream_t stream) {
+                        const SamplingParams* params_dev, const int32_t* draft_ids_dev, int32_t* cand_ids_dev,
+                        float* cand_q_dev, int64_t n_cand, int32_t* out_tokens_dev, int32_t* out_n_accepted_dev,
+                        void* workspace, size_t workspace_bytes, cudaStream_t stream) {
     if (n_seqs <= 0)
         return;
     if (W <= 0 || n_vocab <= 0)
         fatal("speculative_accept: invalid W={} n_vocab={}", W, n_vocab);
+    if (cand_ids_dev == nullptr || cand_q_dev == nullptr)
+        fatal("speculative_accept: candidate ids and probabilities are required");
+    if (n_cand < 1 || n_cand > kDraftCandidates)
+        fatal("speculative_accept: n_cand {} outside [1, {}]", n_cand, kDraftCandidates);
     const size_t need = speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
     if (workspace_bytes < need || (need > 0 && workspace == nullptr))
         fatal("speculative_accept: workspace {} bytes < required {}", workspace_bytes, need);
@@ -614,8 +784,9 @@ void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t 
     auto* row_bonus = reinterpret_cast<int32_t*>(ws_bytes + sample_ws + meta);
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
-    k_sample_tokens<true><<<unsigned(rows), kBlockThreads, 0, stream>>>(
-        logits, n_vocab, params_dev, row_bonus, ws_bytes, arr_bytes, W, draft_ids_dev, row_accepted);
+    k_sample_tokens<SampleMode::kSpec>
+        <<<unsigned(rows), kBlockThreads, 0, stream>>>(logits, n_vocab, params_dev, row_bonus, ws_bytes, arr_bytes, W,
+                                                       draft_ids_dev, row_accepted, cand_ids_dev, cand_q_dev, n_cand);
     gpu::check_last_error("speculative_accept(sample)");
 
     const unsigned threads = unsigned(n_seqs < 32 ? 32 : (n_seqs < 256 ? n_seqs : 256));
