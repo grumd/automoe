@@ -195,13 +195,17 @@ struct TinyModel {
 constexpr int kForwardTinyVocab = 32;
 
 // Writes a small but matmul-valid synthetic qwen4exp GGUF (n_in multiples of 256, finite weights) for forward tests.
-inline std::string write_forward_tiny_gguf(const TempDir& dir) {
+// Pass `tp_scale = 2` to double sharded head/FFN dimensions so TP=2 local n_in stays a multiple of 256.
+inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1) {
     constexpr int n_embd = 256, hc = 2, hc_dim = hc * n_embd, hc_rank = 256;
-    constexpr int n_head = 4, n_head_kv = 2, head_dim = 64, index_heads = 2, index_dim = 64, ratio = 4;
-    constexpr int ssm_conv = 4, ssm_state = 64, ssm_k_heads = 2, ssm_v_heads = 4;
-    constexpr int key_dim = ssm_k_heads * ssm_state, value_dim = ssm_v_heads * ssm_state;
-    constexpr int conv_dim = 2 * key_dim + value_dim;
-    constexpr int n_expert = 4, expert_ffn = 256, shared_ffn = 256, n_vocab = kForwardTinyVocab;
+    const int n_head = 4 * tp_scale, n_head_kv = 2 * tp_scale;
+    constexpr int head_dim = 64, index_heads = 2, index_dim = 64, ratio = 4;
+    constexpr int ssm_conv = 4, ssm_state = 64;
+    const int ssm_k_heads = 2 * tp_scale, ssm_v_heads = 4 * tp_scale;
+    const int key_dim = ssm_k_heads * ssm_state, value_dim = ssm_v_heads * ssm_state;
+    const int conv_dim = 2 * key_dim + value_dim;
+    constexpr int n_expert = 4, n_vocab = kForwardTinyVocab;
+    const int expert_ffn = 256 * tp_scale, shared_ffn = 256 * tp_scale;
     constexpr int ple_ngram = 3, ple_heads_per_ngram = 2, ple_heads = 4, ple_dim = 64, ple_conv = 4;
     constexpr int ple_rows = 48;
     const std::vector<bool> gdn = {true, true, true, false};

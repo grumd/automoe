@@ -28,7 +28,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --model PATH               the GGUF model; more paths are its split parts or companion files (the engram PLE table)
   --host HOST                address to listen on (default 127.0.0.1)
   --port N                   port to listen on (default 8080)
-  --gpus LIST                CUDA device ordinals, comma separated (default 0; this version runs on one GPU)
+  --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
   --keep-free-ram-mib N      RAM to leave free (default 2048)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
@@ -207,9 +207,10 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
     }
     if (!cli.help && cli.models.empty())
         return am::make_error("--model is required (see --help)");
-    if (cli.gpus.size() > 1)
-        return am::make_error("--gpus {}: this version runs on one GPU; two GPUs are not supported yet",
-                              cli.gpus.size());
+    if (cli.gpus.size() > 2)
+        return am::make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cli.gpus.size());
+    if (cli.gpus.size() == 2 && cli.gpus[0] == cli.gpus[1])
+        return am::make_error("--gpus: duplicate device ordinal {}", cli.gpus[0]);
     return cli;
 }
 
@@ -250,12 +251,11 @@ int run(int argc, char** argv) {
         am::log_error("{}", devices.error().message);
         return 1;
     }
-    const int device = cli.gpus.front();
-    if (device >= int(devices.value().size())) {
-        am::log_error("--gpus {}: there is no such CUDA device ({} visible)", device, devices.value().size());
-        return 1;
-    }
     for (int g : cli.gpus) {
+        if (g >= int(devices.value().size())) {
+            am::log_error("--gpus {}: there is no such CUDA device ({} visible)", g, devices.value().size());
+            return 1;
+        }
         const am::gpu::DeviceInfo& d = devices.value()[size_t(g)];
         am::log_info("gpu {}: {}, SM {}.{}, {} SMs, {} MiB VRAM, {} now (idle links train down), {} max, bus {}", g,
                      d.name, d.cc_major, d.cc_minor, d.sm_count, d.vram_total >> 20,
@@ -286,7 +286,8 @@ int run(int argc, char** argv) {
 
     const am::Stopwatch engine_timer;
     am::Result<am::Engine> engine =
-        am::Engine::create(model.value(), {.device = device,
+        am::Engine::create(model.value(), {.device = cli.gpus.front(),
+                                           .devices = cli.gpus,
                                            .keep_free_vram_bytes = cli.keep_free_vram.mib << 20,
                                            .keep_free_ram_bytes = cli.keep_free_ram.mib << 20,
                                            .max_context = cli.max_context,

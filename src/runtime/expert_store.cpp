@@ -24,11 +24,54 @@ double gib(uint64_t bytes) {
     return double(bytes) / double(1ull << 30);
 }
 
+enum class BankSliceKind { Full, RowShard, GateUpShard, ColShard };
+
 struct BankCopy {
     const TensorInfo* src = nullptr;
     kernels::BankView* view = nullptr;
     uint64_t offset = 0;
+    BankSliceKind kind = BankSliceKind::Full;
+    int tp_rank = 0;
+    int tp_size = 1;
 };
+
+void copy_bank_slice(std::byte* dst, const BankCopy& c) {
+    const auto* src = static_cast<const std::byte*>(c.src->data);
+    if (c.kind == BankSliceKind::Full) {
+        std::memcpy(dst, src, c.src->bytes);
+        return;
+    }
+    const int64_t n_exp = c.view->n_matrices;
+    const uint64_t full_row_bytes = row_bytes(*quant_info(c.src->type), c.src->ne[0]);
+    const uint64_t full_mat_bytes = full_row_bytes * uint64_t(c.src->ne[1]);
+
+    if (c.kind == BankSliceKind::RowShard) {
+        const uint64_t shard_bytes = c.view->matrix_bytes;
+        const uint64_t row_off = uint64_t(c.tp_rank) * shard_bytes;
+        for (int64_t e = 0; e < n_exp; ++e)
+            std::memcpy(dst + uint64_t(e) * shard_bytes, src + uint64_t(e) * full_mat_bytes + row_off, shard_bytes);
+    } else if (c.kind == BankSliceKind::GateUpShard) {
+        const uint64_t half_full = full_mat_bytes / 2;
+        const uint64_t half_shard = c.view->matrix_bytes / 2;
+        const uint64_t off = uint64_t(c.tp_rank) * half_shard;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const std::byte* s = src + uint64_t(e) * full_mat_bytes;
+            std::byte* d = dst + uint64_t(e) * c.view->matrix_bytes;
+            std::memcpy(d, s + off, half_shard);
+            std::memcpy(d + half_shard, s + half_full + off, half_shard);
+        }
+    } else { // ColShard
+        const int64_t n_out = c.view->n_out;
+        const uint64_t local_row = c.view->row_bytes;
+        const uint64_t col_off = uint64_t(c.tp_rank) * local_row;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const std::byte* s_mat = src + uint64_t(e) * full_mat_bytes;
+            std::byte* d_mat = dst + uint64_t(e) * c.view->matrix_bytes;
+            for (int64_t r = 0; r < n_out; ++r)
+                std::memcpy(d_mat + uint64_t(r) * local_row, s_mat + uint64_t(r) * full_row_bytes + col_off, local_row);
+        }
+    }
+}
 
 } // namespace
 
@@ -38,7 +81,9 @@ struct ExpertStore::Impl {
 };
 
 Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
-                                      uint64_t ram_budget_bytes) {
+                                      uint64_t ram_budget_bytes, int tp_rank, int tp_size) {
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
+        return make_error("ExpertStore: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     const Stopwatch timer;
     auto impl = std::make_unique<Impl>();
     int max_layer = -1;
@@ -68,11 +113,23 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
                 return make_error("ExpertStore: layer {} gate_up n_out {} != 2 * down n_in {}", d.layer,
                                   d.gate_up->ne[1], d.down->ne[0]);
         }
+        if (tp_size > 1) {
+            const int64_t ffn = d.down->ne[0];
+            const int64_t bs = quant_info(d.down->type)->block_elems;
+            if (ffn % tp_size != 0 || (ffn / tp_size) % bs != 0)
+                return make_error("ExpertStore: layer {} expert_ffn {} is not divisible by tp_size {} x block_size {}",
+                                  d.layer, ffn, tp_size, bs);
+        }
+
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
         banks.top_k = d.top_k;
-        const std::pair<const TensorInfo*, kernels::BankView*> parts[] = {
-            {d.gate, &banks.gate}, {d.up, &banks.up}, {d.gate_up, &banks.gate_up}, {d.down, &banks.down}};
-        for (const auto& [t, view] : parts) {
+        const std::tuple<const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
+            {d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {d.gate_up, &banks.gate_up, tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
+            {d.down, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
+        };
+        for (const auto& [t, view, kind] : parts) {
             if (t == nullptr)
                 continue;
             if (!kernels::gpu_supports_ids(t->type))
@@ -82,14 +139,16 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
                 return make_error("expert bank '{}' holds {} x {} matrices, expected {}", t->name, t->ne[2], t->ne[3],
                                   d.n_expert);
             view->type = t->type;
-            view->n_in = t->ne[0];
-            view->n_out = t->ne[1];
-            view->row_bytes = row_bytes(*quant_info(t->type), t->ne[0]);
-            view->matrix_bytes = view->row_bytes * uint64_t(t->ne[1]);
+            view->n_in = (kind == BankSliceKind::ColShard) ? t->ne[0] / tp_size : t->ne[0];
+            view->n_out = (kind == BankSliceKind::RowShard || kind == BankSliceKind::GateUpShard) ? t->ne[1] / tp_size
+                                                                                                  : t->ne[1];
+            view->row_bytes = row_bytes(*quant_info(t->type), view->n_in);
+            view->matrix_bytes = view->row_bytes * uint64_t(view->n_out);
             view->n_matrices = t->ne[2];
+            const uint64_t shard_total = view->matrix_bytes * uint64_t(view->n_matrices);
             total = (total + kBankAlign - 1) / kBankAlign * kBankAlign;
-            copies.push_back({t, view, total});
-            total += t->bytes;
+            copies.push_back({t, view, total, kind, tp_rank, tp_size});
+            total += shard_total;
         }
     }
 
@@ -113,8 +172,7 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
     const Stopwatch copy;
     auto* base = static_cast<std::byte*>(impl->buffer->host());
     const int threads = std::max(1, int(cpu.physical_core_cpus.size()));
-    parallel_for(threads, copies.size(),
-                 [&](size_t i) { std::memcpy(base + copies[i].offset, copies[i].src->data, copies[i].src->bytes); });
+    parallel_for(threads, copies.size(), [&](size_t i) { copy_bank_slice(base + copies[i].offset, copies[i]); });
     for (const BankCopy& c : copies)
         c.view->data = base + c.offset;
     const double copy_ms = copy.elapsed_ms();
@@ -131,15 +189,16 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
         bytes = per_expert;
         ++n;
     }
-    log_info("experts: {} MoE layers, {} B ({:.2f} GiB) in pinned RAM; RAM budget {:.2f} GiB ({}, {:.2f} GiB was "
+    const std::string tp_tag = tp_size > 1 ? std::format(" [TP {}/{}]", tp_rank, tp_size) : std::string();
+    log_info("experts{}: {} MoE layers, {} B ({:.2f} GiB) in pinned RAM; RAM budget {:.2f} GiB ({}, {:.2f} GiB was "
              "available)",
-             layers.size(), total, gib(total), gib(budget),
+             tp_tag, layers.size(), total, gib(total), gib(budget),
              budget < ram_budget_bytes ? "capped by available RAM" : "total RAM minus the reserve", gib(available));
     for (const auto& [name, layout] : layouts)
-        log_info("experts: layout {}: {} B per expert, {} layers", name, layout.first, layout.second);
-    log_info("experts: pinned in {:.0f} ms, copied in {:.0f} ms ({:.1f} GB/s) by {} I/O threads (one per physical "
+        log_info("experts{}: layout {}: {} B per expert, {} layers", tp_tag, name, layout.first, layout.second);
+    log_info("experts{}: pinned in {:.0f} ms, copied in {:.0f} ms ({:.1f} GB/s) by {} I/O threads (one per physical "
              "core, from CpuInfo); load {:.0f} ms",
-             alloc_ms, copy_ms, double(total) / (copy_ms * 1e6), threads, timer.elapsed_ms());
+             tp_tag, alloc_ms, copy_ms, double(total) / (copy_ms * 1e6), threads, timer.elapsed_ms());
     return ExpertStore(std::move(impl));
 }
 

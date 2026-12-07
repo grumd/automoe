@@ -1,0 +1,53 @@
+#pragma once
+
+#include "base/result.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cuda_runtime_api.h>
+#include <memory>
+#include <span>
+
+namespace am {
+
+// Two-GPU tensor-parallel P2P communicator (ARCHITECTURE.md 7).
+// Owns fixed P2P DeviceBuffers on both ranks (outside the elastic ChunkPool so remaps never touch peer access):
+// - 1-CTA LL inbox (2 parity slots of 65,536 floats = 1 MiB/GPU) for low-latency graph-capturable decode all-reduce
+// - 2-slot FP32 staging buffer (16 MiB/GPU) for full-bandwidth prefill all-reduce
+// - 2-slot one-way signal flags for LM head logits gather to rank 0
+class TpComm {
+public:
+    static constexpr int64_t kLlSlotLines = 65536;    // 32 tokens x 2048 floats (512 KiB/slot, 1 MiB/GPU)
+    static constexpr int64_t kStageElems = 2 << 20;   // 2M floats = 8 MiB/slot, 16 MiB/GPU
+
+    static Result<TpComm> create(std::span<const int> devices);
+    TpComm(TpComm&&) noexcept;
+    TpComm& operator=(TpComm&&) noexcept;
+    ~TpComm();
+
+    int world_size() const;
+    int device(int rank) const;
+    size_t device_bytes() const; // fixed P2P VRAM per GPU
+
+    // In-place FP32 sum across both ranks on `rank`'s stream. Dispatches to the 1-CTA LL kernel for
+    // `n_elems <= kLlSlotLines` and to the chunked staged kernel for larger tensors.
+    void all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
+
+    // Registers rank 0's full logits destination buffer [n_out, n_vocab] (fixed DeviceBuffer address) so rank 1 can
+    // write its vocab slice directly into it inside a captured graph.
+    void set_rank0_logits(float* ptr);
+    float* rank0_logits() const;
+
+    // Gathers each rank's local logits [n_rows, local_vocab] into rank 0's full logits [n_rows, full_vocab].
+    // Rank 0 writes its slice [0, vocab_offset_r0 + local_vocab) and waits for rank 1's P2P write;
+    // Rank 1 writes its slice [vocab_offset, vocab_offset + local_vocab) directly into rank 0's buffer and signals.
+    void gather_logits_f32(int rank, const float* local_logits, int64_t n_rows, int64_t local_vocab,
+                           int64_t vocab_offset, int64_t full_vocab, cudaStream_t stream) const;
+
+private:
+    struct Impl;
+    explicit TpComm(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace am
