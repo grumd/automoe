@@ -1,0 +1,102 @@
+#pragma once
+
+#include "base/result.h"
+#include "gpu/memory.h"
+#include "model/qwen4.h"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace am {
+
+// The Qwen4 MTP block's per-sequence draft chain: the trunk-residual history, how much of the MTP block's own QSA
+// KV is written, and the draft scratch. The engine owns one pool and keeps only the policy (when and how many
+// tokens to draft); this class keeps the chain consistent across the tensor-parallel ranks.
+class MtpDraft {
+public:
+    // One rank's model and stream. The runtime is passed per call: the engine rebuilds it after the elastic memory
+    // plan is final, and this object must not hold a runtime across plan changes.
+    struct Rank {
+        Qwen4* model = nullptr;
+        gpu::Stream* stream = nullptr;
+        int device = 0;
+    };
+
+    // Allocates `max_seqs` chains and the residual scratch on every rank. `short_tokens` is the largest prefill
+    // chunk that still uses the fixed decode step buffers (the model's decode token limit).
+    static Result<MtpDraft> create(std::vector<Rank> ranks, int max_seqs, int short_tokens);
+    MtpDraft(MtpDraft&&) noexcept;
+    MtpDraft& operator=(MtpDraft&&) noexcept;
+    ~MtpDraft();
+
+    // A chain for one sequence. `kv_len` is the MTP QSA KV already valid, which a prefix-cache hit restores.
+    // Returns -1 when every slot is in use.
+    int acquire(int64_t kv_len);
+    void release(int slot);
+    // The residual history is valid, so a draft can start from it.
+    bool ready(int slot) const;
+    // A batched decode step wrote no MTP residual history: drop it.
+    void invalidate(int slot);
+
+    // After a prefill chunk of `n` tokens from `start` (the chunk's plan), populate the MTP KV and move the
+    // residual history to the chunk's last two positions.
+    Status after_prefill(int slot, const StepPlan& chunk, int64_t start, int n, std::span<const ModelRuntime> rts);
+
+    // After a plain W=1 decode step, move the residual history forward.
+    void after_decode(int slot, std::span<const ModelRuntime> rts);
+
+    // After a verify step that committed `L` tokens from position `C`, move the residual history forward, clamp the
+    // MTP KV, and fill the MTP KV for the tokens an n-gram round committed.
+    Status after_verify(int slot, int L, int64_t C, std::span<const int32_t> tokens, std::span<const int32_t> drafts,
+                        bool from_ngram, std::span<const int32_t> pages, int state_slot,
+                        std::span<const ModelRuntime> rts);
+
+    // Runs up to `k` draft steps from `n_done`, appending the greedy tokens to `out`. Returns false and clears
+    // `out` if a step fails or the chain is not ready; the caller then runs a plain step.
+    bool draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
+               int state_slot, std::vector<int32_t>& out, std::span<const ModelRuntime> rts);
+
+    // Warm-up only: runs the MTP block once on `plan`, using the trunk residual (or a zero h) as input. Touches no
+    // chain state.
+    Status warm_up(const StepPlan& plan, bool zero_h, bool need_logits, bool write_draft_h,
+                   std::span<const ModelRuntime> rts);
+
+private:
+    struct Slot {
+        int64_t kv_len = 0;    // MTP QSA KV written for [0, kv_len)
+        bool has_h = false;    // h(slot) holds the trunk residual at n_done - 1
+        bool has_prev = false; // prev_h(slot) holds the trunk residual at n_done - 2
+    };
+    struct RankState {
+        Rank rank;
+        gpu::DeviceBuffer seq_h;   // [max_seqs, hc_dim]
+        gpu::DeviceBuffer prev_h;  // [max_seqs, hc_dim]
+        gpu::DeviceBuffer draft_h; // [hc_dim]
+        gpu::DeviceBuffer zero_h;  // [hc_dim]
+        gpu::DeviceBuffer short_h; // [short_tokens, hc_dim]
+    };
+
+    MtpDraft() = default;
+
+    bool valid(int slot) const { return slot >= 0 && slot < int(slots_.size()); }
+    bool valid_rts(std::span<const ModelRuntime> rts) const { return rts.size() == ranks_.size(); }
+    float* h(size_t r, int slot) const { return static_cast<float*>(ranks_[r].seq_h.data()) + size_t(slot) * hc_dim_; }
+    float* prev_h(size_t r, int slot) const {
+        return static_cast<float*>(ranks_[r].prev_h.data()) + size_t(slot) * hc_dim_;
+    }
+
+    Status run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
+                    int32_t* out_token, std::span<const ModelRuntime> rts);
+
+    std::vector<RankState> ranks_;
+    std::vector<Slot> slots_;
+    std::optional<gpu::PinnedBuffer> draft_id_; // mapped-pinned, one int32
+    int hc_dim_ = 0;
+    int short_tokens_ = 0;
+    int n_vocab_ = 0;
+    uint64_t used_ = 0;
+};
+
+} // namespace am

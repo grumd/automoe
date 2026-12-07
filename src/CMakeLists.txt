@@ -20,7 +20,7 @@ target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_f
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/moe_executor.cpp
     runtime/p2p.cpp runtime/ple_hash.cpp runtime/row_store.cpp runtime/state.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
-automoe_module(model SOURCES model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
+automoe_module(model SOURCES model/mtp_draft.cpp model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
   DEPS base gguf gpu kernels runtime)
 automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp engine/spec.cpp DEPS base gguf gpu kernels runtime model)
 automoe_module(text

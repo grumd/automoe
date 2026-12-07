@@ -11,6 +11,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "model/mtp_draft.h"
 #include "model/qwen4.h"
 #include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
@@ -106,10 +107,7 @@ struct Sequence {
     bool tip_written = false;
     // Speculative decoding.
     SuffixDrafter drafter;
-    int mtp_slot = -1;       // index into Rank::mtp_seq_h / mtp_prev_h ([0, max_seqs))
-    int64_t mtp_kv_len = 0;  // MTP QSA KV written for [0, mtp_kv_len)
-    bool has_mtp_h = false;  // mtp_seq_h[mtp_slot] holds trunk residual at n_done - 1
-    bool has_mtp_prev = false; // mtp_prev_h[mtp_slot] holds trunk residual at n_done - 2
+    int mtp_slot = -1; // this sequence's MtpDraft chain, -1 when MTP is off
 
     bool prefilling() const { return n_done < n_prompt; }
 };
@@ -153,12 +151,6 @@ struct Engine::Impl {
         std::vector<gpu::Graph> verify_split_graphs;  // MTP verify CPU-split arm (1-GPU only)
         std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (1 seq x verify_max_w)
         std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 int32s (slot, n_acc) for StateSlots::commit
-        // MTP residual buffers: per-sequence h and prev_h, draft chain scratch, zero h, and short prefill copy.
-        std::optional<gpu::DeviceBuffer> mtp_seq_h;
-        std::optional<gpu::DeviceBuffer> mtp_prev_h;
-        std::optional<gpu::DeviceBuffer> mtp_draft_h;
-        std::optional<gpu::DeviceBuffer> mtp_zero_h;
-        std::optional<gpu::DeviceBuffer> mtp_short_h;
     };
 
     // Set by create(), read-only afterwards.
@@ -199,9 +191,8 @@ struct Engine::Impl {
     bool use_mtp = false;
     bool use_ngram = false;
     int mtp_k = 0;
-    int verify_max_w = 1; // 1 when speculation is off
-    size_t hc_dim = 0;    // hc_count * n_embd
-    uint32_t mtp_slot_mask = 0;
+    int verify_max_w = 1;        // 1 when speculation is off
+    std::optional<MtpDraft> mtp; // the model's MTP draft chains, one per running sequence
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
     uint64_t spec_rounds = 0;
     uint64_t spec_drafted = 0;
@@ -308,6 +299,14 @@ struct Engine::Impl {
                 .tp = tp ? &*tp : nullptr,
                 .verify_scratch = (verify && rk.verify_scratch) ? &*rk.verify_scratch : nullptr};
     }
+    // The MTP block's services on every rank: no PLE read-ahead and no verify scratch.
+    std::vector<ModelRuntime> mtp_runtimes() {
+        std::vector<ModelRuntime> rts;
+        rts.reserve(ranks.size());
+        for (size_t r = 0; r < ranks.size(); ++r)
+            rts.push_back(runtime(r, 0, nullptr, /*verify=*/false));
+        return rts;
+    }
     StepLimits decode_limits(int max_seqs, int max_context) const {
         const int max_tok = std::max(max_seqs, verify_max_w);
         return {.max_tokens = max_tok,
@@ -379,32 +378,10 @@ struct Engine::Impl {
     StepShape verify_shape(int W, int max_context) const {
         return {.n_seqs = 1, .n_seq_tokens = W, .max_context = max_context, .all_logits = true};
     }
-    int alloc_mtp_slot() {
-        for (int i = 0; i < plan.max_seqs; ++i) {
-            if ((mtp_slot_mask & (1u << i)) == 0) {
-                mtp_slot_mask |= (1u << i);
-                return i;
-            }
-        }
-        return -1;
-    }
-    void release_mtp_slot(int slot) {
-        if (slot >= 0 && slot < 32)
-            mtp_slot_mask &= ~(1u << slot);
-    }
-    float* mtp_h_ptr(size_t r, int mtp_slot) const {
-        return static_cast<float*>(ranks[r].mtp_seq_h->data()) + size_t(mtp_slot) * hc_dim;
-    }
-    float* mtp_prev_h_ptr(size_t r, int mtp_slot) const {
-        return static_cast<float*>(ranks[r].mtp_prev_h->data()) + size_t(mtp_slot) * hc_dim;
-    }
     Status carve_sampler(int max_seqs);
     Status enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump, const ModelRuntime& rt);
     Status enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt);
     Status capture_decode_graphs(int max_context);
-    Status run_mtp_step(const StepPlan& mtp_plan, const std::vector<const float*>& h_ptrs, bool need_logits,
-                        bool write_draft_h, int32_t* out_greedy_token = nullptr);
-    Status mtp_prefill_chunk(Sequence& s, int64_t start, int n);
     Result<int> run_verify_step(Sequence& s, std::span<const int32_t> drafts, double& out_ms);
     void spec_decode_single(Sequence& s);
     Status drain_ple_ahead();
@@ -802,10 +779,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
                     .ple_prev_tokens = {}}};
-        std::vector<const float*> h_res(ranks.size());
-        for (size_t r = 0; r < ranks.size(); ++r)
-            h_res[r] = ranks[r].model->residual_ptr();
-        AM_CHECK(run_mtp_step(mp, h_res, /*need_logits=*/false, /*write_draft_h=*/false));
+        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/false, /*need_logits=*/false, /*write_draft_h=*/false, mtp_runtimes()));
     }
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
@@ -841,11 +815,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
                     .ple_prev_tokens = {}}};
-        std::vector<const float*> h_zero(ranks.size());
-        for (size_t r = 0; r < ranks.size(); ++r)
-            h_zero[r] = static_cast<const float*>(ranks[r].mtp_zero_h->data());
-        int32_t dummy_tok = 0;
-        AM_CHECK(run_mtp_step(mp, h_zero, /*need_logits=*/true, /*write_draft_h=*/true, &dummy_tok));
+        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/true, /*need_logits=*/true, /*write_draft_h=*/true, mtp_runtimes()));
     }
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
@@ -1467,8 +1437,8 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     for (int slot : {s.slot, s.tip_slot})
         if (slot >= 0)
             release_state_slot(slot);
-    if (s.mtp_slot >= 0) {
-        release_mtp_slot(s.mtp_slot);
+    if (mtp && s.mtp_slot >= 0) {
+        mtp->release(s.mtp_slot);
         s.mtp_slot = -1;
     }
     s.done = true;
@@ -1548,10 +1518,8 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
     if (use_ngram)
         s.drafter.append(s.tokens);
-    if (use_mtp) {
-        s.mtp_slot = alloc_mtp_slot();
-        s.mtp_kv_len = hit.tokens;
-    }
+    if (use_mtp)
+        s.mtp_slot = mtp->acquire(hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     running.push_back(std::move(s));
@@ -1646,7 +1614,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
     }
     s.n_done += n;
     if (use_mtp && s.mtp_slot >= 0) {
-        if (Status st = mtp_prefill_chunk(s, start, n); !st)
+        std::vector<ModelRuntime> rts = mtp_runtimes();
+        if (Status st = mtp->after_prefill(s.mtp_slot, step_plan, start, n, rts); !st)
             log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
     }
     if (copy_after)
@@ -1654,98 +1623,6 @@ void Engine::Impl::prefill_step(Sequence& s) {
     s.tip_written = s.tip_written || hook || copy_after;
     if (last)
         take_token(s, ids.value()[0]);
-}
-
-Status Engine::Impl::run_mtp_step(const StepPlan& mtp_plan, const std::vector<const float*>& h_ptrs, bool need_logits,
-                                  bool write_draft_h, int32_t* out_greedy_token) {
-    auto launch_rank = [&](size_t r) -> Status {
-        Rank& rk = ranks[r];
-        gpu::set_device(rk.device);
-        rk.moe->set_decode_use_cpu(false);
-        rk.moe->set_prefill_streamed(false);
-        const ModelRuntime rt = runtime(r, 0, nullptr, /*verify=*/false);
-        float* h_out = write_draft_h ? static_cast<float*>(rk.mtp_draft_h->data()) : nullptr;
-        AM_TRY(const float* logits,
-               rk.model->mtp_forward(mtp_plan, h_ptrs[r], rt, rk.stream->get(), need_logits, h_out));
-        if (r == 0 && need_logits && out_greedy_token != nullptr)
-            kernels::sample_greedy(logits, 1, n_vocab, sampled_ids, rk.stream->get());
-        return {};
-    };
-
-    Status st0;
-    if (ranks.size() == 2) {
-        Status st1;
-        std::thread t1([&] { st1 = launch_rank(1); });
-        st0 = launch_rank(0);
-        t1.join();
-        if (st0.ok() && !st1.ok())
-            st0 = std::move(st1);
-    } else {
-        st0 = launch_rank(0);
-    }
-    sync_all_streams();
-    AM_CHECK(st0);
-    if (need_logits && out_greedy_token != nullptr)
-        *out_greedy_token = sampled_ids[0];
-    return {};
-}
-
-Status Engine::Impl::mtp_prefill_chunk(Sequence& s, int64_t start, int n) {
-    const size_t h_bytes = hc_dim * sizeof(float);
-    const int decode_max = std::max(plan.max_seqs, verify_max_w);
-    const bool had_h = s.has_mtp_h;
-    // Save old mtp_h into mtp_draft_h before overwriting mtp_seq_h with this chunk's final trunk residual.
-    std::vector<const float*> h_first(ranks.size());
-    std::vector<const float*> h_rest(ranks.size());
-    for (size_t r = 0; r < ranks.size(); ++r) {
-        Rank& rk = ranks[r];
-        gpu::set_device(rk.device);
-        const float* res = rk.model->residual_ptr();
-        if (had_h)
-            gpu::copy_async(rk.mtp_draft_h->data(), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
-        h_first[r] = (start > 0 && had_h) ? static_cast<const float*>(rk.mtp_draft_h->data())
-                                          : static_cast<const float*>(rk.mtp_zero_h->data());
-        if (n >= 2) {
-            gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), res + size_t(n - 2) * hc_dim, h_bytes, *rk.stream);
-        } else if (had_h) {
-            gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), rk.mtp_draft_h->data(), h_bytes, *rk.stream);
-        }
-        gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), res + size_t(n - 1) * hc_dim, h_bytes, *rk.stream);
-        if (n > 1) {
-            if (n <= decode_max) {
-                gpu::copy_async(rk.mtp_short_h->data(), res, size_t(n - 1) * h_bytes, *rk.stream);
-                h_rest[r] = static_cast<const float*>(rk.mtp_short_h->data());
-            } else {
-                h_rest[r] = res;
-            }
-        }
-    }
-
-    StepPlan p1;
-    p1.tokens = std::span(s.tokens).subspan(size_t(start), 1);
-    p1.seqs = {{.state_slot = s.slot,
-                .first_token = 0,
-                .n_tokens = 1,
-                .start_pos = start,
-                .kv_pages = s.pages,
-                .ple_prev_tokens = {}}};
-    AM_CHECK(run_mtp_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false));
-
-    if (n > 1) {
-        StepPlan p2;
-        p2.tokens = std::span(s.tokens).subspan(size_t(start + 1), size_t(n - 1));
-        p2.seqs = {{.state_slot = s.slot,
-                    .first_token = 0,
-                    .n_tokens = n - 1,
-                    .start_pos = start + 1,
-                    .kv_pages = s.pages,
-                    .ple_prev_tokens = {}}};
-        AM_CHECK(run_mtp_step(p2, h_rest, /*need_logits=*/false, /*write_draft_h=*/false));
-    }
-    s.mtp_kv_len = start + n;
-    s.has_mtp_h = true;
-    s.has_mtp_prev = (n >= 2 || had_h);
-    return {};
 }
 
 Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> drafts, double& out_ms) {
@@ -1864,52 +1741,13 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     }
 
     const Stopwatch round_sw;
-    if (drafts.empty() && use_mtp && s.has_mtp_h && s.mtp_slot >= 0 && max_k >= 1) {
+    std::vector<ModelRuntime> mtp_rts;
+    if (use_mtp && s.mtp_slot >= 0)
+        mtp_rts = mtp_runtimes();
+    if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && mtp->ready(s.mtp_slot) && max_k >= 1) {
         const int mk = std::min(mtp_k, max_k);
-        if (grow_pages(s, s.n_done + mk + 1)) {
-            // If previous round accepted all drafts (or ran plain/n-gram), catch up 1 missing MTP KV position.
-            if (s.mtp_kv_len == s.n_done - 1 && s.has_mtp_prev) {
-                std::vector<const float*> h_in(ranks.size());
-                for (size_t r = 0; r < ranks.size(); ++r)
-                    h_in[r] = mtp_prev_h_ptr(r, s.mtp_slot);
-                StepPlan cp;
-                cp.tokens = std::span(s.tokens).subspan(size_t(s.n_done - 1), 1);
-                cp.seqs = {{.state_slot = s.slot,
-                            .first_token = 0,
-                            .n_tokens = 1,
-                            .start_pos = s.n_done - 1,
-                            .kv_pages = s.pages,
-                            .ple_prev_tokens = {}}};
-                if (Status st = run_mtp_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false); st)
-                    s.mtp_kv_len = s.n_done;
-            }
-            if (s.mtp_kv_len == s.n_done) {
-                for (int j = 0; j < mk; ++j) {
-                    const int32_t tok = (j == 0) ? s.tokens[size_t(s.n_done)] : drafts[size_t(j - 1)];
-                    std::vector<const float*> h_in(ranks.size());
-                    for (size_t r = 0; r < ranks.size(); ++r)
-                        h_in[r] = (j == 0) ? mtp_h_ptr(r, s.mtp_slot)
-                                           : static_cast<const float*>(ranks[r].mtp_draft_h->data());
-                    StepPlan dp;
-                    dp.tokens = std::span(&tok, 1);
-                    dp.seqs = {{.state_slot = s.slot,
-                                .first_token = 0,
-                                .n_tokens = 1,
-                                .start_pos = s.n_done + j,
-                                .kv_pages = s.pages,
-                                .ple_prev_tokens = {}}};
-                    int32_t next_tok = 0;
-                    if (Status st = run_mtp_step(dp, h_in, /*need_logits=*/true, /*write_draft_h=*/j + 1 < mk,
-                                                 &next_tok);
-                        !st) {
-                        drafts.clear();
-                        break;
-                    }
-                    drafts.push_back(next_tok);
-                    s.mtp_kv_len = s.n_done + j + 1;
-                }
-            }
-        }
+        if (grow_pages(s, s.n_done + mk + 1))
+            mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, drafts, mtp_rts);
     }
 
     if (drafts.empty()) {
@@ -1931,18 +1769,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
             finish(s, FinishReason::Error, ids.error().message);
             return;
         }
-        if (use_mtp && s.mtp_slot >= 0) {
-            const size_t h_bytes = hc_dim * sizeof(float);
-            for (size_t r = 0; r < ranks.size(); ++r) {
-                Rank& rk = ranks[r];
-                gpu::set_device(rk.device);
-                if (s.has_mtp_h)
-                    gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
-                gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), rk.model->decode_residual_ptr(), h_bytes, *rk.stream);
-            }
-            s.has_mtp_prev = s.has_mtp_h;
-            s.has_mtp_h = true;
-        }
+        if (use_mtp && s.mtp_slot >= 0)
+            mtp->after_decode(s.mtp_slot, mtp_rts);
         ++s.n_done;
         take_token(s, ids.value()[0]);
         return;
@@ -1970,50 +1798,9 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         s.pages.pop_back();
     }
     if (use_mtp && s.mtp_slot >= 0) {
-        const size_t h_bytes = hc_dim * sizeof(float);
-        for (size_t r = 0; r < ranks.size(); ++r) {
-            Rank& rk = ranks[r];
-            gpu::set_device(rk.device);
-            const float* res_ptr = rk.model->decode_residual_ptr();
-            if (L >= 2)
-                gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), res_ptr + size_t(L - 2) * hc_dim, h_bytes, *rk.stream);
-            else if (s.has_mtp_h)
-                gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
-            gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), res_ptr + size_t(L - 1) * hc_dim, h_bytes, *rk.stream);
-        }
-        s.has_mtp_prev = (L >= 2 || s.has_mtp_h);
-        s.has_mtp_h = true;
-        if (s.mtp_kv_len > s.n_done)
-            s.mtp_kv_len = s.n_done;
-        if (from_ngram && s.mtp_kv_len < s.n_done) {
-            // Sync MTP KV for the tokens committed by n-gram so MTP stays ready for the next round.
-            const int64_t n_sync = s.n_done - s.mtp_kv_len;
-            if (n_sync > 0 && n_sync <= L) {
-                // Use the trunk residuals from this verify step (already in rk.model->residual_ptr()).
-                std::vector<int32_t> sync_toks;
-                sync_toks.reserve(size_t(n_sync));
-                for (int64_t p = s.mtp_kv_len; p < s.n_done; ++p)
-                    sync_toks.push_back(p == C ? s.tokens[size_t(C)] : drafts[size_t(p - C - 1)]);
-                if (s.mtp_kv_len == C && n_sync >= 1) {
-                    // Token C uses old mtp_h (now in mtp_prev_h if L == 1); skip complex multi-token sync if >1.
-                    if (n_sync == 1 && s.has_mtp_prev) {
-                        std::vector<const float*> h_in(ranks.size());
-                        for (size_t r = 0; r < ranks.size(); ++r)
-                            h_in[r] = mtp_prev_h_ptr(r, s.mtp_slot);
-                        StepPlan sp;
-                        sp.tokens = sync_toks;
-                        sp.seqs = {{.state_slot = s.slot,
-                                    .first_token = 0,
-                                    .n_tokens = 1,
-                                    .start_pos = C,
-                                    .kv_pages = s.pages,
-                                    .ple_prev_tokens = {}}};
-                        if (run_mtp_step(sp, h_in, false, false).ok())
-                            s.mtp_kv_len = C + 1;
-                    }
-                }
-            }
-        }
+        if (Status st = mtp->after_verify(s.mtp_slot, L, C, s.tokens, drafts, from_ngram, s.pages, s.slot, mtp_rts);
+            !st)
+            log_warn("engine: MTP verify update failed: {}", st.error().message);
     }
 
     ++spec_rounds;
@@ -2075,7 +1862,8 @@ void Engine::Impl::decode_step() {
     }
     for (size_t i = 0; i < batch.size(); ++i) {
         ++batch[i]->n_done;
-        batch[i]->has_mtp_h = false;
+        if (use_mtp && batch[i]->mtp_slot >= 0)
+            mtp->invalidate(batch[i]->mtp_slot);
         take_token(*batch[i], ids.value()[i]);
     }
 }
@@ -2238,7 +2026,6 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const Qwen4Config& c = m.r0().model->config();
     m.n_vocab = c.n_vocab;
     m.n_prev = std::max(0, c.ple_ngram - 1);
-    m.hc_dim = size_t(c.hc_count) * size_t(c.n_embd);
     m.use_mtp = m.r0().model->has_mtp();
     m.use_ngram = spec && want_ngram;
     m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
@@ -2379,22 +2166,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                 rk.spec_commit.emplace(std::move(sc));
             }
         }
-        if (m.use_mtp) {
-            const size_t h_bytes = m.hc_dim * sizeof(float);
-            AM_TRY(gpu::DeviceBuffer seq_h, gpu::DeviceBuffer::create(rk.device, size_t(cap) * h_bytes));
-            AM_TRY(gpu::DeviceBuffer prev_h, gpu::DeviceBuffer::create(rk.device, size_t(cap) * h_bytes));
-            AM_TRY(gpu::DeviceBuffer draft_h, gpu::DeviceBuffer::create(rk.device, h_bytes));
-            AM_TRY(gpu::DeviceBuffer zero_h, gpu::DeviceBuffer::create(rk.device, h_bytes));
-            AM_TRY(gpu::DeviceBuffer short_h, gpu::DeviceBuffer::create(rk.device, size_t(decode_max_tok) * h_bytes));
-            gpu::set_device(rk.device);
-            gpu::memset_async(zero_h.data(), 0, h_bytes, *rk.stream);
-            rk.stream->sync();
-            rk.mtp_seq_h.emplace(std::move(seq_h));
-            rk.mtp_prev_h.emplace(std::move(prev_h));
-            rk.mtp_draft_h.emplace(std::move(draft_h));
-            rk.mtp_zero_h.emplace(std::move(zero_h));
-            rk.mtp_short_h.emplace(std::move(short_h));
-        }
+    }
+    if (m.use_mtp) {
+        std::vector<MtpDraft::Rank> views;
+        views.reserve(m.ranks.size());
+        for (Rank& rk : m.ranks)
+            views.push_back({.model = &*rk.model, .stream = &*rk.stream, .device = rk.device});
+        AM_TRY(MtpDraft draft, MtpDraft::create(std::move(views), cap, decode_max_tok));
+        m.mtp.emplace(std::move(draft));
     }
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));

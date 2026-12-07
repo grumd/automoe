@@ -1038,9 +1038,13 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
 TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     TinyFixture fx(/*with_mtp=*/true);
 
+    // Long enough for a prefix-cache tip at floor64(n - 16) = 64 on the second turn.
     std::vector<int32_t> prompt;
-    for (int i = 1; i <= 24; ++i)
+    for (int i = 1; i <= 96; ++i)
         prompt.push_back(i % am::test::kForwardTinyVocab);
+    std::vector<int32_t> prompt2 = prompt;
+    for (int i = 1; i <= 8; ++i)
+        prompt2.push_back(int32_t((i * 5 + 2) % am::test::kForwardTinyVocab));
 
     am::EngineOptions base_opt{.max_seqs = 2,
                                .max_context = 512,
@@ -1060,18 +1064,22 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     const auto run_with = [&](const am::EngineOptions& opt) {
         auto eng = fx.create(opt);
         std::thread th([&] { eng.run(); });
-        auto ch = eng.submit(greedy(prompt, 32));
-        Output out = collect(*ch);
+        Output first = collect(*eng.submit(greedy(prompt, 32)));
+        Output second = collect(*eng.submit(greedy(prompt2, 24)));
         eng.stop();
         th.join();
-        return out;
+        return std::pair{first, second};
     };
 
-    const Output ref = run_with(base_opt);
-    const Output mtp = run_with(mtp_opt);
-    const Output both = run_with(both_opt);
-    CHECK(mtp.tokens == ref.tokens);
-    CHECK(both.tokens == ref.tokens);
+    const auto [ref1, ref2] = run_with(base_opt);
+    const auto [mtp1, mtp2] = run_with(mtp_opt);
+    const auto [both1, both2] = run_with(both_opt);
+    CHECK(mtp1.tokens == ref1.tokens);
+    CHECK(mtp2.tokens == ref2.tokens);
+    CHECK(both1.tokens == ref1.tokens);
+    CHECK(both2.tokens == ref2.tokens);
+    CHECK(mtp2.finish.cached_tokens == ref2.finish.cached_tokens);
+    CHECK(mtp2.finish.cached_tokens > 0);
 }
 
 TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
