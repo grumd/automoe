@@ -92,6 +92,7 @@ struct EngineOptions {
     bool spec_mtp = false;     // --spec mtp: MTP draft tokens (inline nextn block); needs a checkpoint that has one
     bool spec_ngram = false;   // --spec ngram: prompt-lookup (suffix) drafts; needs no extra weights
     int spec_mtp_n_max = 2;    // --spec-mtp-n-max: MTP drafts per round (verify width is this + 1)
+    float spec_mtp_p_min = 0.5f; // --spec-mtp-p-min: drop an MTP draft whose proposal probability is below this
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
 };
 

@@ -1062,6 +1062,8 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     mtp_opt.spec_mtp_n_max = 2;
     am::EngineOptions both_opt = mtp_opt;
     both_opt.spec_ngram = true;
+    am::EngineOptions gated_opt = mtp_opt;
+    gated_opt.spec_mtp_p_min = 1.0f; // every draft below p = 1 is dropped; the round falls back to a plain step
 
     const auto run_with = [&](const am::EngineOptions& opt) {
         auto eng = fx.create(opt);
@@ -1076,10 +1078,13 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     const auto [ref1, ref2] = run_with(base_opt);
     const auto [mtp1, mtp2] = run_with(mtp_opt);
     const auto [both1, both2] = run_with(both_opt);
+    const auto [gated1, gated2] = run_with(gated_opt);
     CHECK(mtp1.tokens == ref1.tokens);
     CHECK(mtp2.tokens == ref2.tokens);
     CHECK(both1.tokens == ref1.tokens);
     CHECK(both2.tokens == ref2.tokens);
+    CHECK(gated1.tokens == ref1.tokens);
+    CHECK(gated2.tokens == ref2.tokens);
     CHECK(mtp2.finish.cached_tokens == ref2.finish.cached_tokens);
     CHECK(mtp2.finish.cached_tokens > 0);
 }

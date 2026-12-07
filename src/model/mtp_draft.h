@@ -29,6 +29,7 @@ public:
     // row-major [tokens.size(), n_cand], valid until the next draft() call. Greedy drafts carry a one-hot q.
     struct Proposal {
         std::vector<int32_t> tokens;
+        int gated = 0; // drafts sampled and dropped because their probability was below p_min
         const int32_t* cand_ids = nullptr;
         const float* cand_q = nullptr;
         int n_cand = 0;
@@ -64,10 +65,11 @@ public:
                         bool from_ngram, std::span<const int32_t> pages, int state_slot,
                         std::span<const ModelRuntime> rts);
 
-    // Runs up to `k` draft steps from `n_done`, appending the sampled tokens and their proposal q to `out`. Returns
-    // false and clears `out` if a step fails or the chain is not ready; the caller then runs a plain step.
+    // Runs up to `k` draft steps from `n_done`, appending the sampled tokens and their proposal q to `out`. Stops
+    // before appending a draft whose proposal probability is below `p_min`; `p_min <= 0` never stops.
+    // Returns false and clears `out` if a step fails or the chain is not ready; the caller then runs a plain step.
     bool draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-               int state_slot, const kernels::SamplingParams& sampling, Proposal& out,
+               int state_slot, const kernels::SamplingParams& sampling, float p_min, Proposal& out,
                std::span<const ModelRuntime> rts);
 
     // Warm-up only: runs the MTP block once on `plan`, using the trunk residual (or a zero h) as input. Touches no
@@ -79,6 +81,7 @@ private:
     // One draft step's sampling: the request's params at the draft position and where its proposal lands.
     struct SampleTarget {
         const kernels::SamplingParams* params = nullptr; // device-visible
+        float* p = nullptr;                              // mapped-pinned probability of the drawn token
         int32_t* cand_ids = nullptr;
         float* cand_q = nullptr;
     };
@@ -111,6 +114,7 @@ private:
     std::vector<RankState> ranks_;
     std::vector<Slot> slots_;
     std::optional<gpu::PinnedBuffer> draft_id_;     // mapped-pinned, one int32
+    std::optional<gpu::PinnedBuffer> draft_p_;      // mapped-pinned, one float (drawn token's proposal probability)
     std::optional<gpu::PinnedBuffer> draft_params_; // mapped-pinned, one SamplingParams
     std::optional<gpu::PinnedBuffer> draft_cands_;  // mapped-pinned, ids then q, [max_drafts, n_cand]
     std::optional<gpu::DeviceBuffer> draft_ws_;     // rank 0 draft-sampler workspace

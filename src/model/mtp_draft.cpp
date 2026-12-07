@@ -52,6 +52,8 @@ Result<MtpDraft> MtpDraft::create(std::vector<Rank> ranks, int max_seqs, int sho
     }
     AM_TRY(gpu::PinnedBuffer draft_id, gpu::PinnedBuffer::create(sizeof(int32_t)));
     out.draft_id_.emplace(std::move(draft_id));
+    AM_TRY(gpu::PinnedBuffer draft_p, gpu::PinnedBuffer::create(sizeof(float)));
+    out.draft_p_.emplace(std::move(draft_p));
     AM_TRY(gpu::PinnedBuffer draft_params, gpu::PinnedBuffer::create(sizeof(kernels::SamplingParams)));
     out.draft_params_.emplace(std::move(draft_params));
     const size_t n_cand = size_t(out.n_cand_);
@@ -121,8 +123,9 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
         if (r == 0 && need_logits && out_token != nullptr) {
             auto* id = static_cast<int32_t*>(draft_id_->device_ptr());
             if (sample != nullptr)
-                kernels::sample_draft(logits, 1, n_vocab_, sample->params, id, sample->cand_ids, sample->cand_q,
-                                      n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.rank.stream->get());
+                kernels::sample_draft(logits, 1, n_vocab_, sample->params, id, sample->p, sample->cand_ids,
+                                      sample->cand_q, n_cand_, draft_ws_->data(), draft_ws_->bytes(),
+                                      rk.rank.stream->get());
             else
                 kernels::sample_greedy(logits, 1, n_vocab_, id, rk.rank.stream->get());
         }
@@ -281,7 +284,7 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
 }
 
 bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-                     int state_slot, const kernels::SamplingParams& sampling, Proposal& out,
+                     int state_slot, const kernels::SamplingParams& sampling, float p_min, Proposal& out,
                      std::span<const ModelRuntime> rts) {
     out = {};
     if (!valid(slot) || !valid_rts(rts) || k < 1 || k > max_drafts_ || n_done < 1 || size_t(n_done) >= tokens.size())
@@ -324,6 +327,7 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
         *params = sampling;
         params->step += uint64_t(j);
         SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
+                            .p = p_min > 0.0f ? static_cast<float*>(draft_p_->device_ptr()) : nullptr,
                             .cand_ids = cand_ids_ + size_t(j) * size_t(n_cand_),
                             .cand_q = cand_q_ + size_t(j) * size_t(n_cand_)};
         int32_t next_tok = 0;
@@ -331,8 +335,13 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
             out = {};
             return false;
         }
-        out.tokens.push_back(next_tok);
         st.kv_len = n_done + j + 1;
+        // The MTP KV for this position stays valid even when the proposal is dropped.
+        if (p_min > 0.0f && *static_cast<const float*>(draft_p_->host()) < p_min) {
+            ++out.gated;
+            break;
+        }
+        out.tokens.push_back(next_tok);
     }
     out.cand_ids = cand_ids_;
     out.cand_q = cand_q_;

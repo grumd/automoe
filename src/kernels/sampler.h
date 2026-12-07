@@ -46,9 +46,12 @@ void sample_greedy(const float* logits, int64_t n_seqs, int64_t n_vocab, int32_t
 // top_p). `cand_ids` [n_seqs, n_cand] and `cand_q` [n_seqs, n_cand] receive the candidate ids and their
 // renormalized probabilities (unused slots: id -1, q 0); `out_ids` receives the drawn token. Greedy parameters
 // (temperature <= 0, top_k == 1 or top_p <= 0) give the argmax and a one-hot q. `n_cand` is at most
-// kDraftCandidates. Capturable in a CUDA graph.
+// kDraftCandidates. `out_p` (nullable) receives, per row, the probability the draft head assigned to the drawn
+// token: the temperature-1 softmax probability of the argmax for greedy parameters, else the drawn candidate's
+// renormalized q. The draft policy uses it to drop low-confidence proposals; acceptance never reads it.
+// Capturable in a CUDA graph.
 void sample_draft(const float* logits, int64_t n_seqs, int64_t n_vocab, const SamplingParams* params_dev,
-                  int32_t* out_ids, int32_t* cand_ids, float* cand_q, int n_cand, void* workspace,
+                  int32_t* out_ids, float* out_p, int32_t* cand_ids, float* cand_q, int n_cand, void* workspace,
                   size_t workspace_bytes, cudaStream_t stream);
 
 // Scratch bytes needed by speculative_accept() for n_seqs sequences, verify width W >= 1 (1 pending + W-1 drafts).

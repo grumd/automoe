@@ -182,9 +182,10 @@ __launch_bounds__(kBlockThreads, 1) __global__
 template <SampleMode Mode>
 __launch_bounds__(kBlockThreads, 1) __global__
     void k_sample_tokens(const float* __restrict__ logits, int64_t n_vocab, const SamplingParams* __restrict__ params,
-                         int32_t* __restrict__ out_ids, uint8_t* __restrict__ workspace, size_t arr_bytes, int64_t W,
-                         const int32_t* __restrict__ draft_ids, int32_t* __restrict__ row_accepted,
-                         int32_t* __restrict__ cand_ids, float* __restrict__ cand_q, int64_t n_cand) {
+                         int32_t* __restrict__ out_ids, float* __restrict__ out_p, uint8_t* __restrict__ workspace,
+                         size_t arr_bytes, int64_t W, const int32_t* __restrict__ draft_ids,
+                         int32_t* __restrict__ row_accepted, int32_t* __restrict__ cand_ids,
+                         float* __restrict__ cand_q, int64_t n_cand) {
     __shared__ float s_reduce[kNumWarps];
     __shared__ int32_t s_ids_red[kNumWarps];
     __shared__ float s_tile_p[kBlockThreads];
@@ -215,12 +216,30 @@ __launch_bounds__(kBlockThreads, 1) __global__
     // 1. Exact argmax (ties -> lower id).
     const MaxPair best = block_argmax(row, n_vocab, s_reduce, s_ids_red);
     if (p.temperature <= 0.0f || p.top_k == 1 || p.top_p <= 0.0f) {
+        // A greedy draft's one-hot q is right for acceptance, but the draft policy needs the head's actual
+        // confidence in the token it chose: the temperature-1 softmax probability of the argmax.
+        float p_draw = 1.0f;
+        if constexpr (Mode == SampleMode::kDraft) {
+            if (out_p != nullptr && p.temperature <= 0.0f) {
+                float local = 0.0f;
+                for (int64_t i = tid; i < n_vocab; i += kBlockThreads) {
+                    const float v = row[i];
+                    if (!is_nan_bits(v))
+                        local += expf(v - best.val);
+                }
+                const float sum = block_sum(local, s_reduce);
+                p_draw = sum > 0.0f ? 1.0f / sum : 0.0f;
+            }
+        }
         if (tid == 0) {
             out_ids[r] = best.id;
             if constexpr (Spec)
                 row_accepted[r] = (has_draft && best.id == draft_id) ? 1 : 0;
-            else if constexpr (Mode == SampleMode::kDraft)
+            else if constexpr (Mode == SampleMode::kDraft) {
                 write_one_hot_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), best.id);
+                if (out_p != nullptr)
+                    out_p[r] = p_draw;
+            }
         }
         return;
     }
@@ -422,8 +441,11 @@ __launch_bounds__(kBlockThreads, 1) __global__
             out_ids[r] = pick;
             if constexpr (Spec)
                 row_accepted[r] = (has_draft && pick == draft_id) ? 1 : 0;
-            else if constexpr (Mode == SampleMode::kDraft)
+            else if constexpr (Mode == SampleMode::kDraft) {
                 write_one_hot_q(cand_ids + cand_base, cand_q + cand_base, int(n_cand), pick);
+                if (out_p != nullptr)
+                    out_p[r] = 1.0f;
+            }
         }
         return;
     }
@@ -573,6 +595,13 @@ __launch_bounds__(kBlockThreads, 1) __global__
                 cand_ids[cand_base + i] = -1;
                 cand_q[cand_base + i] = 0.0f;
             }
+            if (out_p != nullptr) {
+                float pick_q = 0.0f;
+                for (int32_t i = 0; i < n_out; ++i)
+                    if (cand_ids[cand_base + i] == pick)
+                        pick_q = cand_q[cand_base + i];
+                out_p[r] = pick_q;
+            }
             out_ids[r] = pick;
         }
         return;
@@ -715,13 +744,13 @@ void sample_tokens(const float* logits, int64_t n_seqs, int64_t n_vocab, const S
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
     k_sample_tokens<SampleMode::kPlain><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
-        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr, nullptr,
-        nullptr, 0);
+        logits, n_vocab, params_dev, out_ids, nullptr, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr,
+        nullptr, nullptr, 0);
     gpu::check_last_error("sample_tokens");
 }
 
 void sample_draft(const float* logits, int64_t n_seqs, int64_t n_vocab, const SamplingParams* params_dev,
-                  int32_t* out_ids, int32_t* cand_ids, float* cand_q, int n_cand, void* workspace,
+                  int32_t* out_ids, float* out_p, int32_t* cand_ids, float* cand_q, int n_cand, void* workspace,
                   size_t workspace_bytes, cudaStream_t stream) {
     if (n_seqs <= 0)
         return;
@@ -737,7 +766,7 @@ void sample_draft(const float* logits, int64_t n_seqs, int64_t n_vocab, const Sa
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
     k_sample_tokens<SampleMode::kDraft><<<unsigned(n_seqs), kBlockThreads, 0, stream>>>(
-        logits, n_vocab, params_dev, out_ids, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr,
+        logits, n_vocab, params_dev, out_ids, out_p, static_cast<uint8_t*>(workspace), arr_bytes, 1, nullptr, nullptr,
         cand_ids, cand_q, n_cand);
     gpu::check_last_error("sample_draft");
 }
@@ -785,8 +814,9 @@ void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t 
 
     const size_t arr_bytes = per_seq_array_bytes(n_vocab);
     k_sample_tokens<SampleMode::kSpec>
-        <<<unsigned(rows), kBlockThreads, 0, stream>>>(logits, n_vocab, params_dev, row_bonus, ws_bytes, arr_bytes, W,
-                                                       draft_ids_dev, row_accepted, cand_ids_dev, cand_q_dev, n_cand);
+        <<<unsigned(rows), kBlockThreads, 0, stream>>>(logits, n_vocab, params_dev, row_bonus, nullptr, ws_bytes,
+                                                       arr_bytes, W, draft_ids_dev, row_accepted, cand_ids_dev,
+                                                       cand_q_dev, n_cand);
     gpu::check_last_error("speculative_accept(sample)");
 
     const unsigned threads = unsigned(n_seqs < 32 ? 32 : (n_seqs < 256 ? n_seqs : 256));

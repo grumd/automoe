@@ -35,6 +35,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
   --spec LIST                speculative decoding: off, mtp, ngram, or mtp,ngram (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
+  --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
   --help                     this text
 )";
 
@@ -67,6 +68,7 @@ struct Cli {
     bool spec_mtp = false;
     bool spec_ngram = false;
     int spec_mtp_n_max = 2;
+    float spec_mtp_p_min = 0.5f;
     bool help = false;
 };
 
@@ -238,6 +240,11 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
             if (!n || *n < 1 || *n > 8)
                 return am::make_error("--spec-mtp-n-max {}: expected an integer in [1, 8]", value);
             cli.spec_mtp_n_max = *n;
+        } else if (arg == "--spec-mtp-p-min") {
+            const std::optional<float> p = to_number<float>(value);
+            if (!p || *p < 0.0f || *p > 1.0f)
+                return am::make_error("--spec-mtp-p-min {}: expected a float in [0, 1]", value);
+            cli.spec_mtp_p_min = *p;
         } else if (arg == "--debug") {
             AM_CHECK(parse_debug(value, cli));
         } else {
@@ -342,6 +349,7 @@ int run(int argc, char** argv) {
                                            .spec_mtp = cli.spec_mtp,
                                            .spec_ngram = cli.spec_ngram,
                                            .spec_mtp_n_max = cli.spec_mtp_n_max,
+                                           .spec_mtp_p_min = cli.spec_mtp_p_min,
                                            .kv_ram_offload = cli.kv_ram_offload});
     if (!engine) {
         am::log_error("{}", engine.error().message);
