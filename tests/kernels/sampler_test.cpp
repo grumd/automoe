@@ -469,32 +469,37 @@ TEST_CASE("sample_draft: top candidates, normalized q, greedy one-hot") {
     auto d_out = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
     auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(n_cand) * sizeof(int32_t)));
     auto d_q = must(gpu::DeviceBuffer::create(0, size_t(n_cand) * sizeof(float)));
+    auto d_p = must(gpu::DeviceBuffer::create(0, sizeof(float)));
 
     const auto run = [&](const kernels::SamplingParams& p) {
         auto d_params = upload(std::vector<kernels::SamplingParams>{p}, stream);
         kernels::sample_draft(static_cast<const float*>(d_logits.data()), 1, n_vocab,
                               static_cast<const kernels::SamplingParams*>(d_params.data()),
-                              static_cast<int32_t*>(d_out.data()), static_cast<int32_t*>(d_ids.data()),
-                              static_cast<float*>(d_q.data()), n_cand, d_ws.data(), ws_bytes, stream.get());
+                              static_cast<int32_t*>(d_out.data()), static_cast<float*>(d_p.data()),
+                              static_cast<int32_t*>(d_ids.data()), static_cast<float*>(d_q.data()), n_cand,
+                              d_ws.data(), ws_bytes, stream.get());
         const int32_t token = download<int32_t>(d_out, 1, stream)[0];
-        return std::pair{token, std::pair{download<int32_t>(d_ids, size_t(n_cand), stream),
-                                          download<float>(d_q, size_t(n_cand), stream)}};
+        const float prob = download<float>(d_p, 1, stream)[0];
+        return std::pair{token, std::tuple{download<int32_t>(d_ids, size_t(n_cand), stream),
+                                           download<float>(d_q, size_t(n_cand), stream), prob}};
     };
 
     SUBCASE("sampled: the candidates are the top ids and q is normalized") {
         const auto [token, cand] = run(kernels::SamplingParams{.temperature = 1.0f});
-        const auto& [ids, q] = cand;
+        const auto& [ids, q, prob] = cand;
         CHECK(ids == std::vector<int32_t>{5, 2, 7, 0});
         double sum = 0.0;
         for (float v : q)
             sum += double(v);
         CHECK(std::abs(sum - 1.0) < 1e-5);
-        CHECK(std::ranges::find(ids, token) != ids.end());
+        const auto at = std::ranges::find(ids, token);
+        REQUIRE(at != ids.end());
+        CHECK(prob == q[size_t(at - ids.begin())]);
     }
 
-    SUBCASE("greedy: argmax with a one-hot q") {
+    SUBCASE("greedy: argmax with a one-hot q, and the temperature-1 top-1 probability") {
         const auto [token, cand] = run(kernels::SamplingParams{.temperature = 0.0f});
-        const auto& [ids, q] = cand;
+        const auto& [ids, q, prob] = cand;
         CHECK(token == 5);
         CHECK(ids[0] == 5);
         CHECK(q[0] == 1.0f);
@@ -502,6 +507,10 @@ TEST_CASE("sample_draft: top candidates, normalized q, greedy one-hot") {
             CHECK(ids[size_t(i)] == -1);
             CHECK(q[size_t(i)] == 0.0f);
         }
+        double denom = 0.0;
+        for (float v : logits)
+            denom += std::exp(double(v) - 3.0);
+        CHECK(std::abs(prob - 1.0 / denom) < 1e-6);
     }
 }
 
@@ -543,9 +552,9 @@ TEST_CASE("speculative_accept: sampled drafts keep the target distribution") {
         auto d_draft_ws = must(gpu::DeviceBuffer::create(0, draft_ws_bytes));
         kernels::sample_draft(static_cast<const float*>(d_prop_logits.data()), n_seqs, n_vocab,
                               static_cast<const kernels::SamplingParams*>(d_prop_params.data()),
-                              static_cast<int32_t*>(d_draft_tokens.data()), static_cast<int32_t*>(d_cand_ids.data()),
-                              static_cast<float*>(d_cand_q.data()), n_cand, d_draft_ws.data(), draft_ws_bytes,
-                              stream.get());
+                              static_cast<int32_t*>(d_draft_tokens.data()), nullptr,
+                              static_cast<int32_t*>(d_cand_ids.data()), static_cast<float*>(d_cand_q.data()), n_cand,
+                              d_draft_ws.data(), draft_ws_bytes, stream.get());
 
         auto d_logits = upload(target_logits, stream);
         auto d_params = upload(verify_params, stream);

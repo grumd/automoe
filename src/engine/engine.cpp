@@ -156,8 +156,8 @@ struct Engine::Impl {
         std::optional<gpu::Event> step_done;
         std::vector<gpu::Graph> decode_graphs;        // plain arm: [bucket * max_seqs + (n - 1)]
         std::vector<gpu::Graph> decode_split_graphs;  // CPU-split arm (1-GPU only)
-        std::vector<gpu::Graph> verify_graphs;        // MTP verify plain arm: [bucket] (n_seqs = 1, W = mtp_k + 1)
-        std::vector<gpu::Graph> verify_split_graphs;  // MTP verify CPU-split arm (1-GPU only)
+        std::vector<std::vector<gpu::Graph>> verify_graphs;       // MTP verify plain: [W - 2][bucket]
+        std::vector<std::vector<gpu::Graph>> verify_split_graphs; // MTP verify CPU-split (1-GPU only): [W - 2][bucket]
         std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (1 seq x verify_max_w)
         std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 int32s (slot, n_acc) for StateSlots::commit
     };
@@ -204,12 +204,15 @@ struct Engine::Impl {
     bool use_mtp = false;
     bool use_ngram = false;
     int mtp_k = 0;
+    float mtp_p_min = 0.0f;      // drop MTP drafts below this proposal probability
     int verify_max_w = 1;        // 1 when speculation is off
     std::optional<MtpDraft> mtp; // the model's MTP draft chains, one per running sequence
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
     uint64_t spec_rounds = 0;
     uint64_t spec_drafted = 0;
     uint64_t spec_accepted = 0;
+    uint64_t spec_plain = 0; // rounds that ran as a plain W=1 step while speculation was on
+    uint64_t spec_gated = 0; // MTP drafts dropped by --spec-mtp-p-min
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
@@ -579,18 +582,21 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
         if (use_mtp && mtp_k > 0 && rk.verify_scratch.has_value()) {
             const ModelRuntime verify_rt = runtime(r, ple_ready ? 1 : 0, nullptr, /*verify=*/true);
-            auto capture_verify_arm = [&](bool split, std::vector<gpu::Graph>& out_graphs) -> Status {
+            auto capture_verify_arm = [&](bool split, std::vector<std::vector<gpu::Graph>>& out_graphs) -> Status {
                 rk.moe->set_decode_use_cpu(split);
                 if (split)
                     rk.moe->begin_decode_step(1, /*use_cpu=*/false);
-                for (int bucket_ctx : graph_buckets) {
-                    gpu::Graph::begin_capture(*rk.stream);
-                    const Status enqueued = enqueue_verify(r, verify_shape(mtp_k + 1, bucket_ctx), verify_rt);
-                    Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
-                    AM_CHECK(enqueued);
-                    if (!graph)
-                        return graph.error();
-                    out_graphs.push_back(std::move(graph).value());
+                for (int w = 2; w <= mtp_k + 1; ++w) {
+                    out_graphs.emplace_back();
+                    for (int bucket_ctx : graph_buckets) {
+                        gpu::Graph::begin_capture(*rk.stream);
+                        const Status enqueued = enqueue_verify(r, verify_shape(w, bucket_ctx), verify_rt);
+                        Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
+                        AM_CHECK(enqueued);
+                        if (!graph)
+                            return graph.error();
+                        out_graphs.back().push_back(std::move(graph).value());
+                    }
                 }
                 return {};
             };
@@ -885,7 +891,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
         if (use_graphs && use_mtp && !r0().verify_graphs.empty()) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
-                rk.verify_graphs[0].launch(*rk.stream, 1);
+                rk.verify_graphs[size_t(W - 2)][0].launch(*rk.stream, 1);
             }
         } else if (ranks.size() == 2) {
             Status r1_st;
@@ -1739,13 +1745,14 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     r0().moe->begin_decode_step(seq, use_cpu);
 
     Status enqueued;
-    const bool graphed = use_graphs && use_mtp && W == mtp_k + 1 && !r0().verify_graphs.empty();
+    const bool graphed = use_graphs && use_mtp && W >= 2 && W <= mtp_k + 1 && !r0().verify_graphs.empty();
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (r == 0 && use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[bucket]
-                                                                          : rk.verify_graphs[bucket];
+            return (r == 0 && use_cpu && !rk.verify_split_graphs.empty())
+                       ? rk.verify_split_graphs[size_t(W - 2)][bucket]
+                       : rk.verify_graphs[size_t(W - 2)][bucket];
         });
     } else {
         const StepShape launch_shape = verify_shape(W, plan.max_context);
@@ -1810,14 +1817,17 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && mtp->ready(s.mtp_slot) && max_k >= 1) {
         const int mk = std::min(mtp_k, max_k);
         if (grow_pages(s, s.n_done + mk + 1) &&
-            mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, sampling_of(s), proposal, mtp_rts)) {
+            mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, sampling_of(s), mtp_p_min, proposal,
+                       mtp_rts)) {
             drafts = proposal.tokens;
+            spec_gated += uint64_t(proposal.gated);
             proposal_ptr = &proposal;
         }
     }
 
     if (drafts.empty()) {
         // Plain W = 1 decode step.
+        ++spec_plain;
         step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
         step_prev.resize(size_t(n_prev));
         step_params.assign(1, sampling_of(s));
@@ -2094,6 +2104,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.use_mtp = m.r0().model->has_mtp();
     m.use_ngram = spec && want_ngram;
     m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
+    m.mtp_p_min = o.spec_mtp_p_min;
     m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? kMaxNgramDraft + 1 : 1});
     m.draft_policy = DraftPolicy(m.verify_max_w);
     if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
@@ -2838,11 +2849,17 @@ void Engine::run() {
         std::erase_if(m.running, [](const Sequence& s) { return s.done; });
         m.step();
     }
-    if (m.spec_rounds > 0)
-        log_info("speculative decoding: {} rounds, {} drafts, {} accepted ({:.1f}% of drafts, {:.2f} tokens/round)",
-                 m.spec_rounds, m.spec_drafted, m.spec_accepted,
-                 100.0 * double(m.spec_accepted) / double(m.spec_drafted),
-                 double(m.spec_rounds + m.spec_accepted) / double(m.spec_rounds));
+    const uint64_t rounds = m.spec_rounds + m.spec_plain;
+    if (rounds > 0) {
+        const double accepted_pct =
+            m.spec_drafted > 0 ? 100.0 * double(m.spec_accepted) / double(m.spec_drafted) : 0.0;
+        log_info("speculative decoding: {} rounds ({} plain), {} drafts, {} accepted ({:.1f}% of drafts, {:.2f} "
+                 "tokens/round)",
+                 rounds, m.spec_plain, m.spec_drafted, m.spec_accepted, accepted_pct,
+                 double(rounds + m.spec_accepted) / double(rounds));
+    }
+    if (m.spec_gated > 0)
+        log_info("speculative decoding: {} drafts dropped below --spec-mtp-p-min {:.2f}", m.spec_gated, m.mtp_p_min);
     m.finish_all("engine stopped");
 }
 
