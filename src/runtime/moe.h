@@ -34,9 +34,10 @@ class ExpertStore {
 public:
     // Copies every bank of `layers` from the GGUF mmap into one pinned buffer, on one I/O thread per physical
     // core of `cpu`. Fails before allocating when the banks don't fit `ram_budget_bytes` (total RAM minus the
-    // --keep-free-ram-mib reserve), capped by MemAvailable.
+    // --keep-free-ram-mib reserve), capped by MemAvailable. When `tp_size > 1`, slices each expert's
+    // intermediate width (gate/up rows, down columns) to `tp_rank`'s shard.
     static Result<ExpertStore> load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
-                                    uint64_t ram_budget_bytes);
+                                    uint64_t ram_budget_bytes, int tp_rank = 0, int tp_size = 1);
     ExpertStore(ExpertStore&&) noexcept;
     ExpertStore& operator=(ExpertStore&&) noexcept;
     ~ExpertStore();

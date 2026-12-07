@@ -5,6 +5,7 @@
 #include "model/qwen4_config.h"
 #include "model/qwen4_weights.h"
 #include "runtime/moe.h"
+#include "runtime/p2p.h"
 #include "runtime/state.h"
 
 #include <memory>
@@ -65,13 +66,16 @@ struct ModelRuntime {
     const gpu::Doorbell* ple_ready = nullptr;
     uint64_t ple_wait_seq = 0;
     const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
+    const TpComm* tp = nullptr;               // non-null when running TP=2
 };
 
 class Qwen4 {
 public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on
-    // `device` and describes the routed experts to the runtime (moe_layers()). `model` must outlive the Qwen4.
-    static Result<Qwen4> load(const GgufModel& model, int device);
+    // `device` and describes the routed experts to the runtime (moe_layers()). When `tp_size > 1`, uploads only
+    // `tp_rank`'s tensor-parallel shard and sets config() to this rank's local head/FFN dimensions.
+    // `model` must outlive the Qwen4.
+    static Result<Qwen4> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1);
     Qwen4(Qwen4&&) noexcept;
     Qwen4& operator=(Qwen4&&) noexcept;
     ~Qwen4();
@@ -79,7 +83,9 @@ public:
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
     std::span<const MoeLayerDesc> moe_layers() const;
-    size_t dense_bytes() const; // the VRAM arena, alignment padding included
+    size_t dense_bytes() const;       // the VRAM arena, alignment padding included
+    float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
+    void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
 
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
     // first step: forward() and the *_for_test calls fail without it.

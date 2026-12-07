@@ -1,0 +1,148 @@
+#include "base/time.h"
+#include "gpu/device.h"
+#include "gpu/memory.h"
+#include "gpu/stream.h"
+#include "runtime/p2p.h"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <doctest.h>
+#include <vector>
+
+namespace {
+
+bool have_two_p2p_gpus() {
+    auto devs = am::gpu::list_devices();
+    if (!devs || devs.value().size() < 2)
+        return false;
+    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+}
+
+} // namespace
+
+TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    const std::array<int, 2> devs = {0, 1};
+    auto comm_res = am::TpComm::create(devs);
+    REQUIRE(comm_res.ok());
+    const am::TpComm& comm = comm_res.value();
+
+    auto s0 = am::gpu::Stream::create(0).value();
+    auto s1 = am::gpu::Stream::create(1).value();
+
+    // Test both LL path (<= 65536) and staged path (> 65536, including multi-chunk > 2M)
+    for (int64_t n : {int64_t(2048), int64_t(16384), int64_t(65536), int64_t(100003), int64_t(4500000)}) {
+        const size_t un = size_t(n);
+        std::vector<float> h0(un), h1(un);
+        for (int64_t i = 0; i < n; ++i) {
+            h0[size_t(i)] = float((i * 17) % 1000 - 500) * 0.01f;
+            h1[size_t(i)] = float((i * 31) % 1000 - 500) * 0.01f;
+        }
+        auto d0 = am::gpu::DeviceBuffer::create(0, un * sizeof(float)).value();
+        auto d1 = am::gpu::DeviceBuffer::create(1, un * sizeof(float)).value();
+        am::gpu::copy_async(d0.data(), h0.data(), un * sizeof(float), s0);
+        am::gpu::copy_async(d1.data(), h1.data(), un * sizeof(float), s1);
+
+        // Run 3 consecutive rounds to test parity slot wrap-around.
+        for (int iter = 0; iter < 3; ++iter) {
+            am::gpu::set_device(0);
+            comm.all_reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get());
+            am::gpu::set_device(1);
+            comm.all_reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get());
+        }
+
+        std::vector<float> out0(un), out1(un);
+        am::gpu::copy_async(out0.data(), d0.data(), un * sizeof(float), s0);
+        am::gpu::copy_async(out1.data(), d1.data(), un * sizeof(float), s1);
+        s0.sync();
+        s1.sync();
+
+        for (int64_t i = 0; i < n; ++i) {
+            // After 3 rounds: (a+b) -> 2(a+b) -> 4(a+b)
+            const float expected = 4.0f * (h0[size_t(i)] + h1[size_t(i)]);
+            CHECK(out0[size_t(i)] == out1[size_t(i)]);
+            CHECK(out0[size_t(i)] == doctest::Approx(expected).epsilon(1e-6f));
+        }
+    }
+}
+
+TEST_CASE("TpComm: LL all-reduce and logits gather inside CUDA graphs") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    const std::array<int, 2> devs = {0, 1};
+    auto comm_res = am::TpComm::create(devs);
+    REQUIRE(comm_res.ok());
+    am::TpComm& comm = comm_res.value();
+
+    auto s0 = am::gpu::Stream::create(0).value();
+    auto s1 = am::gpu::Stream::create(1).value();
+
+    constexpr int64_t n_embd = 2048;
+    constexpr int64_t n_rows = 2;
+    constexpr int64_t full_vocab = 1024;
+    constexpr int64_t half_vocab = 512;
+
+    auto x0 = am::gpu::DeviceBuffer::create(0, n_embd * sizeof(float)).value();
+    auto x1 = am::gpu::DeviceBuffer::create(1, n_embd * sizeof(float)).value();
+    auto loc0 = am::gpu::DeviceBuffer::create(0, n_rows * half_vocab * sizeof(float)).value();
+    auto loc1 = am::gpu::DeviceBuffer::create(1, n_rows * half_vocab * sizeof(float)).value();
+    auto full0 = am::gpu::DeviceBuffer::create(0, n_rows * full_vocab * sizeof(float)).value();
+    comm.set_rank0_logits(static_cast<float*>(full0.data()));
+
+    // Capture 80 all-reduces + 1 logits gather per graph (exact decode step shape).
+    am::gpu::set_device(0);
+    am::gpu::Graph::begin_capture(s0);
+    for (int i = 0; i < 80; ++i)
+        comm.all_reduce_f32(0, static_cast<float*>(x0.data()), n_embd, s0.get());
+    comm.gather_logits_f32(0, static_cast<const float*>(loc0.data()), n_rows, half_vocab, 0, full_vocab, s0.get());
+    auto g0 = am::gpu::Graph::end_capture(s0).value();
+
+    am::gpu::set_device(1);
+    am::gpu::Graph::begin_capture(s1);
+    for (int i = 0; i < 80; ++i)
+        comm.all_reduce_f32(1, static_cast<float*>(x1.data()), n_embd, s1.get());
+    comm.gather_logits_f32(1, static_cast<const float*>(loc1.data()), n_rows, half_vocab, half_vocab, full_vocab,
+                           s1.get());
+    auto g1 = am::gpu::Graph::end_capture(s1).value();
+
+    // Replay 10 times, checking correctness and measuring latency.
+    std::vector<float> h_loc0(n_rows * half_vocab), h_loc1(n_rows * half_vocab);
+    for (int64_t i = 0; i < n_rows * half_vocab; ++i) {
+        h_loc0[size_t(i)] = float(i) + 1.0f;
+        h_loc1[size_t(i)] = float(i) + 10000.0f;
+    }
+    am::gpu::copy_async(loc0.data(), h_loc0.data(), h_loc0.size() * sizeof(float), s0);
+    am::gpu::copy_async(loc1.data(), h_loc1.data(), h_loc1.size() * sizeof(float), s1);
+    am::gpu::memset_async(x0.data(), 0, n_embd * sizeof(float), s0);
+    am::gpu::memset_async(x1.data(), 0, n_embd * sizeof(float), s1);
+    s0.sync();
+    s1.sync();
+
+    const am::Stopwatch sw;
+    for (int r = 0; r < 10; ++r) {
+        am::gpu::set_device(0);
+        g0.launch(s0, uint64_t(r + 1));
+        am::gpu::set_device(1);
+        g1.launch(s1, uint64_t(r + 1));
+        s0.sync();
+        s1.sync();
+    }
+    const double us_per_ar = (sw.elapsed_ms() * 1000.0) / (10.0 * 80.0);
+    std::printf("p2p_multigpu: 80x LL all-reduce (2048 f32) + logits gather in CUDA graphs: %.2f us/allreduce\n",
+                us_per_ar);
+
+    std::vector<float> out_full(n_rows * full_vocab);
+    am::gpu::copy_async(out_full.data(), full0.data(), out_full.size() * sizeof(float), s0);
+    s0.sync();
+    for (int64_t r = 0; r < n_rows; ++r) {
+        for (int64_t c = 0; c < half_vocab; ++c) {
+            CHECK(out_full[size_t(r * full_vocab + c)] == h_loc0[size_t(r * half_vocab + c)]);
+            CHECK(out_full[size_t(r * full_vocab + half_vocab + c)] == h_loc1[size_t(r * half_vocab + c)]);
+        }
+    }
+}

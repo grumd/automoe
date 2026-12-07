@@ -31,6 +31,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -194,7 +195,8 @@ struct StepBuffers {
 
     // Logits and the last-token gather (sized by max_logit_rows, independent of T for long prefills)
     float* lm_in = nullptr;
-    float* logits = nullptr;
+    float* logits = nullptr;       // full [max_logit_rows, n_vocab] (rank 0 or tp_size == 1)
+    float* local_logits = nullptr; // sharded [max_logit_rows, local_vocab] (tp_size > 1 only)
 
     // Step metadata (tokens, positions, seq ids, slot ids, page table): the device copy of meta_host
     std::byte* meta_dev = nullptr;
@@ -255,7 +257,7 @@ size_t compute_max_matmul_ws(const Qwen4Config& c, const Qwen4Weights& w, int64_
         const QuantType t = dw.tensor->type;
         if (t == QuantType::F32 || t == QuantType::BF16 || t == QuantType::F16)
             return;
-        ws = std::max(ws, kernels::matmul_workspace_bytes(t, dw.tensor->ne[0], n_tok));
+        ws = std::max(ws, kernels::matmul_workspace_bytes(t, dw.view().n_in, n_tok));
     };
     consider(w.global.output, T);
     consider(w.global.output_hc_down, T);
@@ -325,10 +327,14 @@ size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stri
 
 // Carves the device buffers (dev) and pinned host buffers (host) for `L` into `b`; with null bases it only measures.
 // `ple_iota_tokens`: -1 uses L.max_tokens, 0 omits ple_iota (for elastic prefill buffers sharing fixed ple_iota),
-// >0 sizes ple_iota for that many tokens. Returns {device bytes, host bytes}, or an error when a size overflows.
+// >0 sizes ple_iota for that many tokens. `reuse_fixed_logits` omits b.logits so the caller can point it at the fixed
+// decode buffer: the TP logits gather writes to one fixed rank-0 address, so every buffer that produces logits must
+// share it. Returns {device bytes, host bytes}, or an error when a size overflows.
 Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, const StepLimits& L, int64_t max_pages,
                                                       uint64_t ple_row_bytes, size_t ws_bytes, std::byte* dev,
-                                                      std::byte* host, StepBuffers& b, int64_t ple_iota_tokens = -1) {
+                                                      std::byte* host, StepBuffers& b, int64_t ple_iota_tokens = -1,
+                                                      int tp_rank = 0, int tp_size = 1, int64_t local_vocab = 0,
+                                                      bool reuse_fixed_logits = false) {
     const size_t T = size_t(L.max_tokens);
     const size_t hc_dim = size_t(c.hc_count) * size_t(c.n_embd);
     const size_t key_dim = size_t(c.ssm_n_k_head) * size_t(c.ssm_state);
@@ -408,7 +414,10 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, cons
     b.ws = cv.take_bytes(ws_bytes);
     b.ws_bytes = ws_bytes;
     b.lm_in = cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_embd));
-    b.logits = cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_vocab));
+    b.logits = (!reuse_fixed_logits && (tp_size == 1 || tp_rank == 0))
+                   ? cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_vocab))
+                   : nullptr;
+    b.local_logits = (tp_size > 1) ? cv.take<float>(size_t(L.max_logit_rows) * size_t(local_vocab)) : nullptr;
     int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
     b.meta_bytes = layout_meta(nullptr, L.max_tokens, L.max_seqs, max_pages, &tok, &pos, &seq, &slot, &pt);
     failed = failed || b.meta_bytes == SIZE_MAX;
@@ -453,6 +462,10 @@ uint64_t ple_row_bytes_of(const Qwen4Weights& w) {
 
 struct Qwen4::Impl {
     int device = 0;
+    int tp_rank = 0;
+    int tp_size = 1;
+    int64_t local_vocab = 0;
+    int64_t vocab_offset = 0;
     Qwen4Config config;
     Qwen4Weights weights;
     std::optional<gpu::DeviceBuffer> arena;
@@ -467,7 +480,7 @@ struct Qwen4::Impl {
                    float* residual, bool have_pre_norm, const float* next_norm_gamma, cudaStream_t stream,
                    ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out);
     const float* run_head(const StepBuffers& b, const StepMeta& meta, const float* residual, bool have_pre_norm,
-                          cudaStream_t stream, ActivationDumper* dumper);
+                          const ModelRuntime* rt, cudaStream_t stream, ActivationDumper* dumper);
 };
 
 Result<const StepBuffers*> Qwen4::Impl::select_buffers(const StepShape& shape, bool need_logits) const {
@@ -691,7 +704,7 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     const int64_t hc_dim = hc * c.n_embd;
     const int n_heads = c.ple_n_heads();
 
-    if (ple_idx == 0 && rt.ple_ready != nullptr && rt.ple_prefetched_raw == nullptr)
+    if (ple_idx == 0 && rt.ple_ready != nullptr)
         rt.ple_ready->gpu_wait(stream, rt.ple_wait_seq);
     const void* ple_src = rt.ple_prefetched_raw != nullptr ? rt.ple_prefetched_raw : b.ple_raw;
     kernels::get_rows(weights.global.ple_table->type, ple_src, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
@@ -792,6 +805,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
         kernels::rms_norm(b.gdn_out, gw.norm.f32(), b.gdn_normed, T * c.ssm_n_v_head, c.ssm_state, 1, c.rms_eps, z_ep,
                           stream);
         kernels::matmul(gw.out.view(), b.gdn_normed, b.blk_out, T, ws, stream);
+        if (rt.tp != nullptr)
+            rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
         if (dumper != nullptr)
             dumper->write_f32(std::format("linear_attn_out-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
     } else {
@@ -840,13 +855,15 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);
         kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride(),
                                    rt.kv->v_base(qsa_idx), rt.kv->v_page_stride(), b.qsa_sel_pos, b.qsa_sel_cnt,
-                                   seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.qsa_attn_out, T, n_sel_max,
-                                   page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream);
+                                   seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.qsa_attn_out, T,
+                                   n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream);
 
         // Output gate (strided gate from [q | gate] per head) + output projection
         kernels::sigmoid_mul(b.qsa_attn_out, b.qsa_qg + c.head_dim, b.qsa_attn_out, T * c.n_head, c.head_dim,
                              2 * c.head_dim, stream);
         kernels::matmul(qw.out.view(), b.qsa_attn_out, b.blk_out, T, ws, stream);
+        if (rt.tp != nullptr)
+            rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
         if (dumper != nullptr)
             dumper->write_f32(std::format("attn_output-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
     }
@@ -878,6 +895,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
     kernels::matmul(fw.shared_down.view(), b.sh_act, b.sh_out, T, ws, stream);
 
     rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1);
+    if (rt.tp != nullptr)
+        rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
     if (dumper != nullptr)
         dumper->write_f32(std::format("ffn_out-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
 
@@ -893,7 +912,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, int gdn_idx, int qsa_i
 }
 
 const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, const float* residual,
-                                   bool have_pre_norm, cudaStream_t stream, ActivationDumper* dumper) {
+                                   bool have_pre_norm, const ModelRuntime* rt, cudaStream_t stream,
+                                   ActivationDumper* dumper) {
     const Qwen4Config& c = config;
     const GlobalWeights& gw = weights.global;
     const int64_t T = meta.T;
@@ -923,16 +943,48 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
             lm_in = b.lm_in;
         }
     }
+    if (rt != nullptr && rt->tp != nullptr) {
+        kernels::matmul(gw.output.view(), lm_in, b.local_logits, meta.n_out, ws, stream);
+        rt->tp->gather_logits_f32(tp_rank, b.local_logits, meta.n_out, local_vocab, vocab_offset, c.n_vocab, stream);
+        if (dumper != nullptr && tp_rank == 0)
+            dumper->write_f32("result_output", b.logits, {c.n_vocab, meta.n_out, 1, 1}, stream);
+        return tp_rank == 0 ? b.logits : b.local_logits;
+    }
     kernels::matmul(gw.output.view(), lm_in, b.logits, meta.n_out, ws, stream);
     if (dumper != nullptr)
         dumper->write_f32("result_output", b.logits, {c.n_vocab, meta.n_out, 1, 1}, stream);
     return b.logits;
 }
 
-Result<Qwen4> Qwen4::load(const GgufModel& model, int device) {
+namespace {
+
+enum class TpShardKind { Full, RowRange, ColRange, GdnQkvz, GdnConv, GdnBetaAlpha, GdnVec, GdnOut };
+
+struct TpShard {
+    TpShardKind kind = TpShardKind::Full;
+    int64_t start = 0; // row_start or col_start
+    int64_t count = 0; // row_count or col_count
+};
+
+void copy_tiled_rows(std::byte* dst, const std::byte* src, uint64_t row_b, int64_t src_base_row, int64_t fk,
+                     int64_t lk, int64_t v_per_k, int64_t rows_per_head, int tp_rank) {
+    const uint64_t tile_b = uint64_t(lk * rows_per_head) * row_b;
+    for (int64_t t = 0; t < v_per_k; ++t) {
+        const int64_t src_row = src_base_row + (t * fk + int64_t(tp_rank) * lk) * rows_per_head;
+        std::memcpy(dst + uint64_t(t) * tile_b, src + uint64_t(src_row) * row_b, tile_b);
+    }
+}
+
+} // namespace
+
+Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int tp_size) {
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
+        return make_error("Qwen4::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     const Stopwatch timer;
     auto impl = std::make_unique<Impl>();
     impl->device = device;
+    impl->tp_rank = tp_rank;
+    impl->tp_size = tp_size;
     AM_TRY(impl->config, Qwen4Config::from_gguf(model));
     const Qwen4Config& c = impl->config;
     AM_TRY(std::vector<DenseWeight*> dense, bind_qwen4_weights(model, c, impl->weights));
@@ -947,15 +999,117 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device) {
                               quant_info(lw.ple.conv1d.tensor->type)->name);
     }
 
+    // Vocab slice (full vocab when tp_size == 1).
+    const int64_t base_vocab = c.n_vocab / tp_size;
+    const int64_t rem_vocab = c.n_vocab % tp_size;
+    impl->local_vocab = base_vocab + (tp_rank < rem_vocab ? 1 : 0);
+    impl->vocab_offset = int64_t(tp_rank) * base_vocab + std::min<int64_t>(tp_rank, rem_vocab);
+
+    std::unordered_map<const DenseWeight*, TpShard> shards;
+    if (tp_size > 1) {
+        if (c.n_head % tp_size != 0 || c.n_head_kv % tp_size != 0 || c.ssm_n_k_head % tp_size != 0 ||
+            c.ssm_n_v_head % tp_size != 0 || c.shared_ffn % tp_size != 0 || c.expert_ffn % tp_size != 0)
+            return make_error("Qwen4::load: model dimensions (QSA {}/{}, GDN {}/{}, shared {}, expert {}) are not "
+                              "divisible by tp_size {}",
+                              c.n_head, c.n_head_kv, c.ssm_n_k_head, c.ssm_n_v_head, c.shared_ffn, c.expert_ffn,
+                              tp_size);
+        if (c.ssm_n_v_head % c.ssm_n_k_head != 0)
+            return make_error("Qwen4::load: ssm_n_v_head {} is not a multiple of ssm_n_k_head {}", c.ssm_n_v_head,
+                              c.ssm_n_k_head);
+
+        const int64_t local_q_dim = (int64_t(c.n_head) / tp_size) * c.head_dim;
+        const int64_t local_kv_dim = (int64_t(c.n_head_kv) / tp_size) * c.head_dim;
+        const int64_t local_shared = int64_t(c.shared_ffn) / tp_size;
+        const int64_t local_k_dim = (int64_t(c.ssm_n_k_head) / tp_size) * c.ssm_state;
+
+        shards[&impl->weights.global.output] = {TpShardKind::RowRange, impl->vocab_offset, impl->local_vocab};
+        for (int il = 0; il < c.n_layer; ++il) {
+            const LayerWeights& lw = impl->weights.layers[size_t(il)];
+            if (c.layers[size_t(il)].mixer == MixerKind::Gdn) {
+                const int64_t bs = quant_info(lw.gdn.out.tensor->type)->block_elems;
+                if (local_k_dim % bs != 0)
+                    return make_error("Qwen4::load: '{}' tiled col width {} is not a multiple of block_size {}",
+                                      lw.gdn.out.tensor->name, local_k_dim, bs);
+                shards[&lw.gdn.qkv_gate] = {TpShardKind::GdnQkvz, 0, 0};
+                shards[&lw.gdn.beta_alpha] = {TpShardKind::GdnBetaAlpha, 0, 0};
+                shards[&lw.gdn.conv1d] = {TpShardKind::GdnConv, 0, 0};
+                shards[&lw.gdn.dt_bias] = {TpShardKind::GdnVec, 0, 0};
+                shards[&lw.gdn.a] = {TpShardKind::GdnVec, 0, 0};
+                shards[&lw.gdn.out] = {TpShardKind::GdnOut, 0, 0};
+            } else {
+                const int64_t bs = quant_info(lw.qsa.out.tensor->type)->block_elems;
+                if (local_q_dim % bs != 0)
+                    return make_error("Qwen4::load: '{}' col width {} is not a multiple of block_size {}",
+                                      lw.qsa.out.tensor->name, local_q_dim, bs);
+                shards[&lw.qsa.q] = {TpShardKind::RowRange, int64_t(tp_rank) * 2 * local_q_dim, 2 * local_q_dim};
+                shards[&lw.qsa.k] = {TpShardKind::RowRange, int64_t(tp_rank) * local_kv_dim, local_kv_dim};
+                shards[&lw.qsa.v] = {TpShardKind::RowRange, int64_t(tp_rank) * local_kv_dim, local_kv_dim};
+                shards[&lw.qsa.out] = {TpShardKind::ColRange, int64_t(tp_rank) * local_q_dim, local_q_dim};
+            }
+            const int64_t sbs = quant_info(lw.ffn.shared_down.tensor->type)->block_elems;
+            if (local_shared % sbs != 0)
+                return make_error("Qwen4::load: '{}' col width {} is not a multiple of block_size {}",
+                                  lw.ffn.shared_down.tensor->name, local_shared, sbs);
+            shards[&lw.ffn.shared_gate] = {TpShardKind::RowRange, int64_t(tp_rank) * local_shared, local_shared};
+            shards[&lw.ffn.shared_up] = {TpShardKind::RowRange, int64_t(tp_rank) * local_shared, local_shared};
+            shards[&lw.ffn.shared_down] = {TpShardKind::ColRange, int64_t(tp_rank) * local_shared, local_shared};
+        }
+    }
+
+    const int64_t fk = c.ssm_n_k_head;
+    const int64_t fv = c.ssm_n_v_head;
+    const int64_t lk = fk / tp_size;
+    const int64_t lv = fv / tp_size;
+    const int64_t v_per_k = fk > 0 ? fv / fk : 1;
+    const int64_t sd = c.ssm_state;
+
+    // Determine sharded dimensions and byte sizes for every dense weight.
     std::vector<uint64_t> offsets;
+    std::vector<uint64_t> byte_sizes;
+    offsets.reserve(dense.size());
+    byte_sizes.reserve(dense.size());
     uint64_t total = 0;
     uint64_t tensor_bytes = 0;
-    for (const DenseWeight* w : dense) {
+    for (DenseWeight* w : dense) {
+        const auto it = shards.find(w);
+        const TpShard sh = it != shards.end() ? it->second : TpShard{};
+        int64_t n_in = w->tensor->ne[0];
+        int64_t n_out = w->tensor->ne[1];
+        switch (sh.kind) {
+        case TpShardKind::Full:
+            break;
+        case TpShardKind::RowRange:
+            n_out = sh.count;
+            break;
+        case TpShardKind::ColRange:
+            n_in = sh.count;
+            break;
+        case TpShardKind::GdnQkvz:
+            n_out = 2 * lk * sd + 2 * lv * sd;
+            break;
+        case TpShardKind::GdnConv:
+            n_out = 2 * lk * sd + lv * sd;
+            break;
+        case TpShardKind::GdnBetaAlpha:
+            n_out = 2 * lv;
+            break;
+        case TpShardKind::GdnVec:
+            n_in = lv;
+            break;
+        case TpShardKind::GdnOut:
+            n_in = lv * sd;
+            break;
+        }
+        w->n_in = n_in;
+        w->n_out = n_out;
+        const uint64_t nb = row_bytes(*quant_info(w->tensor->type), n_in) * uint64_t(n_out);
         total = (total + kTensorAlign - 1) / kTensorAlign * kTensorAlign;
         offsets.push_back(total);
-        total += w->tensor->bytes;
-        tensor_bytes += w->tensor->bytes;
+        byte_sizes.push_back(nb);
+        total += nb;
+        tensor_bytes += nb;
     }
+
     // The arena keeps binding order and the router is a whole number of alignment units, so each layer's shared scale
     // directly follows its router; checked before anything is allocated.
     const auto offset_of = [&](const DenseWeight& w) {
@@ -967,37 +1121,100 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device) {
             return make_error("'{}' does not directly follow '{}' in VRAM, so they can't be one matmul",
                               f.shared_scale.tensor->name, f.router.tensor->name);
     }
-
     auto arena = gpu::DeviceBuffer::create(device, total);
     if (!arena)
         return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(total), device,
                           arena.error().message);
     impl->arena.emplace(std::move(arena).value());
 
-    // Straight from the mmap: the driver stages pageable memory itself.
+    // Straight from the mmap for full/contiguous row shards; strided/tiled shards stage through a host buffer.
     const Stopwatch upload;
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
     auto* base = static_cast<std::byte*>(impl->arena->data());
+    std::vector<std::vector<std::byte>> staged;
     for (size_t i = 0; i < dense.size(); ++i) {
-        gpu::copy_async(base + offsets[i], dense[i]->tensor->data, dense[i]->tensor->bytes, stream);
-        dense[i]->data = base + offsets[i];
+        DenseWeight* w = dense[i];
+        const auto it = shards.find(w);
+        const TpShard sh = it != shards.end() ? it->second : TpShard{};
+        const auto* src = static_cast<const std::byte*>(w->tensor->data);
+        const uint64_t full_rb = row_bytes(*quant_info(w->tensor->type), w->tensor->ne[0]);
+        const uint64_t local_rb = row_bytes(*quant_info(w->tensor->type), w->n_in);
+        std::byte* dst_dev = base + offsets[i];
+
+        if (sh.kind == TpShardKind::Full) {
+            gpu::copy_async(dst_dev, src, byte_sizes[i], stream);
+        } else if (sh.kind == TpShardKind::RowRange) {
+            gpu::copy_async(dst_dev, src + uint64_t(sh.start) * full_rb, byte_sizes[i], stream);
+        } else {
+            auto& buf = staged.emplace_back(byte_sizes[i]);
+            std::byte* dst = buf.data();
+            if (sh.kind == TpShardKind::ColRange) {
+                const uint64_t col_off = row_bytes(*quant_info(w->tensor->type), sh.start);
+                for (int64_t r = 0; r < w->n_out; ++r)
+                    std::memcpy(dst + uint64_t(r) * local_rb, src + uint64_t(r) * full_rb + col_off, local_rb);
+            } else if (sh.kind == TpShardKind::GdnQkvz || sh.kind == TpShardKind::GdnConv) {
+                const uint64_t k_bytes = uint64_t(lk * sd) * full_rb;
+                const uint64_t v_bytes = uint64_t(lv * sd) * full_rb;
+                std::memcpy(dst, src + uint64_t(int64_t(tp_rank) * lk * sd) * full_rb, k_bytes);
+                std::memcpy(dst + k_bytes, src + uint64_t((fk + int64_t(tp_rank) * lk) * sd) * full_rb, k_bytes);
+                copy_tiled_rows(dst + 2 * k_bytes, src, full_rb, 2 * fk * sd, fk, lk, v_per_k, sd, tp_rank);
+                if (sh.kind == TpShardKind::GdnQkvz) {
+                    copy_tiled_rows(dst + 2 * k_bytes + v_bytes, src, full_rb, 2 * fk * sd + fv * sd, fk, lk, v_per_k,
+                                    sd, tp_rank);
+                }
+            } else if (sh.kind == TpShardKind::GdnBetaAlpha) {
+                const uint64_t seg_b = uint64_t(lv) * full_rb;
+                copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, 1, tp_rank);
+                copy_tiled_rows(dst + seg_b, src, full_rb, fv, fk, lk, v_per_k, 1, tp_rank);
+            } else if (sh.kind == TpShardKind::GdnVec) {
+                copy_tiled_rows(dst, src, sizeof(float), 0, fk, lk, v_per_k, 1, tp_rank);
+            } else if (sh.kind == TpShardKind::GdnOut) {
+                const uint64_t tile_b = row_bytes(*quant_info(w->tensor->type), lk * sd);
+                for (int64_t r = 0; r < w->n_out; ++r) {
+                    const std::byte* srow = src + uint64_t(r) * full_rb;
+                    std::byte* drow = dst + uint64_t(r) * local_rb;
+                    for (int64_t t = 0; t < v_per_k; ++t) {
+                        const uint64_t src_off =
+                            row_bytes(*quant_info(w->tensor->type), (t * fk + int64_t(tp_rank) * lk) * sd);
+                        std::memcpy(drow + uint64_t(t) * tile_b, srow + src_off, tile_b);
+                    }
+                }
+            }
+            gpu::copy_async(dst_dev, dst, byte_sizes[i], stream);
+        }
+        w->data = dst_dev;
     }
     stream.sync();
     const double upload_ms = upload.elapsed_ms();
 
-    const auto n_qsa = std::ranges::count(c.layers, MixerKind::Qsa, &LayerConfig::mixer);
-    const auto n_ple = std::ranges::count(c.layers, true, &LayerConfig::ple);
-    log_info("model: qwen4exp, {} layers ({} GDN, {} QSA, {} PLE){}, {} x {} residual streams, low rank {}, vocab {}",
-             c.n_layer, c.n_layer - n_qsa, n_qsa, n_ple, c.has_mtp ? " + MTP (not loaded)" : "", c.hc_count, c.n_embd,
-             c.hc_rank, c.n_vocab);
-    log_info("model: {} routed experts (top {}, width {}), shared expert width {}, QSA {}/{} heads x {}, GDN {}/{} "
+    // Update impl->config to this rank's local dimensions so KV, StateSlots, and step buffers follow automatically.
+    if (tp_size > 1) {
+        impl->config.n_head /= tp_size;
+        impl->config.n_head_kv /= tp_size;
+        impl->config.ssm_n_k_head /= tp_size;
+        impl->config.ssm_n_v_head /= tp_size;
+        impl->config.ssm_inner /= tp_size;
+        impl->config.shared_ffn /= tp_size;
+        impl->config.expert_ffn /= tp_size;
+    }
+
+    const Qwen4Config& lc = impl->config;
+    const auto n_qsa = std::ranges::count(lc.layers, MixerKind::Qsa, &LayerConfig::mixer);
+    const auto n_ple = std::ranges::count(lc.layers, true, &LayerConfig::ple);
+    const std::string tp_tag = tp_size > 1 ? std::format(" [TP {}/{}]", tp_rank, tp_size) : std::string();
+    if (tp_rank == 0) {
+        log_info("model: qwen4exp, {} layers ({} GDN, {} QSA, {} PLE){}, {} x {} residual streams, low rank {}, vocab {}",
+                 lc.n_layer, lc.n_layer - n_qsa, n_qsa, n_ple, lc.has_mtp ? " + MTP (not loaded)" : "", lc.hc_count,
+                 lc.n_embd, lc.hc_rank, lc.n_vocab);
+    }
+    log_info("model{}: {} routed experts (top {}, local width {}), shared width {}, QSA {}/{} heads x {}, GDN {}/{} "
              "heads x {}",
-             c.n_expert, c.n_expert_used, c.expert_ffn, c.shared_ffn, c.n_head, c.n_head_kv, c.head_dim, c.ssm_n_v_head,
-             c.ssm_n_k_head, c.ssm_state);
-    log_info("model: {} dense tensors, {} B ({:.2f} GiB) in VRAM on device {}, uploaded in {:.0f} ms ({:.1f} GB/s); "
+             tp_tag, lc.n_expert, lc.n_expert_used, lc.expert_ffn, lc.shared_ffn, lc.n_head, lc.n_head_kv,
+             lc.head_dim, lc.ssm_n_v_head, lc.ssm_n_k_head, lc.ssm_state);
+    log_info("model{}: {} dense tensors, {} B ({:.2f} GiB) in VRAM on device {}, uploaded in {:.0f} ms ({:.1f} GB/s); "
              "load {:.0f} ms",
-             dense.size(), tensor_bytes, gib(tensor_bytes), device, upload_ms, double(tensor_bytes) / (upload_ms * 1e6),
-             timer.elapsed_ms());
+             tp_tag, dense.size(), tensor_bytes, gib(tensor_bytes), device, upload_ms,
+             double(tensor_bytes) / (upload_ms * 1e6), timer.elapsed_ms());
     return Qwen4(std::move(impl));
 }
 
@@ -1022,13 +1239,21 @@ size_t Qwen4::dense_bytes() const {
     return impl_->arena->bytes();
 }
 
+float* Qwen4::logits_ptr() const {
+    return impl_->scratch.b.logits;
+}
+
+void* Qwen4::ple_raw_ptr() const {
+    return impl_->scratch.b.ple_raw;
+}
+
 size_t Qwen4::step_bytes(const StepLimits& limits) const {
     if (!check_limits(limits).ok())
         return SIZE_MAX;
     StepBuffers b;
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
     auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ple_row_bytes_of(impl_->weights), ws,
-                                     nullptr, nullptr, b);
+                                     nullptr, nullptr, b, -1, impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
     return sizes ? sizes.value().first : SIZE_MAX;
 }
 
@@ -1038,7 +1263,8 @@ size_t Qwen4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes) c
     StepBuffers b;
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
     auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ple_row_bytes_of(impl_->weights), ws,
-                                     nullptr, nullptr, b, /*ple_iota_tokens=*/0);
+                                     nullptr, nullptr, b, /*ple_iota_tokens=*/0, impl_->tp_rank, impl_->tp_size,
+                                     impl_->local_vocab);
     if (!sizes)
         return SIZE_MAX;
     const size_t bytes = sizes.value().first;
@@ -1093,7 +1319,8 @@ Status Qwen4::reserve(const StepLimits& limits) {
     const uint64_t ple_row_bytes = ple_row_bytes_of(m.weights);
     const size_t ws = compute_step_ws(m.config, m.weights, limits);
     StepBuffers b;
-    AM_TRY(const auto sizes, layout_step_buffers(m.config, limits, max_pages, ple_row_bytes, ws, nullptr, nullptr, b));
+    AM_TRY(const auto sizes, layout_step_buffers(m.config, limits, max_pages, ple_row_bytes, ws, nullptr, nullptr, b, -1,
+                                                 m.tp_rank, m.tp_size, m.local_vocab));
 
     // Free the old reservation first, so the two never coexist.
     s.limits = {};
@@ -1107,7 +1334,7 @@ Status Qwen4::reserve(const StepLimits& limits) {
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(sizes.second));
     AM_CHECK(layout_step_buffers(m.config, limits, max_pages, ple_row_bytes, ws, static_cast<std::byte*>(dev.data()),
-                                 static_cast<std::byte*>(host.host()), b));
+                                 static_cast<std::byte*>(host.host()), b, -1, m.tp_rank, m.tp_size, m.local_vocab));
     if (b.ple_iota != nullptr) {
         std::vector<int32_t> iota(size_t(limits.max_tokens) * size_t(m.config.ple_n_heads()));
         std::iota(iota.begin(), iota.end(), 0);
@@ -1147,18 +1374,23 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     const int64_t max_pages = std::max(max_pages_of(decode_limits), max_pages_of(max_prefill_limits));
     const uint64_t ple_row_bytes = ple_row_bytes_of(m.weights);
     const int64_t max_tok = std::max(decode_limits.max_tokens, max_prefill_limits.max_tokens);
+    // Prefill buffers share the fixed decode logits buffer when their logit rows fit it (the TP gather writes there).
+    const bool reuse_pf_logits = max_prefill_limits.max_logit_rows <= decode_limits.max_logit_rows;
     const size_t dec_ws = compute_step_ws(m.config, m.weights, decode_limits);
     StepBuffers dec_b;
-    AM_TRY(const auto dec_sizes, layout_step_buffers(m.config, decode_limits, max_pages, ple_row_bytes, dec_ws, nullptr,
-                                                     nullptr, dec_b, /*ple_iota_tokens=*/max_tok));
+    AM_TRY(const auto dec_sizes,
+           layout_step_buffers(m.config, decode_limits, max_pages, ple_row_bytes, dec_ws, nullptr, nullptr, dec_b,
+                               /*ple_iota_tokens=*/max_tok, m.tp_rank, m.tp_size, m.local_vocab));
 
     size_t prefill_va_bytes = 0;
     size_t prefill_host_bytes = 0;
     if (max_prefill_limits.max_tokens > decode_limits.max_tokens) {
         const size_t pf_ws = compute_step_ws(m.config, m.weights, max_prefill_limits);
         StepBuffers pf_b;
-        AM_TRY(const auto pf_sizes, layout_step_buffers(m.config, max_prefill_limits, max_pages, ple_row_bytes, pf_ws,
-                                                        nullptr, nullptr, pf_b, /*ple_iota_tokens=*/0));
+        AM_TRY(const auto pf_sizes,
+               layout_step_buffers(m.config, max_prefill_limits, max_pages, ple_row_bytes, pf_ws, nullptr, nullptr,
+                                   pf_b, /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab,
+                                   reuse_pf_logits));
         prefill_va_bytes = pf_sizes.first;
         prefill_host_bytes = pf_sizes.second;
     }
@@ -1178,7 +1410,7 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(host_bytes));
     AM_CHECK(layout_step_buffers(m.config, decode_limits, max_pages, ple_row_bytes, dec_ws,
                                  static_cast<std::byte*>(dev.data()), static_cast<std::byte*>(host.host()), dec_b,
-                                 /*ple_iota_tokens=*/max_tok));
+                                 /*ple_iota_tokens=*/max_tok, m.tp_rank, m.tp_size, m.local_vocab));
     // Re-carve host pointers so meta_host and ple_raw cover the larger of decode and prefill staging.
     {
         const size_t max_meta = std::max(dec_b.meta_bytes, [&]() {
@@ -1254,14 +1486,18 @@ Status Qwen4::resize_prefill(int max_tokens) {
 
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    const bool reuse_pf_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
     StepBuffers pf_b;
-    AM_TRY(const auto sizes, layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr,
-                                                 pf_b, /*ple_iota_tokens=*/0));
+    AM_TRY(const auto sizes,
+           layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, pf_b,
+                               /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits));
     AM_CHECK(s.prefill_device->resize(sizes.first));
     AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws,
                                  static_cast<std::byte*>(s.prefill_device->data()), nullptr, pf_b,
-                                 /*ple_iota_tokens=*/0));
+                                 /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits));
+    if (reuse_pf_logits)
+        pf_b.logits = s.b.logits; // the TP logits gather writes to the fixed decode buffer
     pf_b.meta_host = s.b.meta_host;
     pf_b.ple_raw = s.b.ple_raw;
     pf_b.ple_iota = s.b.ple_iota;
@@ -1347,7 +1583,7 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
     rt.moe->end_prefill(stream);
 
     // 3. Final HC mix + LM head
-    return impl_->run_head(s, meta, s.residual, have_pre_norm, stream, dump_ptr);
+    return impl_->run_head(s, meta, s.residual, have_pre_norm, &rt, stream, dump_ptr);
 }
 
 void Qwen4::fence_staging(cudaStream_t stream) {
@@ -1400,7 +1636,8 @@ Result<const float*> Qwen4::forward_head_for_test(const StepPlan& plan, const fl
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, /*need_logits=*/true));
     gpu::set_device(impl_->device);
     const StepMeta meta = impl_->upload_meta(*s_ptr, shape, stream);
-    const float* logits = impl_->run_head(*s_ptr, meta, residual_dev, /*have_pre_norm=*/false, stream, nullptr);
+    const float* logits =
+        impl_->run_head(*s_ptr, meta, residual_dev, /*have_pre_norm=*/false, nullptr, stream, nullptr);
     fence_staging(stream);
     return logits;
 }

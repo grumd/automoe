@@ -14,8 +14,10 @@ namespace am {
 struct DenseWeight {
     const TensorInfo* tensor = nullptr; // nullptr for roles a layer doesn't have
     const void* data = nullptr;         // device pointer into the dense arena
+    int64_t n_in = 0;                   // device columns (0 -> tensor->ne[0]; set when TP-sharded)
+    int64_t n_out = 0;                  // device rows (0 -> tensor->ne[1]; set when TP-sharded)
 
-    // A matmul weight in GGUF layout: ne[0] inputs per row, ne[1] rows.
+    // A matmul weight in GGUF layout: n_in inputs per row, n_out rows.
     kernels::WeightView view() const;
     // An F32 vector (norm gammas, biases, ssm_a, the shared-expert gate); binding checks the type.
     const float* f32() const { return static_cast<const float*>(data); }

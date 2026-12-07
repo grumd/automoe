@@ -66,7 +66,8 @@ private:
 // What the CLI sets: the device, reserves, and optional --max-context. The remaining
 // limits default to the engine policy values; tests lower them, the CLI doesn't expose them.
 struct EngineOptions {
-    int device = 0;
+    int device = 0;            // single-GPU shorthand when `devices` is empty
+    std::vector<int> devices = {};     // 1 or 2 CUDA device ordinals (--gpus); overrides `device` when non-empty
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
     int max_seqs = 8;                  // the cap, lowered at startup when the states don't fit
