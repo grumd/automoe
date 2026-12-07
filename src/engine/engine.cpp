@@ -779,8 +779,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
                     .ple_prev_tokens = {}}};
-        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/false, /*need_logits=*/false, /*write_draft_h=*/false,
-                              mtp_runtimes()));
+        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/false, /*need_logits=*/false, /*write_draft_h=*/false, mtp_runtimes()));
     }
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
@@ -816,8 +815,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
                     .ple_prev_tokens = {}}};
-        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/true, /*need_logits=*/true, /*write_draft_h=*/true,
-                              mtp_runtimes()));
+        AM_CHECK(mtp->warm_up(mp, /*zero_h=*/true, /*need_logits=*/true, /*write_draft_h=*/true, mtp_runtimes()));
     }
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.

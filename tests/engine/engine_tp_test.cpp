@@ -121,9 +121,10 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
     const am::kernels::SamplingParams greedy{.temperature = 0.0f};
-    auto [tok_p2, fin_p2] = run_req(eng_p2, {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .stop_tokens = {}});
-    auto [tok_m1, fin_m1] = run_req(eng_m1, {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .stop_tokens = {}});
-    auto [tok_m2, fin_m2] = run_req(eng_m2, {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .stop_tokens = {}});
+    const am::Request req{.prompt = prompt, .sampling = greedy, .max_tokens = 12, .stop_tokens = {}};
+    auto [tok_p2, fin_p2] = run_req(eng_p2, req);
+    auto [tok_m1, fin_m1] = run_req(eng_m1, req);
+    auto [tok_m2, fin_m2] = run_req(eng_m2, req);
     CHECK(fin_p2.reason == am::FinishReason::Length);
     CHECK(fin_m1.reason == am::FinishReason::Length);
     CHECK(fin_m2.reason == am::FinishReason::Length);

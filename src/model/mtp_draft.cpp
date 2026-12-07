@@ -85,8 +85,10 @@ void MtpDraft::invalidate(int slot) {
 
 Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
                           int32_t* out_token, std::span<const ModelRuntime> rts) {
-    if (!valid_rts(rts) || h_in.size() != ranks_.size())
+    if (!valid_rts(rts))
         return make_error("MtpDraft::run_step: {} runtimes for {} ranks", rts.size(), ranks_.size());
+    if (h_in.size() != ranks_.size())
+        return make_error("MtpDraft::run_step: {} h inputs for {} ranks", h_in.size(), ranks_.size());
     for (const ModelRuntime& rt : rts)
         if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
             return make_error("MtpDraft::run_step: a runtime has no moe, kv or states");
