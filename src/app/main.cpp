@@ -32,6 +32,9 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
   --keep-free-ram-mib N      RAM to leave free (default 2048)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
+  --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
+  --spec LIST                speculative decoding: off, mtp, ngram, or mtp,ngram (default off)
+  --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
   --help                     this text
 )";
 
@@ -51,6 +54,7 @@ struct Cli {
     Reserve keep_free_vram{.mib = 0, .from_flag = false};
     Reserve keep_free_ram{.mib = 2048, .from_flag = false};
     int max_context = 0; // 0 = auto
+    am::KvRamOffload kv_ram_offload = am::KvRamOffload::Auto;
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
     bool debug_graphs = true;
@@ -60,6 +64,9 @@ struct Cli {
     std::optional<int> debug_stream_cutoff;  // nullopt = auto
     int debug_cpu_threads = 0;               // 0 = auto
     bool debug_prefix_cache = true;
+    bool spec_mtp = false;
+    bool spec_ngram = false;
+    int spec_mtp_n_max = 2;
     bool help = false;
 };
 
@@ -199,6 +206,38 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
                     return am::make_error("--max-context {}: expected 'auto' or a positive token count", value);
                 cli.max_context = *ctx;
             }
+        } else if (arg == "--kv-ram-offload") {
+            if (value == "auto")
+                cli.kv_ram_offload = am::KvRamOffload::Auto;
+            else if (value == "on")
+                cli.kv_ram_offload = am::KvRamOffload::On;
+            else if (value == "off")
+                cli.kv_ram_offload = am::KvRamOffload::Off;
+            else
+                return am::make_error("--kv-ram-offload {}: expected auto, on or off", value);
+        } else if (arg == "--spec") {
+            cli.spec_mtp = false;
+            cli.spec_ngram = false;
+            if (value == "off")
+                continue;
+            for (size_t pos = 0; pos < value.size();) {
+                const size_t comma = value.find(',', pos);
+                const std::string_view item = value.substr(pos, comma == std::string_view::npos ? comma : comma - pos);
+                if (item == "mtp")
+                    cli.spec_mtp = true;
+                else if (item == "ngram")
+                    cli.spec_ngram = true;
+                else
+                    return am::make_error("--spec {}: expected off, mtp, ngram, or mtp,ngram", value);
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+        } else if (arg == "--spec-mtp-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 8)
+                return am::make_error("--spec-mtp-n-max {}: expected an integer in [1, 8]", value);
+            cli.spec_mtp_n_max = *n;
         } else if (arg == "--debug") {
             AM_CHECK(parse_debug(value, cli));
         } else {
@@ -299,7 +338,11 @@ int run(int argc, char** argv) {
                                            .routed_fetch_share = cli.debug_routed_share,
                                            .stream_cutoff = cli.debug_stream_cutoff,
                                            .cpu_threads = cli.debug_cpu_threads,
-                                           .prefix_cache = cli.debug_prefix_cache});
+                                           .prefix_cache = cli.debug_prefix_cache,
+                                           .spec_mtp = cli.spec_mtp,
+                                           .spec_ngram = cli.spec_ngram,
+                                           .spec_mtp_n_max = cli.spec_mtp_n_max,
+                                           .kv_ram_offload = cli.kv_ram_offload});
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

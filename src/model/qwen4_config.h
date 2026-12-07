@@ -20,6 +20,10 @@ struct LayerConfig {
     bool ple = false;
 };
 
+// The inline MTP block: one QSA + MoE layer with no PLE (ARCHITECTURE.md 8). Binding (qwen4_weights) and the draft
+// forward (qwen4) must agree on it, so it is defined once here.
+inline LayerConfig mtp_layer_config() { return {.mixer = MixerKind::Qsa, .ffn = FfnKind::Moe, .ple = false}; }
+
 // Everything the qwen4exp forward pass needs, read from GGUF metadata (the keys llama.cpp's
 // load_hparams and load_arch_hparams read for qwen4exp). Optional parts are plain fields: a variant
 // is a flag, not a subclass (ARCHITECTURE.md section 8). Optional keys the engine doesn't implement
@@ -77,9 +81,9 @@ struct Qwen4Config {
 
     int ple_n_heads() const { return (ple_ngram - 1) * ple_heads_per_ngram; }
 
-    // KV rows of the trunk's QSA layers at F16: K, V and the indexer's raw and pooled key per token.
+    // KV rows of the trunk's QSA layers (plus the MTP QSA layer when include_mtp && has_mtp) at F16.
     // page_tokens must be a multiple of index_compress_ratio.
-    KvGeometry kv_geometry(int page_tokens) const;
+    KvGeometry kv_geometry(int page_tokens, bool include_mtp = false) const;
     // Recurrent state of one sequence at fp32: per GDN layer the delta-rule state and the conv history,
     // plus the PLE conv history of each PLE layer.
     StateLayout state_layout() const;

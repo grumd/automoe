@@ -63,6 +63,8 @@ private:
     std::atomic<bool> cancelled_{false};
 };
 
+enum class KvRamOffload { Auto, On, Off };
+
 // What the CLI sets: the device, reserves, and optional --max-context. The remaining
 // limits default to the engine policy values; tests lower them, the CLI doesn't expose them.
 struct EngineOptions {
@@ -87,6 +89,10 @@ struct EngineOptions {
     bool prefix_cache = true;            // --debug prefix-cache=off: no prefix matching or inserting, for A/B
     int older_snapshot_spacing = 8192;   // older snapshots in RAM are this many tokens apart (tests lower it)
     uint64_t max_pool_bytes = 0;         // caps the elastic VRAM pool (tests: pressure on a tiny model); 0 = no cap
+    bool spec_mtp = false;     // --spec mtp: MTP draft tokens (inline nextn block); needs a checkpoint that has one
+    bool spec_ngram = false;   // --spec ngram: prompt-lookup (suffix) drafts; needs no extra weights
+    int spec_mtp_n_max = 2;    // --spec-mtp-n-max: MTP drafts per round (verify width is this + 1)
+    KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions

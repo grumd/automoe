@@ -22,7 +22,7 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
   DEPS base gguf gpu kernels runtime)
-automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp DEPS base gguf gpu kernels runtime model)
+automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp engine/spec.cpp DEPS base gguf gpu kernels runtime model)
 automoe_module(text
   SOURCES text/chat_template.cpp text/qwen_output.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)

@@ -239,4 +239,34 @@ void hc_post_rms_norm(float* residual, const float* block_out, const float* inje
     }
 }
 
+namespace {
+
+__global__ void mtp_concat_eh_kernel(const float* __restrict__ e_norm, const float* __restrict__ h_norm,
+                                     float* __restrict__ out, int64_t n_embd, int64_t hc, int64_t n_tokens) {
+    const int64_t row = int64_t(blockIdx.x);
+    if (row >= n_tokens * hc)
+        return;
+    const int64_t t = row / hc;
+    const float* e_row = e_norm + t * n_embd;
+    const float* h_row = h_norm + row * n_embd;
+    float* dst = out + row * (2 * n_embd);
+    for (int64_t i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        dst[i] = e_row[i];
+        dst[n_embd + i] = h_row[i];
+    }
+}
+
+} // namespace
+
+void mtp_concat_eh(const float* e_norm, const float* h_norm, float* out, int64_t n_embd, int64_t hc, int64_t n_tokens,
+                   cudaStream_t stream) {
+    if (n_tokens <= 0 || hc <= 0 || n_embd <= 0)
+        return;
+    const int64_t rows = n_tokens * hc;
+    const int threads = 256;
+    mtp_concat_eh_kernel<<<static_cast<unsigned int>(rows), threads, 0, stream>>>(e_norm, h_norm, out, n_embd, hc,
+                                                                                  n_tokens);
+    gpu::check_last_error("mtp_concat_eh");
+}
+
 } // namespace am::kernels

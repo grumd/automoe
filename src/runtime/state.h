@@ -65,8 +65,15 @@ public:
     static Result<KvPool> create(int device, const KvGeometry& geometry, int n_pages);
     // Elastic pool backed by `pool`: reserves VA for `max_pages` and maps `initial_pages`. `pool` must outlive KvPool.
     static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
-    // Bytes per page across all attention layers for `geometry`, or 0 on invalid geometry / overflow.
+    // Tiered KV RAM pool: indexer keys live in elastic VRAM (`pool`), K/V live in mapped pinned host RAM
+    // (`max_pages`), and a fixed VRAM block cache of `cache_blocks_per_layer` blocks per layer serves decode/verify.
+    static Result<KvPool> create_tiered(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages,
+                                        int initial_pages, int cache_blocks_per_layer);
+    // Bytes per page across all attention layers for `geometry` (full VRAM, or indexer-only when tiered).
     static size_t page_stride_bytes(const KvGeometry& geometry);
+    static size_t idx_page_stride_bytes(const KvGeometry& geometry);
+    static size_t kv_page_stride_bytes(const KvGeometry& geometry);
+    static size_t tier_vram_bytes_for(const KvGeometry& geometry, int max_pages, int cache_blocks_per_layer);
     KvPool(KvPool&&) noexcept;
     KvPool& operator=(KvPool&&) noexcept;
     ~KvPool();
@@ -81,7 +88,8 @@ public:
 
     // Grows or shrinks the mapped prefix within [0, max_pages()]. Shrinking fails without mutating if any page
     // >= n_pages is currently allocated.
-    Status resize(int n_pages);
+    // Shrinking invalidates the dropped pages' VRAM tier cache entries when `stream` is given.
+    Status resize(int n_pages, cudaStream_t stream = nullptr);
 
     // Per-layer base pointers (F16 elements stored as uint16_t) and page strides in F16 elements.
     // Page p of layer l starts at *_base(l) + int64_t(p) * *_page_stride().
@@ -107,6 +115,22 @@ public:
                       const gpu::Stream& stream) const;
     void copy_to_vram(std::span<const int32_t> host_pages, std::span<const int32_t> pages,
                       const gpu::Stream& stream) const;
+
+    // KV RAM tier accessors; is_tiered() is false for plain VRAM pools.
+    bool is_tiered() const;
+    int tier_cache_blocks() const;
+    size_t tier_vram_bytes() const;
+    size_t tier_host_bytes() const;
+    const uint16_t* tier_k_vram(int attn_layer) const;
+    const uint16_t* tier_v_vram(int attn_layer) const;
+    const int32_t* tier_zero_page() const;
+    void tier_mirror(int attn_layer, const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                     int64_t page_table_stride, int64_t n_tokens, cudaStream_t stream) const;
+    void tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
+                      int64_t page_table_stride, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
+                      cudaStream_t stream) const;
+    // Drops the VRAM cache entries of `pages` (their host K/V content no longer matches a cached block).
+    void invalidate_pages(std::span<const int32_t> pages, cudaStream_t stream) const;
 
 private:
     struct Impl;

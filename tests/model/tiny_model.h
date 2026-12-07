@@ -196,7 +196,8 @@ constexpr int kForwardTinyVocab = 32;
 
 // Writes a small but matmul-valid synthetic qwen4exp GGUF (n_in multiples of 256, finite weights) for forward tests.
 // Pass `tp_scale = 2` to double sharded head/FFN dimensions so TP=2 local n_in stays a multiple of 256.
-inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1) {
+// Pass `with_mtp = true` to append the inline MTP block (blk.<n_layer> QSA + MoE) and its nextn.* head.
+inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1, bool with_mtp = false) {
     constexpr int n_embd = 256, hc = 2, hc_dim = hc * n_embd, hc_rank = 256;
     const int n_head = 4 * tp_scale, n_head_kv = 2 * tp_scale;
     constexpr int head_dim = 64, index_heads = 2, index_dim = 64, ratio = 4;
@@ -213,7 +214,9 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1)
     GgufWriter w;
     auto q = [](const char* s) { return std::string("qwen4exp.") + s; };
     w.str("general.architecture", "qwen4exp");
-    w.u32(q("block_count"), uint32_t(gdn.size()));
+    w.u32(q("block_count"), uint32_t(gdn.size()) + (with_mtp ? 1u : 0u));
+    if (with_mtp)
+        w.u32(q("nextn_predict_layers"), 1);
     w.u32(q("context_length"), 4096);
     w.u32(q("embedding_length"), n_embd);
     w.u32(q("attention.head_count"), n_head);
@@ -237,6 +240,10 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1)
     for (bool is_gdn : gdn) {
         recurrent.push_back(is_gdn ? 1 : 0);
         ratios.push_back(is_gdn ? 0 : ratio);
+    }
+    if (with_mtp) {
+        recurrent.push_back(0);
+        ratios.push_back(ratio);
     }
     w.array<uint8_t>(q("attention.recurrent_layers"), am::GgufType::Bool, recurrent);
     w.u32(q("rope.dimension_count"), 16);
@@ -268,15 +275,16 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1)
     w.tensor("output_hc_down.weight", Q::Q8_0, {hc_dim, hc_rank});
     w.tensor("output_hc_up.weight", Q::Q8_0, {hc_rank, hc_dim});
     w.tensor("per_layer_token_embd.weight", Q::Q8_0, {ple_dim, ple_rows});
-    for (int il = 0; il < int(gdn.size()); ++il) {
+    for (int il = 0; il < int(gdn.size()) + (with_mtp ? 1 : 0); ++il) {
         const auto n = [&](const char* part) { return "blk." + std::to_string(il) + "." + part; };
+        const bool is_gdn = il < int(gdn.size()) && gdn[size_t(il)];
         for (const char* mixer : {"attn", "ffn"}) {
             const std::string hcn = std::string("hc_") + mixer;
             w.tensor(n((hcn + "_norm.weight").c_str()), Q::F32, {hc_dim});
             w.tensor(n((hcn + "_down_inject.weight").c_str()), Q::Q8_0, {hc_dim, hc_rank + hc});
             w.tensor(n((hcn + "_up.weight").c_str()), Q::Q8_0, {hc_rank, hc_dim});
         }
-        if (gdn[size_t(il)]) {
+        if (is_gdn) {
             w.tensor(n("attn_qkv_gate.weight"), Q::Q8_0, {n_embd, conv_dim + value_dim});
             w.tensor(n("ssm_beta_alpha.weight"), Q::Q8_0, {n_embd, 2 * ssm_v_heads});
             w.tensor(n("ssm_conv1d.weight"), Q::F32, {ssm_conv, conv_dim});
@@ -312,6 +320,16 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1)
         w.tensor(n("ffn_gate_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
         w.tensor(n("ffn_up_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
         w.tensor(n("ffn_down_exps.weight"), Q::Q8_0, {expert_ffn, n_embd, n_expert});
+    }
+    if (with_mtp) {
+        const int il = int(gdn.size());
+        const auto n = [&](const char* part) { return "blk." + std::to_string(il) + "." + part; };
+        w.tensor(n("nextn.eh_proj.weight"), Q::Q8_0, {2 * n_embd, n_embd});
+        w.tensor(n("nextn.enorm.weight"), Q::F32, {n_embd});
+        w.tensor(n("nextn.hnorm.weight"), Q::F32, {hc_dim});
+        w.tensor(n("nextn.hc_head_norm.weight"), Q::F32, {hc_dim});
+        w.tensor(n("nextn.hc_head_down.weight"), Q::Q8_0, {hc_dim, hc_rank});
+        w.tensor(n("nextn.hc_head_up.weight"), Q::Q8_0, {hc_rank, hc_dim});
     }
 
     // Write once, then overwrite tensor payloads with clean finite small weights.

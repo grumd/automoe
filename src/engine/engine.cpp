@@ -5,6 +5,7 @@
 #include "base/log.h"
 #include "base/time.h"
 #include "engine/prefix_cache.h"
+#include "engine/spec.h"
 #include "gpu/device.h"
 #include "gpu/doorbell.h"
 #include "gpu/memory.h"
@@ -66,11 +67,18 @@ int pages_for(int64_t tokens) {
     return int((tokens + kPageTokens - 1) / kPageTokens);
 }
 
-// The sampler's device buffers for up to n_seqs sequences: their parameters, then its workspace.
-size_t sampler_bytes(int n_seqs, int64_t n_vocab) {
-    return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) +
-           align_up(kernels::sample_workspace_bytes(n_seqs, n_vocab));
+// The sampler's device buffers for up to n_seqs sequences and verify width verify_max_w:
+// params, optional spec meta (drafts, slot, n_accepted), then the sampler workspace.
+size_t sampler_bytes(int n_seqs, int verify_max_w, int64_t n_vocab) {
+    const size_t ws = std::max(kernels::sample_workspace_bytes(n_seqs, n_vocab),
+                               verify_max_w > 1 ? kernels::speculative_accept_workspace_bytes(1, verify_max_w, n_vocab)
+                                                : size_t(0));
+    const size_t spec_meta =
+        verify_max_w > 1 ? align_up(size_t(verify_max_w) * sizeof(int32_t)) + 2 * align_up(sizeof(int32_t)) : 0;
+    return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) + spec_meta + align_up(ws);
 }
+
+constexpr int kMaxNgramDraft = 7; // max verify width W = 8 (1 pending + 7 drafts) for n-gram speculation
 
 struct Pending {
     Request request;
@@ -96,6 +104,12 @@ struct Sequence {
     int64_t tip = 0;       // the turn edge T; a snapshot there when T > P
     int tip_slot = -1;     // the snapshot at T, from the prefill chunk containing T until finish
     bool tip_written = false;
+    // Speculative decoding.
+    SuffixDrafter drafter;
+    int mtp_slot = -1;       // index into Rank::mtp_seq_h / mtp_prev_h ([0, max_seqs))
+    int64_t mtp_kv_len = 0;  // MTP QSA KV written for [0, mtp_kv_len)
+    bool has_mtp_h = false;  // mtp_seq_h[mtp_slot] holds trunk residual at n_done - 1
+    bool has_mtp_prev = false; // mtp_prev_h[mtp_slot] holds trunk residual at n_done - 2
 
     bool prefilling() const { return n_done < n_prompt; }
 };
@@ -135,6 +149,16 @@ struct Engine::Impl {
         std::optional<gpu::Event> step_done;
         std::vector<gpu::Graph> decode_graphs;        // plain arm: [bucket * max_seqs + (n - 1)]
         std::vector<gpu::Graph> decode_split_graphs;  // CPU-split arm (1-GPU only)
+        std::vector<gpu::Graph> verify_graphs;        // MTP verify plain arm: [bucket] (n_seqs = 1, W = mtp_k + 1)
+        std::vector<gpu::Graph> verify_split_graphs;  // MTP verify CPU-split arm (1-GPU only)
+        std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (1 seq x verify_max_w)
+        std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 int32s (slot, n_acc) for StateSlots::commit
+        // MTP residual buffers: per-sequence h and prev_h, draft chain scratch, zero h, and short prefill copy.
+        std::optional<gpu::DeviceBuffer> mtp_seq_h;
+        std::optional<gpu::DeviceBuffer> mtp_prev_h;
+        std::optional<gpu::DeviceBuffer> mtp_draft_h;
+        std::optional<gpu::DeviceBuffer> mtp_zero_h;
+        std::optional<gpu::DeviceBuffer> mtp_short_h;
     };
 
     // Set by create(), read-only afterwards.
@@ -164,6 +188,24 @@ struct Engine::Impl {
     size_t sample_ws_bytes = 0;
     kernels::SamplingParams* params_host = nullptr;
     int32_t* sampled_ids = nullptr;
+    // Speculative decoding: verify accept/commit buffers (rank 0) + policy + MTP state.
+    int32_t* spec_drafts_dev = nullptr;
+    int32_t* spec_slot_dev = nullptr;
+    int32_t* spec_n_acc_dev = nullptr;
+    int32_t* spec_drafts_host = nullptr;
+    int32_t* spec_slot_host = nullptr;
+    int32_t* spec_out_tokens_host = nullptr;
+    int32_t* spec_n_acc_host = nullptr;
+    bool use_mtp = false;
+    bool use_ngram = false;
+    int mtp_k = 0;
+    int verify_max_w = 1; // 1 when speculation is off
+    size_t hc_dim = 0;    // hc_count * n_embd
+    uint32_t mtp_slot_mask = 0;
+    DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
+    uint64_t spec_rounds = 0;
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
     bool use_graphs = false;
     std::vector<int> graph_buckets;              // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f};  // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
@@ -192,8 +234,11 @@ struct Engine::Impl {
         return id;
     }
     void release_kv_page(int32_t page) {
-        for (Rank& rk : ranks)
+        for (Rank& rk : ranks) {
+            gpu::set_device(rk.device);
+            rk.kv->invalidate_pages(std::span(&page, 1), rk.stream->get());
             rk.kv->release(page);
+        }
     }
     int alloc_state_slot() {
         const int id = r0().states->allocate();
@@ -247,7 +292,8 @@ struct Engine::Impl {
     std::vector<kernels::SamplingParams> step_params;
     StepPlan step_plan;
 
-    ModelRuntime runtime(size_t r, uint64_t ple_wait_seq = 0, const void* ple_prefetched_raw = nullptr) {
+    ModelRuntime runtime(size_t r, uint64_t ple_wait_seq = 0, const void* ple_prefetched_raw = nullptr,
+                         bool verify = false) {
         Rank& rk = ranks[r];
         const void* ple_ptr = ple_prefetched_raw;
         if (r > 0 && ple_ptr == nullptr && ple_rows.has_value())
@@ -259,13 +305,15 @@ struct Engine::Impl {
                 .ple_ready = (ple_ready && ple_wait_seq > 0) ? &*ple_ready : nullptr,
                 .ple_wait_seq = ple_wait_seq,
                 .ple_prefetched_raw = ple_ptr,
-                .tp = tp ? &*tp : nullptr};
+                .tp = tp ? &*tp : nullptr,
+                .verify_scratch = (verify && rk.verify_scratch) ? &*rk.verify_scratch : nullptr};
     }
     StepLimits decode_limits(int max_seqs, int max_context) const {
-        return {.max_tokens = max_seqs,
+        const int max_tok = std::max(max_seqs, verify_max_w);
+        return {.max_tokens = max_tok,
                 .max_seqs = max_seqs,
                 .max_context = max_context,
-                .max_logit_rows = max_seqs,
+                .max_logit_rows = max_tok,
                 .page_tokens = kPageTokens};
     }
     StepLimits prefill_limits(int max_tokens, int max_context) const {
@@ -278,9 +326,87 @@ struct Engine::Impl {
     StepShape decode_shape(int n_seqs, int max_context) const {
         return {.n_seqs = n_seqs, .n_seq_tokens = 1, .max_context = max_context, .all_logits = false};
     }
+    // The decode/verify graph bucket that covers `shape` (buckets ascend; the last spans max_context).
+    size_t graph_bucket_for(const StepShape& shape) const {
+        for (size_t b = 0; b < graph_buckets.size(); ++b)
+            if (shape.max_context <= graph_buckets[b])
+                return b;
+        return graph_buckets.size() - 1;
+    }
+    // Replays one graph per rank on its stream (the caller picked plain vs CPU-split arm).
+    template <class PickGraph>
+    void launch_graph_ranks(int64_t seq, PickGraph&& pick) {
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            gpu::set_device(rk.device);
+            pick(r).launch(*rk.stream, seq);
+        }
+    }
+    // Eager enqueue on every rank. With two ranks they launch concurrently: 40 eager layers exceed one GPU's command
+    // pushbuffer (~1024 kernels), so launching rank 0 first would stall at its first P2P all-reduce.
+    template <class Enqueue>
+    Status launch_eager_ranks(const StepShape& shape, bool use_cpu, Enqueue&& enqueue) {
+        if (ranks.size() == 2) {
+            Status r1_st;
+            std::thread t1([&] {
+                gpu::set_device(ranks[1].device);
+                ranks[1].moe->set_decode_use_cpu(false);
+                r1_st = enqueue(1, shape);
+            });
+            gpu::set_device(ranks[0].device);
+            ranks[0].moe->set_decode_use_cpu(use_cpu);
+            Status st = enqueue(0, shape);
+            t1.join();
+            return st.ok() && !r1_st.ok() ? std::move(r1_st) : std::move(st);
+        }
+        gpu::set_device(ranks[0].device);
+        ranks[0].moe->set_decode_use_cpu(use_cpu);
+        return enqueue(0, shape);
+    }
+    // Fence the step's staging and record its done event on every rank; sync_step_done waits for them and closes the
+    // MoeExecutor step. Split so run_step can start the next PLE read-ahead while the GPU finishes.
+    void record_step_done() {
+        for (Rank& rk : ranks) {
+            rk.model->fence_staging(rk.stream->get());
+            rk.step_done->record(*rk.stream);
+        }
+    }
+    void sync_step_done() {
+        for (Rank& rk : ranks)
+            rk.step_done->sync();
+        r0().moe->end_decode_step();
+    }
+    StepShape verify_shape(int W, int max_context) const {
+        return {.n_seqs = 1, .n_seq_tokens = W, .max_context = max_context, .all_logits = true};
+    }
+    int alloc_mtp_slot() {
+        for (int i = 0; i < plan.max_seqs; ++i) {
+            if ((mtp_slot_mask & (1u << i)) == 0) {
+                mtp_slot_mask |= (1u << i);
+                return i;
+            }
+        }
+        return -1;
+    }
+    void release_mtp_slot(int slot) {
+        if (slot >= 0 && slot < 32)
+            mtp_slot_mask &= ~(1u << slot);
+    }
+    float* mtp_h_ptr(size_t r, int mtp_slot) const {
+        return static_cast<float*>(ranks[r].mtp_seq_h->data()) + size_t(mtp_slot) * hc_dim;
+    }
+    float* mtp_prev_h_ptr(size_t r, int mtp_slot) const {
+        return static_cast<float*>(ranks[r].mtp_prev_h->data()) + size_t(mtp_slot) * hc_dim;
+    }
     Status carve_sampler(int max_seqs);
     Status enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump, const ModelRuntime& rt);
+    Status enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt);
     Status capture_decode_graphs(int max_context);
+    Status run_mtp_step(const StepPlan& mtp_plan, const std::vector<const float*>& h_ptrs, bool need_logits,
+                        bool write_draft_h, int32_t* out_greedy_token = nullptr);
+    Status mtp_prefill_chunk(Sequence& s, int64_t start, int n);
+    Result<int> run_verify_step(Sequence& s, std::span<const int32_t> drafts, double& out_ms);
+    void spec_decode_single(Sequence& s);
     Status drain_ple_ahead();
     void cancel_ple_ahead();
     void start_ple_ahead(const NextPleAhead& next);
@@ -320,19 +446,43 @@ struct Engine::Impl {
 };
 
 Status Engine::Impl::carve_sampler(int max_seqs) {
-    AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(device, sampler_bytes(max_seqs, n_vocab)));
-    AM_TRY(gpu::PinnedBuffer host,
-           gpu::PinnedBuffer::create(align_up(size_t(max_seqs) * sizeof(kernels::SamplingParams)) +
-                                     size_t(max_seqs) * sizeof(int32_t)));
+    AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(device, sampler_bytes(max_seqs, verify_max_w, n_vocab)));
+    const size_t params_bytes = align_up(size_t(max_seqs) * sizeof(kernels::SamplingParams));
+    const size_t sampled_bytes = align_up(size_t(max_seqs) * sizeof(int32_t));
+    const size_t spec_draft_bytes = verify_max_w > 1 ? align_up(size_t(verify_max_w) * sizeof(int32_t)) : 0;
+    const size_t spec_i32_bytes = verify_max_w > 1 ? align_up(sizeof(int32_t)) : 0;
+    const size_t host_bytes = params_bytes + sampled_bytes +
+                              (verify_max_w > 1 ? 2 * spec_draft_bytes + 2 * spec_i32_bytes : 0);
+    AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(host_bytes));
     auto* d = static_cast<std::byte*>(dev.data());
     auto* h = static_cast<std::byte*>(host.host());
-    const size_t params_bytes = align_up(size_t(max_seqs) * sizeof(kernels::SamplingParams));
     params_dev = reinterpret_cast<kernels::SamplingParams*>(d);
-    sample_ws = d + params_bytes;
-    sample_ws_bytes = dev.bytes() - params_bytes;
+    size_t doff = params_bytes;
+    if (verify_max_w > 1) {
+        spec_drafts_dev = reinterpret_cast<int32_t*>(d + doff);
+        doff += spec_draft_bytes;
+        spec_slot_dev = reinterpret_cast<int32_t*>(d + doff);
+        doff += spec_i32_bytes;
+        spec_n_acc_dev = reinterpret_cast<int32_t*>(d + doff);
+        doff += spec_i32_bytes;
+    }
+    sample_ws = d + doff;
+    sample_ws_bytes = dev.bytes() - doff;
 
     params_host = reinterpret_cast<kernels::SamplingParams*>(h);
-    sampled_ids = reinterpret_cast<int32_t*>(h + params_bytes);
+    size_t hoff = params_bytes;
+    sampled_ids = reinterpret_cast<int32_t*>(h + hoff);
+    hoff += sampled_bytes;
+    if (verify_max_w > 1) {
+        spec_drafts_host = reinterpret_cast<int32_t*>(h + hoff);
+        hoff += spec_draft_bytes;
+        spec_out_tokens_host = reinterpret_cast<int32_t*>(h + hoff);
+        hoff += spec_draft_bytes;
+        spec_slot_host = reinterpret_cast<int32_t*>(h + hoff);
+        hoff += spec_i32_bytes;
+        spec_n_acc_host = reinterpret_cast<int32_t*>(h + hoff);
+        hoff += spec_i32_bytes;
+    }
     sampler_dev.emplace(std::move(dev));
     sampler_host.emplace(std::move(host));
     return {};
@@ -351,6 +501,25 @@ Status Engine::Impl::enqueue_step(size_t r, const StepShape& shape, int n_sample
     return {};
 }
 
+// The capturable part of a single-sequence verify step of width W on rank `r`:
+// non-mutating trunk forward + speculative acceptance + on-device StateSlots::commit(L) (rank 0).
+Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt) {
+    Rank& rk = ranks[r];
+    AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), nullptr));
+    if (r == 0) {
+        const int W = shape.n_seq_tokens;
+        gpu::copy_async(params_dev, params_host, sizeof(kernels::SamplingParams), *rk.stream);
+        if (W > 1)
+            gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(W - 1) * sizeof(int32_t), *rk.stream);
+        gpu::copy_async(spec_slot_dev, spec_slot_host, sizeof(int32_t), *rk.stream);
+        kernels::speculative_accept(logits, 1, W, n_vocab, params_dev, spec_drafts_dev, spec_out_tokens_host,
+                                    spec_n_acc_dev, sample_ws, sample_ws_bytes, rk.stream->get());
+        rk.states->commit(spec_slot_dev, spec_n_acc_dev, 1, W, *rk.verify_scratch, *rk.stream);
+        gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, sizeof(int32_t), *rk.stream);
+    }
+    return {};
+}
+
 // Decode graphs for every (context bucket, sequence count) on every rank. They hold the VirtualBuffers' fixed
 // addresses, so they stay valid across elastic resizes. The driver keeps a destroyed graph's memory for the next one,
 // so the first capture measures what the graphs cost.
@@ -359,6 +528,8 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
     for (Rank& rk : ranks) {
         rk.decode_graphs.clear();
         rk.decode_split_graphs.clear();
+        rk.verify_graphs.clear();
+        rk.verify_split_graphs.clear();
     }
     graph_buckets.clear();
     if (max_context > kShortGraphContext)
@@ -396,6 +567,27 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         AM_CHECK(capture_arm(false, rk.decode_graphs));
         if (r == 0 && cpu_pool.has_value())
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
+        if (use_mtp && mtp_k > 0 && rk.verify_scratch.has_value()) {
+            const ModelRuntime verify_rt = runtime(r, ple_ready ? 1 : 0, nullptr, /*verify=*/true);
+            auto capture_verify_arm = [&](bool split, std::vector<gpu::Graph>& out_graphs) -> Status {
+                rk.moe->set_decode_use_cpu(split);
+                if (split)
+                    rk.moe->begin_decode_step(1, /*use_cpu=*/false);
+                for (int bucket_ctx : graph_buckets) {
+                    gpu::Graph::begin_capture(*rk.stream);
+                    const Status enqueued = enqueue_verify(r, verify_shape(mtp_k + 1, bucket_ctx), verify_rt);
+                    Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
+                    AM_CHECK(enqueued);
+                    if (!graph)
+                        return graph.error();
+                    out_graphs.push_back(std::move(graph).value());
+                }
+                return {};
+            };
+            AM_CHECK(capture_verify_arm(false, rk.verify_graphs));
+            if (r == 0 && cpu_pool.has_value())
+                AM_CHECK(capture_verify_arm(true, rk.verify_split_graphs));
+        }
         rk.moe->set_decode_use_cpu(false);
         rk.moe->set_routed_use_cpu(r == 0 ? routed_use_cpu : false);
     }
@@ -520,58 +712,30 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
     Status enqueued;
     if (decode && use_graphs) {
-        size_t bucket = graph_buckets.size() - 1;
-        for (size_t b = 0; b < graph_buckets.size(); ++b) {
-            if (shape.max_context <= graph_buckets[b]) {
-                bucket = b;
-                break;
-            }
-        }
+        const size_t bucket = graph_bucket_for(shape);
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
-        for (size_t r = 0; r < ranks.size(); ++r) {
+        launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            gpu::set_device(rk.device);
-            auto& graphs = (r == 0 && use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs
-                                                                                  : rk.decode_graphs;
-            graphs[idx].launch(*rk.stream, seq);
-        }
+            return (r == 0 && use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx]
+                                                                          : rk.decode_graphs[idx];
+        });
     } else {
         const StepShape launch_shape = decode ? decode_shape(shape.n_seqs, max_context) : shape;
-        if (ranks.size() == 2) {
-            // Launch both ranks concurrently: 40 eager layers exceed one GPU's command pushbuffer (~1024 kernels),
-            // so launching rank 0 completely before rank 1 would stall at rank 0's first P2P all-reduce.
-            Status r1_st;
-            std::thread t1([&] {
-                gpu::set_device(ranks[1].device);
-                ranks[1].moe->set_decode_use_cpu(false);
-                r1_st = enqueue_step(1, launch_shape, 0, nullptr, rts[1]);
-            });
-            gpu::set_device(ranks[0].device);
-            ranks[0].moe->set_decode_use_cpu(use_cpu);
-            enqueued = enqueue_step(0, launch_shape, int(params.size()), dump, rts[0]);
-            t1.join();
-            if (enqueued.ok() && !r1_st.ok())
-                enqueued = std::move(r1_st);
-        } else {
-            gpu::set_device(ranks[0].device);
-            ranks[0].moe->set_decode_use_cpu(use_cpu);
-            enqueued = enqueue_step(0, launch_shape, int(params.size()), dump, rts[0]);
-        }
+        enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
+            return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
+        });
     }
-    for (Rank& rk : ranks) {
-        rk.model->fence_staging(rk.stream->get());
-        rk.step_done->record(*rk.stream);
-    }
+    record_step_done();
     Status ple_io;
     if (async_ple)
         ple_io = ple_rows->wait_async(kPleWatchdogTimeout);
     if (enqueued.ok() && ple_io.ok() && next_ahead != nullptr)
         start_ple_ahead(*next_ahead);
-    for (Rank& rk : ranks)
-        rk.step_done->sync();
-    r0().moe->end_decode_step();
+    sync_step_done();
     const double step_ms = step_sw.elapsed_ms();
     if (enqueued.ok() && ple_io.ok()) {
+        if (decode && served && use_ngram && shape.n_seqs == 1)
+            draft_policy.observe_cost(1, step_ms);
         if (active_decode_tuner) {
             ShareTuner& st = share_tuner_for(shape.n_seqs, 1);
             if (st.observe_step(step_ms)) {
@@ -627,6 +791,22 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                .ple_prev_tokens = {}}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
+    if (use_mtp) {
+        // Warm MTP Q5_K dense MMQ (T > 8) and MMVQ (T = 1) while prefill workspace is mapped.
+        const int mtp_n = std::min(n, 32);
+        StepPlan mp;
+        mp.tokens = std::span(tokens).first(size_t(mtp_n));
+        mp.seqs = {{.state_slot = 0,
+                    .first_token = 0,
+                    .n_tokens = mtp_n,
+                    .start_pos = 0,
+                    .kv_pages = std::span(pages).first(1),
+                    .ple_prev_tokens = {}}};
+        std::vector<const float*> h_res(ranks.size());
+        for (size_t r = 0; r < ranks.size(); ++r)
+            h_res[r] = ranks[r].model->residual_ptr();
+        AM_CHECK(run_mtp_step(mp, h_res, /*need_logits=*/false, /*write_draft_h=*/false));
+    }
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
     for (Rank& rk : ranks) {
@@ -651,6 +831,71 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                               /*served=*/false);
             !r)
             return r.error();
+    }
+    if (use_mtp) {
+        StepPlan mp;
+        mp.tokens = std::span(tokens).first(1);
+        mp.seqs = {{.state_slot = 0,
+                    .first_token = 0,
+                    .n_tokens = 1,
+                    .start_pos = 0,
+                    .kv_pages = std::span(pages).first(1),
+                    .ple_prev_tokens = {}}};
+        std::vector<const float*> h_zero(ranks.size());
+        for (size_t r = 0; r < ranks.size(); ++r)
+            h_zero[r] = static_cast<const float*>(ranks[r].mtp_zero_h->data());
+        int32_t dummy_tok = 0;
+        AM_CHECK(run_mtp_step(mp, h_zero, /*need_logits=*/true, /*write_draft_h=*/true, &dummy_tok));
+    }
+    if (verify_max_w > 1) {
+        // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
+        const int W = use_mtp ? (mtp_k + 1) : 2;
+        std::vector<int32_t> wtoks(size_t(W), 0);
+        StepPlan vp;
+        vp.tokens = wtoks;
+        vp.all_logits = true;
+        vp.seqs = {{.state_slot = 0,
+                    .first_token = 0,
+                    .n_tokens = W,
+                    .start_pos = 0,
+                    .kv_pages = std::span(pages).first(1),
+                    .ple_prev_tokens = prev}};
+        params_host[0] = sampling[0];
+        std::fill_n(spec_drafts_host, size_t(W - 1), int32_t(0));
+        spec_slot_host[0] = 0;
+        std::vector<ModelRuntime> rts;
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            rts.push_back(runtime(r, 0, nullptr, /*verify=*/true));
+            AM_TRY(const StepShape sh, ranks[r].model->prepare(vp, rts[r]));
+            (void)sh;
+        }
+        const StepShape vsh = verify_shape(W, max_context);
+        if (use_graphs && use_mtp && !r0().verify_graphs.empty()) {
+            for (Rank& rk : ranks) {
+                gpu::set_device(rk.device);
+                rk.verify_graphs[0].launch(*rk.stream, 1);
+            }
+        } else if (ranks.size() == 2) {
+            Status r1_st;
+            std::thread t1([&] {
+                gpu::set_device(ranks[1].device);
+                ranks[1].moe->set_decode_use_cpu(false);
+                r1_st = enqueue_verify(1, vsh, rts[1]);
+            });
+            gpu::set_device(ranks[0].device);
+            ranks[0].moe->set_decode_use_cpu(false);
+            Status r0_st = enqueue_verify(0, vsh, rts[0]);
+            t1.join();
+            AM_CHECK(r0_st);
+            AM_CHECK(r1_st);
+        } else {
+            gpu::set_device(ranks[0].device);
+            ranks[0].moe->set_decode_use_cpu(false);
+            AM_CHECK(enqueue_verify(0, vsh, rts[0]));
+        }
+        for (Rank& rk : ranks)
+            rk.model->fence_staging(rk.stream->get());
+        sync_all_streams();
     }
     return {};
 }
@@ -1082,6 +1327,8 @@ int Engine::Impl::take_slot() {
 
 void Engine::Impl::give_back(const PrefixCache::Freed& f) {
     for (Rank& rk : ranks) {
+        gpu::set_device(rk.device);
+        rk.kv->invalidate_pages(f.pages, rk.stream->get());
         for (int32_t page : f.pages)
             rk.kv->release(page);
         for (int32_t page : f.host_pages)
@@ -1111,7 +1358,7 @@ void Engine::Impl::shrink_at_idle() {
     sync_all_streams();
     if (r0().kv->n_pages() > kv_floor) {
         for (Rank& rk : ranks) {
-            if (Status st = rk.kv->resize(kv_floor); !st)
+            if (Status st = rk.kv->resize(kv_floor, rk.stream->get()); !st)
                 fatal("elastic: idle KV shrink failed: {}", st.error().message);
         }
     }
@@ -1220,11 +1467,17 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     for (int slot : {s.slot, s.tip_slot})
         if (slot >= 0)
             release_state_slot(slot);
+    if (s.mtp_slot >= 0) {
+        release_mtp_slot(s.mtp_slot);
+        s.mtp_slot = -1;
+    }
     s.done = true;
 }
 
 void Engine::Impl::take_token(Sequence& s, int32_t id) {
     s.tokens.push_back(id);
+    if (use_ngram)
+        s.drafter.append(id);
     ++s.n_generated;
     if (std::ranges::find(s.request.stop_tokens, id) != s.request.stop_tokens.end()) {
         finish(s, FinishReason::Stop);
@@ -1293,6 +1546,12 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     s.lock = s.resumed = hit.lock;
     if (cache)
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
+    if (use_ngram)
+        s.drafter.append(s.tokens);
+    if (use_mtp) {
+        s.mtp_slot = alloc_mtp_slot();
+        s.mtp_kv_len = hit.tokens;
+    }
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     running.push_back(std::move(s));
@@ -1366,6 +1625,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     }
 
     step_prev.resize(size_t(n_prev));
+    step_plan.all_logits = false;
     step_plan.tokens = std::span(s.tokens).subspan(size_t(start), size_t(n));
     step_plan.seqs = {{.state_slot = s.slot,
                        .first_token = 0,
@@ -1385,11 +1645,388 @@ void Engine::Impl::prefill_step(Sequence& s) {
         return;
     }
     s.n_done += n;
+    if (use_mtp && s.mtp_slot >= 0) {
+        if (Status st = mtp_prefill_chunk(s, start, n); !st)
+            log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
+    }
     if (copy_after)
         copy_state_slot(s.tip_slot, s.slot);
     s.tip_written = s.tip_written || hook || copy_after;
     if (last)
         take_token(s, ids.value()[0]);
+}
+
+Status Engine::Impl::run_mtp_step(const StepPlan& mtp_plan, const std::vector<const float*>& h_ptrs, bool need_logits,
+                                  bool write_draft_h, int32_t* out_greedy_token) {
+    auto launch_rank = [&](size_t r) -> Status {
+        Rank& rk = ranks[r];
+        gpu::set_device(rk.device);
+        rk.moe->set_decode_use_cpu(false);
+        rk.moe->set_prefill_streamed(false);
+        const ModelRuntime rt = runtime(r, 0, nullptr, /*verify=*/false);
+        float* h_out = write_draft_h ? static_cast<float*>(rk.mtp_draft_h->data()) : nullptr;
+        AM_TRY(const float* logits,
+               rk.model->mtp_forward(mtp_plan, h_ptrs[r], rt, rk.stream->get(), need_logits, h_out));
+        if (r == 0 && need_logits && out_greedy_token != nullptr)
+            kernels::sample_greedy(logits, 1, n_vocab, sampled_ids, rk.stream->get());
+        return {};
+    };
+
+    Status st0;
+    if (ranks.size() == 2) {
+        Status st1;
+        std::thread t1([&] { st1 = launch_rank(1); });
+        st0 = launch_rank(0);
+        t1.join();
+        if (st0.ok() && !st1.ok())
+            st0 = std::move(st1);
+    } else {
+        st0 = launch_rank(0);
+    }
+    sync_all_streams();
+    AM_CHECK(st0);
+    if (need_logits && out_greedy_token != nullptr)
+        *out_greedy_token = sampled_ids[0];
+    return {};
+}
+
+Status Engine::Impl::mtp_prefill_chunk(Sequence& s, int64_t start, int n) {
+    const size_t h_bytes = hc_dim * sizeof(float);
+    const int decode_max = std::max(plan.max_seqs, verify_max_w);
+    const bool had_h = s.has_mtp_h;
+    // Save old mtp_h into mtp_draft_h before overwriting mtp_seq_h with this chunk's final trunk residual.
+    std::vector<const float*> h_first(ranks.size());
+    std::vector<const float*> h_rest(ranks.size());
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        Rank& rk = ranks[r];
+        gpu::set_device(rk.device);
+        const float* res = rk.model->residual_ptr();
+        if (had_h)
+            gpu::copy_async(rk.mtp_draft_h->data(), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
+        h_first[r] = (start > 0 && had_h) ? static_cast<const float*>(rk.mtp_draft_h->data())
+                                          : static_cast<const float*>(rk.mtp_zero_h->data());
+        if (n >= 2) {
+            gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), res + size_t(n - 2) * hc_dim, h_bytes, *rk.stream);
+        } else if (had_h) {
+            gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), rk.mtp_draft_h->data(), h_bytes, *rk.stream);
+        }
+        gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), res + size_t(n - 1) * hc_dim, h_bytes, *rk.stream);
+        if (n > 1) {
+            if (n <= decode_max) {
+                gpu::copy_async(rk.mtp_short_h->data(), res, size_t(n - 1) * h_bytes, *rk.stream);
+                h_rest[r] = static_cast<const float*>(rk.mtp_short_h->data());
+            } else {
+                h_rest[r] = res;
+            }
+        }
+    }
+
+    StepPlan p1;
+    p1.tokens = std::span(s.tokens).subspan(size_t(start), 1);
+    p1.seqs = {{.state_slot = s.slot,
+                .first_token = 0,
+                .n_tokens = 1,
+                .start_pos = start,
+                .kv_pages = s.pages,
+                .ple_prev_tokens = {}}};
+    AM_CHECK(run_mtp_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false));
+
+    if (n > 1) {
+        StepPlan p2;
+        p2.tokens = std::span(s.tokens).subspan(size_t(start + 1), size_t(n - 1));
+        p2.seqs = {{.state_slot = s.slot,
+                    .first_token = 0,
+                    .n_tokens = n - 1,
+                    .start_pos = start + 1,
+                    .kv_pages = s.pages,
+                    .ple_prev_tokens = {}}};
+        AM_CHECK(run_mtp_step(p2, h_rest, /*need_logits=*/false, /*write_draft_h=*/false));
+    }
+    s.mtp_kv_len = start + n;
+    s.has_mtp_h = true;
+    s.has_mtp_prev = (n >= 2 || had_h);
+    return {};
+}
+
+Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> drafts, double& out_ms) {
+    const int W = int(drafts.size()) + 1;
+    step_tokens.clear();
+    step_tokens.push_back(s.tokens[size_t(s.n_done)]);
+    step_tokens.insert(step_tokens.end(), drafts.begin(), drafts.end());
+    step_prev.resize(size_t(n_prev));
+    step_plan.tokens = step_tokens;
+    step_plan.all_logits = true;
+    step_plan.seqs = {{.state_slot = s.slot,
+                       .first_token = 0,
+                       .n_tokens = W,
+                       .start_pos = s.n_done,
+                       .kv_pages = s.pages,
+                       .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
+
+    const bool async_ple = ple_rows.has_value();
+    if (async_ple) {
+        if (Status st = drain_ple_ahead(); !st)
+            log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
+    }
+    const Stopwatch sw;
+    const uint64_t seq = ++ple_seq;
+    const uint64_t wait_seq = async_ple ? seq : 0;
+    std::vector<ModelRuntime> rts;
+    rts.reserve(ranks.size());
+    StepShape shape{};
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        rts.push_back(runtime(r, wait_seq, nullptr, /*verify=*/true));
+        AM_TRY(const StepShape sh, ranks[r].model->prepare(step_plan, rts[r]));
+        if (r == 0)
+            shape = sh;
+    }
+    params_host[0] = sampling_of(s);
+    std::copy(drafts.begin(), drafts.end(), spec_drafts_host);
+    spec_slot_host[0] = s.slot;
+
+    const bool active_tuner =
+        cpu_pool.has_value() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
+    float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
+    if (active_tuner) {
+        const std::optional<float> arm = share_tuner_for(1, W).arm();
+        chosen_share = arm.has_value() ? *arm : -1.0f;
+    }
+    const bool use_cpu = cpu_pool.has_value() && chosen_share >= 0.0f && dump_dir.empty();
+    for (Rank& rk : ranks)
+        rk.moe->set_prefill_streamed(false);
+    if (use_cpu && chosen_share != applied_decode_share) {
+        r0().moe->set_decode_fetch_share(chosen_share, r0().stream->get());
+        applied_decode_share = chosen_share;
+    }
+    r0().moe->begin_decode_step(seq, use_cpu);
+
+    Status enqueued;
+    const bool graphed = use_graphs && use_mtp && W == mtp_k + 1 && !r0().verify_graphs.empty();
+    if (graphed) {
+        const size_t bucket = graph_bucket_for(shape);
+        launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
+            Rank& rk = ranks[r];
+            return (r == 0 && use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[bucket]
+                                                                          : rk.verify_graphs[bucket];
+        });
+    } else {
+        const StepShape launch_shape = verify_shape(W, plan.max_context);
+        enqueued = launch_eager_ranks(launch_shape, use_cpu,
+                                      [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
+    }
+    record_step_done();
+    Status ple_io;
+    if (async_ple)
+        ple_io = ple_rows->wait_async(kPleWatchdogTimeout);
+    sync_step_done();
+    AM_CHECK(enqueued);
+    AM_CHECK(ple_io);
+
+    const int L = std::clamp(spec_n_acc_host[0], 1, W);
+    if (ranks.size() == 2) {
+        Rank& r1 = ranks[1];
+        gpu::set_device(r1.device);
+        const int32_t pair[2] = {s.slot, L};
+        auto* dev_pair = static_cast<int32_t*>(r1.spec_commit->data());
+        gpu::copy_async(dev_pair, pair, sizeof(pair), *r1.stream);
+        r1.states->commit(dev_pair, dev_pair + 1, 1, W, *r1.verify_scratch, *r1.stream);
+        r1.stream->sync();
+    }
+    out_ms = sw.elapsed_ms();
+    if (active_tuner) {
+        ShareTuner& st = share_tuner_for(1, W);
+        if (st.observe_step(out_ms)) {
+            const auto cur = st.current();
+            log_info("autotune: verify (W={}) -> {}", W,
+                     cur ? std::format("split share {:.2f}", *cur) : std::string("plain (GPU-only)"));
+        }
+    }
+    return L;
+}
+
+void Engine::Impl::spec_decode_single(Sequence& s) {
+    const int rem_gen = s.request.max_tokens - s.n_generated;
+    const int rem_ctx = plan.max_context - int(s.n_done) - 1;
+    const int max_k = std::min({verify_max_w - 1, rem_gen - 1, rem_ctx});
+
+    std::vector<int32_t> drafts;
+    bool from_ngram = false;
+    int ngram_match = 0;
+
+    if (use_ngram && max_k >= 1) {
+        SuffixDrafter::Proposal prop = s.drafter.propose(max_k);
+        const int nk = draft_policy.choose(int(prop.drafts.size()), prop.match_len);
+        if (nk > 0) {
+            drafts.assign(prop.drafts.begin(), prop.drafts.begin() + nk);
+            from_ngram = true;
+            ngram_match = prop.match_len;
+        }
+    }
+
+    const Stopwatch round_sw;
+    if (drafts.empty() && use_mtp && s.has_mtp_h && s.mtp_slot >= 0 && max_k >= 1) {
+        const int mk = std::min(mtp_k, max_k);
+        if (grow_pages(s, s.n_done + mk + 1)) {
+            // If previous round accepted all drafts (or ran plain/n-gram), catch up 1 missing MTP KV position.
+            if (s.mtp_kv_len == s.n_done - 1 && s.has_mtp_prev) {
+                std::vector<const float*> h_in(ranks.size());
+                for (size_t r = 0; r < ranks.size(); ++r)
+                    h_in[r] = mtp_prev_h_ptr(r, s.mtp_slot);
+                StepPlan cp;
+                cp.tokens = std::span(s.tokens).subspan(size_t(s.n_done - 1), 1);
+                cp.seqs = {{.state_slot = s.slot,
+                            .first_token = 0,
+                            .n_tokens = 1,
+                            .start_pos = s.n_done - 1,
+                            .kv_pages = s.pages,
+                            .ple_prev_tokens = {}}};
+                if (Status st = run_mtp_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false); st)
+                    s.mtp_kv_len = s.n_done;
+            }
+            if (s.mtp_kv_len == s.n_done) {
+                for (int j = 0; j < mk; ++j) {
+                    const int32_t tok = (j == 0) ? s.tokens[size_t(s.n_done)] : drafts[size_t(j - 1)];
+                    std::vector<const float*> h_in(ranks.size());
+                    for (size_t r = 0; r < ranks.size(); ++r)
+                        h_in[r] = (j == 0) ? mtp_h_ptr(r, s.mtp_slot)
+                                           : static_cast<const float*>(ranks[r].mtp_draft_h->data());
+                    StepPlan dp;
+                    dp.tokens = std::span(&tok, 1);
+                    dp.seqs = {{.state_slot = s.slot,
+                                .first_token = 0,
+                                .n_tokens = 1,
+                                .start_pos = s.n_done + j,
+                                .kv_pages = s.pages,
+                                .ple_prev_tokens = {}}};
+                    int32_t next_tok = 0;
+                    if (Status st = run_mtp_step(dp, h_in, /*need_logits=*/true, /*write_draft_h=*/j + 1 < mk,
+                                                 &next_tok);
+                        !st) {
+                        drafts.clear();
+                        break;
+                    }
+                    drafts.push_back(next_tok);
+                    s.mtp_kv_len = s.n_done + j + 1;
+                }
+            }
+        }
+    }
+
+    if (drafts.empty()) {
+        // Plain W = 1 decode step.
+        step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
+        step_prev.resize(size_t(n_prev));
+        step_params.assign(1, sampling_of(s));
+        step_plan.all_logits = false;
+        step_plan.tokens = step_tokens;
+        step_plan.seqs = {{.state_slot = s.slot,
+                           .first_token = 0,
+                           .n_tokens = 1,
+                           .start_pos = s.n_done,
+                           .kv_pages = s.pages,
+                           .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
+        auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
+        if (!ids) {
+            log_error("engine: decode step failed: {}", ids.error().message);
+            finish(s, FinishReason::Error, ids.error().message);
+            return;
+        }
+        if (use_mtp && s.mtp_slot >= 0) {
+            const size_t h_bytes = hc_dim * sizeof(float);
+            for (size_t r = 0; r < ranks.size(); ++r) {
+                Rank& rk = ranks[r];
+                gpu::set_device(rk.device);
+                if (s.has_mtp_h)
+                    gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
+                gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), rk.model->decode_residual_ptr(), h_bytes, *rk.stream);
+            }
+            s.has_mtp_prev = s.has_mtp_h;
+            s.has_mtp_h = true;
+        }
+        ++s.n_done;
+        take_token(s, ids.value()[0]);
+        return;
+    }
+
+    const int W = int(drafts.size()) + 1;
+    if (!grow_pages(s, s.n_done + W)) {
+        finish(s, FinishReason::Length);
+        return;
+    }
+    double verify_ms = 0.0;
+    auto res = run_verify_step(s, drafts, verify_ms);
+    if (!res) {
+        log_error("engine: verify step failed: {}", res.error().message);
+        finish(s, FinishReason::Error, res.error().message);
+        return;
+    }
+    const int L = res.value();
+    const int64_t C = s.n_done;
+    s.n_done += L;
+    // Roll back any excess tail KV pages allocated for rejected draft positions.
+    const int keep_pages = pages_for(s.n_done);
+    while (int(s.pages.size()) > keep_pages) {
+        release_kv_page(s.pages.back());
+        s.pages.pop_back();
+    }
+    if (use_mtp && s.mtp_slot >= 0) {
+        const size_t h_bytes = hc_dim * sizeof(float);
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            gpu::set_device(rk.device);
+            const float* res_ptr = rk.model->decode_residual_ptr();
+            if (L >= 2)
+                gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), res_ptr + size_t(L - 2) * hc_dim, h_bytes, *rk.stream);
+            else if (s.has_mtp_h)
+                gpu::copy_async(mtp_prev_h_ptr(r, s.mtp_slot), mtp_h_ptr(r, s.mtp_slot), h_bytes, *rk.stream);
+            gpu::copy_async(mtp_h_ptr(r, s.mtp_slot), res_ptr + size_t(L - 1) * hc_dim, h_bytes, *rk.stream);
+        }
+        s.has_mtp_prev = (L >= 2 || s.has_mtp_h);
+        s.has_mtp_h = true;
+        if (s.mtp_kv_len > s.n_done)
+            s.mtp_kv_len = s.n_done;
+        if (from_ngram && s.mtp_kv_len < s.n_done) {
+            // Sync MTP KV for the tokens committed by n-gram so MTP stays ready for the next round.
+            const int64_t n_sync = s.n_done - s.mtp_kv_len;
+            if (n_sync > 0 && n_sync <= L) {
+                // Use the trunk residuals from this verify step (already in rk.model->residual_ptr()).
+                std::vector<int32_t> sync_toks;
+                sync_toks.reserve(size_t(n_sync));
+                for (int64_t p = s.mtp_kv_len; p < s.n_done; ++p)
+                    sync_toks.push_back(p == C ? s.tokens[size_t(C)] : drafts[size_t(p - C - 1)]);
+                if (s.mtp_kv_len == C && n_sync >= 1) {
+                    // Token C uses old mtp_h (now in mtp_prev_h if L == 1); skip complex multi-token sync if >1.
+                    if (n_sync == 1 && s.has_mtp_prev) {
+                        std::vector<const float*> h_in(ranks.size());
+                        for (size_t r = 0; r < ranks.size(); ++r)
+                            h_in[r] = mtp_prev_h_ptr(r, s.mtp_slot);
+                        StepPlan sp;
+                        sp.tokens = sync_toks;
+                        sp.seqs = {{.state_slot = s.slot,
+                                    .first_token = 0,
+                                    .n_tokens = 1,
+                                    .start_pos = C,
+                                    .kv_pages = s.pages,
+                                    .ple_prev_tokens = {}}};
+                        if (run_mtp_step(sp, h_in, false, false).ok())
+                            s.mtp_kv_len = C + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    ++spec_rounds;
+    spec_drafted += uint64_t(W - 1);
+    spec_accepted += uint64_t(L - 1);
+    if (use_ngram) {
+        draft_policy.observe_cost(W, round_sw.elapsed_ms());
+        if (from_ngram)
+            draft_policy.observe_round(W - 1, L - 1, ngram_match);
+    }
+
+    for (int j = 0; j < L && !s.done; ++j)
+        take_token(s, spec_out_tokens_host[j]);
 }
 
 void Engine::Impl::decode_step() {
@@ -1408,9 +2045,14 @@ void Engine::Impl::decode_step() {
     }
     if (batch.empty())
         return;
+    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty()) {
+        spec_decode_single(*batch[0]);
+        return;
+    }
     step_tokens.clear();
     step_prev.resize(batch.size() * size_t(n_prev));
     step_params.clear();
+    step_plan.all_logits = false;
     step_plan.seqs.clear();
     for (size_t i = 0; i < batch.size(); ++i) {
         const Sequence& s = *batch[i];
@@ -1433,6 +2075,7 @@ void Engine::Impl::decode_step() {
     }
     for (size_t i = 0; i < batch.size(); ++i) {
         ++batch[i]->n_done;
+        batch[i]->has_mtp_h = false;
         take_token(*batch[i], ids.value()[i]);
     }
 }
@@ -1573,11 +2216,17 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              gib(int64_t(ram_budget)), gib(int64_t(ram_total)), o.keep_free_ram_bytes >> 20);
 
     // 2. The model, its experts in pinned RAM and the PLE rows on disk.
+    // Speculation is opt-in (--spec). Dumps are per-step, so they disable it; warn rather than surprise.
+    const bool want_mtp = o.spec_mtp;
+    const bool want_ngram = o.spec_ngram;
+    if (!o.dump_dir.empty() && (want_mtp || want_ngram))
+        log_warn("speculative decoding is disabled while --debug dump is on (dumps are per-step)");
+    const bool spec = o.dump_dir.empty() && (want_mtp || want_ngram);
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
     for (size_t r = 0; r < devs.size(); ++r) {
-        AM_TRY(Qwen4 q, Qwen4::load(model, devs[r], int(r), tp_size));
+        AM_TRY(Qwen4 q, Qwen4::load(model, devs[r], int(r), tp_size, spec && want_mtp));
         m.ranks[r].model.emplace(std::move(q));
         AM_TRY(ExpertStore store,
                ExpertStore::load(m.ranks[r].model->moe_layers(), cpu, ram_left, int(r), tp_size));
@@ -1589,6 +2238,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const Qwen4Config& c = m.r0().model->config();
     m.n_vocab = c.n_vocab;
     m.n_prev = std::max(0, c.ple_ngram - 1);
+    m.hc_dim = size_t(c.hc_count) * size_t(c.n_embd);
+    m.use_mtp = m.r0().model->has_mtp();
+    m.use_ngram = spec && want_ngram;
+    m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
+    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? kMaxNgramDraft + 1 : 1});
+    m.draft_policy = DraftPolicy(m.verify_max_w);
+    if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
+        return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();
     if (const TensorInfo* table = m.r0().model->weights().global.ple_table) {
         for (int d : devs)
@@ -1625,9 +2282,11 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.max_chunk = o.max_chunk;
     m.concurrent_max_chunk = std::min(o.concurrent_max_chunk, o.max_chunk);
     m.prefill_max_tokens = std::min(o.max_chunk, est_max_context);
-    const KvGeometry kvg = c.kv_geometry(kPageTokens);
-    const size_t kv_page_bytes = KvPool::page_stride_bytes(kvg);
-    if (kv_page_bytes == 0)
+    const KvGeometry kvg = c.kv_geometry(kPageTokens, m.use_mtp);
+    const size_t full_kv_page_bytes = KvPool::page_stride_bytes(kvg);
+    const size_t idx_kv_page_bytes = KvPool::idx_page_stride_bytes(kvg);
+    const size_t host_kv_page_bytes = KvPool::kv_page_stride_bytes(kvg);
+    if (full_kv_page_bytes == 0 || idx_kv_page_bytes == 0 || host_kv_page_bytes == 0)
         return make_error("Engine::create: invalid KV geometry");
     const size_t state_bytes = c.state_bytes_per_slot();
     plan.cache_floor = MoeExecutor::cache_floor_bytes(*m.r0().store);
@@ -1639,24 +2298,49 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (floor_chunks == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
 
+    // Decide KV RAM tier: in auto mode, enable only when full VRAM KV cannot fit the target context
+    // (explicit --max-context, or 256k tokens in auto mode) alongside the expert cache floor and fixed overhead.
+    constexpr int kKvTierCacheBlocks = 4096; // 16,384 tokens/layer in fixed VRAM block cache
+    const int64_t left_after_dense = engine_budget - used();
+    AM_TRY(const uint64_t avail_ram_now, available_ram_bytes());
+    const uint64_t ram_for_kv_and_prefix = std::min(ram_left, avail_ram_now);
+    const int target_vram_kv_pages =
+        o.max_context > 0 ? est_max_pages : std::min(est_max_pages, 262144 / kPageTokens);
+    const uint64_t target_vram_kv_bytes = uint64_t(target_vram_kv_pages) * full_kv_page_bytes;
+    const uint64_t vram_kv_reserve = plan.cache_floor + uint64_t(2) * state_bytes + (512ull << 20);
+    const bool vram_tight_for_kv = int64_t(target_vram_kv_bytes + vram_kv_reserve) > left_after_dense;
+    const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
+    const uint64_t auto_ram_headroom = 4ull << 30;
+    bool use_kv_tier = false;
+    if (o.kv_ram_offload == KvRamOffload::On) {
+        use_kv_tier = true;
+    } else if (o.kv_ram_offload == KvRamOffload::Auto) {
+        use_kv_tier = vram_tight_for_kv && ram_for_kv_and_prefix >= min_tier_ram + auto_ram_headroom;
+    }
+    const size_t kv_page_bytes = use_kv_tier ? idx_kv_page_bytes : full_kv_page_bytes;
+    const size_t tier_vram_est =
+        use_kv_tier ? KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks) : 0;
+
     // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
     // step buffers) fits the VRAM budget.
-    const int64_t left_after_dense = engine_budget - used();
     const int warm_kv_pages =
         std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
-    const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * kv_page_bytes, unit);
+    const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * full_kv_page_bytes, unit);
     const size_t ple_iota_extra =
         std::ranges::any_of(c.layers, &LayerConfig::ple)
             ? align_up(size_t(m.prefill_max_tokens) * size_t(c.ple_n_heads()) * sizeof(int32_t))
             : 0;
+    const size_t verify_scratch_bytes = m.verify_max_w > 1 ? size_t(m.verify_max_w) * state_bytes : 0;
     const auto min_needed_for_seqs = [&](int n) -> int64_t {
+        const int dec_tok = std::max(n, m.verify_max_w);
         const size_t steps = m.r0().model->step_bytes(m.decode_limits(n, est_max_context));
-        const size_t ms = MoeExecutor::scratch_bytes_for(*m.r0().store, n, max_cache_req);
+        const size_t ms = MoeExecutor::scratch_bytes_for(*m.r0().store, dec_tok, max_cache_req);
         const size_t st_chunks = ceil_div(size_t(n) * state_bytes, unit);
         const size_t elastic_min = (floor_chunks + st_chunks + warm_kv_chunks) * unit;
         size_t total = 0;
         if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, ple_iota_extra, &total) ||
-            __builtin_add_overflow(total, sampler_bytes(n, m.n_vocab), &total) ||
+            __builtin_add_overflow(total, sampler_bytes(n, m.verify_max_w, m.n_vocab), &total) ||
+            __builtin_add_overflow(total, verify_scratch_bytes, &total) ||
             __builtin_add_overflow(total, ms, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
             total > size_t(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
@@ -1671,9 +2355,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
                           mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
+    const int decode_max_tok = std::max(cap, m.verify_max_w);
     // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
     const int seq_slots = o.prefix_cache ? 2 : 1;
-    const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.r0().store, cap, max_cache_req);
+    const size_t moe_scratch = MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, max_cache_req);
     if (moe_scratch == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
 
@@ -1686,17 +2371,41 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         rk.stream.emplace(std::move(stream));
         AM_TRY(gpu::Event done, gpu::Event::create(rk.device, /*timing=*/false));
         rk.step_done.emplace(std::move(done));
+        if (m.verify_max_w > 1) {
+            AM_TRY(VerifyScratch vs, VerifyScratch::create(rk.device, c.state_layout(), /*max_seqs=*/1, m.verify_max_w));
+            rk.verify_scratch.emplace(std::move(vs));
+            if (r > 0) {
+                AM_TRY(gpu::DeviceBuffer sc, gpu::DeviceBuffer::create(rk.device, 2 * sizeof(int32_t)));
+                rk.spec_commit.emplace(std::move(sc));
+            }
+        }
+        if (m.use_mtp) {
+            const size_t h_bytes = m.hc_dim * sizeof(float);
+            AM_TRY(gpu::DeviceBuffer seq_h, gpu::DeviceBuffer::create(rk.device, size_t(cap) * h_bytes));
+            AM_TRY(gpu::DeviceBuffer prev_h, gpu::DeviceBuffer::create(rk.device, size_t(cap) * h_bytes));
+            AM_TRY(gpu::DeviceBuffer draft_h, gpu::DeviceBuffer::create(rk.device, h_bytes));
+            AM_TRY(gpu::DeviceBuffer zero_h, gpu::DeviceBuffer::create(rk.device, h_bytes));
+            AM_TRY(gpu::DeviceBuffer short_h, gpu::DeviceBuffer::create(rk.device, size_t(decode_max_tok) * h_bytes));
+            gpu::set_device(rk.device);
+            gpu::memset_async(zero_h.data(), 0, h_bytes, *rk.stream);
+            rk.stream->sync();
+            rk.mtp_seq_h.emplace(std::move(seq_h));
+            rk.mtp_prev_h.emplace(std::move(prev_h));
+            rk.mtp_draft_h.emplace(std::move(draft_h));
+            rk.mtp_zero_h.emplace(std::move(zero_h));
+            rk.mtp_short_h.emplace(std::move(short_h));
+        }
     }
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));
-    m.step_tokens.reserve(size_t(cap));
+    m.step_tokens.reserve(size_t(decode_max_tok));
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
     m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
     m.routed_use_cpu = tp_size == 1 && o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
     if (tp_size == 1 && m.r0().store->layer_end() > 0) {
-        if (auto pool = CpuMoePool::create(*m.r0().store, cpu, o.cpu_threads, cap))
+        if (auto pool = CpuMoePool::create(*m.r0().store, cpu, o.cpu_threads, decode_max_tok))
             m.cpu_pool.emplace(std::move(pool).value());
         else
             log_warn("engine: CPU MoE offload disabled ({})", pool.error().message);
@@ -1710,19 +2419,19 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         bool warm_stream = warm_prefill > MoeExecutor::kDefaultStreamCutoff;
         const size_t base_temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
         const size_t fixed_est = m.r0().model->step_bytes(m.decode_limits(cap, est_max_context)) + ple_iota_extra +
-                                 MoeExecutor::scratch_bytes_for(*m.r0().store, cap, plan.cache_floor);
+                                 MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, plan.cache_floor);
         const int64_t avail_warm = std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_est));
         const auto warm_extra_chunks = [&](int t, bool st) -> size_t {
             const size_t mc =
-                t > cap ? m.r0().model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
+                t > decode_max_tok ? m.r0().model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
             const size_t ec =
-                MoeExecutor::prefill_chunks_for(*m.r0().store, cap, t, plan.cache_floor, st, unit);
+                MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, t, plan.cache_floor, st, unit);
             return (mc == SIZE_MAX || ec == SIZE_MAX) ? SIZE_MAX : mc + ec;
         };
         size_t extra = warm_extra_chunks(warm_prefill, warm_stream);
         if (extra == SIZE_MAX || (base_temp_chunks + extra) * unit > size_t(avail_warm)) {
             warm_stream = false;
-            warm_prefill = std::min(warm_prefill, cap);
+            warm_prefill = std::min(warm_prefill, decode_max_tok);
             extra = 0;
         }
         const size_t temp_chunks = base_temp_chunks + extra;
@@ -1731,12 +2440,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             AM_TRY(gpu::ChunkPool temp_pool, gpu::ChunkPool::create(rk.device, temp_chunks * unit));
             rk.chunk_pool.emplace(std::move(temp_pool));
             AM_CHECK(rk.model->reserve_elastic(*rk.chunk_pool, m.decode_limits(cap, est_max_context),
-                                               m.prefill_limits(std::max(warm_prefill, cap), est_max_context)));
+                                               m.prefill_limits(std::max(warm_prefill, decode_max_tok), est_max_context)));
             AM_TRY(KvPool temp_kv, KvPool::create(*rk.chunk_pool, kvg, est_max_pages, warm_kv_pages));
             rk.kv.emplace(std::move(temp_kv));
             AM_TRY(StateSlots temp_st, StateSlots::create(*rk.chunk_pool, c.state_layout(), cap, cap));
             rk.states.emplace(std::move(temp_st));
-            AM_TRY(MoeExecutor temp_moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, cap,
+            AM_TRY(MoeExecutor temp_moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok,
                                                              plan.cache_floor, plan.cache_floor, warm_prefill));
             rk.moe.emplace(std::move(temp_moe));
             rk.moe->set_stream_cutoff(o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff));
@@ -1752,6 +2461,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             free_with_graphs[r] = int64_t(gpu::vram_free(devs[r]));
             m.ranks[r].decode_graphs.clear();
             m.ranks[r].decode_split_graphs.clear();
+            m.ranks[r].verify_graphs.clear();
+            m.ranks[r].verify_split_graphs.clear();
         }
         for (size_t r = 0; r < devs.size(); ++r)
             graph_reserve =
@@ -1767,16 +2478,18 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const double warm_ms = warm.elapsed_ms();
 
     // 6. Create the single elastic ChunkPool per GPU covering all remaining VRAM in the symmetric budget.
-    const size_t fixed_reserve = ceil_div(moe_scratch + ple_iota_extra, unit) * unit;
+    // Tiered KV adds 20 graph nodes per decode/verify graph beyond the non-tiered warm-up graphs.
+    const size_t tier_graph_pad = use_kv_tier ? (64ull << 20) : 0;
+    const size_t fixed_reserve = ceil_div(moe_scratch + ple_iota_extra + tier_vram_est + tier_graph_pad, unit) * unit;
     const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
     const int64_t avail_for_pool =
         std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));
     const size_t max_pf_model_chunks =
-        m.prefill_max_tokens > cap
+        m.prefill_max_tokens > decode_max_tok
             ? m.r0().model->prefill_chunks_for(m.prefill_limits(m.prefill_max_tokens, est_max_context), unit)
             : 0;
     const size_t max_pf_moe_chunks =
-        MoeExecutor::prefill_chunks_for(*m.r0().store, cap, m.prefill_max_tokens, max_cache_req,
+        MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, m.prefill_max_tokens, max_cache_req,
                                         m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff, unit);
     const size_t max_pf_chunks = (max_pf_model_chunks == SIZE_MAX || max_pf_moe_chunks == SIZE_MAX)
                                      ? 0
@@ -1852,6 +2565,27 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                               "elastic pool alongside the expert cache floor; lower --keep-free-vram-mib",
                               gib(int64_t(plan.elastic_pool)));
         max_pages = max_kv_pages_by_vram;
+        if (use_kv_tier) {
+            const uint64_t kv_ram_cap =
+                (o.kv_ram_offload == KvRamOffload::Auto && ram_for_kv_and_prefix > auto_ram_headroom)
+                    ? (ram_for_kv_and_prefix - auto_ram_headroom)
+                    : ram_for_kv_and_prefix;
+            const int max_kv_pages_by_ram =
+                int(std::min<uint64_t>(kv_ram_cap / (uint64_t(host_kv_page_bytes) * uint64_t(tp_size)),
+                                       uint64_t(model_max_pages)));
+            max_pages = std::min(max_pages, max_kv_pages_by_ram);
+            if (max_pages < 1)
+                return make_error("too little RAM for --kv-ram-offload: available RAM after pinning experts ({:.2f} "
+                                  "GiB) cannot hold 1 KV page; lower --keep-free-ram-mib or pass --kv-ram-offload off",
+                                  gib(int64_t(ram_for_kv_and_prefix)));
+        }
+    }
+    if (use_kv_tier && o.max_context > 0) {
+        const uint64_t need_ram = uint64_t(max_pages) * uint64_t(host_kv_page_bytes) * uint64_t(tp_size);
+        if (need_ram > ram_for_kv_and_prefix)
+            return make_error("--max-context {} with --kv-ram-offload needs {:.2f} GiB of pinned RAM, but only {:.2f} "
+                              "GiB is available after experts; lower --max-context or --keep-free-ram-mib",
+                              o.max_context, gib(int64_t(need_ram)), gib(int64_t(ram_for_kv_and_prefix)));
     }
     plan.max_context = max_pages * kPageTokens;
     m.prefill_max_tokens = std::min(plan.max_chunk, plan.max_context);
@@ -1865,10 +2599,17 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                        : cap;
     for (Rank& rk : m.ranks) {
         AM_CHECK(rk.model->reserve_elastic(*rk.chunk_pool, m.decode_limits(cap, plan.max_context),
-                                           m.prefill_limits(std::max(m.prefill_max_tokens, cap),
+                                           m.prefill_limits(std::max(m.prefill_max_tokens, decode_max_tok),
                                                             plan.max_context)));
-        AM_TRY(KvPool kv, KvPool::create(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages));
-        rk.kv.emplace(std::move(kv));
+        if (use_kv_tier) {
+            AM_TRY(KvPool kv,
+                   KvPool::create_tiered(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages, kKvTierCacheBlocks));
+            plan.ram_pinned += kv.tier_host_bytes();
+            rk.kv.emplace(std::move(kv));
+        } else {
+            AM_TRY(KvPool kv, KvPool::create(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages));
+            rk.kv.emplace(std::move(kv));
+        }
         AM_TRY(StateSlots states, StateSlots::create(*rk.chunk_pool, c.state_layout(), max_slots, /*initial_slots=*/1));
         rk.states.emplace(std::move(states));
     }
@@ -1877,7 +2618,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (o.prefix_cache) {
         AM_TRY(const uint64_t available, available_ram_bytes());
         plan.ram_tier = std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
-        const size_t page_bytes = kv_page_bytes;
+        const size_t page_bytes = use_kv_tier ? (idx_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
         const size_t block = std::max<size_t>(1, ceil_div(m.r0().states->bytes_per_slot(), page_bytes)) * page_bytes;
         const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
         for (Rank& rk : m.ranks) {
@@ -1911,7 +2652,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     }
     for (size_t r = 0; r < m.ranks.size(); ++r) {
         Rank& rk = m.ranks[r];
-        AM_TRY(MoeExecutor moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, cap, max_cache_req,
+        AM_TRY(MoeExecutor moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok, max_cache_req,
                                                     init_cache_lo, m.prefill_max_tokens));
         rk.moe.emplace(std::move(moe));
         if (r == 0 && m.cpu_pool)
@@ -2021,7 +2762,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.kv = m.r0().kv->mapped_bytes();
     plan.states = m.r0().states->mapped_bytes();
     plan.workspace = m.r0().model->fixed_step_bytes() + m.r0().moe->scratch_bytes() + m.sampler_dev->bytes() +
-                     (m.tp ? m.tp->device_bytes() : 0);
+                     (m.tp ? m.tp->device_bytes() : 0) + verify_scratch_bytes + m.r0().kv->tier_vram_bytes();
     plan.cache = m.r0().moe->cache_bytes();
     plan.cache_mapped = m.r0().moe->mapped_cache_bytes();
     const int64_t used_final = used();
@@ -2091,6 +2832,27 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  mib(int64_t(m.r0().host_tier->block_bytes())));
     } else {
         log_info("prefix cache: off (--debug prefix-cache=off)");
+    }
+    if (m.verify_max_w > 1) {
+        log_info("speculative decoding: MTP={}, n-gram={} (max verify width W={}, verify scratch {:.0f} "
+                 "MiB/GPU)",
+                 m.use_mtp ? std::format("on (--spec-mtp-n-max {}, W={})", m.mtp_k, m.mtp_k + 1) : std::string("off"),
+                 m.use_ngram ? std::format("on (max {} drafts, adaptive DraftPolicy)", kMaxNgramDraft)
+                             : std::string("off"),
+                 m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
+    } else {
+        log_info("speculative decoding: off (--spec not set)");
+    }
+    if (use_kv_tier) {
+        log_info("KV RAM tier: on ({}, {:.2f} GiB pinned host K/V per GPU, {:.0f} MiB VRAM block cache = "
+                 "{} blocks x {} tok/layer)",
+                 o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto: target context exceeds VRAM KV",
+                 gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())),
+                 kKvTierCacheBlocks, c.index_compress_ratio);
+    } else {
+        log_info("KV RAM tier: off ({})",
+                 o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off"
+                                                       : "auto: target context fits VRAM KV");
     }
     log_info("engine: ready in {:.0f} ms", timer.elapsed_ms());
     return Engine(std::move(impl));

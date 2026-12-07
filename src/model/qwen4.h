@@ -67,6 +67,7 @@ struct ModelRuntime {
     uint64_t ple_wait_seq = 0;
     const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
     const TpComm* tp = nullptr;               // non-null when running TP=2
+    VerifyScratch* verify_scratch = nullptr;  // non-null for non-mutating speculative verify
 };
 
 class Qwen4 {
@@ -74,18 +75,23 @@ public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on
     // `device` and describes the routed experts to the runtime (moe_layers()). When `tp_size > 1`, uploads only
     // `tp_rank`'s tensor-parallel shard and sets config() to this rank's local head/FFN dimensions.
+    // When `load_mtp` is true and the GGUF carries an MTP block (`nextn_predict_layers > 0`), binds and uploads it.
     // `model` must outlive the Qwen4.
-    static Result<Qwen4> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1);
+    static Result<Qwen4> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1,
+                              bool load_mtp = false);
     Qwen4(Qwen4&&) noexcept;
     Qwen4& operator=(Qwen4&&) noexcept;
     ~Qwen4();
 
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
+    bool has_mtp() const;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const;       // the VRAM arena, alignment padding included
     float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
     void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
+    const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
+    const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)
 
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
     // first step: forward() and the *_for_test calls fail without it.
@@ -126,6 +132,13 @@ public:
     // Marks the work enqueued on `stream` so far (enqueue, or a graph launch of it) as reading the staging: the next
     // prepare() waits for it.
     void fence_staging(cudaStream_t stream);
+
+    // Runs the MTP block (blk.<n_layer>) on `plan`'s tokens and trunk/prev-draft residual `h_dev` [T, hc, n_embd].
+    // Writes the MTP layer's output residual [T, hc, n_embd] to `h_out_dev` when non-null.
+    // When `need_logits` is true, runs the MTP HC head + shared LM head and returns device logits [n_out, n_vocab];
+    // when false (prefill KV population), skips the head and returns nullptr.
+    Result<const float*> mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
+                                     cudaStream_t stream, bool need_logits = true, float* h_out_dev = nullptr);
 
     // Runs a single trunk layer `layer` in isolation, updating device residual `residual_dev`
     // [n_tokens, hc_count, n_embd] in place to the layer's output residual (`l_last`).

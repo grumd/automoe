@@ -80,4 +80,27 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
                        int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, float scale, Workspace ws,
                        cudaStream_t stream);
 
+// KV RAM tier: mirrors newly appended K/V rows into any resident VRAM cache block.
+void qsa_kv_tier_mirror(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
+                        const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                        int64_t page_table_stride, const int32_t* block_to_slot, uint16_t* k_vram, uint16_t* v_vram,
+                        int64_t n_tokens, int64_t page_tokens, int64_t compress_ratio, int64_t n_kv_heads,
+                        int64_t head_dim, cudaStream_t stream);
+
+// KV RAM tier: resolves selected logical positions into the per-layer VRAM block cache using a CLOCK
+// policy, fetches only missed 4-token blocks from mapped pinned host K/V via vectorized zero-copy, and writes
+// `sel_pos_cache` (flat token indices into k_vram/v_vram) for qsa_attend_sparse. CUDA-graph capturable.
+void qsa_kv_tier_resolve(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
+                         const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
+                         int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
+                         int32_t* slot_ref, int32_t* ctl, int32_t* miss_block, int32_t* miss_slot, uint16_t* k_vram,
+                         uint16_t* v_vram, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
+                         int64_t page_tokens, int64_t compress_ratio, int64_t n_cache_slots, int64_t n_kv_heads,
+                         int64_t head_dim, cudaStream_t stream);
+
+// KV RAM tier: drops any cached block of `page` (its host K/V no longer matches the VRAM copy). Takes the page by
+// value so callers never pass a host pointer to an async kernel.
+void qsa_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page, int32_t* block_to_slot, int32_t* slot_block,
+                                 cudaStream_t stream);
+
 } // namespace am::kernels

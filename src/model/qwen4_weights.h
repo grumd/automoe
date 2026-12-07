@@ -71,17 +71,27 @@ struct GlobalWeights {
     const TensorInfo* ple_table = nullptr;                    // read by row from the file (RowStore), never uploaded
 };
 
+// MTP draft block (blk.<n_layer>): nextn projections + one QSA + MoE layer, sharing token_embd and output.weight.
+struct MtpWeights {
+    DenseWeight eh_proj;
+    DenseWeight enorm, hnorm;
+    DenseWeight hc_head_norm, hc_head_down, hc_head_up;
+    LayerWeights layer;
+};
+
 struct Qwen4Weights {
     GlobalWeights global;
     std::vector<LayerWeights> layers; // the trunk
-    std::vector<MoeLayerDesc> moe;    // the routed expert banks of every trunk MoE layer
+    std::vector<MoeLayerDesc> moe;    // the routed expert banks of every MoE layer (trunk, plus MTP when loaded)
+    MtpWeights mtp;
+    bool has_mtp = false;
 };
 
 // Binds every tensor of `model` to exactly one role in `w`, checking each shape against `config`, and returns
 // the dense weights in binding order: the upload list, pointing into `w`. Fails on a missing tensor, a shape
-// mismatch, an unsupported type or an unknown tensor name. MTP blocks are ignored for now; only the fused
-// forms of the GDN in-projection, beta/alpha and the HC down/inject projections are accepted.
+// mismatch, an unsupported type or an unknown tensor name. When `load_mtp && config.has_mtp`, binds the inline
+// MTP block (`blk.<n_layer>.*` + `nextn.*`); otherwise ignores MTP blocks.
 Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, const Qwen4Config& config,
-                                                     Qwen4Weights& w);
+                                                     Qwen4Weights& w, bool load_mtp = false);
 
 } // namespace am
