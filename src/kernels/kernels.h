@@ -106,6 +106,12 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 // quantizing it there otherwise (see Q8_1Activations).
 void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 
+// Two matmuls that read the same activations (the model's qkv/beta, k/v and gate/up pairs), quantizing x once: one
+// mmvq launch over both weight matrices when both take the mmvq path, two matmul calls otherwise. Same workspace
+// size as one matmul.
+void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx, float* y0, float* y1,
+                 int64_t n_tokens, Workspace ws, cudaStream_t stream);
+
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
 // y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
 // are left untouched), which lets one launch cover only the routes resident in a given bank. Other ids must be

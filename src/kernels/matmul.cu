@@ -320,6 +320,7 @@ Status init() {
     AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
+        mmvq_log_plan();
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
                  "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
@@ -497,6 +498,53 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 
 void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
     matmul_impl(w, qx.x(), &qx, y, n_tokens, ws, stream);
+}
+
+void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx, float* y0, float* y1,
+                 int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+    if (n_tokens <= 0)
+        return;
+    const bool pairable = w0.type == w1.type && !is_float(w0.type) && w0.n_in == w1.n_in &&
+                          w0.row_bytes == w1.row_bytes && n_tokens <= MMVQ_MAX_BATCH_SIZE &&
+                          dense_path(w0, n_tokens) == Path::mmvq && dense_path(w1, n_tokens) == Path::mmvq;
+    if (!pairable) {
+        matmul(w0, qx, y0, n_tokens, ws, stream);
+        matmul(w1, qx, y1, n_tokens, ws, stream);
+        return;
+    }
+    const QuantInfo& q = checked_info(w0.type, w0.n_in, "matmul_pair");
+    check_call(qx.x(), ws, w0.n_out, "matmul_pair");
+    check_call(qx.x(), ws, w1.n_out, "matmul_pair");
+    Carver c(ws.data);
+    const DenseParts parts = carve_dense(c, Path::mmvq, w0.n_in, n_tokens);
+    check_workspace(c, ws, "matmul_pair");
+    const int64_t stride_row = blocks(q, w0.row_bytes, "matmul_pair");
+
+    void* qy = parts.y;
+    bool filled = false;
+    if (void* s = qx.slot(w0.n_in, n_tokens, int(Path::mmvq) + 1, -1, filled); s != nullptr)
+        qy = s;
+    if (!filled)
+        quantize_row_q8_1(qx.x(), qy, w0.n_in, w0.n_in, padded(w0.n_in), n_tokens, stream);
+
+    MmvqArgs a{};
+    a.type = w0.type;
+    a.x = w0.data;
+    a.y = qy;
+    a.dst = y0;
+    a.ncols_x = int(w0.n_in);
+    a.nrows_x = int(w0.n_out);
+    a.ncols_dst = int(n_tokens);
+    a.stride_row_x = int(stride_row);
+    a.stride_col_y = int(padded(w0.n_in) / QK8_1);
+    a.stride_col_dst = int(w0.n_out);
+    a.nchannels_dst = 1;
+    MmvqArgs b = a;
+    b.x = w1.data;
+    b.dst = y1;
+    b.nrows_x = int(w1.n_out);
+    b.stride_col_dst = int(w1.n_out);
+    mul_mat_vec_q_pair(a, b, stream);
 }
 
 size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t max_used,

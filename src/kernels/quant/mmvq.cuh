@@ -35,6 +35,29 @@ struct MmvqArgs {
     int ids_stride;         // between tokens in ids
 };
 
-void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream);
+// How one mmvq launch divides its work: nwarps warps per block split each row's K, and every block computes
+// rows_per_block consecutive rows. The block's warps are divided evenly among its rows (rows_per_block must divide
+// nwarps), so at rows_per_block == nwarps each warp owns one row. Both are compile-time kernel parameters and only
+// reassign work; a different warps-per-row changes the order the row's products are summed in (an fp32 reassociation,
+// not a different formula).
+struct MmvqPlan {
+    int nwarps = 0;
+    int rows_per_block = 0;
+};
+
+// The plan the shape takes (dense calls; the routed multi-token kernel has its own fixed layout).
+MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in, int64_t n_out);
+
+// The plan rule at startup, with the row lengths each type's one-block-pass covers.
+void mmvq_log_plan();
+
+// `plan` overrides the shape's plan; the default carries it. Only the shape gate and the schedule-parity test pass
+// one: the model takes the plan mmvq_plan picks.
+void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan = {});
+
+// Two dense calls that read the same q8_1 activations, in one launch (the model's gate/up, k/v and qkv/beta pairs;
+// the second matrix may have its own n_out and output stride). The two calls must otherwise agree on type, n_in,
+// tokens, weight row stride and activation stride. Every row is computed by the single call's code.
+void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream);
 
 } // namespace am::kernels
