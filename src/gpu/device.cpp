@@ -196,6 +196,14 @@ const DeviceInfo& current_device_info() {
     return devices.at(size_t(device));
 }
 
+KernelOccupancy kernel_occupancy(const void* fn, int threads, size_t dynamic_smem) {
+    cudaFuncAttributes attr{};
+    AM_CUDA(cudaFuncGetAttributes(&attr, fn));
+    int blocks = 0;
+    AM_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, threads, dynamic_smem));
+    return {.blocks_per_sm = blocks, .static_smem = attr.sharedSizeBytes};
+}
+
 size_t vram_free(int device) {
     if (Status s = detail::init(); !s.ok())
         fatal("vram_free({}): {}", device, s.error().message);

@@ -812,6 +812,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                           stream);
 
         const float* v_ptr = b.gdn_conv + 2 * key_dim;
+        // gdn_recurrent has no snapshot hook, so a step that must write a snapshot runs the prefill kernel even when
+        // shorter than 64 tokens.
         if (rt.verify_scratch == nullptr && (meta.n_seq_tokens >= kGdnPrefillTokens || meta.snapshot_slot >= 0)) {
             float* state_snap = meta.snapshot_slot < 0 ? nullptr
                                                        : rt.states->gdn_state_base(gdn_idx) +

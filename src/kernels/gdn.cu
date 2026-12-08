@@ -415,7 +415,7 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
     __shared__ float sg[2][kStage][kPrefillVpk];
     __shared__ float sb[2][kStage][kPrefillVpk];
 
-    const int tid = int(threadIdx.x) + kRG * (int(threadIdx.y) + kCols * int(threadIdx.z));
+    const int tid = int(threadIdx.x) + kRG * int(threadIdx.y);
     auto stage = [&](int buf, int64_t t0) {
         const int n = int(n_seq_tokens - t0 < kStage ? n_seq_tokens - t0 : kStage);
         for (int idx = tid; idx < kStage * (kHeadDim / 4); idx += kPrefillThreads) {
@@ -751,22 +751,17 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
 }
 
 Status gdn_init() {
-    // The smem of the head-dim-128 instantiation, which is the one the reference model runs.
-    constexpr size_t kSmem = 2 * kPrefillStage * 128 * sizeof(float) * 2 +
-                             2 * kPrefillStage * kPrefillVpk * kPrefillCols * sizeof(float) +
-                             2 * kPrefillStage * kPrefillVpk * sizeof(float) * 2;
     static std::once_flag logged;
-    std::call_once(logged, [kSmem] {
-        int per_sm = 0;
-        const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &per_sm, k_gdn_prefill_recurrent<128, kPrefillCols>, kPrefillThreads, 0);
-        if (err != cudaSuccess)
-            fatal("gdn_init: occupancy query failed: {}", cudaGetErrorString(err));
+    std::call_once(logged, [] {
+        const gpu::KernelOccupancy occ =
+            gpu::kernel_occupancy(reinterpret_cast<const void*>(k_gdn_prefill_recurrent<128, kPrefillCols>),
+                                  kPrefillThreads, 0);
         const int sms = gpu::current_device_info().sm_count;
         log_info("kernels: GDN prefill is one block per (key head, {}-column block), {} B smem: {} threads of 8 row "
                  "groups x 4 columns per warp (gdn_recurrent's reduction tree, no per-token barrier), {} block(s)/SM "
-                 "on {} SMs, so the model's grid is one wave while it fits (64 blocks at head dim 128, 8 key heads)",
-                 kPrefillCols, kSmem, kPrefillThreads, per_sm, sms);
+                 "on the {} SMs of the first init device, so the model's grid is one wave while it fits (64 blocks at "
+                 "head dim 128, 8 key heads)",
+                 kPrefillCols, occ.static_smem, kPrefillThreads, occ.blocks_per_sm, sms);
     });
     return {};
 }

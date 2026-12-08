@@ -80,7 +80,8 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
                            int64_t n_seq_tokens, int64_t n_v_heads, int64_t n_k_heads, int64_t head_dim,
                            cudaStream_t stream);
 
-// Called by kernels::init() once per device: logs the GDN prefill kernel's occupancy and block shape.
+// Logs once per process, from the first kernels::init() call: the GDN prefill kernel's occupancy and block shape,
+// queried on that call's device.
 Status gdn_init();
 
 // Copies stashed verify entries into committed slots on device (CUDA-graph capturable for any L in [0, max_accepted]).

@@ -24,8 +24,8 @@ struct SeqSlice {
     std::span<const int32_t> kv_pages;        // pages covering [0, start_pos + n_tokens)
     std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at pos 0)
     // Prefill only (prefix cache): the GDN and PLE state after the tokens before position snapshot_pos also goes to
-    // snapshot_slot. A chunk of one sequence with at least 64 tokens, snapshot_pos - start_pos a multiple of 64 in
-    // (0, n_tokens] (ARCHITECTURE.md 4). -1 when unused.
+    // snapshot_slot. One sequence per step, with snapshot_pos - start_pos in (0, n_tokens] (ARCHITECTURE.md 4). -1
+    // when unused.
     int snapshot_slot = -1;
     int64_t snapshot_pos = -1;
 };

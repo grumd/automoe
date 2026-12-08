@@ -45,6 +45,15 @@ void set_device(int device);
 // through this, never from CUDA. Calls fatal() if the device can't be queried.
 const DeviceInfo& current_device_info();
 
+struct KernelOccupancy {
+    int blocks_per_sm = 0;
+    size_t static_smem = 0; // the kernel's statically allocated shared memory
+};
+
+// Occupancy and static shared memory of the __global__ function `fn` with `threads` threads and `dynamic_smem`
+// bytes of dynamic shared memory. Kernels use this for their startup log instead of calling CUDA themselves.
+KernelOccupancy kernel_occupancy(const void* fn, int threads, size_t dynamic_smem = 0);
+
 // Free VRAM on `device` now, as the driver reports it. Creates the device's primary context on first use, so the
 // first call already sees the context's own memory as used. Calls fatal() on a CUDA error.
 size_t vram_free(int device);

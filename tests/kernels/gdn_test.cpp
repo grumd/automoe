@@ -207,6 +207,72 @@ TEST_CASE("gdn_prefill_recurrent state snapshot at any position matches a prefix
     }
 }
 
+TEST_CASE("gdn_prefill_recurrent snapshot at 199 of 200 matches a prefix-only run") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_seqs = 1;
+    constexpr int64_t T = 200;
+    constexpr int64_t snap_pos = 199;
+    constexpr int64_t n_v_heads = 8;
+    constexpr int64_t n_k_heads = 4;
+    constexpr int64_t head_dim = 64;
+    constexpr int64_t state_elems = n_v_heads * head_dim * head_dim;
+
+    auto q = random_range(size_t(n_seqs * T * n_k_heads * head_dim), 201, -1.0f, 1.0f);
+    auto k = random_range(size_t(n_seqs * T * n_k_heads * head_dim), 202, -1.0f, 1.0f);
+    l2_normalize_rows(q, head_dim);
+    l2_normalize_rows(k, head_dim);
+    auto v = random_range(size_t(n_seqs * T * n_v_heads * head_dim), 203, -1.0f, 1.0f);
+    auto g = random_range(size_t(n_seqs * T * n_v_heads), 204, -1.0f, -0.05f);
+    auto beta = random_range(size_t(n_seqs * T * n_v_heads), 205, 0.1f, 0.9f);
+    auto s0 = random_range(size_t(n_seqs * state_elems), 206, -0.2f, 0.2f);
+    const std::vector<int32_t> slot_ids{0};
+
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k, stream);
+    auto d_v = upload(v, stream);
+    auto d_g = upload(g, stream);
+    auto d_beta = upload(beta, stream);
+    auto d_slots = upload(slot_ids, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * n_v_heads * head_dim) * sizeof(float)));
+
+    auto d_state_full = upload(s0, stream);
+    auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * state_elems) * sizeof(float)));
+    kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_full.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), snap_pos,
+                                   as<float>(d_snap.data()), state_elems, n_seqs, T, n_v_heads, n_k_heads, head_dim,
+                                   stream.get());
+    const auto got_snap = download<float>(d_snap, size_t(n_seqs * state_elems), stream);
+
+    // T=200's final staged block is full; T=199 puts the snapshot in a partial final block, so both paths run.
+    auto d_state_tail = upload(s0, stream);
+    auto d_snap_tail = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * state_elems) * sizeof(float)));
+    kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_tail.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), snap_pos,
+                                   as<float>(d_snap_tail.data()), state_elems, n_seqs, snap_pos, n_v_heads, n_k_heads,
+                                   head_dim, stream.get());
+    const auto got_tail_snap = download<float>(d_snap_tail, size_t(n_seqs * state_elems), stream);
+
+    auto d_qp = upload(q, stream);
+    auto d_kp = upload(k, stream);
+    auto d_vp = upload(v, stream);
+    auto d_gp = upload(g, stream);
+    auto d_bp = upload(beta, stream);
+    auto d_state_p = upload(s0, stream);
+    kernels::gdn_prefill_recurrent(as<float>(d_qp.data()), 0, as<float>(d_kp.data()), 0, as<float>(d_vp.data()), 0,
+                                   as<float>(d_gp.data()), as<float>(d_bp.data()), as<float>(d_state_p.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), -1, nullptr, 0,
+                                   n_seqs, snap_pos, n_v_heads, n_k_heads, head_dim, stream.get());
+    const auto ref_snap = download<float>(d_state_p, size_t(n_seqs * state_elems), stream);
+
+    CHECK(std::memcmp(got_snap.data(), ref_snap.data(), got_snap.size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(got_tail_snap.data(), ref_snap.data(), got_tail_snap.size() * sizeof(float)) == 0);
+}
+
 TEST_CASE("gdn_conv_silu snapshot at P is bit-identical to the history after a chunk ending at P") {
     gpu::set_device(0);
     must(kernels::init());
