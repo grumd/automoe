@@ -66,7 +66,7 @@ bool gpu_supports_ids(QuantType type);
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
 //   up to n_tokens tokens. Float types need none.
 
-// The q8_1 copy of one activation buffer, shared by several of its Q8_0 consumers. The model makes one per producer
+// The q8_1 copy of one activation buffer, shared by several of its q8_1 consumers. The model makes one per producer
 // (the contents of x must not change while it lives) and hands it to every consumer: the first one quantizes the
 // layout its path needs, the rest reuse it, so those bytes are quantized once instead of once per consumer. A
 // consumer whose path or layout differs quantizes its own copy, exactly as before. `buffer` is q8_1_bytes() of
@@ -74,7 +74,6 @@ bool gpu_supports_ids(QuantType type);
 // addresses.
 class Q8_1Activations {
 public:
-    Q8_1Activations() = default;
     Q8_1Activations(const float* x, void* buffer, size_t bytes) : x_(x), buffer_(buffer), bytes_(bytes) {}
     const float* x() const { return x_; }
 
@@ -104,7 +103,7 @@ size_t q8_1_bytes(int64_t n_in, int64_t n_tokens);
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 // The same matmul, taking x's q8_1 from `qx` when qx already holds the layout this consumer's path needs, and
-// quantifying it there otherwise (see Q8_1Activations).
+// quantizing it there otherwise (see Q8_1Activations).
 void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
