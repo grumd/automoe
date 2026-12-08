@@ -2181,7 +2181,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (tp_size == 2) {
         m.pipeline_min_tokens =
             plan.max_chunk >= kPrefillPipelineMinTokens ? kPrefillPipelineMinTokens : plan.max_chunk + 1;
-        const bool split = m.r0().model->pipeline_capable(m.prefill_max_tokens, m.pipeline_min_tokens);
+        // The first communicator serves every TP prefill reduce; the second only half chunks. Create it when any even
+        // chunk at or above the floor fits the plan (the scheduler trims an odd prompt chunk to the even size).
+        const int split_chunk = m.prefill_max_tokens % 2 == 0 ? m.prefill_max_tokens : m.prefill_max_tokens - 1;
+        const bool split = m.r0().model->pipeline_capable(split_chunk, m.pipeline_min_tokens);
         log_info("engine: prefill pipeline: chunks >= {} tokens run as two halves on two streams (measured crossover "
                  "{} tokens at 1k/2k/4k; plan max chunk {}, context {}); {}",
                  m.pipeline_min_tokens, kPrefillPipelineMinTokens, plan.max_chunk, est_max_context,
