@@ -9,6 +9,7 @@
 #include <immintrin.h>
 #include <new>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <thread>
 #include <utility>
 
@@ -16,7 +17,10 @@ namespace am::gpu {
 
 namespace {
 // One page per doorbell: its own registration, and the counter's cache line to itself.
-constexpr size_t kCounterBytes = 4096;
+size_t counter_bytes() {
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? size_t(page) : 4096;
+}
 } // namespace
 
 Result<Doorbell> Doorbell::create() {
@@ -26,12 +30,13 @@ Result<Doorbell> Doorbell::create() {
     // and the stream memory operations reject it (cudaHostGetDevicePointer and cuStreamWaitValue64 return
     // CUDA_ERROR_INVALID_VALUE when the chunk was carved from another device's pinned pool). Registering the page
     // keeps the counter's line to itself as well.
-    void* p = mmap(nullptr, kCounterBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const size_t bytes = counter_bytes();
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED)
         return make_error("gpu::Doorbell::create: mmap: {}", std::strerror(errno));
-    if (const cudaError_t e = cudaHostRegister(p, kCounterBytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (const cudaError_t e = cudaHostRegister(p, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
         detail::failed(e)) {
-        munmap(p, kCounterBytes);
+        munmap(p, bytes);
         return detail::error(e, "cudaHostRegister");
     }
     auto* counter = static_cast<uint64_t*>(p);
@@ -48,8 +53,10 @@ Doorbell& Doorbell::operator=(Doorbell&& other) noexcept {
 
 Doorbell::~Doorbell() {
     if (counter_ != nullptr) {
+        // cudaHostUnregister is the teardown barrier the blocking cudaFreeHost used to provide: it waits for in-flight
+        // device accesses to the page before the page is unmapped.
         AM_CUDA(cudaHostUnregister(counter_));
-        munmap(counter_, kCounterBytes);
+        munmap(counter_, counter_bytes());
     }
 }
 
