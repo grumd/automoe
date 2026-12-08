@@ -35,6 +35,34 @@ struct MmvqArgs {
     int ids_stride;         // between tokens in ids
 };
 
-void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream);
+// How one mmvq launch divides its work. nwarps warps per block split each row's K; a block computes rows_per_block
+// consecutive rows, and every thread accumulates all of them. The exception is the one-token plan whose
+// rows_per_block is the block's warp count (a row a single warp's K pass spans): each warp then owns one row, which
+// leaves no warp idle and sums each row with exactly the lanes the one-row plan uses - the old layout's other warps
+// added exact zeros, so the output bits do not change. rows_per_block need not divide nwarps. Both are compile-time
+// kernel parameters and only reassign work, never the per-row formula.
+struct MmvqPlan {
+    int nwarps = 0;
+    int rows_per_block = 0;
+};
+
+// The plan the shape takes from its type, token count and row length (the routed multi-token kernel has its own fixed
+// layout).
+MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in);
+
+// The plan rule at startup, with the row lengths each type's one-block-pass covers.
+void mmvq_log_plan();
+
+// `plan` overrides the shape's plan; the default carries it. Only the shape gate and the schedule-parity test pass
+// one: the model takes the plan mmvq_plan picks.
+void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan = {});
+
+// The kernel's contract for the paired launch: same type, n_in, tokens, weight row stride and activation stride, the
+// same q8_1 buffer (only one is read), and no routed ids. `tests/kernels/mmvq_schedule_test.cu` checks it.
+bool mmvq_pair_fits(const MmvqArgs& a, const MmvqArgs& b);
+
+// Two dense calls that read the same q8_1 activations, in one launch (the model's gate/up, k/v and qkv/beta pairs;
+// the second matrix may have its own n_out and output stride). Every row is computed by the single call's code.
+void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream);
 
 } // namespace am::kernels

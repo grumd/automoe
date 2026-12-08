@@ -192,6 +192,45 @@ TEST_CASE("matmul matches ggml mul_mat") {
     summary.print();
 }
 
+// The gate shapes at the reference model's per-rank types (trunk and MTP block), at the decode and verify
+// token counts that take the mmvq path.
+struct GateShape {
+    QuantType type;
+    int64_t n_in, n_out;
+};
+constexpr GateShape kGateShapes[] = {
+    {QuantType::Q8_0, 256, 8192},    {QuantType::Q8_0, 8192, 260},  {QuantType::Q8_0, 2048, 6144},
+    {QuantType::Q8_0, 2048, 2048},   {QuantType::Q8_0, 2048, 32},   {QuantType::Q8_0, 2048, 4096},
+    {QuantType::Q8_0, 2048, 256},    {QuantType::Q8_0, 256, 2048},  {QuantType::Q6_K, 2048, 124160},
+    {QuantType::Q5_K, 8192, 260},    {QuantType::Q5_K, 256, 8192},  {QuantType::Q5_K, 2048, 4096},
+    {QuantType::Q5_K, 4096, 2048},   {QuantType::Q4_K, 2048, 512},
+};
+
+TEST_CASE("matmul matches ggml on the dense decode shapes") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 5000;
+    for (const GateShape& s : kGateShapes) {
+        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(s.type), s.n_out, s.n_in, seed++);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), dev.stream);
+        const kernels::WeightView view{wd.data(), s.type, s.n_in, s.n_out, q.size() / size_t(s.n_out)};
+        for (const int64_t n_tokens : {1, 2, 4}) {
+            INFO(std::string(name_of(s.type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
+            const oracle::Input in[] = {{ggml_of(s.type), {s.n_in, s.n_out, 1, 1}, q.data()},
+                                        {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); });
+            const std::vector<float> got = test::run_matmul(view, x, n_tokens, dev.stream);
+            const Err e = compare(got, want);
+            summary.add("matmul", s.type, e);
+            CHECK(e.rel_rms <= kMaxRelRms);
+        }
+    }
+    summary.print();
+}
+
 TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory") {
     Device& dev = device();
     Summary summary;

@@ -37,8 +37,9 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 # A broken doorbell spins forever: fail instead.
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABELS unit)
-automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/ops_test.cpp kernels/hc_test.cpp kernels/gdn_test.cpp
-    kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp kernels/expert_cache_test.cpp
+automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
+    kernels/hc_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
+    kernels/expert_cache_test.cpp
   DEPS kernels LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)
@@ -76,6 +77,12 @@ add_executable(automoe_decode bench/automoe_decode.cpp)
 automoe_warnings(automoe_decode)
 target_link_libraries(automoe_decode PRIVATE automoe_engine automoe_text)
 target_compile_definitions(automoe_decode PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# The mmvq shape gate: per-shape plans at the model's shapes, not a ctest test.
+add_executable(gemv_shape_gate bench/gemv_gate.cu)
+automoe_warnings(gemv_shape_gate)
+target_compile_definitions(gemv_shape_gate PRIVATE AM_MMVQ_GATE_PLANS=1)
+target_link_libraries(gemv_shape_gate PRIVATE automoe_kernels)
 
 # The oracle (cmake/oracle.cmake): upstream ggml, linked only into oracle-labelled tests and their tools.
 if(AUTOMOE_BUILD_ORACLE)

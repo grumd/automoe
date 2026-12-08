@@ -320,6 +320,7 @@ Status init() {
     AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
+        mmvq_log_plan();
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
                  "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
@@ -382,6 +383,35 @@ size_t path_q8_1_bytes(Path path, int64_t n_in, int64_t n_tokens) {
     return mmq_y_bytes(n_in, n_tokens);
 }
 
+// The dense mmvq call for one weight matrix: its q8_1 (the shared producer's when that holds this input's copy, else
+// the carved buffer), the quantize when the buffer is empty, and the kernel arguments. matmul and matmul_pair use it so
+// the two cannot drift.
+MmvqArgs dense_mmvq(Carver& c, const WeightView& w, int64_t stride_row, const float* x, Q8_1Activations* shared,
+                    float* y, int64_t n_tokens, cudaStream_t stream) {
+    const DenseParts parts = carve_dense(c, Path::mmvq, w.n_in, n_tokens);
+    void* qy = parts.y;
+    bool filled = false;
+    if (shared != nullptr) {
+        if (void* s = shared->slot(w.n_in, n_tokens, int(Path::mmvq) + 1, -1, filled); s != nullptr)
+            qy = s;
+    }
+    if (!filled)
+        quantize_row_q8_1(x, qy, w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
+    MmvqArgs a{};
+    a.type = w.type;
+    a.x = w.data;
+    a.y = qy;
+    a.dst = y;
+    a.ncols_x = int(w.n_in);
+    a.nrows_x = int(w.n_out);
+    a.ncols_dst = int(n_tokens);
+    a.stride_row_x = int(stride_row);
+    a.stride_col_y = int(padded(w.n_in) / QK8_1);
+    a.stride_col_dst = int(w.n_out);
+    a.nchannels_dst = 1;
+    return a;
+}
+
 void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, float* y, int64_t n_tokens,
                  Workspace ws, cudaStream_t stream) {
     if (is_float(w.type)) {
@@ -396,39 +426,25 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     check_call(x, ws, w.n_out, "matmul");
     const Path path = dense_path(w, n_tokens);
     Carver c(ws.data);
+    const int64_t stride_row = blocks(q, w.row_bytes, "matmul");
+    if (path == Path::mmvq) {
+        const MmvqArgs a = dense_mmvq(c, w, stride_row, x, shared, y, n_tokens, stream);
+        check_workspace(c, ws, "matmul");
+        mul_mat_vec_q(a, stream);
+        return;
+    }
     const DenseParts parts = carve_dense(c, path, w.n_in, n_tokens);
     check_workspace(c, ws, "matmul");
-    const int64_t stride_row = blocks(q, w.row_bytes, "matmul");
 
     // A consumer of a shared producer takes the q8_1 the first consumer left; otherwise it quantizes its own.
     void* qy = parts.y;
     bool filled = false;
     if (shared != nullptr) {
-        const int layout = path == Path::mmvq ? -1 : int(ds_layout(w.type));
-        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, layout, filled); s != nullptr)
+        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, int(ds_layout(w.type)), filled); s != nullptr)
             qy = s;
     }
 
-    switch (path) {
-    case Path::mmvq: {
-        if (!filled)
-            quantize_row_q8_1(x, qy, w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
-        MmvqArgs a{};
-        a.type = w.type;
-        a.x = w.data;
-        a.y = qy;
-        a.dst = y;
-        a.ncols_x = int(w.n_in);
-        a.nrows_x = int(w.n_out);
-        a.ncols_dst = int(n_tokens);
-        a.stride_row_x = int(stride_row);
-        a.stride_col_y = int(padded(w.n_in) / QK8_1);
-        a.stride_col_dst = int(w.n_out);
-        a.nchannels_dst = 1;
-        mul_mat_vec_q(a, stream);
-        return;
-    }
-    case Path::few: {
+    if (path == Path::few) {
         if (!filled)
             quantize_mmq_few_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream);
         MmqFewArgs a{};
@@ -443,9 +459,6 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
         a.stride_col_dst = int(w.n_out);
         mul_mat_q_few(a, stream);
         return;
-    }
-    case Path::mmq:
-        break;
     }
 
     const bool fallback = mmq_needs_fallback(w.n_out);
@@ -497,6 +510,35 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 
 void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
     matmul_impl(w, qx.x(), &qx, y, n_tokens, ws, stream);
+}
+
+void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx, float* y0, float* y1,
+                 int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+    if (n_tokens <= 0)
+        return;
+    const bool pairable = w0.type == w1.type && !is_float(w0.type) && w0.n_in == w1.n_in &&
+                          w0.row_bytes == w1.row_bytes && n_tokens <= MMVQ_MAX_BATCH_SIZE &&
+                          dense_path(w0, n_tokens) == Path::mmvq && dense_path(w1, n_tokens) == Path::mmvq;
+    if (!pairable) {
+        matmul(w0, qx, y0, n_tokens, ws, stream);
+        matmul(w1, qx, y1, n_tokens, ws, stream);
+        return;
+    }
+    const QuantInfo& q = checked_info(w0.type, w0.n_in, "matmul_pair");
+    check_call(qx.x(), ws, w0.n_out, "matmul_pair");
+    check_call(qx.x(), ws, w1.n_out, "matmul_pair");
+    Carver c(ws.data);
+    const int64_t stride_row = blocks(q, w0.row_bytes, "matmul_pair");
+    const MmvqArgs a = dense_mmvq(c, w0, stride_row, qx.x(), &qx, y0, n_tokens, stream);
+    MmvqArgs b = a;
+    b.x = w1.data;
+    b.dst = y1;
+    b.nrows_x = int(w1.n_out);
+    b.stride_col_dst = int(w1.n_out);
+    check_workspace(c, ws, "matmul_pair");
+    if (!mmvq_pair_fits(a, b))
+        fatal("matmul_pair: the two calls do not fit the paired kernel");
+    mul_mat_vec_q_pair(a, b, stream);
 }
 
 size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t max_used,

@@ -853,8 +853,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t qkvz_stride = conv_dim + value_dim;
 
         kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
-        mm_x(xq, gw.qkv_gate.view(), b.gdn_qkvz);
-        mm_x(xq, gw.beta_alpha.view(), b.gdn_ba);
+        kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
         float* conv_snap = meta.snapshot_slot < 0 ? nullptr
@@ -925,8 +924,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
 
         kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
         mm_x(xq, qw.q.view(), b.qsa_qg);
-        mm_x(xq, qw.k.view(), b.qsa_k);
-        mm_x(xq, qw.v.view(), b.qsa_v);
+        kernels::matmul_pair(qw.k.view(), qw.v.view(), xq, b.qsa_k, b.qsa_v, T, ws, stream);
         mm(qw.index_q.view(), b.x, b.qsa_idx_q, T);
         mm(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T);
 
@@ -1016,8 +1014,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         dumper->write_i32(std::format("ffn_moe_topk-{}", il), ids_dst, {c.n_expert_used, T, 1, 1}, stream);
 
     kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
-    mm_x(xq, fw.shared_gate.view(), b.sh_gate);
-    mm_x(xq, fw.shared_up.view(), b.sh_up);
+    kernels::matmul_pair(fw.shared_gate.view(), fw.shared_up.view(), xq, b.sh_gate, b.sh_up, T, ws, stream);
     kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream);
     mm(fw.shared_down.view(), b.sh_act, b.sh_out, T);
 
