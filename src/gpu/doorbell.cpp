@@ -3,21 +3,37 @@
 #include "gpu/cuda_check.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <immintrin.h>
 #include <new>
+#include <sys/mman.h>
 #include <thread>
 #include <utility>
 
 namespace am::gpu {
 
+namespace {
+// One page per doorbell: its own registration, and the counter's cache line to itself.
+constexpr size_t kCounterBytes = 4096;
+} // namespace
+
 Result<Doorbell> Doorbell::create() {
     AM_CHECK(detail::init());
-    void* p = nullptr;
-    // Mapped pinned memory: the device pointer equals the host pointer (unified addressing). cudaHostAlloc
-    // suballocates small sizes, so ask for a whole cache line to keep the counter's line to itself.
-    AM_CUDA_TRY(
-        cudaHostAlloc(&p, std::hardware_destructive_interference_size, cudaHostAllocMapped | cudaHostAllocPortable));
+    // Mapped pinned memory: the device pointer equals the host pointer (unified addressing). A whole page of our own
+    // is registered rather than a cudaHostAlloc suballocation: a suballocated chunk is not the base of a registration,
+    // and the stream memory operations reject it (cudaHostGetDevicePointer and cuStreamWaitValue64 return
+    // CUDA_ERROR_INVALID_VALUE when the chunk was carved from another device's pinned pool). Registering the page
+    // keeps the counter's line to itself as well.
+    void* p = mmap(nullptr, kCounterBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return make_error("gpu::Doorbell::create: mmap: {}", std::strerror(errno));
+    if (const cudaError_t e = cudaHostRegister(p, kCounterBytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        detail::failed(e)) {
+        munmap(p, kCounterBytes);
+        return detail::error(e, "cudaHostRegister");
+    }
     auto* counter = static_cast<uint64_t*>(p);
     std::atomic_ref<uint64_t>(*counter).store(0, std::memory_order_release);
     return Doorbell(counter);
@@ -31,8 +47,10 @@ Doorbell& Doorbell::operator=(Doorbell&& other) noexcept {
 }
 
 Doorbell::~Doorbell() {
-    if (counter_ != nullptr)
-        AM_CUDA(cudaFreeHost(counter_));
+    if (counter_ != nullptr) {
+        AM_CUDA(cudaHostUnregister(counter_));
+        munmap(counter_, kCounterBytes);
+    }
 }
 
 void Doorbell::gpu_ring(const Stream& stream, uint64_t value) const {
