@@ -369,12 +369,16 @@ TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
         QuantType type;
         int64_t n_cols, n_rows;
     };
-    // The token embedding (IQ4_NL, rows of 2048) and PLE rows (Q8_0, rows of 128), Q8_0 with long rows, and a BF16
-    // table (the engram graft, rows of 2048).
+    // The token embedding (IQ4_NL, rows of 2048) and PLE rows (Q8_0, rows of 128), Q8_0 with long rows, a BF16
+    // table (the engram graft, rows of 2048), Q5_K/Q6_K token embeddings (2048) and Q5_0/Q5_1 PLE tables (128).
     constexpr Table kTables[] = {{QuantType::IQ4_NL, 2048, 3000},
                                  {QuantType::Q8_0, 128, 20000},
                                  {QuantType::Q8_0, 2048, 3000},
-                                 {QuantType::BF16, 2048, 3000}};
+                                 {QuantType::BF16, 2048, 3000},
+                                 {QuantType::Q5_K, 2048, 3000},
+                                 {QuantType::Q6_K, 2048, 3000},
+                                 {QuantType::Q5_0, 128, 20000},
+                                 {QuantType::Q5_1, 128, 20000}};
     std::mt19937 rng(11);
     uint64_t seed = 3000;
     for (const Table tb : kTables) {

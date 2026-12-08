@@ -107,9 +107,38 @@ struct QuantTraits<QuantType::Q5_K> {
     static constexpr int vdr_mmvq = VDR_Q5_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
+    static constexpr int qr = QR5_K;
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q5_K_q8_1(vx, y, kbx, iqs);
+    }
+    // The pair is 32-value chunks `chunk` and `chunk + 4` (iqs, iqs + qk/2): chunk c reads qh bit c of qh[l] and
+    // scale-min pair c, low nibble for even chunks and high nibble for odd ones (dequantize_row_q5_K).
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q5_K* x = (const block_q5_K*)vx;
+        const float2 dm = __half22float2(x[ib].dm);
+        const int chunk0 = iqs / 32;
+        const int l = iqs % 32;
+        float vals[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int chunk = chunk0 + 4 * p;
+            uint8_t sc, m;
+            if (chunk < 4) {
+                sc = x[ib].scales[chunk] & 63;
+                m = x[ib].scales[chunk + 4] & 63;
+            } else {
+                sc = (x[ib].scales[chunk + 4] & 0xF) | ((x[ib].scales[chunk - 4] >> 6) << 4);
+                m = (x[ib].scales[chunk + 4] >> 4) | ((x[ib].scales[chunk] >> 6) << 4);
+            }
+            const float d1 = dm.x * sc;
+            const float m1 = dm.y * m;
+            const int q = x[ib].qs[(chunk / 2) * 32 + l];
+            const int qv = (chunk % 2 ? q >> 4 : q & 0xF) + ((x[ib].qh[l] >> chunk) & 1 ? 16 : 0);
+            vals[p] = d1 * qv - m1;
+        }
+        v.x = vals[0];
+        v.y = vals[1];
     }
     template <int J, bool fallback>
     static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
@@ -138,9 +167,30 @@ struct QuantTraits<QuantType::Q6_K> {
     static constexpr int vdr_mmvq = VDR_Q6_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q6_K;
+    static constexpr int qr = QR6_K;
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q6_K_q8_1(vx, y, kbx, iqs);
+    }
+    // The pair is 32-value chunks `chunk` and `chunk + 4` (iqs, iqs + qk/2): chunk c is half c/4 of the block and
+    // sub-chunk c%4 within it, reading qh bits 2*(c%4)..+1 and scale 8*(c/4) + l/16 + 2*(c%4) (dequantize_row_q6_K).
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q6_K* x = (const block_q6_K*)vx;
+        const float d = __half2float(x[ib].d);
+        const int chunk0 = iqs / 32;
+        const int l = iqs % 32;
+        float vals[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int chunk = chunk0 + 4 * p;
+            const int ip = chunk / 4;
+            const int sub = chunk % 4;
+            const int q = x[ib].ql[64 * ip + (sub % 2) * 32 + l];
+            const int qv = ((sub < 2 ? q & 0xF : q >> 4) | (((x[ib].qh[32 * ip + l] >> (2 * sub)) & 3) << 4)) - 32;
+            vals[p] = d * x[ib].scales[8 * ip + l / 16 + 2 * sub] * qv;
+        }
+        v.x = vals[0];
+        v.y = vals[1];
     }
     template <int J, bool fallback>
     static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
@@ -176,6 +226,48 @@ struct QuantTraits<QuantType::IQ4_NL> {
         const int q = x[ib].qs[iqs];
         v.x = d * kvalues_iq4nl[q & 0xf];
         v.y = d * kvalues_iq4nl[q >> 4];
+    }
+};
+
+// Gather only: no matmul kernels. qh bits 0..15 hold the fifth bit of the low values, bits 16..31 of the high
+// values (iqs, iqs + qk/2); the byte assembly is the little-endian load ggml does with memcpy.
+template <>
+struct QuantTraits<QuantType::Q5_0> {
+    using block = block_q5_0;
+    static constexpr int qk = QK5_0;
+    static constexpr int qr = QR5_0;
+
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q5_0* x = (const block_q5_0*)vx;
+        const float d = x[ib].d;
+        const uint32_t qh = uint32_t(x[ib].qh[0]) | (uint32_t(x[ib].qh[1]) << 8) | (uint32_t(x[ib].qh[2]) << 16) |
+                            (uint32_t(x[ib].qh[3]) << 24);
+        const int xh_0 = int((qh >> iqs) << 4) & 0x10;
+        const int xh_1 = int(qh >> (iqs + 12)) & 0x10;
+        v.x = ((x[ib].qs[iqs] & 0xF) | xh_0);
+        v.y = ((x[ib].qs[iqs] >> 4) | xh_1);
+        v.x = (v.x - 16.0f) * d;
+        v.y = (v.y - 16.0f) * d;
+    }
+};
+
+template <>
+struct QuantTraits<QuantType::Q5_1> {
+    using block = block_q5_1;
+    static constexpr int qk = QK5_1;
+    static constexpr int qr = QR5_1;
+
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q5_1* x = (const block_q5_1*)vx;
+        const float2 dm = __half22float2(x[ib].dm);
+        const uint32_t qh = uint32_t(x[ib].qh[0]) | (uint32_t(x[ib].qh[1]) << 8) | (uint32_t(x[ib].qh[2]) << 16) |
+                            (uint32_t(x[ib].qh[3]) << 24);
+        const int xh_0 = int((qh >> iqs) << 4) & 0x10;
+        const int xh_1 = int(qh >> (iqs + 12)) & 0x10;
+        v.x = ((x[ib].qs[iqs] & 0xF) | xh_0);
+        v.y = ((x[ib].qs[iqs] >> 4) | xh_1);
+        v.x = (v.x * dm.x) + dm.y;
+        v.y = (v.y * dm.x) + dm.y;
     }
 };
 

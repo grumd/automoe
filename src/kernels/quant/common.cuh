@@ -77,6 +77,10 @@ constexpr int highest_compiled_arch(int arch) {
 #define QI6_K (QK_K / (4 * QR6_K))
 #define QK4_NL 32
 #define QR4_NL 2
+#define QK5_0 32
+#define QR5_0 2
+#define QK5_1 32
+#define QR5_1 2
 
 struct block_q8_0 {
     half d;
@@ -90,6 +94,21 @@ struct block_iq4_nl {
     uint8_t qs[QK4_NL / 2];
 };
 static_assert(sizeof(block_iq4_nl) == sizeof(half) + QK4_NL / 2);
+
+// Gathered only (PLE table): 5-bit quants, the fifth bit in qh.
+struct block_q5_0 {
+    half d;
+    uint8_t qh[4];
+    uint8_t qs[QK5_0 / 2];
+};
+static_assert(sizeof(block_q5_0) == sizeof(half) + sizeof(uint32_t) + QK5_0 / 2);
+
+struct block_q5_1 {
+    half2 dm;
+    uint8_t qh[4];
+    uint8_t qs[QK5_1 / 2];
+};
+static_assert(sizeof(block_q5_1) == 2 * sizeof(half) + sizeof(uint32_t) + QK5_1 / 2);
 
 static __device__ const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                                     1,    13,   25,  38,  53,  69,  89,  113};

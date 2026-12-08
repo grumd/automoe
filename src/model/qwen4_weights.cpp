@@ -225,6 +225,18 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
         if (t != nullptr && t->ne[1] >= rows)
             rows = t->ne[1];
         AM_TRY(g.ple_table, b.take("per_layer_token_embd.weight", {c.ple_head_dim, rows}));
+        // The table is read by get_rows straight from the file, so its type and row width are checked here, at
+        // load, rather than faulting mid-decode inside the kernel.
+        const QuantType type = g.ple_table->type;
+        const std::string_view type_name = quant_info(type)->name;
+        if (!kernels::gpu_gathers(type))
+            return make_error("tensor '{}' has type {}, which has no GPU row gather", "per_layer_token_embd.weight",
+                              type_name);
+        // Block divisibility is already guaranteed by the parser and the shape pin above.
+        const int64_t width = int64_t(c.ple_head_dim);
+        if (width % 2 != 0)
+            return make_error("tensor '{}' has type {} with row width {}, expected a multiple of 2 values",
+                              "per_layer_token_embd.weight", type_name, width);
     }
 
     w.layers.assign(size_t(c.n_layer), {});
