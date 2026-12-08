@@ -406,25 +406,30 @@ TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, G
             }
         }
         const double pooled_rel = pooled_ref > 0.0 ? std::sqrt(pooled_err / pooled_ref) : 0.0;
-        INFO(name << ": worst row rel-RMS " << worst_rel << ", pooled rel-RMS " << pooled_rel << ", max abs "
-                  << worst_abs << ", sel " << T);
-        // fp16 Q and fp16 probabilities put the floor near 2e-4 rel-RMS on these logit rows; with a uniform
-        // probability row the two paths agree to 1e-8 (see the Outcome).
-        CHECK(worst_rel < 5e-4);
-        CHECK(worst_abs < 2e-4);
-        CHECK(pooled_rel < 3e-4);
+        std::printf("[tc-parity] %-22s worst rel %.3e pooled rel %.3e max abs %.3e\n", name, worst_rel, pooled_rel,
+                    worst_abs);
+        // f16 Q and P are staged as hi/lo pairs, so what is left is the fp32 accumulation order: ~1e-6 rel-RMS here
+        // against 2.5e-4 with a single f16 operand.
+        CHECK(worst_rel < 3e-5);
+        CHECK(worst_abs < 2e-5);
+        CHECK(pooled_rel < 5e-6);
 
-        // Dispatch: auto takes the tensor-core kernel from the measured token count on, the SIMT kernel below it.
+        // Dispatch: auto takes the tensor-core kernel from kQsaAttendTcMinTokens tokens on, the SIMT kernel below it.
         const auto& expect = T >= kernels::kQsaAttendTcMinTokens ? tc : simt;
         CHECK(auto_out == expect);
     };
 
     // Split-K with one query (64 splits), all tail residues, empty and full selections.
     run_case("t=1 hd=256 gqa8", 256, 16, 2, 2051, 1, {2051, 0, 15, 16, 17, 33}, 11);
-    // A few tokens: split-K gives ~14 splits; the selection lengths differ per token.
+    // A few tokens: split-K gives 9 splits; the selection lengths differ per token.
     run_case("t=8 hd=256 gqa8", 256, 16, 2, 2051, 8, {2051, 2048, 31, 17, 16, 1, 0, 432}, 12);
-    // One CTA per token (single pass), a full GQA group and the 256 head dim.
+    // The dispatch boundary: the last SIMT step width and the first tensor-core one.
+    run_case("t=15 hd=256 gqa8", 256, 16, 2, 2051, 15, {2051, 2048, 33}, 18);
+    run_case("t=16 hd=256 gqa8", 256, 16, 2, 2051, 16, {2051, 2048, 33}, 19);
+    // 64 tokens still split twice on this 68-SM device (the 2 x SM block target wants 136, the grid has 128).
     run_case("t=64 hd=256 gqa8", 256, 16, 2, 2051, 64, {2051, 2048, 33}, 13);
+    // One CTA per token (single pass), a full GQA group and the 256 head dim.
+    run_case("t=128 hd=256 gqa8", 256, 16, 2, 2051, 128, {2051, 2048, 33}, 20);
     // Partial GQA groups exercise the padded MMA columns; head dims 64 and 128 use fewer MMA steps.
     run_case("t=5 hd=128 gqa8", 128, 8, 1, 259, 5, {259, 16, 1}, 14);
     run_case("t=3 hd=64 gqa4", 64, 4, 1, 99, 3, {99, 15, 0}, 15);

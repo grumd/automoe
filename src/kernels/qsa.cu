@@ -604,11 +604,29 @@ __global__ void k_qsa_attend_splitk(const float* q, int64_t q_token_stride, int6
     }
 }
 
+// Two f16 MMAs for one operand split into an f16 hi/lo pair: hi + lo carries the operand to ~2^-22 relative, the
+// standard emulated-fp32 GEMM trick. The other operand (K or V) is exactly f16 in memory, so this removes the input
+// rounding rather than trading it for a larger one. Both products accumulate into the same fp32 accumulator.
+__device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const mma::tile<16, 8, __half2>& a,
+                                            const mma::tile<8, 8, __half2>& b_hi,
+                                            const mma::tile<8, 8, __half2>& b_lo) {
+    mma::mma(acc, a, b_hi);
+    mma::mma(acc, a, b_lo);
+}
+
+// Splits an fp32 MMA operand into an f16 hi/lo pair; f16(hi) + f16(lo) reproduces v to ~2^-22 relative.
+__device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
+    hi = __float2half(v);
+    lo = __float2half(v - __half2float(hi));
+}
+
 // Tensor-core prompt attention: the same 16-cell tile walk, selection and split-K contract as
 // k_qsa_attend_splitk, but the tile's scores (8 Q heads x 16 cells) and the PV product run as m16n8k16 f16 MMAs
 // with fp32 accumulation. The 8 Q heads of a KV group share the token's selected cells, so one MMA n-tile covers
 // them; no cell outside the selection contributes. Launched with a (32, kAttendWarps) block: the ldmatrix loaders in
 // quant/mma.cuh take threadIdx.x as the lane, as the other MMA kernels' blocks do.
+// The two fp32 operands (Q and the softmax probabilities) are staged as f16 hi/lo pairs, so the products are exact
+// to the fp32 accumulators and only the accumulation order differs from the SIMT path.
 template <int HeadDim>
 __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const __half* k_cache,
                                 int64_t k_page_stride, const __half* v_cache, int64_t v_page_stride,
@@ -637,11 +655,15 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
     const int tig = lane % 4;
 
     // K tile rows are cells, so Q^T (dims x heads) is read from s_k/s_q as the MMA's column-major B operand.
-    __shared__ __align__(16) __half s_q[kTcMmaHeads][HeadDim];
+    // Q arrives fp32, so it is staged as an f16 hi/lo pair and both halves go through QK^T: f16 alone would round
+    // every score by ~5e-4 relative, which the softmax turns into a weight error.
+    __shared__ __align__(16) __half s_q_hi[kTcMmaHeads][HeadDim];
+    __shared__ __align__(16) __half s_q_lo[kTcMmaHeads][HeadDim];
     __shared__ __align__(16) __half s_k[kAttendTileK][HeadDim];
     __shared__ __align__(16) __half s_v[kAttendTileK][HeadDim];
     __shared__ float s_qk[kTcQkWarps][kAttendTileK][kTcMmaHeads]; // per-warp partial scores, cells x heads
-    __shared__ __half s_p[kTcMmaHeads][kAttendTileK];             // probabilities, heads x cells (PV's B operand)
+    __shared__ __half s_p_hi[kTcMmaHeads][kAttendTileK];          // probabilities, heads x cells (PV's B operand)
+    __shared__ __half s_p_lo[kTcMmaHeads][kAttendTileK];
     __shared__ int32_t s_pp[kAttendTileK];
     __shared__ int32_t s_off[kAttendTileK];
     __shared__ float s_m[kTcMmaHeads];
@@ -654,7 +676,7 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
         float v = 0.0f;
         if (g0 + g < group_size)
             v = q[tok * q_token_stride + (kv_head * group_size + g0 + g) * q_head_stride + d];
-        s_q[g][d] = __float2half(v);
+        split_half(v, s_q_hi[g][d], s_q_lo[g][d]);
     }
     if (tid < kTcMmaHeads) {
         s_m[tid] = -1.0e38f;
@@ -673,8 +695,10 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
     const int32_t* pt_row = page_table + int64_t(seq) * page_table_stride;
     const auto* kh2 = reinterpret_cast<const __half2*>(s_k);
     const auto* vh2 = reinterpret_cast<const __half2*>(s_v);
-    const auto* qh2 = reinterpret_cast<const __half2*>(s_q);
-    const auto* ph2 = reinterpret_cast<const __half2*>(s_p);
+    const auto* qh2 = reinterpret_cast<const __half2*>(s_q_hi);
+    const auto* ql2 = reinterpret_cast<const __half2*>(s_q_lo);
+    const auto* ph2 = reinterpret_cast<const __half2*>(s_p_hi);
+    const auto* pl2 = reinterpret_cast<const __half2*>(s_p_lo);
 
     mma::tile<16, 8, float> acc[kAccTiles];
     __syncthreads();
@@ -719,10 +743,12 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
             mma::tile<16, 8, float> part;
             for (int kk = warp; kk < kDimTiles; kk += kTcQkWarps) {
                 mma::tile<16, 8, __half2> a;
-                mma::tile<8, 8, __half2> b;
+                mma::tile<8, 8, __half2> b_hi;
+                mma::tile<8, 8, __half2> b_lo;
                 mma::load_ldmatrix(a, kh2 + kk * 8, kHalf2PerRow);
-                mma::load_ldmatrix(b, qh2 + kk * 8, kHalf2PerRow);
-                mma::mma(part, a, b);
+                mma::load_ldmatrix(b_hi, qh2 + kk * 8, kHalf2PerRow);
+                mma::load_ldmatrix(b_lo, ql2 + kk * 8, kHalf2PerRow);
+                mma_split_b(part, a, b_hi, b_lo);
             }
             float* dst = &s_qk[warp][0][0];
             dst[gid * kTcMmaHeads + 2 * tig] = part.x[0];
@@ -754,13 +780,24 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
 
-            const float m_old = s_m[h];
-            const float l_old = s_l[h];
+            // m and l are per head: lane h (cg == 0) loads them and broadcasts, so the read and the write of the same
+            // address never come from different lanes. That keeps racecheck clean without a warp barrier.
+            float m_old = 0.0f;
+            float l_old = 0.0f;
+            if (cg == 0) {
+                m_old = s_m[h];
+                l_old = s_l[h];
+            }
+            m_old = __shfl_sync(0xffffffffu, m_old, h);
+            l_old = __shfl_sync(0xffffffffu, l_old, h);
             if (mx <= -1.0e37f) { // no selected cell in this tile
-                s_alpha[h] = 1.0f;
+                if (cg == 0)      // the head's 4 lanes hold the same value; one store keeps racecheck clean
+                    s_alpha[h] = 1.0f;
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    s_p[h][cg + 4 * j] = __float2half(0.0f);
+                for (int j = 0; j < 4; ++j) {
+                    s_p_hi[h][cg + 4 * j] = __float2half(0.0f);
+                    s_p_lo[h][cg + 4 * j] = __float2half(0.0f);
+                }
             } else {
                 const float m_new = l_old > 0.0f ? fmaxf(m_old, mx) : mx;
                 const float alpha = l_old > 0.0f ? expf(m_old - m_new) : 0.0f;
@@ -770,22 +807,27 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
                     const int c = cg + 4 * j;
                     const float p = (s_pp[c] >= 0 && head_used) ? expf(sc[j] - m_new) : 0.0f;
                     sum += p;
-                    s_p[h][c] = __float2half(p);
+                    split_half(p, s_p_hi[h][c], s_p_lo[h][c]);
                 }
                 sum += __shfl_xor_sync(0xffffffffu, sum, 8);
                 sum += __shfl_xor_sync(0xffffffffu, sum, 16);
-                s_m[h] = m_new;
-                s_alpha[h] = alpha;
-                s_l[h] = l_old * alpha + sum;
+                if (cg == 0) { // the head's 4 lanes reduced to the same value; one store keeps racecheck clean
+                    s_m[h] = m_new;
+                    s_alpha[h] = alpha;
+                    s_l[h] = l_old * alpha + sum;
+                }
             }
         }
         __syncthreads();
 
-        // PV: out(16 dims x 8 heads) += V^T * P, one n-tile of 16 output dims per warp in each round.
+        // PV: out(16 dims x 8 heads) += V^T * P, one n-tile of 16 output dims per warp in each round. P is the fp32
+        // softmax result, split into f16 hi/lo so the rounding does not reach the output; V is exactly f16.
         const float a0 = s_alpha[2 * tig];
         const float a1 = s_alpha[2 * tig + 1];
-        mma::tile<8, 8, __half2> pb;
-        mma::load_ldmatrix(pb, ph2, kTcMmaHeads);
+        mma::tile<8, 8, __half2> pb_hi;
+        mma::tile<8, 8, __half2> pb_lo;
+        mma::load_ldmatrix(pb_hi, ph2, kTcMmaHeads);
+        mma::load_ldmatrix(pb_lo, pl2, kTcMmaHeads);
 #pragma unroll
         for (int s = 0; s < kAccTiles; ++s) {
             const int t = warp + s * kAttendWarps;
@@ -797,7 +839,7 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
             acc[s].x[3] *= a1;
             mma::tile<16, 8, __half2> va;
             mma::load_ldmatrix_trans(va, vh2 + t * 8, kHalf2PerRow);
-            mma::mma(acc[s], va, pb);
+            mma_split_b(acc[s], va, pb_hi, pb_lo);
         }
         __syncthreads();
     }

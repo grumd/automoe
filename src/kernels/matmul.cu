@@ -321,7 +321,8 @@ Status init() {
                  "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
         log_info("kernels: QSA attention takes the tensor-core kernel from {} tokens per step on Ampere and newer "
-                 "(measured crossover); fewer tokens keep the SIMT kernel",
+                 "(twice the decode/verify step ceiling of 8; the measured kernel crossover is below it); fewer "
+                 "tokens keep the SIMT kernel",
                  kQsaAttendTcMinTokens);
     });
     return {};

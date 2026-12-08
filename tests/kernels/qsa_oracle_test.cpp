@@ -314,17 +314,20 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
 
         const auto ref = cpu_gqa_fp64(q, k_rt, v_rt, sel_pos, sel_cnt, nq, n_sel_max, n_q_heads, n_kv_heads, head_dim);
         const Metrics m = compare_f32(got, ref);
-        // The tensor-core path rounds Q and the probabilities to f16 (K/V already are), so its floor against the
-        // fp64 reference is ~1e-4; QSA kernel parity against the SIMT path is tighter (kernel test).
-        const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
-        std::printf("[oracle] qsa_dense_equiv   ctx=%-4lld nq=%-2lld rel_rms=%.3e max_abs=%.3e | tc rel_rms=%.3e "
-                    "max_abs=%.3e\n",
-                    static_cast<long long>(ctx), static_cast<long long>(nq), m.rel_rms, m.max_abs, m_tc.rel_rms,
-                    m_tc.max_abs);
+        // The tensor-core path keeps Q and the probabilities in fp32 through an f16 hi/lo split (K/V are exactly f16
+        // in both paths), so against the fp64 reference it differs only by the fp32 accumulation order. Skipped below
+        // Ampere, where forcing the tensor-core path silently runs the SIMT kernel (`qsa.h`).
+        std::printf("[oracle] qsa_dense_equiv   ctx=%-4lld nq=%-2lld rel_rms=%.3e max_abs=%.3e",
+                    static_cast<long long>(ctx), static_cast<long long>(nq), m.rel_rms, m.max_abs);
         CHECK(m.rel_rms < 1e-5);
         CHECK(m.max_abs < 1e-4);
-        CHECK(m_tc.rel_rms < 1e-3);
-        CHECK(m_tc.max_abs < 1e-3);
+        if (gpu::current_device_info().cc_major >= 8) {
+            const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
+            std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
+            CHECK(m_tc.rel_rms < 2e-6);
+            CHECK(m_tc.max_abs < 1e-5);
+        }
+        std::printf("\n");
     }
 }
 
@@ -461,11 +464,15 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
 
     const auto ref = cpu_gqa_fp64(q, k_rt, v_rt, sel_pos, sel_cnt, nq, n_sel_max, n_q_heads, n_kv_heads, head_dim);
     const Metrics m = compare_f32(got, ref);
-    const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
-    std::printf("[oracle] qsa_sparse_8192   nq=4  rel_rms=%.3e max_abs=%.3e | tc rel_rms=%.3e max_abs=%.3e\n",
-                m.rel_rms, m.max_abs, m_tc.rel_rms, m_tc.max_abs);
+    std::printf("[oracle] qsa_sparse_8192   nq=4  rel_rms=%.3e max_abs=%.3e", m.rel_rms, m.max_abs);
     CHECK(m.rel_rms < 1e-5);
     CHECK(m.max_abs < 1e-4);
-    CHECK(m_tc.rel_rms < 1e-3);
-    CHECK(m_tc.max_abs < 1e-3);
+    // Skipped below Ampere: forcing the tensor-core path there silently runs the SIMT kernel (`qsa.h`).
+    if (gpu::current_device_info().cc_major >= 8) {
+        const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
+        std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
+        CHECK(m_tc.rel_rms < 2e-6);
+        CHECK(m_tc.max_abs < 1e-5);
+    }
+    std::printf("\n");
 }

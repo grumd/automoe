@@ -66,12 +66,13 @@ size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n
                                   int64_t n_sel_max);
 
 // Which QSA attention kernel to run. Auto takes the tensor-core kernel for prefill-sized steps and the SIMT kernel
-// otherwise; the other two force one path (kernel tests and A/B runs).
+// otherwise; the other two force one path (kernel tests and A/B runs). Forcing tensor_core is a no-op below Ampere,
+// where the f16 MMA does not exist and the SIMT kernel runs instead.
 enum class AttendPath { auto_select, simt, tensor_core };
 
-// Auto takes the tensor-core kernel from this many tokens on (Ampere+ only; the crossover is measured on the reference
-// GPU). Decode and verify steps (at most 8 tokens per sequence) stay on the SIMT kernel; the measured
-// kernel crossover is below them, but decode attention is out of this task's scope. Printed at startup.
+// Auto takes the tensor-core kernel from this many tokens on (Ampere+ only). The constant is step geometry, not a
+// measured crossover: it is twice the decode/verify step ceiling (8 tokens per sequence), so decode attention cannot
+// change with it. The kernel A/B measures the crossover below one token. Printed at startup.
 constexpr int64_t kQsaAttendTcMinTokens = 16;
 
 // Gather-based sparse GQA over the selected logical positions sel_pos [n_tokens, n_sel_max] (with optional per-token
