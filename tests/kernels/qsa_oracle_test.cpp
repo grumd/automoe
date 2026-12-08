@@ -628,7 +628,7 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
 TEST_CASE("QSA indexer score skips whole token tiles before the first live tile") {
     // 8,192 tokens at depth 0 with top_k = 2,048, so the select launches the score kernel with skip_if_le_blocks =
     // top_k / compress_ratio = 512: token tiles 0..255 (n_visible <= 512) exit at the skipped-tile continue and
-    // tile 256 (tokens 2,048..2,055, n_visible 512..513) is the first live tile. The persistent grid strides token
+    // tile 256 (tokens 2,048..2,055, n_visible 512..514) is the first live tile. The persistent grid strides token
     // tiles by Gx = min(1,024, 2 * SMs), so a CTA runs a skipped tile and then a live one (at Gx = 136: CTA 120 does
     // tiles 120 then 256). That is the geometry where the skipped-tile continue must not let the next tile's s_nv
     // write race the previous tile's read.
