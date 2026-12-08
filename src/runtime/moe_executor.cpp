@@ -385,6 +385,7 @@ struct MoeExecutor::Impl {
     std::array<std::optional<gpu::Event>, 2> buf_ready;
     std::array<std::optional<gpu::Event>, 2> buf_done;
     std::optional<gpu::Event> prefill_fence;
+    std::optional<gpu::Event> serial_event; // chains MoE calls across the two pipelined chunk streams
     size_t cache_bytes = 0;
     size_t max_cache_bytes = 0;
     uint64_t* stats = nullptr; // [layers.size()][3]
@@ -394,6 +395,8 @@ struct MoeExecutor::Impl {
 
     // Active double-buffered streaming state across layers of one forward pass.
     bool force_streamed = false;
+    bool force_routed = false;  // the two-chunk prefill pipeline: never use the streaming double buffer
+    bool prefill_serial = false; // serialise run() calls across the two pipeline streams
     bool stream_active = false;
     int stream_prefetched_layer = -1;
     int stream_prefetched_buf = 0;
@@ -640,6 +643,8 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         }
         AM_TRY(auto f, gpu::Event::create(device, /*timing=*/false));
         impl->prefill_fence.emplace(std::move(f));
+        AM_TRY(auto se, gpu::Event::create(device, /*timing=*/false));
+        impl->serial_event.emplace(std::move(se));
     }
 
     impl->max_cache_bytes = max_bytes_sum;
@@ -1131,6 +1136,11 @@ void MoeExecutor::set_prefill_streamed(bool streamed) {
     impl_->force_streamed = streamed;
 }
 
+void MoeExecutor::set_prefill_pipeline(bool pipeline) {
+    impl_->force_routed = pipeline;
+    impl_->prefill_serial = pipeline;
+}
+
 void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
     impl_->decode_use_cpu = use_cpu && impl_->cpu_pool != nullptr;
 }
@@ -1151,6 +1161,8 @@ void MoeExecutor::end_decode_step() {
 }
 
 void MoeExecutor::begin_prefill(int64_t n_tokens, cudaStream_t stream) {
+    if (impl_->force_routed)
+        return;
     const bool use_streamed = impl_->stream_buf_mapped && (impl_->force_streamed || n_tokens > impl_->stream_cutoff);
     if (!use_streamed || impl_->moe_layers.empty())
         return;
@@ -1183,6 +1195,10 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const int limit = max_tokens();
     if (n_tokens < 0 || n_tokens > limit)
         fatal("MoeExecutor::run: n_tokens {} out of range [0, {}]", n_tokens, limit);
+    if (impl_->prefill_serial) {
+        // One MoE call at a time: the two pipeline chunks share the prefill scratch and the cache tables.
+        impl_->serial_event->make_wait(stream);
+    }
 
     const CallScratch& sc = n_tokens <= impl_->max_decode_tokens ? impl_->decode_scratch : impl_->prefill_scratch;
     const ExpertStore::LayerBanks& b = impl_->store->host_banks(layer);
@@ -1196,7 +1212,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
 
     // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with hit-D2D + H2D misses).
     // Never mutates the decode expert cache tables.
-    if (impl_->stream_buf_mapped && (impl_->force_streamed || n_tokens > impl_->stream_cutoff)) {
+    if (!impl_->force_routed && impl_->stream_buf_mapped &&
+        (impl_->force_streamed || n_tokens > impl_->stream_cutoff)) {
         int cur = 0;
         if (impl_->stream_active && impl_->stream_prefetched_layer == layer) {
             cur = impl_->stream_prefetched_buf;
@@ -1252,6 +1269,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         impl_->buf_done_recorded[size_t(cur)] = true;
         kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                              out, n_tokens, top_k, n_embd, stream);
+        if (impl_->prefill_serial)
+            impl_->serial_event->record(stream);
         return;
     }
 
@@ -1312,6 +1331,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                              out, n_tokens, top_k, n_embd, stream);
     }
+    if (impl_->prefill_serial)
+        impl_->serial_event->record(stream);
 }
 
 MoeCacheStats MoeExecutor::stats(cudaStream_t stream) const {

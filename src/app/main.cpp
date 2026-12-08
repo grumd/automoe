@@ -59,6 +59,8 @@ struct Cli {
     uint64_t debug_cache_mib = 0;
     std::string debug_dump;
     bool debug_graphs = true;
+    bool debug_pipeline = true;
+    std::string debug_logit_dump;
     bool debug_autotune = true;
     std::optional<float> debug_decode_share; // nullopt = auto; < 0 = plain GPU-only arm
     std::optional<float> debug_routed_share; // nullopt = auto; < 0 = GPU-only routed prefill
@@ -104,6 +106,14 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             if (value != "on" && value != "off")
                 return am::make_error("--debug graphs={}: expected on or off", value);
             cli.debug_graphs = value == "on";
+        } else if (key == "logit-dump") {
+            if (value.empty())
+                return am::make_error("--debug logit-dump=FILE: the file is missing");
+            cli.debug_logit_dump = value;
+        } else if (key == "pipeline") {
+            if (value != "on" && value != "off")
+                return am::make_error("--debug pipeline={}: expected on or off", value);
+            cli.debug_pipeline = value == "on";
         } else if (key == "autotune") {
             if (value != "on" && value != "off")
                 return am::make_error("--debug autotune={}: expected on or off", value);
@@ -142,8 +152,9 @@ am::Status parse_debug(std::string_view list, Cli& cli) {
             cli.debug_cpu_threads = *n;
         } else {
             return am::make_error(
-                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, autotune=on|off, "
-                "decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, cpu-threads=N, prefix-cache=on|off)",
+                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, pipeline=on|off, "
+                "logit-dump=FILE, autotune=on|off, decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, "
+                "cpu-threads=N, prefix-cache=on|off)",
                 key);
         }
     }
@@ -340,6 +351,8 @@ int run(int argc, char** argv) {
                                            .cache_bytes = cli.debug_cache_mib << 20,
                                            .dump_dir = cli.debug_dump,
                                            .decode_graphs = cli.debug_graphs,
+                                           .prefill_pipeline = cli.debug_pipeline,
+                                           .logit_dump = cli.debug_logit_dump,
                                            .autotune = cli.debug_autotune,
                                            .decode_fetch_share = cli.debug_decode_share,
                                            .routed_fetch_share = cli.debug_routed_share,

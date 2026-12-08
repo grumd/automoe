@@ -67,6 +67,8 @@ struct ModelRuntime {
     uint64_t ple_wait_seq = 0;
     const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
     const TpComm* tp = nullptr;               // non-null when running TP=2
+    const TpComm* tp_b = nullptr;             // two-chunk prefill: the second chunk's communicator (TP=2 only)
+    cudaStream_t stream_b = nullptr;          // two-chunk prefill: the second chunk's stream (TP=2 only)
     VerifyScratch* verify_scratch = nullptr;  // non-null for non-mutating speculative verify
 };
 
@@ -103,14 +105,18 @@ public:
     // Releases any elastic prefill VirtualBuffer (caller must fence the stream first).
     void release_elastic();
     // Maps exact chunks in the elastic prefill buffer for `max_tokens` (0 releases all prefill chunks back to pool).
+    // With `split`, maps two half-size buffer sets (the two-chunk prefill pipeline) instead of one full-size set.
     // Caller must fence the stream before shrinking.
-    Status resize_prefill(int max_tokens);
+    Status resize_prefill(int max_tokens, bool split = false);
+    // Whether this model can run the two-chunk prefill pipeline at `n_tokens` (TP=2, every matmul decomposition is
+    // token-count invariant, and the halves preserve the per-layer state order). Consulted before resize_prefill().
+    bool pipeline_capable(int64_t n_tokens) const;
     // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
     size_t step_bytes(const StepLimits& limits) const;
     // Exact ChunkPool chunks needed for elastic prefill at `max_tokens` (0 if <= decode max_tokens, SIZE_MAX on error).
-    size_t prefill_chunks_for(int max_tokens) const;
+    size_t prefill_chunks_for(int max_tokens, bool split = false) const;
     // Exact ChunkPool chunks needed for elastic prefill at `limits` (without reserving); SIZE_MAX on error.
-    size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes) const;
+    size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const;
     size_t mapped_prefill_bytes() const;
     size_t fixed_step_bytes() const;
 

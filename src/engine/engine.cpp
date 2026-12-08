@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -153,6 +154,7 @@ struct Engine::Impl {
         std::optional<StateSlots> states;
         std::optional<MoeExecutor> moe;
         std::optional<gpu::Stream> stream;
+        std::optional<gpu::Stream> stream_b; // two-chunk prefill: the second chunk's stream (TP=2 only)
         std::optional<gpu::Event> step_done;
         std::vector<gpu::Graph> decode_graphs;        // plain arm: [bucket * max_seqs + (n - 1)]
         std::vector<gpu::Graph> decode_split_graphs;  // CPU-split arm (1-GPU only)
@@ -180,6 +182,7 @@ struct Engine::Impl {
     // cpu_pool and tp outlive ranks (~MoeExecutor unbinds from cpu_pool; models reference tp).
     std::optional<CpuMoePool> cpu_pool;
     std::optional<TpComm> tp;
+    std::optional<TpComm> tp_b; // the second stream's communicator (two-chunk prefill)
     std::vector<Rank> ranks;
     std::optional<PrefixCache> cache;              // nullopt with --debug prefix-cache=off
     std::optional<gpu::DeviceBuffer> sampler_dev;  // [max_seqs] params, then the sampler workspace (rank 0)
@@ -230,8 +233,11 @@ struct Engine::Impl {
     Rank& r0() { return ranks[0]; }
     const Rank& r0() const { return ranks[0]; }
     void sync_all_streams() {
-        for (Rank& rk : ranks)
+        for (Rank& rk : ranks) {
+            if (rk.stream_b)
+                rk.stream_b->sync();
             rk.stream->sync();
+        }
     }
     int alloc_kv_page() {
         const int id = r0().kv->allocate();
@@ -293,6 +299,10 @@ struct Engine::Impl {
     bool last_was_prefill = false;
     int cur_prefill_tokens = 0;
     bool cur_prefill_streamed = false;
+    bool cur_prefill_split = false;
+    bool pipeline_enabled = true; // --debug pipeline=off
+    std::string logit_dump;       // --debug logit-dump=FILE
+    const float* last_logits = nullptr; // rank 0's logits row from the last eager step
     std::vector<Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
     std::vector<int32_t> step_prev;
@@ -313,6 +323,8 @@ struct Engine::Impl {
                 .ple_wait_seq = ple_wait_seq,
                 .ple_prefetched_raw = ple_ptr,
                 .tp = tp ? &*tp : nullptr,
+                .tp_b = tp_b ? &*tp_b : nullptr,
+                .stream_b = rk.stream_b ? rk.stream_b->get() : nullptr,
                 .verify_scratch = (verify && rk.verify_scratch) ? &*rk.verify_scratch : nullptr};
     }
     // The MTP block's services on every rank: no PLE read-ahead and no verify scratch.
@@ -411,10 +423,11 @@ struct Engine::Impl {
     Status warm_up(int max_context, int warm_prefill, bool warm_stream);
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
-    size_t prefill_workspace_chunks(int chunk_tokens, bool streamed) const;
+    size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
+    bool want_prefill_split(int chunk_tokens) const;
     int choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
                              bool allow_probe = false);
-    Status prepare_prefill_workspace(int chunk_tokens, bool streamed);
+    Status prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split);
     void return_prefill_workspace();
     void record_snapshot();
     bool ensure_elastic_capacity(int needed_pages, int needed_slots);
@@ -498,6 +511,8 @@ Status Engine::Impl::enqueue_step(size_t r, const StepShape& shape, int n_sample
                                   const ModelRuntime& rt) {
     Rank& rk = ranks[r];
     AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), r == 0 ? dump : nullptr));
+    if (r == 0)
+        last_logits = logits;
     if (r == 0 && n_sampled > 0) {
         gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *rk.stream);
         kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
@@ -944,12 +959,22 @@ size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
     return lo;
 }
 
-size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed) const {
-    const size_t mc = r0().model->prefill_chunks_for(chunk_tokens);
+size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const {
+    const size_t mc = r0().model->prefill_chunks_for(chunk_tokens, split);
     const size_t ec = r0().moe->prefill_chunks_for(chunk_tokens, streamed);
     if (mc == SIZE_MAX || ec == SIZE_MAX)
         return SIZE_MAX;
     return mc + ec;
+}
+
+// Whether this prefill chunk runs as two token halves, one layer apart (TP=2 only). The model rejects sizes whose
+// split would change a kernel's decomposition; the engine only splits the full solo chunk, not concurrent-cap chunks.
+bool Engine::Impl::want_prefill_split(int chunk_tokens) const {
+    if (ranks.size() != 2 || !dump_dir.empty() || !pipeline_enabled)
+        return false;
+    if (chunk_tokens <= 0 || chunk_tokens != plan.max_chunk || chunk_tokens > prefill_max_tokens)
+        return false;
+    return r0().model->pipeline_capable(chunk_tokens);
 }
 
 // Chooses the largest prefill chunk of [start, end) up to min(remaining, cap) that fits free chunks plus borrowable
@@ -967,7 +992,9 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
     const size_t borrowable = cur_cache > floor_chunks ? cur_cache - floor_chunks : 0;
     const size_t avail = cur_pf + r0().chunk_pool->free_chunks() + borrowable;
 
-    const auto try_size = [&](int t, bool streamed) { return prefill_workspace_chunks(t, streamed) <= avail; };
+    const auto try_size = [&](int t, bool streamed) {
+        return prefill_workspace_chunks(t, streamed, want_prefill_split(t)) <= avail;
+    };
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
     // copying all experts through the streaming double buffer on every chunk.
@@ -1009,10 +1036,10 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
 }
 
 // Maps elastic prefill workspace for (chunk_tokens, streamed), borrowing from expert cache (down to floor) if needed.
-Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed) {
-    if (chunk_tokens == cur_prefill_tokens && streamed == cur_prefill_streamed)
+Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split) {
+    if (chunk_tokens == cur_prefill_tokens && streamed == cur_prefill_streamed && split == cur_prefill_split)
         return {};
-    const size_t need = prefill_workspace_chunks(chunk_tokens, streamed);
+    const size_t need = prefill_workspace_chunks(chunk_tokens, streamed, split);
     if (need == SIZE_MAX)
         return make_error("elastic: prefill workspace size for {} tokens is invalid", chunk_tokens);
 
@@ -1024,6 +1051,7 @@ Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed) 
     }
     cur_prefill_tokens = 0;
     cur_prefill_streamed = false;
+    cur_prefill_split = false;
 
     const size_t free = r0().chunk_pool->free_chunks();
     if (need > free) {
@@ -1041,11 +1069,18 @@ Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed) 
         }
     }
     for (Rank& rk : ranks) {
-        AM_CHECK(rk.model->resize_prefill(chunk_tokens));
+        AM_CHECK(rk.model->resize_prefill(chunk_tokens, split));
         AM_CHECK(rk.moe->resize_prefill(chunk_tokens, streamed));
     }
     cur_prefill_tokens = chunk_tokens;
     cur_prefill_streamed = streamed;
+    cur_prefill_split = split;
+    if (split) {
+        const size_t single = prefill_workspace_chunks(chunk_tokens, streamed, false);
+        log_info("engine: prefill pipeline: two {} token chunks on two streams, one layer apart ({} of {} pool chunks; "
+                 "{} unchunked)",
+                 chunk_tokens / 2, need, r0().chunk_pool->total_chunks(), single);
+    }
     record_snapshot();
     return {};
 }
@@ -1063,6 +1098,7 @@ void Engine::Impl::return_prefill_workspace() {
     }
     cur_prefill_tokens = 0;
     cur_prefill_streamed = false;
+    cur_prefill_split = false;
 
     const size_t chunk = r0().chunk_pool->chunk_bytes();
     const size_t kv_chunks = r0().kv->mapped_bytes() / chunk;
@@ -1587,13 +1623,14 @@ void Engine::Impl::prefill_step(Sequence& s) {
         finish(s, FinishReason::Length);
         return;
     }
+    const bool split = want_prefill_split(n);
     // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
     // prefill workspace borrows from the expert cache).
     const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
     if (tip_here && s.tip_slot < 0)
         s.tip_slot = take_slot();
     const bool hook = tip_here && s.tip_slot >= 0;
-    if (Status st = prepare_prefill_workspace(n, streamed); !st) {
+    if (Status st = prepare_prefill_workspace(n, streamed, split); !st) {
         log_error("engine: prefill workspace resize failed: {}", st.error().message);
         finish(s, FinishReason::Error, st.error().message);
         return;
@@ -1650,6 +1687,15 @@ void Engine::Impl::prefill_step(Sequence& s) {
         log_error("engine: prefill step failed: {}", ids.error().message);
         finish(s, FinishReason::Error, ids.error().message);
         return;
+    }
+    if (last && !logit_dump.empty() && last_logits != nullptr) {
+        std::vector<float> row(static_cast<size_t>(n_vocab));
+        gpu::copy_async(row.data(), last_logits, row.size() * sizeof(float), *r0().stream);
+        r0().stream->sync();
+        std::ofstream out(logit_dump, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(row.data()), std::streamsize(row.size() * sizeof(float)));
+        if (!out)
+            log_warn("engine: could not write the logit dump to {}", logit_dump);
     }
     s.n_done += n;
     if (use_mtp && s.mtp_slot >= 0) {
@@ -2085,9 +2131,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const Qwen4Config& c = m.r0().model->config();
     if (tp_size == 2) {
         // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
-        // peer add into its next kernel instead of a separate pass.
-        AM_TRY(TpComm comm, TpComm::create(devs, int64_t(o.max_chunk) * int64_t(c.n_embd)));
+        // peer add into its next kernel instead of a separate pass. Sized for the largest chunk the scheduler can
+        // hand over; the second context serves the pipeline's second chunk (half a chunk per call).
+        const int64_t stage_elems = int64_t(o.max_chunk) * int64_t(c.n_embd);
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems));
         m.tp.emplace(std::move(comm));
+        AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
+        m.tp_b.emplace(std::move(comm_b));
     }
     m.n_vocab = c.n_vocab;
     m.n_prev = std::max(0, c.ple_ngram - 1);
@@ -2220,6 +2270,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         Rank& rk = m.ranks[r];
         AM_TRY(gpu::Stream stream, gpu::Stream::create(rk.device));
         rk.stream.emplace(std::move(stream));
+        if (m.ranks.size() == 2) {
+            AM_TRY(gpu::Stream stream_b, gpu::Stream::create(rk.device));
+            rk.stream_b.emplace(std::move(stream_b));
+        }
         AM_TRY(gpu::Event done, gpu::Event::create(rk.device, /*timing=*/false));
         rk.step_done.emplace(std::move(done));
         if (m.verify_max_w > 1) {
@@ -2246,6 +2300,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
+    m.pipeline_enabled = o.prefill_pipeline;
+    m.logit_dump = o.logit_dump;
     m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
     m.routed_use_cpu = tp_size == 1 && o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
     if (tp_size == 1 && m.r0().store->layer_end() > 0) {
@@ -2300,6 +2356,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         }
         if (m.tp)
             m.tp->set_rank0_logits(m.r0().model->logits_ptr());
+        if (m.tp_b)
+            m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
         AM_CHECK(m.warm_up(est_max_context, warm_prefill, warm_stream));
         std::vector<int64_t> free_with_graphs(devs.size());
         for (size_t r = 0; r < devs.size(); ++r) {
@@ -2459,6 +2517,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     }
     if (m.tp)
         m.tp->set_rank0_logits(m.r0().model->logits_ptr());
+    if (m.tp_b)
+        m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
     if (o.prefix_cache) {
         AM_TRY(const uint64_t available, available_ram_bytes());
         plan.ram_tier = std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
@@ -2605,8 +2665,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     // 10. Finalize and log the memory plan (per GPU when TP=2).
     plan.kv = m.r0().kv->mapped_bytes();
     plan.states = m.r0().states->mapped_bytes();
+    const size_t p2p_bytes = (m.tp ? m.tp->device_bytes() : 0) + (m.tp_b ? m.tp_b->device_bytes() : 0);
     plan.workspace = m.r0().model->fixed_step_bytes() + m.r0().moe->scratch_bytes() + m.sampler_dev->bytes() +
-                     (m.tp ? m.tp->device_bytes() : 0) + verify_scratch_bytes + m.r0().kv->tier_vram_bytes();
+                     p2p_bytes + verify_scratch_bytes + m.r0().kv->tier_vram_bytes();
     plan.cache = m.r0().moe->cache_bytes();
     plan.cache_mapped = m.r0().moe->mapped_cache_bytes();
     const int64_t used_final = used();
@@ -2637,7 +2698,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              "workspace is elastic)",
              mib(int64_t(plan.workspace)), cap, plan.max_context, mib(int64_t(m.r0().model->fixed_step_bytes())),
              mib(int64_t(m.r0().moe->scratch_bytes())), mib(int64_t(m.sampler_dev->bytes())),
-             mib(int64_t(m.tp ? m.tp->device_bytes() : 0)));
+             mib(int64_t(p2p_bytes)));
     if (m.use_graphs)
         log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
                  mib(int64_t(plan.graphs)));

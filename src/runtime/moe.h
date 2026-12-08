@@ -145,6 +145,9 @@ public:
     int stream_cutoff() const;
     // Forces double-buffered streaming on the next prefill step (e.g. when CutoffTuner probes streamed below cutoff).
     void set_prefill_streamed(bool streamed);
+    // Two-chunk prefill pipeline: take the routed path (no streaming double buffer) and serialise MoE calls across the
+    // two streams. Set around the pipelined step only.
+    void set_prefill_pipeline(bool pipeline);
     // Selects whether decode steps (n_tokens <= max_decode_tokens) enqueue the CPU-split arm or plain arm.
     void set_decode_use_cpu(bool use_cpu);
     // Prepares the CPU mailbox(es) for a step (`step_seq` >= 1) and wakes the CPU pool if `use_cpu` is true.

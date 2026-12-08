@@ -22,6 +22,7 @@ struct GemmArgs {
     int64_t n_tokens;
     int64_t stride_row_w; // in elements
     bool tensor_cores;    // BF16 on the mma kernel (Ampere+ only); else the SIMT kernel
+    int64_t config_tokens = 0; // 0 = n_tokens; otherwise only picks the tile config (same tile shapes, per-row output)
 };
 
 void gemm(const GemmArgs& args, cudaStream_t stream);

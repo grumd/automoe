@@ -80,6 +80,8 @@ struct EngineOptions {
     uint64_t cache_bytes = 0;          // --debug cache-mib: cap expert cache instead of using all remaining chunks
     std::string dump_dir = {};         // --debug dump: each step's activations (Qwen4::forward's dump_dir); eager
     bool decode_graphs = true;         // --debug graphs=off: decode steps run eagerly, for A/B
+    bool prefill_pipeline = true;      // --debug pipeline=off: no two-chunk prefill pipeline, for A/B
+    std::string logit_dump = {};       // --debug logit-dump=FILE: write the last prefill logits row (A/B, tests)
     bool autotune = true;              // --debug autotune=off: disable startup probe and online A/B tuners
     std::optional<float> decode_fetch_share = std::nullopt; // --debug decode-share=plain|<0..1>: nullopt = auto
     std::optional<float> routed_fetch_share = std::nullopt; // --debug routed-share=gpu|<0..1>: nullopt = auto

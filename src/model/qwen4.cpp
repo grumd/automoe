@@ -227,6 +227,13 @@ struct StepScratch {
     std::optional<gpu::PinnedBuffer> host;
     StepBuffers b;
     StepBuffers prefill_b;
+    // The two-chunk prefill pipeline: two half-size buffer sets in prefill_device, one per chunk, plus their metadata
+    // staging (the PLE rows stay one full-chunk buffer, offset per half).
+    std::array<StepBuffers, 2> prefill_split;
+    int prefill_split_tokens = 0; // tokens per half (0 when the pipeline is not mapped)
+    std::optional<gpu::PinnedBuffer> pipeline_meta_host;
+    std::vector<gpu::Event> layer_events; // per-rank: A's layer l done, B's layer l waits
+    std::optional<gpu::Event> pipeline_done; // B's stream, joined into the step stream
     std::vector<int64_t> ple_row_ids;
 
     // Fence protecting pinned host buffers (meta_host, ple_raw) across back-to-back async calls
@@ -251,6 +258,7 @@ struct StepMeta {
     const int32_t* d_page_table = nullptr;
     int snapshot_slot = -1;
     int64_t snapshot_tokens = -1;
+    int64_t sched_tokens = 0; // matmul launch-config hint (the unsplit chunk's token count; 0 = this step's T)
 };
 
 // Matmul workspaces cover every call with up to n_tokens tokens (kernels.h).
@@ -500,6 +508,7 @@ struct Qwen4::Impl {
     Result<const StepBuffers*> select_buffers(const StepShape& shape, bool need_logits) const;
     Result<StepShape> stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits, bool skip_ple = false);
     StepMeta upload_meta(const StepBuffers& b, const StepShape& shape, cudaStream_t stream);
+    Result<const float*> enqueue_pipelined(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream);
     void run_ple(const StepBuffers& b, int il, int ple_idx, const ModelRuntime& rt, const StepMeta& meta,
                  float* residual, cudaStream_t stream, ActivationDumper* dumper);
     void run_layer(const StepBuffers& b, int il, const LayerConfig& lc, const LayerWeights& lw, int gdn_idx,
@@ -524,8 +533,14 @@ Result<const StepBuffers*> Qwen4::Impl::select_buffers(const StepShape& shape, b
         (!need_logits || n_out <= lim.max_logit_rows))
         return &scratch.b;
     const StepLimits& plim = scratch.prefill_max_limits;
-    if (scratch.prefill_mapped_tokens > 0 && T <= scratch.prefill_mapped_tokens && shape.n_seqs <= plim.max_seqs &&
-        shape.max_context <= plim.max_context && (!need_logits || n_out <= plim.max_logit_rows))
+    const auto fits_prefill = [&](int64_t cap) {
+        return cap > 0 && T <= cap && shape.n_seqs <= plim.max_seqs && shape.max_context <= plim.max_context &&
+               (!need_logits || n_out <= plim.max_logit_rows);
+    };
+    if (scratch.prefill_split_tokens > 0 && scratch.prefill_split_tokens * 2 >= T &&
+        fits_prefill(scratch.prefill_mapped_tokens))
+        return &scratch.prefill_split[0];
+    if (scratch.prefill_mapped_tokens > 0 && fits_prefill(scratch.prefill_mapped_tokens))
         return &scratch.prefill_b;
     return make_error("Qwen4::forward: the step ({} tokens, {} sequences, context {}, {} logit rows) exceeds the "
                       "reserved limits (decode {}, {}, {}, {}; mapped prefill {})",
@@ -694,6 +709,28 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             AM_CHECK(rt->ple_rows->gather(scratch.ple_row_ids, scratch.b.ple_raw));
         }
     }
+
+    // Two-chunk prefill: stage each half's metadata into its own staging area. The PLE rows stay one full-chunk
+    // buffer (each half's StepBuffers points at its own offset).
+    const int64_t half = scratch.prefill_split_tokens;
+    if (half > 0 && n_seqs == 1 && T == 2 * half) {
+        const SeqSlice& sl = plan.seqs[0];
+        const int64_t split_pt_stride = scratch.max_pages;
+        for (int i = 0; i < 2; ++i) {
+            int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
+            layout_meta(scratch.prefill_split[size_t(i)].meta_host, half, 1, split_pt_stride, &tok, &pos, &seq,
+                        &slot, &pt);
+            std::memcpy(tok, plan.tokens.data() + size_t(i) * size_t(half), size_t(half) * sizeof(int32_t));
+            std::fill_n(pt, size_t(split_pt_stride), int32_t(0));
+            for (int64_t j = 0; j < half; ++j) {
+                pos[j] = int32_t(sl.start_pos + int64_t(i) * half + j);
+                seq[j] = 0;
+            }
+            slot[0] = sl.state_slot;
+            if (!sl.kv_pages.empty())
+                std::memcpy(pt, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
+        }
+    }
     return shape;
 }
 
@@ -739,8 +776,8 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
         dumper->write_f32("ple_embd", b.ple_embd, {int64_t(n_heads) * c.ple_head_dim, T, 1, 1}, stream);
 
     const kernels::Workspace ws{b.ws, b.ws_bytes};
-    kernels::matmul(pw.key.view(), b.ple_embd, b.ple_key, T, ws, stream);
-    kernels::matmul(pw.value.view(), b.ple_embd, b.ple_val, T, ws, stream);
+    kernels::matmul(pw.key.view(), b.ple_embd, b.ple_key, T, ws, stream, meta.sched_tokens);
+    kernels::matmul(pw.value.view(), b.ple_embd, b.ple_val, T, ws, stream, meta.sched_tokens);
     kernels::rms_norm(b.ple_key, pw.norm_key.f32(), b.ple_key, T * hc, c.n_embd, hc, c.rms_eps, stream);
     kernels::rms_norm(residual, pw.norm_query.f32(), b.ple_qry, T * hc, c.n_embd, hc, c.rms_eps, stream);
     kernels::ple_gate(b.ple_key, b.ple_qry, b.ple_val, b.ple_gated, nullptr, T, hc, c.n_embd, stream);
@@ -768,13 +805,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     const int64_t hc_rank = c.hc_rank;
     const float inv_hc = 1.0f / float(hc);
     const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const auto mm = [&](const kernels::WeightView& w, const float* x, float* y, int64_t n) {
+        kernels::matmul(w, x, y, n, ws, stream, meta.sched_tokens);
+    };
 
     // 1. Attention HC mix
     if (!have_pre_norm)
         kernels::rms_norm(residual, lw.hc_attn.norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream);
-    kernels::matmul(lw.hc_attn.down_inject.view(), b.xn, b.hc_down_inj, T, ws, stream);
+    mm(lw.hc_attn.down_inject.view(), b.xn, b.hc_down_inj, T);
     kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream);
-    kernels::matmul(lw.hc_attn.up.view(), b.hc_lo, b.hc_gate, T, ws, stream);
+    mm(lw.hc_attn.up.view(), b.hc_lo, b.hc_gate, T);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
 
     // 2. Token mixer (GDN or QSA)
@@ -786,8 +826,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t conv_dim = 2 * key_dim + value_dim;
         const int64_t qkvz_stride = conv_dim + value_dim;
 
-        kernels::matmul(gw.qkv_gate.view(), b.x, b.gdn_qkvz, T, ws, stream);
-        kernels::matmul(gw.beta_alpha.view(), b.x, b.gdn_ba, T, ws, stream);
+        mm(gw.qkv_gate.view(), b.x, b.gdn_qkvz, T);
+        mm(gw.beta_alpha.view(), b.x, b.gdn_ba, T);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
         float* conv_snap = meta.snapshot_slot < 0 ? nullptr
@@ -839,21 +879,23 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         z_ep.gate_group_stride = qkvz_stride;
         kernels::rms_norm(b.gdn_out, gw.norm.f32(), b.gdn_normed, T * c.ssm_n_v_head, c.ssm_state, 1, c.rms_eps, z_ep,
                           stream);
-        kernels::matmul(gw.out.view(), b.gdn_normed, b.blk_out, T, ws, stream);
-        mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
+        mm(gw.out.view(), b.gdn_normed, b.blk_out, T);
+        const float* mix_peer =
+            rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr)
             dumper->write_f32(std::format("linear_attn_out-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
+        mixer_peer = mix_peer;
     } else {
         const QsaWeights& qw = lw.qsa;
         const int64_t page_tokens = rt.kv->geometry().page_tokens;
         const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
         const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
 
-        kernels::matmul(qw.q.view(), b.x, b.qsa_qg, T, ws, stream);
-        kernels::matmul(qw.k.view(), b.x, b.qsa_k, T, ws, stream);
-        kernels::matmul(qw.v.view(), b.x, b.qsa_v, T, ws, stream);
-        kernels::matmul(qw.index_q.view(), b.x, b.qsa_idx_q, T, ws, stream);
-        kernels::matmul(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T, ws, stream);
+        mm(qw.q.view(), b.x, b.qsa_qg, T);
+        mm(qw.k.view(), b.x, b.qsa_k, T);
+        mm(qw.v.view(), b.x, b.qsa_v, T);
+        mm(qw.index_q.view(), b.x, b.qsa_idx_q, T);
+        mm(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T);
 
         // Q norm (strided across interleaved [q | gate] per head) + RoPE
         kernels::RmsNormEpilogue q_ep{};
@@ -909,7 +951,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         // Output gate (strided gate from [q | gate] per head) + output projection
         kernels::sigmoid_mul(b.qsa_attn_out, b.qsa_qg + c.head_dim, b.qsa_attn_out, T * c.n_head, c.head_dim,
                              2 * c.head_dim, stream);
-        kernels::matmul(qw.out.view(), b.qsa_attn_out, b.blk_out, T, ws, stream);
+        mm(qw.out.view(), b.qsa_attn_out, b.blk_out, T);
         mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr)
             dumper->write_f32(std::format("attn_output-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
@@ -922,24 +964,24 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         dumper->write_f32(std::format("hc_combine-{}", il), residual, {c.n_embd, hc, T, 1}, stream);
 
     // 4. FFN HC mix
-    kernels::matmul(lw.hc_ffn.down_inject.view(), b.xn, b.hc_down_inj, T, ws, stream);
+    mm(lw.hc_ffn.down_inject.view(), b.xn, b.hc_down_inj, T);
     kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream);
-    kernels::matmul(lw.hc_ffn.up.view(), b.hc_lo, b.hc_gate, T, ws, stream);
+    mm(lw.hc_ffn.up.view(), b.hc_lo, b.hc_gate, T);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
 
     // 5. MoE FFN (257-row router + shared scale, shared expert, routed experts + combine)
     const FfnWeights& fw = lw.ffn;
-    kernels::matmul(fw.router_and_shared_scale(), b.x, b.router_all, T, ws, stream);
+    mm(fw.router_and_shared_scale(), b.x, b.router_all, T);
     int32_t* ids_dst = router_ids_out != nullptr ? router_ids_out : b.topk_ids;
     float* w_dst = router_weights_out != nullptr ? router_weights_out : b.topk_weights;
     kernels::router_topk(b.router_all, ids_dst, w_dst, T, c.n_expert, c.n_expert_used, c.n_expert + 1, stream);
     if (dumper != nullptr)
         dumper->write_i32(std::format("ffn_moe_topk-{}", il), ids_dst, {c.n_expert_used, T, 1, 1}, stream);
 
-    kernels::matmul(fw.shared_gate.view(), b.x, b.sh_gate, T, ws, stream);
-    kernels::matmul(fw.shared_up.view(), b.x, b.sh_up, T, ws, stream);
+    mm(fw.shared_gate.view(), b.x, b.sh_gate, T);
+    mm(fw.shared_up.view(), b.x, b.sh_up, T);
     kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream);
-    kernels::matmul(fw.shared_down.view(), b.sh_act, b.sh_out, T, ws, stream);
+    mm(fw.shared_down.view(), b.sh_act, b.sh_out, T);
 
     rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1);
     const float* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
@@ -971,9 +1013,9 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
 
     if (!have_pre_norm)
         kernels::rms_norm(residual, hc_norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream);
-    kernels::matmul(hc_down.view(), b.xn, b.hc_lo, T, ws, stream);
+    kernels::matmul(hc_down.view(), b.xn, b.hc_lo, T, ws, stream, meta.sched_tokens);
     kernels::hc_down_silu(b.hc_lo, c.hc_rank, b.hc_lo, c.hc_rank, inv_hc, T, stream);
-    kernels::matmul(hc_up.view(), b.hc_lo, b.hc_gate, T, ws, stream);
+    kernels::matmul(hc_up.view(), b.hc_lo, b.hc_gate, T, ws, stream, meta.sched_tokens);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
     if (dumper != nullptr)
         dumper->write_f32("result_norm", b.x, {c.n_embd, T, 1, 1}, stream);
@@ -1002,6 +1044,117 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
     if (dumper != nullptr)
         dumper->write_f32("result_output", b.logits, {c.n_vocab, meta.n_out, 1, 1}, stream);
     return b.logits;
+}
+
+// Two token chunks of one prefill step, one layer apart, on two streams. A's layer l runs first, then B's layer l-1
+// waits for A's layer l-1's state (GDN, KV) and runs while A's layer l (including its all-reduce) is on the wire.
+// Every buffer is per chunk, so only the layer state, the KV pages and the MoE executor are shared; the executor
+// serialises its calls and takes the routed path (no streaming double buffer) for this step.
+Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, const ModelRuntime& rt,
+                                                    cudaStream_t stream) {
+    StepScratch& s = scratch;
+    if (shape.n_seqs != 1 || s.prefill_split_tokens <= 0 ||
+        shape.n_seq_tokens != 2 * s.prefill_split_tokens)
+        return make_error("Qwen4::enqueue_pipelined: step ({} seqs, {} tokens) does not fit the split buffers ({} per "
+                          "half)",
+                          shape.n_seqs, shape.n_seq_tokens, s.prefill_split_tokens);
+    if (rt.stream_b == nullptr || rt.tp == nullptr || rt.tp_b == nullptr)
+        return make_error("Qwen4::enqueue_pipelined: TP=2 needs a second stream and communicator");
+    const Qwen4Config& c = config;
+    const Qwen4Weights& w = weights;
+    const int64_t half = s.prefill_split_tokens;
+    if (s.layer_events.size() < size_t(c.n_layer) || !s.pipeline_done)
+        return make_error("Qwen4::enqueue_pipelined: pipeline events were not reserved");
+    const StepBuffers& ba = s.prefill_split[0];
+    const StepBuffers& bb = s.prefill_split[1];
+    const cudaStream_t stream_b = rt.stream_b;
+
+    StepShape sa = shape;
+    sa.n_seq_tokens = int(half);
+    StepShape sb = shape;
+    sb.n_seq_tokens = int(half);
+    const int64_t snap = shape.snapshot_slot >= 0 ? shape.snapshot_tokens : -1;
+    sa.snapshot_slot = snap > 0 && snap <= half ? shape.snapshot_slot : -1;
+    sa.snapshot_tokens = sa.snapshot_slot >= 0 ? snap : -1;
+    sb.snapshot_slot = snap > half ? shape.snapshot_slot : -1;
+    sb.snapshot_tokens = sb.snapshot_slot >= 0 ? snap - half : -1;
+
+    StepMeta ma = upload_meta(ba, sa, stream);
+    StepMeta mb = upload_meta(bb, sb, stream_b);
+    ma.sched_tokens = 2 * half;
+    mb.sched_tokens = 2 * half;
+
+    // Per-layer constants: mixer indices, whether the mixer itself consumes a pre-normalized residual, and the norm
+    // fused into the previous layer's combine.
+    std::vector<int> gdn_of(size_t(c.n_layer)), qsa_of(size_t(c.n_layer)), ple_of(size_t(c.n_layer));
+    std::vector<const float*> next_gamma(size_t(c.n_layer));
+    std::vector<bool> have_pre_norm(size_t(c.n_layer));
+    int gdn = 0, qsa = 0, ple = 0;
+    for (int il = 0; il < c.n_layer; ++il) {
+        gdn_of[size_t(il)] = gdn;
+        qsa_of[size_t(il)] = qsa;
+        ple_of[size_t(il)] = ple;
+        if (c.layers[size_t(il)].mixer == MixerKind::Gdn)
+            ++gdn;
+        else
+            ++qsa;
+        if (c.layers[size_t(il)].ple)
+            ++ple;
+        have_pre_norm[size_t(il)] = il > 0 && !c.layers[size_t(il)].ple;
+        if (il + 1 < c.n_layer)
+            next_gamma[size_t(il)] =
+                c.layers[size_t(il + 1)].ple ? nullptr : w.layers[size_t(il + 1)].hc_attn.norm.f32();
+        else
+            next_gamma[size_t(il)] = w.global.output_hc_norm.f32();
+    }
+
+    ModelRuntime ra = rt;
+    ra.stream_b = nullptr;
+    ra.tp_b = nullptr;
+    ModelRuntime rb = rt;
+    rb.stream_b = nullptr;
+    rb.tp = rt.tp_b;
+    rb.tp_b = nullptr;
+    if (rt.ple_prefetched_raw != nullptr) {
+        const size_t half_ple = size_t(half) * size_t(c.ple_n_heads()) * size_t(s.ple_row_bytes);
+        rb.ple_prefetched_raw = static_cast<const std::byte*>(rt.ple_prefetched_raw) + half_ple;
+    }
+
+    const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
+    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, ma.d_tokens,
+                      half, ba.x, stream);
+    kernels::hc_init(ba.x, ba.residual, c.n_embd, c.hc_count, half, stream);
+    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, mb.d_tokens,
+                      half, bb.x, stream_b);
+    kernels::hc_init(bb.x, bb.residual, c.n_embd, c.hc_count, half, stream_b);
+
+    const auto run_one = [&](const StepBuffers& b, const StepMeta& meta, const ModelRuntime& r, cudaStream_t st,
+                             int il) {
+        if (c.layers[size_t(il)].ple)
+            run_ple(b, il, ple_of[size_t(il)], r, meta, b.residual, st, nullptr);
+        run_layer(b, il, c.layers[size_t(il)], w.layers[size_t(il)], gdn_of[size_t(il)], qsa_of[size_t(il)], r, meta,
+                  b.residual, have_pre_norm[size_t(il)], next_gamma[size_t(il)], st, nullptr, nullptr, nullptr);
+    };
+
+    rt.moe->set_prefill_pipeline(true);
+    for (int il = 0; il < c.n_layer; ++il) {
+        run_one(ba, ma, ra, stream, il);
+        s.layer_events[size_t(il)].record(stream);
+        if (il >= 1) {
+            s.layer_events[size_t(il - 1)].make_wait(stream_b);
+            run_one(bb, mb, rb, stream_b, il - 1);
+        }
+    }
+    s.layer_events[size_t(c.n_layer - 1)].make_wait(stream_b);
+    run_one(bb, mb, rb, stream_b, c.n_layer - 1);
+    const float* logits =
+        run_head(bb, mb, bb.residual, /*have_pre_norm=*/true, w.global.output_hc_norm, w.global.output_hc_down,
+                 w.global.output_hc_up, &rb, stream_b, nullptr);
+    s.pipeline_done->record(stream_b);
+    s.pipeline_done->make_wait(stream);
+    rt.moe->set_prefill_pipeline(false);
+    last_residual_dev = bb.residual;
+    return logits;
 }
 
 namespace {
@@ -1344,21 +1497,31 @@ size_t Qwen4::step_bytes(const StepLimits& limits) const {
     return sizes ? sizes.value().first : SIZE_MAX;
 }
 
-size_t Qwen4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes) const {
+size_t Qwen4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split) const {
     if (chunk_bytes == 0 || !check_limits(limits).ok())
         return SIZE_MAX;
+    StepLimits cur = limits;
+    if (split) {
+        if (cur.max_tokens < 2 || cur.max_tokens % 2 != 0)
+            return SIZE_MAX;
+        cur.max_tokens /= 2;
+    }
     StepBuffers b;
-    const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
-    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ple_row_bytes_of(impl_->weights), ws,
+    const size_t ws = compute_step_ws(impl_->config, impl_->weights, cur);
+    auto sizes = layout_step_buffers(impl_->config, cur, max_pages_of(limits), ple_row_bytes_of(impl_->weights), ws,
                                      nullptr, nullptr, b, /*ple_iota_tokens=*/0, impl_->tp_rank, impl_->tp_size,
                                      impl_->local_vocab, /*reuse_fixed_logits=*/true, impl_->weights.has_mtp);
     if (!sizes)
         return SIZE_MAX;
-    const size_t bytes = sizes.value().first;
+    size_t bytes = sizes.value().first;
+    if (split && bytes > SIZE_MAX / 2)
+        return SIZE_MAX;
+    if (split)
+        bytes *= 2;
     return bytes == 0 ? 0 : (bytes - 1) / chunk_bytes + 1;
 }
 
-size_t Qwen4::prefill_chunks_for(int max_tokens) const {
+size_t Qwen4::prefill_chunks_for(int max_tokens, bool split) const {
     const StepScratch& s = impl_->scratch;
     if (max_tokens < 0)
         return SIZE_MAX;
@@ -1369,11 +1532,56 @@ size_t Qwen4::prefill_chunks_for(int max_tokens) const {
         return SIZE_MAX;
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
-    return prefill_chunks_for(cur, s.prefill_chunk_bytes);
+    return prefill_chunks_for(cur, s.prefill_chunk_bytes, split);
 }
 
 size_t Qwen4::mapped_prefill_bytes() const {
     return impl_->scratch.prefill_device ? impl_->scratch.prefill_device->mapped_bytes() : 0;
+}
+
+bool Qwen4::pipeline_capable(int64_t n) const {
+    const Impl& m = *impl_;
+    const Qwen4Config& c = m.config;
+    // Two chunks of the same size, 128-token aligned so every matmul tile keeps the full chunk's boundaries, and at
+    // least half the default max chunk: below that the small projections take stream-k and the halves would round
+    // differently.
+    if (m.tp_size != 2 || m.weights.has_mtp || n < 16384 || n % 256 != 0)
+        return false;
+    const int64_t half = n / 2;
+    const auto dense_ok = [&](const DenseWeight& dw) {
+        return dw.tensor == nullptr ||
+               kernels::matmul_split_exact(dw.tensor->type, dw.view().n_out, dw.view().n_in, n, half);
+    };
+    if (!dense_ok(m.weights.global.output_hc_down) || !dense_ok(m.weights.global.output_hc_up))
+        return false;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const LayerWeights& lw = m.weights.layers[size_t(il)];
+        if (!dense_ok(lw.hc_attn.down_inject) || !dense_ok(lw.hc_attn.up) || !dense_ok(lw.hc_ffn.down_inject) ||
+            !dense_ok(lw.hc_ffn.up))
+            return false;
+        if (c.layers[size_t(il)].mixer == MixerKind::Gdn) {
+            if (!dense_ok(lw.gdn.qkv_gate) || !dense_ok(lw.gdn.beta_alpha) || !dense_ok(lw.gdn.out))
+                return false;
+        } else {
+            if (!dense_ok(lw.qsa.q) || !dense_ok(lw.qsa.k) || !dense_ok(lw.qsa.v) || !dense_ok(lw.qsa.out) ||
+                !dense_ok(lw.qsa.index_q) || !dense_ok(lw.qsa.index_k))
+                return false;
+        }
+        if (c.layers[size_t(il)].ple && (!dense_ok(lw.ple.key) || !dense_ok(lw.ple.value)))
+            return false;
+        if (!dense_ok(lw.ffn.shared_gate) || !dense_ok(lw.ffn.shared_up) || !dense_ok(lw.ffn.shared_down))
+            return false;
+    }
+    for (const MoeLayerDesc& d : m.weights.moe) {
+        const QuantType gate_type =
+            d.gate_up != nullptr ? d.gate_up->type : (d.gate != nullptr ? d.gate->type : QuantType::F32);
+        if (!kernels::matmul_ids_split_exact(gate_type, c.expert_ffn, c.n_embd, n, half, c.n_expert_used, c.n_expert))
+            return false;
+        if (!kernels::matmul_ids_split_exact(d.down->type, c.n_embd, c.expert_ffn, n, half, c.n_expert_used,
+                                             c.n_expert))
+            return false;
+    }
+    return true;
 }
 
 size_t Qwen4::fixed_step_bytes() const {
@@ -1388,6 +1596,8 @@ void Qwen4::release_elastic() {
     }
     s.prefill_device.reset();
     s.prefill_b = {};
+    s.prefill_split = {};
+    s.prefill_split_tokens = 0;
     s.prefill_max_limits = {};
     s.prefill_mapped_tokens = 0;
     s.prefill_chunk_bytes = 0;
@@ -1416,6 +1626,8 @@ Status Qwen4::reserve(const StepLimits& limits) {
     s.prefill_chunk_bytes = 0;
     s.prefill_device.reset();
     s.prefill_b = {};
+    s.prefill_split = {};
+    s.prefill_split_tokens = 0;
     s.device.reset();
     s.host.reset();
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, sizes.first));
@@ -1472,6 +1684,7 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
 
     size_t prefill_va_bytes = 0;
     size_t prefill_host_bytes = 0;
+    size_t split_meta_bytes = 0;
     if (max_prefill_limits.max_tokens > decode_limits.max_tokens) {
         const size_t pf_ws = compute_step_ws(m.config, m.weights, max_prefill_limits);
         StepBuffers pf_b;
@@ -1481,6 +1694,22 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
                                    m.weights.has_mtp));
         prefill_va_bytes = pf_sizes.first;
         prefill_host_bytes = pf_sizes.second;
+        // The two-chunk pipeline maps two half-size buffer sets instead of one full-size set.
+        if (m.tp_size == 2 && max_prefill_limits.max_tokens >= 256) {
+            StepLimits half = max_prefill_limits;
+            half.max_tokens /= 2;
+            const size_t half_ws = compute_step_ws(m.config, m.weights, half);
+            StepBuffers hb;
+            AM_TRY(const auto half_sizes,
+                   layout_step_buffers(m.config, half, max_pages, ple_row_bytes, half_ws, nullptr, nullptr, hb,
+                                       /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
+                                       m.weights.has_mtp));
+            const size_t split_va =
+                align_up(half_sizes.first, kScratchAlign) + align_up(half_sizes.first, kScratchAlign);
+            prefill_va_bytes = std::max(prefill_va_bytes, split_va);
+            int32_t *a, *b2, *c2, *d2, *e2;
+            split_meta_bytes = layout_meta(nullptr, half.max_tokens, half.max_seqs, max_pages, &a, &b2, &c2, &d2, &e2);
+        }
     }
 
     const size_t host_bytes = std::max(dec_sizes.second, prefill_host_bytes);
@@ -1491,6 +1720,8 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     s.prefill_chunk_bytes = 0;
     s.prefill_device.reset();
     s.prefill_b = {};
+    s.prefill_split = {};
+    s.prefill_split_tokens = 0;
     s.device.reset();
     s.host.reset();
 
@@ -1551,48 +1782,111 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     s.limits = decode_limits;
     s.prefill_max_limits = max_prefill_limits;
     s.prefill_mapped_tokens = 0;
+    s.prefill_split_tokens = 0;
+    s.prefill_b = {};
+    s.prefill_split = {};
     s.prefill_chunk_bytes = pool.chunk_bytes();
+    if (m.tp_size == 2) {
+        if (split_meta_bytes > 0) {
+            AM_TRY(gpu::PinnedBuffer meta, gpu::PinnedBuffer::create(2 * split_meta_bytes));
+            s.pipeline_meta_host.emplace(std::move(meta));
+        }
+        s.layer_events.clear();
+        s.layer_events.reserve(size_t(m.config.n_layer));
+        for (int i = 0; i < m.config.n_layer; ++i) {
+            AM_TRY(gpu::Event ev, gpu::Event::create(m.device, /*timing=*/false));
+            s.layer_events.emplace_back(std::move(ev));
+        }
+        AM_TRY(gpu::Event ev, gpu::Event::create(m.device, /*timing=*/false));
+        s.pipeline_done.emplace(std::move(ev));
+    }
     return {};
 }
 
-Status Qwen4::resize_prefill(int max_tokens) {
+Status Qwen4::resize_prefill(int max_tokens, bool split) {
     Impl& m = *impl_;
     StepScratch& s = m.scratch;
     if (max_tokens < 0)
         return make_error("Qwen4::resize_prefill: max_tokens ({}) must be non-negative", max_tokens);
+    if (split && (max_tokens % 2 != 0 || max_tokens < 2))
+        return make_error("Qwen4::resize_prefill: split needs an even token count, got {}", max_tokens);
     if (max_tokens <= s.limits.max_tokens) {
         if (s.prefill_device && s.prefill_device->mapped_bytes() > 0)
             AM_CHECK(s.prefill_device->resize(0));
         s.prefill_mapped_tokens = 0;
+        s.prefill_split_tokens = 0;
         s.prefill_b = {};
+        s.prefill_split = {};
         return {};
     }
     if (!s.prefill_device || max_tokens > s.prefill_max_limits.max_tokens)
         return make_error("Qwen4::resize_prefill: max_tokens ({}) exceeds elastic limit ({})", max_tokens,
                           s.prefill_max_limits.max_tokens);
-    if (max_tokens == s.prefill_mapped_tokens)
+    const int half = split ? max_tokens / 2 : 0;
+    if (max_tokens == s.prefill_mapped_tokens && (split ? half == s.prefill_split_tokens : s.prefill_split_tokens == 0))
         return {};
 
     StepLimits cur = s.prefill_max_limits;
-    cur.max_tokens = max_tokens;
+    cur.max_tokens = split ? half : max_tokens;
     const bool reuse_pf_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
-    StepBuffers pf_b;
-    AM_TRY(const auto sizes,
-           layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, pf_b,
+    StepBuffers a;
+    StepBuffers b;
+    AM_TRY(const auto sizes_a,
+           layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, a,
                                /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
                                m.weights.has_mtp));
-    AM_CHECK(s.prefill_device->resize(sizes.first));
-    AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws,
-                                 static_cast<std::byte*>(s.prefill_device->data()), nullptr, pf_b,
+    size_t va_bytes = sizes_a.first;
+    if (split) {
+        AM_TRY(const auto sizes_b,
+               layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, b,
+                                   /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
+                                   m.weights.has_mtp));
+        va_bytes = align_up(sizes_a.first, kScratchAlign) + sizes_b.first;
+    }
+    AM_CHECK(s.prefill_device->resize(va_bytes));
+    auto* base = static_cast<std::byte*>(s.prefill_device->data());
+    AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, base, nullptr, a,
                                  /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
                                  m.weights.has_mtp));
     if (reuse_pf_logits)
-        pf_b.logits = s.b.logits;
-    pf_b.meta_host = s.b.meta_host;
-    pf_b.ple_raw = s.b.ple_raw;
-    pf_b.ple_iota = s.b.ple_iota;
-    s.prefill_b = pf_b;
+        a.logits = s.b.logits;
+    if (!split) {
+        a.meta_host = s.b.meta_host;
+        a.ple_raw = s.b.ple_raw;
+        a.ple_iota = s.b.ple_iota;
+        s.prefill_b = a;
+        s.prefill_split = {};
+        s.prefill_split_tokens = 0;
+        s.prefill_mapped_tokens = max_tokens;
+        return {};
+    }
+
+    std::byte* b_base = base + align_up(sizes_a.first, kScratchAlign);
+    AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, b_base, nullptr, b,
+                                 /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
+                                 m.weights.has_mtp));
+    if (reuse_pf_logits)
+        b.logits = s.b.logits;
+    if (!s.pipeline_meta_host)
+        return make_error("Qwen4::resize_prefill: no pipeline metadata staging was reserved");
+    auto* meta = static_cast<std::byte*>(s.pipeline_meta_host->host());
+    const size_t meta_bytes = a.meta_bytes;
+    if (s.pipeline_meta_host->bytes() < 2 * meta_bytes)
+        return make_error("Qwen4::resize_prefill: pipeline metadata staging is too small");
+    a.meta_host = meta;
+    b.meta_host = meta + meta_bytes;
+    a.ple_raw = s.b.ple_raw;
+    b.ple_raw = s.b.ple_raw;
+    if (s.b.ple_raw != nullptr) {
+        const size_t half_ple = size_t(half) * size_t(m.config.ple_n_heads()) * size_t(s.ple_row_bytes);
+        b.ple_raw = static_cast<std::byte*>(s.b.ple_raw) + half_ple;
+    }
+    a.ple_iota = s.b.ple_iota;
+    b.ple_iota = s.b.ple_iota;
+    s.prefill_split = {a, b};
+    s.prefill_split_tokens = half;
+    s.prefill_b = {};
     s.prefill_mapped_tokens = max_tokens;
     return {};
 }
@@ -1615,6 +1909,9 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
     if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
         return make_error("Qwen4::forward: ModelRuntime requires non-null moe, kv, and states");
     gpu::set_device(impl_->device);
+    if (impl_->scratch.prefill_split_tokens > 0 &&
+        shape.n_seq_tokens == 2 * impl_->scratch.prefill_split_tokens && rt.stream_b != nullptr && dump_dir == nullptr)
+        return impl_->enqueue_pipelined(shape, rt, stream);
     const StepBuffers& s = *s_ptr;
     const StepMeta meta = impl_->upload_meta(s, shape, stream);
 
