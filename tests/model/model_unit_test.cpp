@@ -247,6 +247,31 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.shapes["per_layer_token_embd.weight"] = {32, 39};
         check_fails(tiny, {"per_layer_token_embd.weight", "40"});
     }
+    SUBCASE("the PLE table has a type without a GPU row gather") {
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q4_0;
+        check_fails(tiny, {"per_layer_token_embd.weight", "Q4_0", "no GPU row gather"});
+    }
+    SUBCASE("the PLE table width is not a whole number of blocks") {
+        // BF16 blocks are single values, so the parser accepts any width; the binder's even-width check is what
+        // rejects an odd ple_head_dim (get_rows writes value pairs).
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::BF16;
+        tiny.ints["qwen4exp.embedding_length_per_layer_input"] = 33;
+        tiny.shapes["per_layer_token_embd.weight"] = {33, 48};
+        check_fails(tiny, {"per_layer_token_embd.weight", "BF16", "33", "multiple of 2"});
+    }
+    SUBCASE("a Q5_K PLE table narrower than one block is rejected at load") {
+        // The GGUF parser rejects ne[0] that is not a whole number of blocks before the binder runs.
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q5_K;
+        tiny.ints["qwen4exp.embedding_length_per_layer_input"] = 128;
+        tiny.shapes["per_layer_token_embd.weight"] = {128, 48};
+        TempDir dir;
+        std::vector<std::string> paths{tiny.write(dir)};
+        auto m = GgufModel::open(paths);
+        REQUIRE_FALSE(m.ok());
+        const std::string e = m.error().message;
+        for (std::string_view n : {"per_layer_token_embd.weight", "Q5_K", "128", "256"})
+            CHECK_MESSAGE(e.find(n) != std::string::npos, "'", n, "' not in: ", e);
+    }
     SUBCASE("MTP tensors without an MTP block") {
         tiny.extra.push_back({"blk.4.nextn.enorm.weight", {64}});
         check_fails(tiny, {"unknown tensor", "blk.4.nextn.enorm.weight"});
