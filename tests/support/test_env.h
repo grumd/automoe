@@ -58,8 +58,11 @@ inline std::optional<fs::path> fixture_dump_dir(std::string_view split) {
     if (!root)
         return std::nullopt;
     const fs::path p = *root / "dump" / split;
-    if (!fs::is_directory(p))
+    if (!fs::is_directory(p)) {
+        if (env_set("AUTOMOE_TEST_DATA"))
+            FAIL("dump not found: ", p.string(), " (check AUTOMOE_TEST_DATA)");
         return std::nullopt;
+    }
     return p;
 }
 
