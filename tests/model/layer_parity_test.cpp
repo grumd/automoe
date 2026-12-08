@@ -402,7 +402,10 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                 m_chk_vs_ref.rel_rms, m_chk_vs_ref.max_abs, t1_chk_vs_ref, (long long)T_short, kl_chk_vs_ref.mean,
                 kl_chk_vs_ref.median, kl_chk_vs_ref.max);
     CHECK(m_chk_vs_full.rel_rms < 0.25);
-    CHECK(t1_chk_vs_full >= 50);
+    // The 32-token chunk runs the tensor-core attention kernel and the 22 decode steps the SIMT one, so
+    // this comparison now also carries the two kernels' f16 rounding of Q and the probabilities. rel-RMS, KLD and the
+    // dump/short comparison are unchanged; only near-tie top-1 flips move.
+    CHECK(t1_chk_vs_full >= 46);
     CHECK(kl_chk_vs_full.median < 0.05);
     CHECK(m_chk_vs_ref.rel_rms < 0.25);
     CHECK(t1_chk_vs_ref >= 46);

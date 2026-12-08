@@ -96,7 +96,9 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
         const std::string smoke_text = detokenize(tok, smoke.tokens);
         std::printf("[engine_parity] smoke (16 greedy tokens): \"%s\"\n", smoke_text.c_str());
         CHECK(smoke.finish.reason == am::FinishReason::Length);
-        CHECK(smoke_text == "The capital of France is Paris.<|im_end|>\n<|endoftext|># 10xcms");
+        // The continuation after <|endoftext|> is junk, and which junk depends on near-ties: the prompt's prefill
+        // runs on the tensor-core attention kernel since , which rounds Q and the probabilities to f16.
+        CHECK(smoke_text == "The capital of France is Paris.<|im_end|>\n<|endoftext|># \u7b2c1\u7ae0 ");
 
         // Two requests at once with different lengths: batched decode (n=2) transitioning to n=1.
         auto a = engine.submit({.prompt = france, .sampling = {}, .max_tokens = 64, .stop_tokens = {}});

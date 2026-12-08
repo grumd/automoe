@@ -65,6 +65,15 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
 size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
                                   int64_t n_sel_max);
 
+// Which QSA attention kernel to run. Auto takes the tensor-core kernel for prefill-sized steps and the SIMT kernel
+// otherwise; the other two force one path (kernel tests and A/B runs).
+enum class AttendPath { auto_select, simt, tensor_core };
+
+// Auto takes the tensor-core kernel from this many tokens on (Ampere+ only; the crossover is measured on the reference
+// GPU). Decode and verify steps (at most 8 tokens per sequence) stay on the SIMT kernel; the measured
+// kernel crossover is below them, but decode attention is out of this task's scope. Printed at startup.
+constexpr int64_t kQsaAttendTcMinTokens = 16;
+
 // Gather-based sparse GQA over the selected logical positions sel_pos [n_tokens, n_sel_max] (with optional per-token
 // valid counts sel_count [n_tokens]; unused slots marked -1).
 // - q: fp32 [n_tokens, n_q_heads, head_dim] with optional strides:
@@ -73,12 +82,14 @@ size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n
 //   q_token_stride = n_q_heads * 2 * head_dim.
 // - scale <= 0 uses 1 / sqrt(head_dim).
 // - out: contiguous fp32 [n_tokens, n_q_heads, head_dim].
+// - path: auto_select runs the tensor-core kernel from kQsaAttendTcMinTokens tokens on (Ampere and newer) and the SIMT
+//   kernel below; both share the workspace size, split count and partial/LSE layout.
 void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint16_t* k_cache,
                        int64_t k_page_stride, const uint16_t* v_cache, int64_t v_page_stride, const int32_t* sel_pos,
                        const int32_t* sel_count, const int32_t* seq_ids, const int32_t* page_table,
                        int64_t page_table_stride, float* out, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
                        int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, float scale, Workspace ws,
-                       cudaStream_t stream);
+                       cudaStream_t stream, AttendPath path = AttendPath::auto_select);
 
 // KV RAM tier: mirrors newly appended K/V rows into any resident VRAM cache block.
 void qsa_kv_tier_mirror(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,

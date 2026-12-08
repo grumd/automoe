@@ -8,6 +8,7 @@
 #include "kernels/float/mmf.cuh"
 #include "kernels/float/mmvf.cuh"
 #include "kernels/kernels.h"
+#include "kernels/qsa.h"
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
@@ -319,6 +320,9 @@ Status init() {
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
                  "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
+        log_info("kernels: QSA attention takes the tensor-core kernel from {} tokens per step on Ampere and newer "
+                 "(measured crossover); fewer tokens keep the SIMT kernel",
+                 kQsaAttendTcMinTokens);
     });
     return {};
 }
