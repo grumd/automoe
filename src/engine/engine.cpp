@@ -432,7 +432,6 @@ struct Engine::Impl {
     void take_token(Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const Sequence& s) const;
     void admit(Pending p, PrefixCache::Match hit);
-    int64_t chunk_limit(const Sequence& s, int64_t start) const;
     void prefill_step(Sequence& s);
     void decode_step();
     void step();
@@ -1573,13 +1572,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     running.push_back(std::move(s));
 }
 
-// Where a prefill chunk from `start` may end: the prompt end, or the tip T when the chunk starts off a page boundary
-// (gdn_chunked's in-chunk snapshot lands on multiples of 64 from the chunk start, so there the state at T is copied
-// after a chunk that ends at T).
-int64_t Engine::Impl::chunk_limit(const Sequence& s, int64_t start) const {
-    return cache && !s.tip_written && s.tip > start && start % kPageTokens != 0 ? s.tip : s.n_prompt;
-}
-
 void Engine::Impl::prefill_step(Sequence& s) {
     const int64_t start = s.n_done;
     bool others_decoding = false;
@@ -1590,7 +1582,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
         }
     }
     bool streamed = false;
-    const int n = choose_prefill_chunk(start, chunk_limit(s, start), others_decoding, streamed, /*allow_probe=*/true);
+    const int n = choose_prefill_chunk(start, s.n_prompt, others_decoding, streamed, /*allow_probe=*/true);
     if (!grow_pages(s, start + n)) {
         finish(s, FinishReason::Length);
         return;
@@ -1600,8 +1592,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
     if (tip_here && s.tip_slot < 0)
         s.tip_slot = take_slot();
-    const bool hook = tip_here && s.tip_slot >= 0 && start % kPageTokens == 0;
-    const bool copy_after = tip_here && s.tip_slot >= 0 && !hook && s.tip == start + n;
+    const bool hook = tip_here && s.tip_slot >= 0;
     if (Status st = prepare_prefill_workspace(n, streamed); !st) {
         log_error("engine: prefill workspace resize failed: {}", st.error().message);
         finish(s, FinishReason::Error, st.error().message);
@@ -1630,7 +1621,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const int64_t end_pos = start + n;
     if (ple_rows && end_pos < s.n_prompt) {
         bool next_streamed = false;
-        const int next_n = choose_prefill_chunk(end_pos, chunk_limit(s, end_pos), others_decoding, next_streamed);
+        const int next_n = choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, next_streamed);
         if (next_n > 0) {
             next_ahead = {.seq = &s,
                           .start_pos = end_pos,
@@ -1666,9 +1657,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
         if (Status st = mtp->after_prefill(s.mtp_slot, step_plan, start, n, rts); !st)
             log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
     }
-    if (copy_after)
-        copy_state_slot(s.tip_slot, s.slot);
-    s.tip_written = s.tip_written || hook || copy_after;
+    s.tip_written = s.tip_written || hook;
     if (last)
         take_token(s, ids.value()[0]);
 }
