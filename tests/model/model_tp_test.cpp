@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <doctest.h>
 #include <span>
+#include <string>
 #include <vector>
 
 using am::test::must;
@@ -351,35 +353,61 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
         pages[size_t(i)] = i;
 
     const int64_t n_vocab = q0.config().n_vocab;
+    const int ngram = q0.config().ple_ngram;
     uint64_t pipeline_steps = q0.pipelined_steps_for_test();
-    const auto run = [&](bool split, int snap_pos) {
+    const auto reset_states = [&] {
         st0.reset(0, s0);
         st0.reset(1, s0);
         st1.reset(0, s1);
         st1.reset(1, s1);
-        must(q0.resize_prefill(N, split));
-        must(q1.resize_prefill(N, split));
-        const am::StepPlan plan{
-            .tokens = prompt,
-            .seqs = {{.state_slot = 0,
-                      .first_token = 0,
-                      .n_tokens = N,
-                      .start_pos = 0,
-                      .kv_pages = pages,
-                      .ple_prev_tokens = {},
-                      .snapshot_slot = snap_pos >= 0 ? 1 : -1,
-                      .snapshot_pos = snap_pos}},
-            .all_logits = false};
-        const am::StepShape sh0 = must(q0.prepare(plan, rt0));
-        const am::StepShape sh1 = must(q1.prepare(plan, rt1));
-        const float* lg = must(q0.enqueue(sh0, rt0, s0.get()));
-        must(q1.enqueue(sh1, rt1, s1.get()));
-        q0.fence_staging(s0.get());
-        q1.fence_staging(s1.get());
+    };
+    // Maps `mapped_tokens` of workspace and runs `pieces` consecutive prompt segments. split=false runs each piece
+    // eagerly; split=true maps the two half sets and runs the whole prompt as one pipelined step. A snapshot at
+    // `snap` is taken by the piece that contains it. Returns the last piece's last-token logits.
+    const auto run = [&](int mapped_tokens, bool split, std::initializer_list<int> pieces, int snap) {
+        reset_states();
+        must(q0.resize_prefill(mapped_tokens, split));
+        must(q1.resize_prefill(mapped_tokens, split));
+        int64_t start = 0;
         std::vector<float> out(static_cast<size_t>(n_vocab));
-        am::gpu::copy_async(out.data(), lg, out.size() * sizeof(float), s0);
+        for (const int n : pieces) {
+            const bool here = snap > start && snap <= start + n;
+            const std::span<const int32_t> prev =
+                start > 0 ? std::span<const int32_t>(prompt).subspan(size_t(start - (ngram - 1)), size_t(ngram - 1))
+                          : std::span<const int32_t>{};
+            const am::StepPlan plan{
+                .tokens = std::span<const int32_t>(prompt).subspan(size_t(start), size_t(n)),
+                .seqs = {{.state_slot = 0,
+                          .first_token = 0,
+                          .n_tokens = n,
+                          .start_pos = start,
+                          .kv_pages = pages,
+                          .ple_prev_tokens = prev,
+                          .snapshot_slot = here ? 1 : -1,
+                          .snapshot_pos = here ? int64_t(snap) : -1}},
+                .all_logits = false};
+            const am::StepShape sh0 = must(q0.prepare(plan, rt0));
+            const am::StepShape sh1 = must(q1.prepare(plan, rt1));
+            const float* lg = must(q0.enqueue(sh0, rt0, s0.get()));
+            must(q1.enqueue(sh1, rt1, s1.get()));
+            q0.fence_staging(s0.get());
+            q1.fence_staging(s1.get());
+            am::gpu::copy_async(out.data(), lg, out.size() * sizeof(float), s0);
+            s0.sync();
+            s1.sync();
+            start += n;
+        }
+        return out;
+    };
+    // Rank 0's whole state slot (every slab is float and slots are contiguous). The slot lives in rank 0's mapped
+    // virtual buffer, so make device 0 current; the last enqueue left device 1 current.
+    const auto state_of = [&](int slot) {
+        am::gpu::set_device(0);
+        const size_t bytes = st0.bytes_per_slot();
+        std::vector<float> out(bytes / sizeof(float));
+        const auto* base = reinterpret_cast<const std::byte*>(st0.gdn_state_base(0));
+        am::gpu::copy_async(out.data(), base + size_t(slot) * bytes, bytes, s0);
         s0.sync();
-        s1.sync();
         return out;
     };
 
@@ -388,30 +416,71 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     CHECK_FALSE(q0.pipeline_capable(N, N + 2));
     CHECK_FALSE(q0.pipeline_capable(N - 1, 1));
 
+    // With the split sets mapped there is no full-size set, so a shape between one half and the exact solo 2*half
+    // must be rejected rather than served by an empty buffer set (which drifted to a null prefill_b in round 1).
+    must(q0.resize_prefill(N, /*split=*/true));
+    {
+        const am::StepPlan between{.tokens = std::span<const int32_t>(prompt).first(size_t(half + 1)),
+                                   .seqs = {{.state_slot = 0,
+                                             .first_token = 0,
+                                             .n_tokens = half + 1,
+                                             .start_pos = 0,
+                                             .kv_pages = pages,
+                                             .ple_prev_tokens = {}}},
+                                   .all_logits = false};
+        const auto between_res = q0.prepare(between, rt0);
+        REQUIRE_FALSE(between_res.ok());
+        CHECK(between_res.error().message.find("split prefill buffers") != std::string::npos);
+    }
+
     for (const int snap : {-1, half, half + half / 2}) {
-        const std::vector<float> eager = run(/*split=*/false, snap);
-        const std::vector<float> pipe = run(/*split=*/true, snap);
+        const std::vector<float> one_chunk = run(N, /*split=*/false, {N}, snap);
+        const std::vector<float> eager_halves = run(half, /*split=*/false, {half, half}, snap);
+        const std::vector<float> pipe = run(N, /*split=*/true, {N}, snap);
         const uint64_t after = q0.pipelined_steps_for_test();
         CHECK(after > pipeline_steps);
         pipeline_steps = after;
 
-        const double rms = rel_rms(pipe, eager);
-        const double worst = max_abs_diff(pipe, eager);
-        const double kl = kl_divergence(pipe, eager);
+        // The pipeline must be transparent at its own chunk boundaries: identical to the eager schedule that maps the
+        // same two halves.
+        const double same_rms = rel_rms(pipe, eager_halves);
+        MESSAGE("snapshot " << snap << ": pipelined vs eager same halves rel-RMS " << same_rms);
+        CHECK(same_rms == 0.0);
+
+        // The difference from one eager chunk is the pre-existing chunk-size effect (rel-RMS 0.26-0.27 on
+        // the real model), not a pipeline rounding. Snapshots must not perturb the last token.
+        const double rms = rel_rms(pipe, one_chunk);
+        const double worst = max_abs_diff(pipe, one_chunk);
+        const double kl = kl_divergence(pipe, one_chunk);
         const auto top_pipe = top_k_indices(pipe, 10);
-        const auto top_eager = top_k_indices(eager, 10);
+        const auto top_one = top_k_indices(one_chunk, 10);
         int overlap = 0;
         for (int i : top_pipe)
-            overlap += std::ranges::find(top_eager, i) != top_eager.end() ? 1 : 0;
-        MESSAGE("snapshot " << snap << ": rel-RMS " << rms << ", max-abs " << worst << ", KL " << kl << ", argmax "
-                            << argmax_of(pipe) << "/" << argmax_of(eager) << ", top-10 overlap " << overlap << "/10");
-        // The schedule changes only launch decompositions; measured rel-RMS is ~1e-3 on the real model. Snapshots must
-        // not perturb the last token.
+            overlap += std::ranges::find(top_one, i) != top_one.end() ? 1 : 0;
+        MESSAGE("snapshot " << snap << ": one chunk vs two halves rel-RMS " << rms << ", max-abs " << worst
+                            << ", KL " << kl << ", argmax " << argmax_of(pipe) << "/" << argmax_of(one_chunk)
+                            << ", top-10 overlap " << overlap << "/10");
         CHECK(rms < 2e-2);
         CHECK(worst < 0.5);
-        CHECK(argmax_of(pipe) == argmax_of(eager));
+        CHECK(argmax_of(pipe) == argmax_of(one_chunk));
         CHECK(overlap >= 8);
         CHECK(kl < 2e-2);
+
+        // A snapshot must hold the state the prefix alone produces, at the same chunk boundaries. It was captured
+        // before the prefix run overwrote the slots.
+        if (snap > 0) {
+            const std::vector<float> snap_state = state_of(1);
+            if (snap == half)
+                run(half, /*split=*/false, {half}, -1);
+            else
+                run(half, /*split=*/false, {half, snap - half}, -1);
+            const std::vector<float> prefix_state = state_of(0);
+            const double snap_rms = rel_rms(snap_state, prefix_state);
+            const double snap_abs = max_abs_diff(snap_state, prefix_state);
+            MESSAGE("snapshot " << snap << ": snapshot vs prefix-only state rel-RMS " << snap_rms << ", max-abs "
+                                << snap_abs);
+            CHECK(snap_rms < 1e-3);
+        }
     }
 
     q0.release_elastic();

@@ -539,14 +539,17 @@ Result<const StepBuffers*> Qwen4::Impl::select_buffers(const StepShape& shape, b
         return cap > 0 && T <= cap && shape.n_seqs <= plim.max_seqs && shape.max_context <= plim.max_context &&
                (!need_logits || n_out <= plim.max_logit_rows);
     };
-    // A single half-size set only serves steps that fit one half. The full 2*half pipeline shape is validated by the
-    // same limits but has no single buffer set: it is enqueued on the two half sets by enqueue_pipelined(), and a
-    // caller that reaches the eager path with it gets an error instead of writing past the half-size buffers.
+    // While the split buffers are mapped there is no full-size prefill set. A step of at most one half runs eagerly
+    // on the first set, and the exact solo 2*half shape is enqueued on both sets by enqueue_pipelined(). Every other
+    // shape that fits the mapped limits is rejected here: there is no buffer set to serve it.
     if (scratch.prefill_split_tokens > 0 && fits_prefill(scratch.prefill_mapped_tokens)) {
-        if (T == 2 * scratch.prefill_split_tokens && shape.n_seqs == 1)
-            return static_cast<const StepBuffers*>(nullptr);
         if (T <= scratch.prefill_split_tokens)
             return &scratch.prefill_split[0];
+        if (T == 2 * scratch.prefill_split_tokens && shape.n_seqs == 1)
+            return static_cast<const StepBuffers*>(nullptr);
+        return make_error("Qwen4::forward: the split prefill buffers serve at most {} tokens, or their exact solo {} "
+                          "shape with one sequence; this step has {} tokens and {} sequences",
+                          scratch.prefill_split_tokens, 2 * scratch.prefill_split_tokens, T, shape.n_seqs);
     }
     if (scratch.prefill_mapped_tokens > 0 && fits_prefill(scratch.prefill_mapped_tokens))
         return &scratch.prefill_b;

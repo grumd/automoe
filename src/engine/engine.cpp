@@ -428,6 +428,7 @@ struct Engine::Impl {
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
+    bool prefill_pipeline_available() const;
     bool want_prefill_split(int chunk_tokens) const;
     int choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
                              bool allow_probe = false);
@@ -971,10 +972,15 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, b
     return mc + ec;
 }
 
+// The pipeline needs both ranks, the next-chunk schedule, and an eager run (activation dumps run unpipelined).
+bool Engine::Impl::prefill_pipeline_available() const {
+    return ranks.size() == 2 && dump_dir.empty() && pipeline_enabled;
+}
+
 // Whether this prefill chunk runs as two token halves, one layer apart (TP=2 only). Any solo chunk at or above the
 // plan-derived floor splits; the engine only asks for contiguous single-sequence chunks.
 bool Engine::Impl::want_prefill_split(int chunk_tokens) const {
-    if (ranks.size() != 2 || !dump_dir.empty() || !pipeline_enabled)
+    if (!prefill_pipeline_available())
         return false;
     if (chunk_tokens <= 0 || chunk_tokens > prefill_max_tokens)
         return false;
@@ -988,9 +994,9 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
     const int64_t remaining = end - start;
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
     int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
-    // Two equal halves need an even chunk. On TP=2 with the pipeline available, trim one token so a prompt-length
-    // chunk can split; the leftover token runs as the next (tiny) chunk in both A/B arms.
-    if (pipeline_enabled && want > 1 && want % 2 != 0 &&
+    // Two equal halves need an even chunk. Trim one token only when this chunk would actually split, so the A/B arms
+    // see the same boundary; the leftover token runs as the next (tiny) chunk in both.
+    if (prefill_pipeline_available() && want > 1 && want % 2 != 0 &&
         r0().model->pipeline_capable(want - 1, pipeline_min_tokens))
         --want;
 
@@ -2415,9 +2421,14 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
     const int64_t avail_for_pool =
         std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));
+    // When the plan can split, the mapped prefill workspace is the shared residual plus two half sets, not one full
+    // set; bound the pool by that (the reserve below uses the same split size).
+    const int even_chunk = m.prefill_max_tokens % 2 == 0 ? m.prefill_max_tokens : m.prefill_max_tokens - 1;
+    const bool can_split = m.r0().model->pipeline_capable(even_chunk, m.pipeline_min_tokens);
+    const int bound_chunk = can_split ? even_chunk : m.prefill_max_tokens;
     const size_t max_pf_model_chunks =
         m.prefill_max_tokens > decode_max_tok
-            ? m.r0().model->prefill_chunks_for(m.prefill_limits(m.prefill_max_tokens, est_max_context), unit)
+            ? m.r0().model->prefill_chunks_for(m.prefill_limits(bound_chunk, est_max_context), unit, can_split)
             : 0;
     const size_t max_pf_moe_chunks =
         MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, m.prefill_max_tokens, max_cache_req,
