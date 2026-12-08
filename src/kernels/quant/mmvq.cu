@@ -112,11 +112,11 @@ __device__ __forceinline__ void mmvq_row_group(const void* __restrict__ vx, cons
     // partial sum for each thread
     float tmp[ncols_dst][rows_per_thread] = {{0.0f}};
 
-    // Two iterations in flight at one token: the weight loads of the next K chunk overlap the current dot products,
-    // which is what a long row (8192 values, one CTA per row) is otherwise waiting on. More rows per thread already
-    // give that overlap at several tokens, where the unroll measured slower. The per-thread accumulation order is
-    // unchanged either way.
-#pragma unroll(ncols_dst == 1 ? 2 : 1)
+    // Two iterations in flight for the one-row plan at one token: its weight loads of the next K chunk overlap the
+    // current dot products, which is what a long row (8192 values, one CTA per row) is otherwise waiting on. At more
+    // tokens or with more rows per thread those rows already provide the overlap, and the unroll measured slower there
+    // (it cost the LM head 3%). The per-thread accumulation order is unchanged either way.
+#pragma unroll(ncols_dst == 1 && rows_per_block == 1 ? 2 : 1)
     for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1); // y block index that aligns with kbx
 
@@ -307,10 +307,6 @@ void launch_mmvq_rows(const MmvqArgs& a, int rows_per_block, cudaStream_t stream
             return;
         }
     }
-    if (rows_per_block == 8) {
-        launch_mmvq<type, ncols_dst, nwarps, 8>(a, stream);
-        return;
-    }
     fatal("mul_mat_vec_q: no kernel for {} warps and {} rows per block", nwarps, rows_per_block);
 }
 
@@ -339,10 +335,6 @@ void launch_mmvq_pair_rows(const MmvqArgs& a, const MmvqArgs& b, int rows_per_bl
     }
     if (rows_per_block == 4) {
         launch_mmvq_pair<type, ncols_dst, nwarps, 4>(a, b, stream);
-        return;
-    }
-    if (rows_per_block == 8) {
-        launch_mmvq_pair<type, ncols_dst, nwarps, 8>(a, b, stream);
         return;
     }
     fatal("mul_mat_vec_q_pair: no kernel for {} warps and {} rows per block", nwarps, rows_per_block);
@@ -404,9 +396,6 @@ void launch_mmvq_plan(const MmvqArgs& a, MmvqPlan plan, cudaStream_t stream) {
         case 4:
             launch_mmvq_rows<type, ncols_dst, 4>(a, plan.rows_per_block, stream);
             return;
-        case 8:
-            launch_mmvq_rows<type, ncols_dst, 8>(a, plan.rows_per_block, stream);
-            return;
         default:
             break;
         }
@@ -462,7 +451,7 @@ void mul_mat_vec_q_type(const MmvqArgs& a, MmvqPlan plan, cudaStream_t stream) {
 
 } // namespace
 
-MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in, int64_t /*n_out*/) {
+MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in) {
     if (ncols_dst < 1 || ncols_dst > MMVQ_MAX_BATCH_SIZE)
         fatal("mmvq_plan: {} tokens, at most {} supported", ncols_dst, MMVQ_MAX_BATCH_SIZE);
     switch (type) {
@@ -477,34 +466,42 @@ MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in, int64_t /*n_out*
 }
 
 void mmvq_log_plan() {
-    const auto one_pass_values = [](QuantType type) {
+    // The two row-length thresholds per type, at the plan's warp count for one token: one warp's K pass, and the whole
+    // block's.
+    const auto passes = [](QuantType type, int warps) {
         switch (type) {
-#define AM_MMVQ_VALUES_CASE_(name)                                                                                     \
-    case QuantType::name:                                                                                              \
-        return (calc_nwarps(QuantType::name, 1, current_table_id()) *                                                \
-                (QuantTraits<QuantType::name>::vdr_mmvq * WARP_SIZE / QuantTraits<QuantType::name>::qi)) *           \
-               QuantTraits<QuantType::name>::qk;
-            AM_GPU_QUANT_TYPES(AM_MMVQ_VALUES_CASE_)
-#undef AM_MMVQ_VALUES_CASE_
+#define AM_MMVQ_PASSES_CASE_(name)                                                                                     \
+    case QuantType::name: {                                                                                            \
+        using T = QuantTraits<QuantType::name>;                                                                        \
+        const int blocks = T::vdr_mmvq * WARP_SIZE / T::qi;                                                            \
+        return std::pair{blocks * T::qk, warps * blocks * T::qk};                                                      \
+    }
+            AM_GPU_QUANT_TYPES(AM_MMVQ_PASSES_CASE_)
+#undef AM_MMVQ_PASSES_CASE_
         default:
-            return 0;
+            return std::pair{0, 0};
         }
     };
-    std::string thresholds;
+    std::string warp_values, block_values;
+    const mmvq_parameter_table_id table = current_table_id();
     for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K}) {
-        if (!thresholds.empty())
-            thresholds += ", ";
-        thresholds += std::format("{} {}", quant_info(type)->name, one_pass_values(type));
+        const auto [warp, block] = passes(type, calc_nwarps(type, 1, table));
+        if (!warp_values.empty()) {
+            warp_values += ", ";
+            block_values += ", ";
+        }
+        warp_values += std::format("{} {}", quant_info(type)->name, warp);
+        block_values += std::format("{} {}", quant_info(type)->name, block);
     }
     log_info("kernels: mmvq keeps one row per block and splits the row's K across the block's warps, except at one "
-             "token: a row the whole block covers in one K pass takes two rows per block, and a row a single warp "
-             "covers takes one row per warp. One block pass spans these values: {}",
-             thresholds);
+             "token: a row one warp's K pass spans takes one row per warp ({} values), a row one block pass spans takes "
+             "two rows per block ({} values), and a longer row keeps one row per block",
+             warp_values, block_values);
 }
 
 void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan) {
     if (plan.nwarps == 0)
-        plan = mmvq_plan(args.type, args.ncols_dst, args.ncols_x, args.nrows_x);
+        plan = mmvq_plan(args.type, args.ncols_dst, args.ncols_x);
     switch (args.type) {
 #define AM_MMVQ_CASE_(name)                                                                                            \
     case QuantType::name:                                                                                              \
@@ -518,12 +515,17 @@ void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan) {
     gpu::check_last_error("mul_mat_vec_q");
 }
 
+bool mmvq_pair_fits(const MmvqArgs& a, const MmvqArgs& b) {
+    return a.type == b.type && a.ncols_x == b.ncols_x && a.ncols_dst == b.ncols_dst &&
+           a.stride_row_x == b.stride_row_x && a.stride_col_y == b.stride_col_y && a.y == b.y &&
+           a.ids == nullptr && b.ids == nullptr;
+}
+
 void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream) {
-    if (a.type != b.type || a.ncols_x != b.ncols_x || a.ncols_dst != b.ncols_dst ||
-        a.stride_row_x != b.stride_row_x || a.stride_col_y != b.stride_col_y || a.ids != nullptr ||
-        b.ids != nullptr)
-        fatal("mul_mat_vec_q_pair: the two calls must be dense and share the weight row layout and activation");
-    const MmvqPlan plan = mmvq_plan(a.type, a.ncols_dst, a.ncols_x, a.nrows_x);
+    if (!mmvq_pair_fits(a, b))
+        fatal("mul_mat_vec_q_pair: the two calls must be dense, share the weight row layout and read the same q8_1 "
+              "activations");
+    const MmvqPlan plan = mmvq_plan(a.type, a.ncols_dst, a.ncols_x);
     switch (a.type) {
 #define AM_MMVQ_PAIR_CASE_(name)                                                                                       \
     case QuantType::name:                                                                                              \

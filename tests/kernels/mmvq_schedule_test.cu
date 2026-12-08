@@ -58,10 +58,14 @@ size_t row_bytes_of(const Case& c) {
     return size_t(c.n_in) / q.block_elems * q.block_bytes;
 }
 
-// Deterministic weights with small finite scales, as the shape gate fills them.
+// Deterministic varied blocks with small finite scales. The quant bytes come from a hash of the block and byte index:
+// a uniform pattern can make a reassociated sum round to the same bits by symmetry, which would hide exactly the
+// change this test checks.
 void fill_weights(std::vector<uint8_t>& data, QuantType type) {
-    std::memset(data.data(), 0x5A, data.size());
     const QuantInfo& q = *quant_info(type);
+    for (size_t at = 0, b = 0; at < data.size(); at += q.block_bytes, ++b)
+        for (size_t i = 0; i < q.block_bytes; ++i)
+            data[at + i] = uint8_t((b * 1103515245u + i * 12345u + (b >> 7) * 2654435761u) >> 13);
     const __half d = __float2half(0.001f);
     const size_t scale_at[] = {type == QuantType::Q6_K ? 208u : 0u, 2u};
     const int n_scales = type == QuantType::Q8_0 ? 1 : 2;
@@ -110,12 +114,21 @@ struct ShapeBuffers {
         args.nchannels_dst = 1;
     }
 
-    std::vector<float> run(MmvqPlan plan, const gpu::Stream& stream) {
-        mul_mat_vec_q(args, stream.get(), plan);
+    std::vector<float> read(const gpu::Stream& stream) const {
         std::vector<float> out(size_t(n_tokens) * size_t(args.nrows_x));
         gpu::copy_async(out.data(), dst.data(), out.size() * sizeof(float), stream);
         stream.sync();
         return out;
+    }
+
+    std::vector<float> run(MmvqPlan plan, const gpu::Stream& stream) {
+        mul_mat_vec_q(args, stream.get(), plan);
+        return read(stream);
+    }
+
+    std::vector<float> run(const MmvqArgs& a, const gpu::Stream& stream) {
+        mul_mat_vec_q(a, stream.get());
+        return read(stream);
     }
 };
 
@@ -158,19 +171,100 @@ TEST_CASE("mmvq pair launch keeps the two single launches' bits") {
     for (const Pair& p : kPairs) {
         for (const int tokens : {1, 2, 3, 4}) {
             INFO(p.name, " tokens ", tokens);
-            // One activation for both: the second shape's buffers are filled from the first's x.
+            // One activation for both: the second shape's buffers are filled from the first's x, and the pair reads
+            // the first's q8_1. b's own buffer is a different activation.
             ShapeBuffers a(p.a, tokens, seed, stream);
             ShapeBuffers b(p.b, tokens, seed++, stream);
-            const std::vector<float> want_a = a.run(MmvqPlan{}, stream);
-            const std::vector<float> want_b = b.run(MmvqPlan{}, stream);
+            MmvqArgs a_args = a.args;
+            MmvqArgs b_args = b.args;
+            b_args.y = a_args.y;
+            CHECK_FALSE(mmvq_pair_fits(a_args, b.args));
+            CHECK(mmvq_pair_fits(a_args, b_args));
+            const std::vector<float> want_a = a.run(a_args, stream);
+            const std::vector<float> want_b = b.run(b_args, stream);
 
-            mul_mat_vec_q_pair(a.args, b.args, stream.get());
+            mul_mat_vec_q_pair(a_args, b_args, stream.get());
             std::vector<float> got_a(want_a.size()), got_b(want_b.size());
             gpu::copy_async(got_a.data(), a.dst.data(), got_a.size() * sizeof(float), stream);
             gpu::copy_async(got_b.data(), b.dst.data(), got_b.size() * sizeof(float), stream);
             stream.sync();
             CHECK(std::memcmp(want_a.data(), got_a.data(), want_a.size() * sizeof(float)) == 0);
             CHECK(std::memcmp(want_b.data(), got_b.data(), want_b.size() * sizeof(float)) == 0);
+        }
+    }
+}
+
+TEST_CASE("routed single-token plan keeps the one-row plan's bits") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    // The model's expert matrices (gate/up and down) and the 1024-wide width where the plan rule changes rows, at the
+    // one token the routed dense kernel covers.
+    const Case kRouted[] = {
+        {"expert gate/up q4", QuantType::Q4_K, 2048, 512}, {"expert down q4", QuantType::Q4_K, 512, 2048},
+        {"expert gate/up q5", QuantType::Q5_K, 2048, 512}, {"expert down q5", QuantType::Q5_K, 512, 2048},
+        {"expert gate/up q6", QuantType::Q6_K, 2048, 512}, {"expert down q6", QuantType::Q6_K, 512, 2048},
+        {"expert 1024 q4", QuantType::Q4_K, 1024, 512},    {"expert 1024 q5", QuantType::Q5_K, 1024, 512},
+    };
+    constexpr int kRoutes = 8;
+    uint64_t seed = 0x254;
+    for (const Case& c : kRouted) {
+        INFO(c.name, " ", c.n_in, "->", c.n_out);
+        const size_t row_bytes = row_bytes_of(c);
+        const uint64_t matrix_bytes = row_bytes * uint64_t(c.n_out);
+        std::vector<uint8_t> host(size_t(matrix_bytes) * kRoutes);
+        fill_weights(host, c.type);
+        std::mt19937_64 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> x(size_t(c.n_in));
+        for (float& v : x)
+            v = dist(rng);
+        std::vector<int32_t> ids(kRoutes);
+        for (int i = 0; i < kRoutes; ++i)
+            ids[size_t(i)] = i;
+        gpu::DeviceBuffer w = must(gpu::DeviceBuffer::create(0, host.size()));
+        gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+        gpu::DeviceBuffer y = must(gpu::DeviceBuffer::create(0, q8_1_bytes(c.n_in, 1)));
+        gpu::DeviceBuffer dst = must(gpu::DeviceBuffer::create(0, size_t(kRoutes) * size_t(c.n_out) * sizeof(float)));
+        gpu::DeviceBuffer ids_d = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+        gpu::copy_async(w.data(), host.data(), host.size(), stream);
+        gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
+        gpu::copy_async(ids_d.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+        gpu::sync_stream(stream.get());
+        quantize_row_q8_1(as<float>(xd.data()), y.data(), c.n_in, c.n_in, AM_PAD(c.n_in, MATRIX_ROW_PADDING), 1,
+                          stream.get());
+        gpu::sync_stream(stream.get());
+
+        MmvqArgs a{};
+        a.type = c.type;
+        a.x = w.data();
+        a.y = y.data();
+        a.ids = as<int32_t>(ids_d.data());
+        a.dst = as<float>(dst.data());
+        a.ncols_x = c.n_in;
+        a.nrows_x = c.n_out;
+        a.ncols_dst = 1;
+        a.stride_row_x = int(row_bytes / quant_info(c.type)->block_bytes);
+        a.stride_col_y = int(AM_PAD(c.n_in, MATRIX_ROW_PADDING) / QK8_1);
+        a.stride_col_dst = c.n_out;
+        a.nchannels_dst = kRoutes;
+        a.stride_channel_x = int(int64_t(a.stride_row_x) * int64_t(c.n_out));
+        a.stride_channel_dst = c.n_out;
+        a.ids_stride = 1;
+
+        const size_t n = size_t(kRoutes) * size_t(c.n_out);
+        const auto run = [&](MmvqPlan plan) {
+            mul_mat_vec_q(a, stream.get(), plan);
+            std::vector<float> out(n);
+            gpu::copy_async(out.data(), dst.data(), n * sizeof(float), stream);
+            stream.sync();
+            return out;
+        };
+        const std::vector<float> want = run(MmvqPlan{});
+        for (const MmvqPlan plan : kSameSchedule) {
+            INFO("plan ", plan.nwarps, " warps x ", plan.rows_per_block, " rows");
+            const std::vector<float> got = run(plan);
+            CHECK(std::memcmp(want.data(), got.data(), n * sizeof(float)) == 0);
         }
     }
 }

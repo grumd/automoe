@@ -1,19 +1,22 @@
 // The shape gate: times one dense mmvq launch per shape at the reference model's per-rank shapes and token
 // counts, for the plan the shape takes and for alternative warps/rows-per-block plans, then checks which of them are
-// bit-identical. Not registered with ctest: run it under flock /tmp/automoe-gpu.lock.
+// bit-identical. The routed single-token expert shapes get the same treatment (they take the dense kernel with ids).
+// Not registered with ctest: run it under flock /tmp/automoe-gpu.lock.
 //
-// Usage: gemv_shape_gate [--tokens N] [--mtp] [--shape NAME] [--check]
+// Usage: gemv_shape_gate [--tokens N] [--mtp] [--routed] [--shape NAME] [--check]
 //   default   per shape: the shape's plan against every candidate plan, us per call and GB/s
+//   --routed  the expert shapes at one token, top-8 routes of distinct matrices, per launch
 //   --check   per shape/token count, each plan's output against the default plan's (bits and rel-RMS)
 //   --mtp     also time the MTP block's dense matrices
 //   --shape   only that shape
 //
-// Build against a tree without the plan API (the base of the A/B) by leaving AM_MMVQ_GATE_PLANS undefined:
-// then only each shape's default plan is timed, which is what the old tree has.
+// Build against a tree without the plan API (the base of an A/B) by leaving AM_MMVQ_GATE_PLANS undefined:
+// then only each shape's own plan is timed, which is what an older tree has.
 //
-// Every call reads a different matrix copy (the model has one per layer), so a group moves the model's full byte
-// count for that shape and is larger than L2. Groups are timed as a CUDA graph of the whole group, median of kReps
-// launches, the better of two passes (the first group of a shape pays for cold caches).
+// Every dense call reads a different matrix copy (the model has one per layer), so a group moves the model's full byte
+// count for that shape and is larger than L2; routed calls walk distinct banks for the same reason. Groups are timed
+// as a CUDA graph, median of kReps launches, the better of two passes (the first group of a shape pays for cold
+// caches).
 
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -91,29 +94,23 @@ const Shape kMtpShapes[] = {
     {"mtp down", QuantType::Q5_K, 256, 2048, 1},    {"mtp eh", QuantType::Q5_K, 4096, 2048, 1},
 };
 
+// The routed (expert) single-token mmvq: the model's expert matrices, top-8 routes of distinct matrices. At one token
+// these take the dense kernel with ids, so the shape plan applies to them too.
+const Shape kRoutedShapes[] = {
+    {"expert gate/up q4", QuantType::Q4_K, 2048, 512, 8}, {"expert down q4", QuantType::Q4_K, 512, 2048, 8},
+    {"expert gate/up q5", QuantType::Q5_K, 2048, 512, 8}, {"expert down q5", QuantType::Q5_K, 512, 2048, 8},
+    {"expert gate/up q6", QuantType::Q6_K, 2048, 512, 8}, {"expert down q6", QuantType::Q6_K, 512, 2048, 8},
+    {"expert 1024 q4", QuantType::Q4_K, 1024, 512, 8},    {"expert 1024 q5", QuantType::Q5_K, 1024, 512, 8},
+};
+constexpr int kRoutedMatrices = 8; // one distinct matrix per route
+constexpr int kRoutedBanks = 8;    // timed launches walk distinct banks, so a pass exceeds L2
+
 struct ShapeSet {
     const Shape* shapes;
     size_t n;
 };
 
-#ifdef AM_MMVQ_GATE_PLANS
-constexpr MmvqPlan kPlans[] = {
-    {0, 0},                                      // the shape's plan
-    {2, 1}, {2, 2}, {2, 8}, {4, 1}, {4, 2}, {4, 4}, {4, 8}, {8, 1}, {8, 2}, {8, 4}, {8, 8},
-};
-
-const char* plan_name(MmvqPlan p) {
-    static char buf[16][16];
-    static int next = 0;
-    if (p.nwarps == 0)
-        return "default";
-    char* b = buf[next++ % 16];
-    std::snprintf(b, 16, "%dw/%dr", p.nwarps, p.rows_per_block);
-    return b;
-}
-#endif
-
-// A shape's device weights (calls matrices), its per-token q8_1 activations and its output.
+// A dense shape's device weights (calls matrices), its per-token q8_1 activations and its output.
 struct ShapeData {
     const Shape* s;
     gpu::DeviceBuffer w;
@@ -130,10 +127,14 @@ size_t row_bytes_of(const Shape& s) {
     return size_t(s.n_in) / q.block_elems * q.block_bytes;
 }
 
-// Fill each block's fp16 scale fields with a small finite value; the quants stay a fixed byte pattern.
+// Deterministic varied blocks with small finite scales. The quant bytes come from a hash of the block and byte index:
+// a uniform pattern can make a reassociated sum round to the same bits by symmetry, which would hide a schedule
+// change. The timing is unaffected.
 void fill_weights(std::vector<uint8_t>& data, QuantType type) {
-    std::memset(data.data(), 0x5A, data.size());
     const QuantInfo& q = *quant_info(type);
+    for (size_t at = 0, b = 0; at < data.size(); at += q.block_bytes, ++b)
+        for (size_t i = 0; i < q.block_bytes; ++i)
+            data[at + i] = uint8_t((b * 1103515245u + i * 12345u + (b >> 7) * 2654435761u) >> 13);
     const __half d = __float2half(0.001f);
     const size_t scale_at[] = {type == QuantType::Q6_K ? 208u : 0u, 2u};
     const int n_scales = type == QuantType::Q8_0 ? 1 : 2;
@@ -185,6 +186,69 @@ MmvqArgs args_for(const ShapeData& d, int n_tokens, int copy) {
     return a;
 }
 
+// Routed single-token data: `kRoutedBanks` banks of `kRoutedMatrices` matrices each, the ids 0..7, one activation and
+// one output row per route.
+struct RoutedData {
+    const Shape* s;
+    gpu::DeviceBuffer w, x, y, dst, ids;
+    uint64_t matrix_bytes;
+    int stride_row_x;
+    int stride_col_y;
+};
+
+RoutedData make_routed(const Shape& s, const gpu::Stream& stream, uint64_t seed) {
+    const size_t row_bytes = row_bytes_of(s);
+    const uint64_t matrix_bytes = row_bytes * uint64_t(s.n_out);
+    std::vector<uint8_t> host(size_t(matrix_bytes) * kRoutedMatrices * kRoutedBanks);
+    fill_weights(host, s.type);
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> x(size_t(s.n_in));
+    for (float& v : x)
+        v = dist(rng);
+    std::vector<int32_t> ids(kRoutedMatrices);
+    for (int i = 0; i < kRoutedMatrices; ++i)
+        ids[size_t(i)] = i;
+    RoutedData r{&s,
+                 must(gpu::DeviceBuffer::create(0, host.size()), "routed weights"),
+                 must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)), "x"),
+                 must(gpu::DeviceBuffer::create(0, q8_1_bytes(s.n_in, 1)), "y"),
+                 must(gpu::DeviceBuffer::create(0, size_t(kRoutedMatrices) * size_t(s.n_out) * sizeof(float)), "dst"),
+                 must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)), "ids"),
+                 matrix_bytes,
+                 int(row_bytes / quant_info(s.type)->block_bytes),
+                 int(AM_PAD(s.n_in, MATRIX_ROW_PADDING) / QK8_1)};
+    gpu::copy_async(r.w.data(), host.data(), host.size(), stream);
+    gpu::copy_async(r.x.data(), x.data(), x.size() * sizeof(float), stream);
+    gpu::copy_async(r.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    gpu::sync_stream(stream.get());
+    quantize_row_q8_1(as<float>(r.x.data()), r.y.data(), s.n_in, s.n_in, AM_PAD(s.n_in, MATRIX_ROW_PADDING), 1,
+                      stream.get());
+    gpu::sync_stream(stream.get());
+    return r;
+}
+
+// One routed launch over `kRoutedMatrices` routes of bank `bank` (grid.y = routes, one matrix per route).
+MmvqArgs routed_args(const RoutedData& r, int bank) {
+    MmvqArgs a{};
+    a.type = r.s->type;
+    a.x = static_cast<const char*>(r.w.data()) + uint64_t(bank * kRoutedMatrices) * r.matrix_bytes;
+    a.y = r.y.data();
+    a.ids = as<int32_t>(r.ids.data());
+    a.dst = as<float>(r.dst.data());
+    a.ncols_x = r.s->n_in;
+    a.nrows_x = r.s->n_out;
+    a.ncols_dst = 1;
+    a.stride_row_x = r.stride_row_x;
+    a.stride_col_y = r.stride_col_y;
+    a.stride_col_dst = r.s->n_out;
+    a.nchannels_dst = kRoutedMatrices;
+    a.stride_channel_x = int(int64_t(r.stride_row_x) * int64_t(r.s->n_out));
+    a.stride_channel_dst = r.s->n_out;
+    a.ids_stride = 1;
+    return a;
+}
+
 // Seconds per call for a group of `ops` launches enqueued into one graph, enqueued by `enqueue`.
 template <class Enqueue>
 double time_ops(const gpu::Stream& stream, int ops, Enqueue enqueue) {
@@ -208,7 +272,25 @@ double time_ops(const gpu::Stream& stream, int ops, Enqueue enqueue) {
     return median(seconds) / ops;
 }
 
-// The shape's own plan, as the tree's dispatch picks it.
+#ifdef AM_MMVQ_GATE_PLANS
+constexpr MmvqPlan kPlans[] = {
+    {0, 0}, // the shape's plan
+    {2, 1}, {2, 2}, {4, 1}, {4, 2}, {4, 4},
+};
+
+const char* plan_name(MmvqPlan p) {
+    static char buf[8][16];
+    static int next = 0;
+    if (p.nwarps == 0)
+        return "default";
+    char* b = buf[next++ % 8];
+    std::snprintf(b, 16, "%dw/%dr", p.nwarps, p.rows_per_block);
+    return b;
+}
+#endif
+
+#ifndef AM_MMVQ_GATE_PLANS
+// The shape's own plan, as the tree's dispatch picks it (the plan build times it in the plan table instead).
 double time_default(const ShapeData& d, int n_tokens, const gpu::Stream& stream) {
     const auto run = [&] {
         return time_ops(stream, d.s->calls, [&](int c) {
@@ -218,11 +300,31 @@ double time_default(const ShapeData& d, int n_tokens, const gpu::Stream& stream)
     return std::min(run(), run());
 }
 
+// Seconds per routed launch (top-8 routes of one bank).
+double time_routed_default(const RoutedData& r, const gpu::Stream& stream) {
+    const auto run = [&] {
+        return time_ops(stream, kRoutedBanks, [&](int bank) {
+            kernels::mul_mat_vec_q(routed_args(r, bank), stream.get());
+        });
+    };
+    return std::min(run(), run());
+}
+#endif
+
 #ifdef AM_MMVQ_GATE_PLANS
 double time_plan(const ShapeData& d, int n_tokens, MmvqPlan plan, const gpu::Stream& stream) {
     const auto run = [&] {
         return time_ops(stream, d.s->calls, [&](int c) {
             kernels::mul_mat_vec_q(args_for(d, n_tokens, c), stream.get(), plan);
+        });
+    };
+    return std::min(run(), run());
+}
+
+double time_routed_plan(const RoutedData& r, MmvqPlan plan, const gpu::Stream& stream) {
+    const auto run = [&] {
+        return time_ops(stream, kRoutedBanks, [&](int bank) {
+            kernels::mul_mat_vec_q(routed_args(r, bank), stream.get(), plan);
         });
     };
     return std::min(run(), run());
@@ -257,11 +359,33 @@ Compare compare_plans(const ShapeData& d, int n_tokens, MmvqPlan plan, const gpu
     return {bits, den > 0 ? std::sqrt(num / den) : 0.0};
 }
 
+bool routed_bits(const RoutedData& r, MmvqPlan plan, const gpu::Stream& stream) {
+    const size_t n = size_t(kRoutedMatrices) * size_t(r.s->n_out);
+    gpu::DeviceBuffer ref = must(gpu::DeviceBuffer::create(0, n * sizeof(float)), "ref");
+    MmvqArgs a = routed_args(r, 0);
+    a.dst = as<float>(ref.data());
+    kernels::mul_mat_vec_q(a, stream.get(), MmvqPlan{});
+    std::vector<float> want(n), got(n);
+    gpu::copy_async(want.data(), ref.data(), n * sizeof(float), stream);
+    kernels::mul_mat_vec_q(routed_args(r, 0), stream.get(), plan);
+    gpu::copy_async(got.data(), r.dst.data(), n * sizeof(float), stream);
+    stream.sync();
+    return std::memcmp(want.data(), got.data(), n * sizeof(float)) == 0;
+}
+
 struct PairTime {
     double singles_s; // the two single calls, per pair
     double pair_s;    // the paired launch
     bool bits;
 };
+
+// The pair's arguments at copy `c`: both read the first shape's q8_1, which is the pair kernel's contract.
+std::pair<MmvqArgs, MmvqArgs> pair_args(const ShapeData& d0, const ShapeData& d1, int n_tokens, int c) {
+    MmvqArgs a0 = args_for(d0, n_tokens, c);
+    MmvqArgs a1 = args_for(d1, n_tokens, c);
+    a1.y = a0.y;
+    return {a0, a1};
+}
 
 // The pair's two shapes share one activation; time two singles against one paired launch and check the outputs.
 PairTime run_pair(const Shape& s0, const Shape& s1, int n_tokens, const gpu::Stream& stream) {
@@ -271,13 +395,15 @@ PairTime run_pair(const Shape& s0, const Shape& s1, int n_tokens, const gpu::Str
     const int n = std::min(s0.calls, s1.calls);
     const auto singles_run = [&] {
         return time_ops(stream, n, [&](int c) {
-            kernels::mul_mat_vec_q(args_for(d0, n_tokens, c), stream.get());
-            kernels::mul_mat_vec_q(args_for(d1, n_tokens, c), stream.get());
+            const auto [a0, a1] = pair_args(d0, d1, n_tokens, c);
+            kernels::mul_mat_vec_q(a0, stream.get());
+            kernels::mul_mat_vec_q(a1, stream.get());
         });
     };
     const auto pair_run = [&] {
         return time_ops(stream, n, [&](int c) {
-            kernels::mul_mat_vec_q_pair(args_for(d0, n_tokens, c), args_for(d1, n_tokens, c), stream.get());
+            const auto [a0, a1] = pair_args(d0, d1, n_tokens, c);
+            kernels::mul_mat_vec_q_pair(a0, a1, stream.get());
         });
     };
     const double singles = std::min(singles_run(), singles_run());
@@ -287,7 +413,7 @@ PairTime run_pair(const Shape& s0, const Shape& s1, int n_tokens, const gpu::Str
     const size_t n0 = size_t(n_tokens) * size_t(s0.n_out), n1 = size_t(n_tokens) * size_t(s1.n_out);
     gpu::DeviceBuffer ref0 = must(gpu::DeviceBuffer::create(0, n0 * sizeof(float)), "ref0");
     gpu::DeviceBuffer ref1 = must(gpu::DeviceBuffer::create(0, n1 * sizeof(float)), "ref1");
-    MmvqArgs a0 = args_for(d0, n_tokens, 0), a1 = args_for(d1, n_tokens, 0);
+    auto [a0, a1] = pair_args(d0, d1, n_tokens, 0);
     a0.dst = as<float>(ref0.data());
     a1.dst = as<float>(ref1.data());
     kernels::mul_mat_vec_q(a0, stream.get());
@@ -295,7 +421,8 @@ PairTime run_pair(const Shape& s0, const Shape& s1, int n_tokens, const gpu::Str
     std::vector<float> want0(n0), want1(n1), got0(n0), got1(n1);
     gpu::copy_async(want0.data(), ref0.data(), n0 * sizeof(float), stream);
     gpu::copy_async(want1.data(), ref1.data(), n1 * sizeof(float), stream);
-    kernels::mul_mat_vec_q_pair(args_for(d0, n_tokens, 0), args_for(d1, n_tokens, 0), stream.get());
+    const auto [p0, p1] = pair_args(d0, d1, n_tokens, 0);
+    kernels::mul_mat_vec_q_pair(p0, p1, stream.get());
     gpu::copy_async(got0.data(), d0.dst.data(), n0 * sizeof(float), stream);
     gpu::copy_async(got1.data(), d1.dst.data(), n1 * sizeof(float), stream);
     stream.sync();
@@ -325,31 +452,37 @@ void print_header() {
     std::fflush(stdout);
 }
 
-ShapeTime run_shape(const Shape& s, int n_tokens, const gpu::Stream& stream, uint64_t seed, bool verbose) {
+ShapeTime run_shape(const Shape& s, int n_tokens, const gpu::Stream& stream, uint64_t seed) {
     ShapeData d = make_shape(s, n_tokens, stream, seed);
     const double bytes = double(d.matrix_bytes);
-    const double def_s = time_default(d, n_tokens, stream) * s.calls;
     char label[24];
     shape_label(s, label);
     const char* best_name = "default";
-    double best_s = def_s;
 #ifdef AM_MMVQ_GATE_PLANS
-    if (verbose) {
-        for (const MmvqPlan p : kPlans) {
-            const double t = time_plan(d, n_tokens, p, stream);
-            const Compare cmp = compare_plans(d, n_tokens, p, stream);
-            if (cmp.bits && t * s.calls < best_s) {
-                best_s = t * s.calls;
-                best_name = plan_name(p);
-            }
-            std::printf("%-12s %-5s %13s %5d | %9.2f %7.0f | %-8s %7.0f | %s%s\n", s.name,
-                        quant_info(s.type)->name.data(), label, s.calls, t * 1e6, bytes / t / 1e9, plan_name(p),
-                        bytes / t / 1e9, cmp.bits ? "exact" : "rounds", cmp.bits ? "" : " (not bit-exact)");
-            std::fflush(stdout);
-        }
-    }
+    // The plan table times the default too, so it gets the same treatment as the alternatives (the first measurement
+    // of a shape can be several percent off on the largest shapes).
+    double def_s = 0.0;
+    double best_s = 1e30;
 #else
-    (void)verbose;
+    const double def_s = time_default(d, n_tokens, stream) * s.calls;
+    double best_s = def_s;
+#endif
+
+#ifdef AM_MMVQ_GATE_PLANS
+    for (const MmvqPlan p : kPlans) {
+        const double t = time_plan(d, n_tokens, p, stream);
+        const Compare cmp = compare_plans(d, n_tokens, p, stream);
+        if (p.nwarps == 0)
+            def_s = t * s.calls;
+        if (cmp.bits && t * s.calls < best_s) {
+            best_s = t * s.calls;
+            best_name = plan_name(p);
+        }
+        std::printf("%-12s %-5s %13s %5d | %9.2f %7.0f | %-8s %7.0f | %s%s\n", s.name,
+                    quant_info(s.type)->name.data(), label, s.calls, t * 1e6, bytes / t / 1e9, plan_name(p),
+                    bytes / t / 1e9, cmp.bits ? "exact" : "rounds", cmp.bits ? "" : " (not bit-exact)");
+        std::fflush(stdout);
+    }
 #endif
     const double def_call = def_s / s.calls, best_call = best_s / s.calls;
     std::printf("%-12s %-5s %13s %5d | %9.2f %7.0f | %-8s %7.0f | %+6.1f%%\n", s.name,
@@ -359,12 +492,47 @@ ShapeTime run_shape(const Shape& s, int n_tokens, const gpu::Stream& stream, uin
     return {def_s, best_s, best_name};
 }
 
+// One routed shape: the default and (with the plan API) each plan, per launch.
+void run_routed(const Shape& s, const gpu::Stream& stream, uint64_t seed) {
+    RoutedData r = make_routed(s, stream, seed);
+    const double bytes = double(r.matrix_bytes) * double(kRoutedMatrices);
+    char label[24];
+    shape_label(s, label);
+    const char* best_name = "default";
+#ifdef AM_MMVQ_GATE_PLANS
+    double def_s = 0.0;
+    double best_s = 1e30;
+    for (const MmvqPlan p : kPlans) {
+        const double t = time_routed_plan(r, p, stream);
+        const bool bits = routed_bits(r, p, stream);
+        if (p.nwarps == 0)
+            def_s = t;
+        if (bits && t < best_s) {
+            best_s = t;
+            best_name = plan_name(p);
+        }
+        std::printf("%-17s %-5s %13s %5d | %9.2f %7.0f | %-8s %7.0f | %s%s\n", s.name,
+                    quant_info(s.type)->name.data(), label, kRoutedMatrices, t * 1e6, bytes / t / 1e9, plan_name(p),
+                    bytes / t / 1e9, bits ? "exact" : "rounds", bits ? "" : " (not bit-exact)");
+        std::fflush(stdout);
+    }
+#else
+    const double def_s = time_routed_default(r, stream);
+    const double best_s = def_s;
+#endif
+    std::printf("%-17s %-5s %13s %5d | %9.2f %7.0f | %-8s %7.0f | %+6.1f%%\n", s.name,
+                quant_info(s.type)->name.data(), label, kRoutedMatrices, def_s * 1e6, bytes / def_s / 1e9,
+                best_name, bytes / best_s / 1e9, 100.0 * (best_s / def_s - 1.0));
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     int n_tokens = 1;
     bool check = false;
     bool mtp = false;
+    bool routed = false;
     const char* only = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc)
@@ -373,6 +541,8 @@ int main(int argc, char** argv) {
             check = true;
         else if (!std::strcmp(argv[i], "--mtp"))
             mtp = true;
+        else if (!std::strcmp(argv[i], "--routed"))
+            routed = true;
         else if (!std::strcmp(argv[i], "--shape") && i + 1 < argc)
             only = argv[++i];
     }
@@ -423,6 +593,14 @@ int main(int argc, char** argv) {
 #endif
     }
 
+    if (routed) {
+        std::printf("%-17s %-5s %13s %5s | %9s %7s | %8s %7s | %s\n", "routed shape", "type", "n_in->n_out", "routes",
+                    "us/launch", "GB/s", "best", "GB/s", "bits");
+        for (size_t i = 0; i < std::size(kRoutedShapes); ++i)
+            run_routed(kRoutedShapes[i], stream, 0x54 + i);
+        return 0;
+    }
+
     const ShapeSet sets[] = {ShapeSet{kShapes, std::size(kShapes)}, ShapeSet{kMtpShapes, std::size(kMtpShapes)}};
     const size_t n_sets = mtp ? 2 : 1;
     print_header();
@@ -432,7 +610,7 @@ int main(int argc, char** argv) {
             const Shape& s = sets[set].shapes[i];
             if (only != nullptr && std::strcmp(only, s.name) != 0)
                 continue;
-            const ShapeTime t = run_shape(s, n_tokens, stream, 0x0054 + i, true);
+            const ShapeTime t = run_shape(s, n_tokens, stream, 0x0054 + i);
             if (set != 0)
                 continue;
             bytes += double(row_bytes_of(s)) * double(s.n_out) * double(s.calls);
