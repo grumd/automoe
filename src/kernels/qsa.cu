@@ -434,12 +434,6 @@ int choose_num_splits(int64_t n_tokens, int64_t n_kv_heads, int64_t n_sel_max) {
     return int(std::min<int64_t>({want, max_useful, int64_t(kAttendMaxSplits)}));
 }
 
-// The tensor-core kernel needs Ampere's m16n8k16 f16 MMA.
-bool attend_tensor_core_device() {
-    const gpu::DeviceInfo& info = gpu::current_device_info();
-    return highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10) >= CC_AMPERE;
-}
-
 template <int HeadDim>
 __global__ void k_qsa_attend_splitk(const float* q, int64_t q_token_stride, int64_t q_head_stride,
                                     const __half* k_cache, int64_t k_page_stride, const __half* v_cache,
@@ -625,8 +619,8 @@ __device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
 // with fp32 accumulation. The 8 Q heads of a KV group share the token's selected cells, so one MMA n-tile covers
 // them; no cell outside the selection contributes. Launched with a (32, kAttendWarps) block: the ldmatrix loaders in
 // quant/mma.cuh take threadIdx.x as the lane, as the other MMA kernels' blocks do.
-// The two fp32 operands (Q and the softmax probabilities) are staged as f16 hi/lo pairs, so the products are exact
-// to the fp32 accumulators and only the accumulation order differs from the SIMT path.
+// The two fp32 operands (Q and the softmax probabilities) are staged as f16 hi/lo pairs, so each enters the MMA to
+// ~2^-22 relative; what is left is that residue and the fp32 accumulation order.
 template <int HeadDim>
 __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const __half* k_cache,
                                 int64_t k_page_stride, const __half* v_cache, int64_t v_page_stride,
@@ -1090,6 +1084,13 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
     }
 }
 
+// The tensor-core kernel needs Ampere's m16n8k16 f16 MMA. Host code must answer the same question for compiles and
+// devices that do not have it, so the gate is the compiled arch list, not just the device's compute capability.
+bool qsa_attend_tensor_core_supported() {
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    return highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10) >= CC_AMPERE;
+}
+
 size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
                                   int64_t n_sel_max) {
     if (n_tokens <= 0 || n_sel_max <= 0)
@@ -1152,7 +1153,7 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
     const bool want_tc =
         path == AttendPath::tensor_core || (path == AttendPath::auto_select && n_tokens >= kQsaAttendTcMinTokens);
     // Forcing the tensor-core path on a pre-Ampere device still runs the SIMT kernel: there is no f16 MMA there.
-    const bool use_tc = want_tc && attend_tensor_core_device();
+    const bool use_tc = want_tc && qsa_attend_tensor_core_supported();
 
     if (use_tc) {
         switch (head_dim) {

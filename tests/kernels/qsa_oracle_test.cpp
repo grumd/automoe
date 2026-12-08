@@ -315,13 +315,14 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
         const auto ref = cpu_gqa_fp64(q, k_rt, v_rt, sel_pos, sel_cnt, nq, n_sel_max, n_q_heads, n_kv_heads, head_dim);
         const Metrics m = compare_f32(got, ref);
         // The tensor-core path keeps Q and the probabilities in fp32 through an f16 hi/lo split (K/V are exactly f16
-        // in both paths), so against the fp64 reference it differs only by the fp32 accumulation order. Skipped below
-        // Ampere, where forcing the tensor-core path silently runs the SIMT kernel (`qsa.h`).
+        // in both paths), so against the fp64 reference it differs only by the operands' ~2^-22 residue and the fp32
+        // accumulation order. Gated on the dispatch's own predicate: where it is false, forcing the tensor-core path
+        // silently runs the SIMT kernel (`qsa.h`) and the bound would compare SIMT with itself.
         std::printf("[oracle] qsa_dense_equiv   ctx=%-4lld nq=%-2lld rel_rms=%.3e max_abs=%.3e",
                     static_cast<long long>(ctx), static_cast<long long>(nq), m.rel_rms, m.max_abs);
         CHECK(m.rel_rms < 1e-5);
         CHECK(m.max_abs < 1e-4);
-        if (gpu::current_device_info().cc_major >= 8) {
+        if (kernels::qsa_attend_tensor_core_supported()) {
             const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
             std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
             CHECK(m_tc.rel_rms < 2e-6);
@@ -467,8 +468,9 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
     std::printf("[oracle] qsa_sparse_8192   nq=4  rel_rms=%.3e max_abs=%.3e", m.rel_rms, m.max_abs);
     CHECK(m.rel_rms < 1e-5);
     CHECK(m.max_abs < 1e-4);
-    // Skipped below Ampere: forcing the tensor-core path there silently runs the SIMT kernel (`qsa.h`).
-    if (gpu::current_device_info().cc_major >= 8) {
+    // Gated on the dispatch's own predicate: where it is false, forcing the tensor-core path silently runs the SIMT
+    // kernel (`qsa.h`) and the bound would compare SIMT with itself.
+    if (kernels::qsa_attend_tensor_core_supported()) {
         const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
         std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
         CHECK(m_tc.rel_rms < 2e-6);

@@ -315,8 +315,8 @@ TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, G
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
-    if (gpu::current_device_info().cc_major < 8) {
-        MESSAGE("the tensor-core attention kernel needs Ampere; the SIMT path covers older devices");
+    if (!kernels::qsa_attend_tensor_core_supported()) {
+        MESSAGE("this build and device have no tensor-core attention kernel; the SIMT path covers them");
         return;
     }
 
@@ -381,6 +381,10 @@ TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, G
         const auto simt = download<float>(d_out_simt, size_t(T * n_q_heads * head_dim), stream);
         const auto tc = download<float>(d_out_tc, size_t(T * n_q_heads * head_dim), stream);
         const auto auto_out = download<float>(d_out_auto, size_t(T * n_q_heads * head_dim), stream);
+
+        // Non-vacuity: forcing tensor_core must not be the SIMT kernel in disguise, or every bound below compares SIMT
+        // with itself.
+        CHECK(tc != simt);
 
         double worst_rel = 0.0;
         double worst_abs = 0.0;

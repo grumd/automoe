@@ -65,9 +65,13 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
 size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
                                   int64_t n_sel_max);
 
+// True when this build and device run the tensor-core attention kernel: the f16 MMA is compiled in for the device's
+// architecture and the device is Ampere or newer. This is the dispatch's own predicate.
+bool qsa_attend_tensor_core_supported();
+
 // Which QSA attention kernel to run. Auto takes the tensor-core kernel for prefill-sized steps and the SIMT kernel
-// otherwise; the other two force one path (kernel tests and A/B runs). Forcing tensor_core is a no-op below Ampere,
-// where the f16 MMA does not exist and the SIMT kernel runs instead.
+// otherwise; the other two force one path (kernel tests and A/B runs). Forcing tensor_core is a no-op where
+// qsa_attend_tensor_core_supported() is false: the SIMT kernel runs instead.
 enum class AttendPath { auto_select, simt, tensor_core };
 
 // Auto takes the tensor-core kernel from this many tokens on (Ampere+ only). The constant is step geometry, not a
