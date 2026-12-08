@@ -18,7 +18,8 @@
 namespace am::kernels {
 
 // Logs once per process, from the first kernels::init() call: the indexer score kernel's tile shape, smem and
-// occupancy, and the CTAs per SM its grid uses. Informational; the launch itself reads only n_tokens and sm_count.
+// occupancy, and the CTAs per SM its grid uses. Informational; the launch itself reads only n_tokens, the SM count
+// and the occupancy it measures.
 Status qsa_init();
 
 // Writes F32 K [n_tokens, n_kv_heads, head_dim], V [n_tokens, n_kv_heads, head_dim], and optional raw indexer K
@@ -44,10 +45,12 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
 //   scores[t, b] = sum_{h=0}^{n_idx_heads-1} relu(dot(idx_q[t, h], idx_pool[b])) / sqrt(idx_dim)
 // for visible complete blocks b < min((positions[t] + 1) / compress_ratio, max_blocks). Only that visible prefix is
 // written: the tail b >= n_visible is left as it was, and no caller may read it (the radix select reads b < n_visible
-// only). The launcher's grid is fixed per n_tokens and device, so the kernel stays graph-capturable. The kernel
-// carries 4 head slots (a model with fewer heads has its unused slots staged as zeros) and is instantiated for
-// idx_dim 16, 32, 64 and 128 (the qwen4exp family, its MTP block and the tiny test models); another dim is a new
-// instantiation in qsa.cu, and the launch rejects it until then.
+// only). The token range is grouped by sequence: each sequence's tokens are contiguous in [0, n_tokens), so a tile
+// whose first and last token share a sequence has one sequence throughout. The launcher's grid is fixed per n_tokens
+// and device (its measured occupancy included), so the kernel stays graph-capturable. The kernel carries 4 head slots
+// (a model with fewer heads has its unused slots staged as zeros) and is instantiated for idx_dim 16, 32, 64 and 128
+// (the qwen4exp family, its MTP block and the tiny test models); another dim is a new instantiation in qsa.cu, and the
+// launch rejects it until then.
 void qsa_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
                        const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
                        int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,

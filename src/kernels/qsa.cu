@@ -200,8 +200,8 @@ constexpr int kScoreHeads = 4;
 constexpr int kScoreTokens = 8;  // tokens per CTA tile: one warp per token
 constexpr int kScoreBlocks = 64; // pooled blocks per tile: two whole dots per lane
 constexpr int kScoreBlockSize = kScoreTokens * WARP_SIZE;
-// Two CTAs per SM, which is the occupancy the 33,056 B tile reports on the reference GPU. The grid is a scheduling
-// choice; the device enters through sm_count.
+// The grid requests two CTAs per SM, the occupancy the 33,056 B tile reports on the reference GPU, capped by the
+// occupancy the launch measures on the device it runs on (no hardware constant in the source).
 constexpr int kScoreCtasPerSm = 2;
 
 // One d-pair of a two-block, four-head dot: 16 FMAs from two Q broadcasts (one float4 each) and two K half2.
@@ -273,8 +273,12 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
         int32_t max_nv = -1;
         for (int i = 0; i < kScoreTokens; ++i)
             max_nv = max_nv > s_nv[i] ? max_nv : s_nv[i];
-        if (max_nv < 0)
+        if (max_nv < 0) {
+            // Every thread computes the same max_nv from shared values, so all take this branch. The barrier orders
+            // this tile's s_nv reads before the next tile's writes at the top of the loop.
+            __syncthreads();
             continue;
+        }
         const int64_t n_block_tiles = (int64_t(max_nv) + kScoreBlocks - 1) / kScoreBlocks;
 
         const int64_t t_last = min_i64(t0 + kScoreTokens - 1, n_tokens - 1);
@@ -405,7 +409,6 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
                     if (v1)
                         scores_out[t * max_blocks + b1] = score_total(a1) * scale;
                 }
-                __syncthreads();
             }
         }
     }
@@ -1094,6 +1097,29 @@ __global__ void k_qsa_merge_splitk(const float* partial_out, const float* partia
     }
 }
 
+// CTAs per SM the grid builds: kScoreCtasPerSm, capped by the measured occupancy of this instantiation on the current
+// device so the launch never claims more blocks per SM than fit.
+int score_ctas_per_sm(int64_t idx_dim) {
+    const void* fn = nullptr;
+    switch (idx_dim) {
+    case 16:
+        fn = reinterpret_cast<const void*>(&k_qsa_indexer_score<16>);
+        break;
+    case 32:
+        fn = reinterpret_cast<const void*>(&k_qsa_indexer_score<32>);
+        break;
+    case 64:
+        fn = reinterpret_cast<const void*>(&k_qsa_indexer_score<64>);
+        break;
+    case 128:
+        fn = reinterpret_cast<const void*>(&k_qsa_indexer_score<128>);
+        break;
+    default:
+        return kScoreCtasPerSm;
+    }
+    return std::min(kScoreCtasPerSm, std::max(1, gpu::kernel_occupancy(fn, kScoreBlockSize).blocks_per_sm));
+}
+
 void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
                           const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
                           int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,
@@ -1107,7 +1133,7 @@ void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, in
     // Persistent grid from the token count and the device only: max_context is a capacity (the decode graphs are
     // captured per bucket), so the block loop stops at the device-side n_visible instead.
     const int64_t n_token_tiles = (n_tokens + kScoreTokens - 1) / kScoreTokens;
-    const int64_t target = int64_t(kScoreCtasPerSm) * std::max(1, gpu::current_device_info().sm_count);
+    const int64_t target = int64_t(score_ctas_per_sm(idx_dim)) * std::max(1, gpu::current_device_info().sm_count);
     const unsigned grid_x = unsigned(std::min<int64_t>(n_token_tiles, target));
     const unsigned grid_y = unsigned(std::max<int64_t>(1, target / int64_t(grid_x)));
     const dim3 grid(grid_x, grid_y, 1);
@@ -1150,10 +1176,11 @@ Status qsa_init() {
     std::call_once(logged, [] {
         const gpu::KernelOccupancy occ =
             gpu::kernel_occupancy(reinterpret_cast<const void*>(&k_qsa_indexer_score<128>), kScoreBlockSize, 0);
+        const int ctas = std::min(kScoreCtasPerSm, std::max(1, occ.blocks_per_sm));
         log_info("kernels: QSA indexer scores {} tokens x {} pooled blocks per CTA (one warp per token, two whole "
                  "dots per lane, {} B smem): {} block(s)/SM, so the launch grid is {} CTAs/SM x {} SMs, bounded by "
                  "n_tokens and the device n_visible",
-                 kScoreTokens, kScoreBlocks, occ.static_smem, occ.blocks_per_sm, kScoreCtasPerSm,
+                 kScoreTokens, kScoreBlocks, occ.static_smem, occ.blocks_per_sm, ctas,
                  gpu::current_device_info().sm_count);
     });
     return {};

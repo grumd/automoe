@@ -519,7 +519,6 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
 
     constexpr int64_t page_tokens = 64;
     constexpr int64_t compress_ratio = 4;
-    constexpr int64_t n_idx_heads = 4;
     constexpr int64_t idx_dim = 128;
     constexpr int64_t bpp = page_tokens / compress_ratio; // 16
     constexpr int64_t pool_page_stride = bpp * idx_dim;
@@ -530,12 +529,15 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
         int64_t base_pos;
         int64_t pos_step;
         int64_t n_blocks;
+        int64_t n_heads;
     };
-    // Covers: 1-token and partial token tiles, tiles with 1..3 block tiles, a block-tile tail, tiles that straddle
-    // sequences (non-uniform) and a multi-sequence decode batch where every tile is non-uniform.
+    // Covers: 1-token and partial token tiles, tiles with 1..3 block tiles, a block-tile tail, a depth-0 row inside a
+    // live tile, tiles that straddle sequences (non-uniform), a multi-sequence decode batch where every tile is
+    // non-uniform, and a 2-head geometry whose two padded head slots must stay zero.
     const std::vector<Case> cases{
-        {1, 1, 0, 0, 16},        {1, 129, 0, 0, 40},       {1, 600, 0, 0, 160},      {1, 600, 5000, 0, 1401},
-        {2, 5, 900, 2000, 1000}, {3, 9, 4000, 3000, 2510}, {8, 1, 10000, 500, 3380},
+        {1, 9, 0, 0, 16, 4},         {1, 129, 0, 0, 40, 4},      {1, 600, 0, 0, 160, 4},
+        {1, 600, 5000, 0, 1401, 4},  {2, 5, 900, 2000, 1000, 4}, {3, 9, 4000, 3000, 2510, 4},
+        {8, 1, 10000, 500, 3380, 4}, {1, 600, 0, 0, 160, 2},
     };
 
     for (const Case& c : cases) {
@@ -579,7 +581,7 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
             }
         }
 
-        const auto q = random_floats(size_t(T * n_idx_heads * idx_dim), uint64_t(8000 + T));
+        const auto q = random_floats(size_t(T * c.n_heads * idx_dim), uint64_t(8000 + T));
         const std::vector<float> sentinel(size_t(T * max_blocks), -12345.0f);
         auto d_q = upload(q, stream);
         auto d_k = upload(k_paged, stream);
@@ -591,7 +593,7 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
         kernels::qsa_indexer_score(as<float>(d_q.data()), as<uint16_t>(d_k.data()), pool_page_stride,
                                    as<int32_t>(d_pos.data()), c.n_seqs > 1 ? as<int32_t>(d_seq.data()) : nullptr,
                                    as<int32_t>(d_pt.data()), pt_stride, as<float>(d_scores.data()), T, max_blocks,
-                                   page_tokens, n_idx_heads, idx_dim, compress_ratio, stream.get());
+                                   page_tokens, c.n_heads, idx_dim, compress_ratio, stream.get());
         const auto got = download<float>(d_scores, size_t(T * max_blocks), stream);
 
         std::vector<float> got_vis, ref_vis;
@@ -602,9 +604,12 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
                 CHECK(g != -12345.0f);
                 got_vis.push_back(g);
             }
+            // The tail beyond n_visible is not written, including a depth-0 row's whole row.
+            for (int64_t b = nv; b < max_blocks; ++b)
+                CHECK(got[size_t(t * max_blocks + b)] == -12345.0f);
         }
         const auto ref = cpu_indexer_scores(q, keys_rt, c.n_seqs > 1 ? seq_ids : std::vector<int32_t>{}, pos,
-                                            c.n_blocks, max_blocks, n_idx_heads, idx_dim, compress_ratio);
+                                            c.n_blocks, max_blocks, c.n_heads, idx_dim, compress_ratio);
         for (int64_t t = 0; t < T; ++t) {
             const int64_t nv = std::min<int64_t>((int64_t(pos[size_t(t)]) + 1) / compress_ratio, max_blocks);
             for (int64_t b = 0; b < nv; ++b)
@@ -618,6 +623,140 @@ TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64
         CHECK(m.rel_rms < 1e-5);
         CHECK(m.max_abs < 1e-4);
     }
+}
+
+TEST_CASE("QSA indexer score skips whole token tiles before the first live tile") {
+    // 8,192 tokens at depth 0 with top_k = 2,048, so the select launches the score kernel with skip_if_le_blocks =
+    // top_k / compress_ratio = 512: token tiles 0..255 (n_visible <= 512) exit at the skipped-tile continue and
+    // tile 256 (tokens 2,048..2,055, n_visible 512..513) is the first live tile. The persistent grid strides token
+    // tiles by Gx = min(1,024, 2 * SMs), so a CTA runs a skipped tile and then a live one (at Gx = 136: CTA 120 does
+    // tiles 120 then 256). That is the geometry where the skipped-tile continue must not let the next tile's s_nv
+    // write race the previous tile's read.
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_tokens = 8192;
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t compress_ratio = 4;
+    constexpr int64_t n_idx_heads = 4;
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t top_k = 2048;
+    constexpr int64_t n_top_blocks = top_k / compress_ratio; // 512
+    constexpr int64_t n_sel_max = top_k + compress_ratio - 1;
+    constexpr int64_t bpp = page_tokens / compress_ratio; // 16
+    constexpr int64_t pool_page_stride = bpp * idx_dim;
+    constexpr int64_t max_blocks = n_tokens / compress_ratio; // 2,048
+    constexpr int64_t n_pages = max_blocks / bpp;             // 128
+
+    static_assert((n_tokens + 8 - 1) / 8 > 256, "the geometry must contain skipped tiles before the first live one");
+    static_assert((2051 + 1) / compress_ratio == n_top_blocks + 1, "token 2051 is the first live token");
+
+    std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+    for (int64_t p = 0; p < n_pages; ++p)
+        pt[size_t(p)] = int32_t((p * 37 + 11) % n_pages);
+
+    const auto keys = random_floats(size_t(max_blocks * idx_dim), 11001);
+    std::vector<float> keys_rt(keys.size());
+    std::vector<uint16_t> k_paged(size_t(n_pages * pool_page_stride), 0);
+    for (int64_t b = 0; b < max_blocks; ++b) {
+        const int64_t pp = int64_t(pt[size_t(b / bpp)]);
+        for (int64_t d = 0; d < idx_dim; ++d) {
+            const uint16_t h = ggml_fp32_to_fp16(keys[size_t(b * idx_dim + d)]);
+            k_paged[size_t(pp * pool_page_stride + (b % bpp) * idx_dim + d)] = h;
+            keys_rt[size_t(b * idx_dim + d)] = ggml_fp16_to_fp32(h);
+        }
+    }
+
+    std::vector<int32_t> pos(static_cast<size_t>(n_tokens));
+    std::iota(pos.begin(), pos.end(), 0);
+    const auto q = random_floats(size_t(n_tokens * n_idx_heads * idx_dim), 11002);
+
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k_paged, stream);
+    auto d_pt = upload(pt, stream);
+    auto d_pos = upload(pos, stream);
+    auto d_sel_pos = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_sel_max) * sizeof(int32_t)));
+    auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(n_tokens) * sizeof(int32_t)));
+
+    const size_t ws_bytes = kernels::qsa_indexer_workspace_bytes(n_tokens, n_tokens, compress_ratio, top_k);
+    REQUIRE(ws_bytes >= size_t(n_tokens * max_blocks) * sizeof(float));
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+    // Hostile fill: a live tile that was skipped (or a radix pass that read the tail) would select these cells.
+    {
+        const std::vector<float> junk(ws_bytes / sizeof(float), 3.0e38f);
+        gpu::copy_async(d_ws.data(), junk.data(), junk.size() * sizeof(float), stream);
+        stream.sync();
+    }
+
+    kernels::qsa_indexer_select(
+        as<float>(d_q.data()), as<uint16_t>(d_k.data()), pool_page_stride, as<int32_t>(d_pos.data()), nullptr,
+        as<int32_t>(d_pt.data()), n_pages, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), n_tokens,
+        n_tokens, page_tokens, n_idx_heads, idx_dim, compress_ratio, top_k, {d_ws.data(), ws_bytes}, stream.get());
+
+    const auto sel_cnt = download<int32_t>(d_sel_cnt, size_t(n_tokens), stream);
+    const auto row = [&](int64_t t) {
+        std::vector<int32_t> out(static_cast<size_t>(n_sel_max));
+        gpu::copy_async(out.data(), as<int32_t>(d_sel_pos.data()) + t * n_sel_max, out.size() * sizeof(int32_t),
+                        stream);
+        stream.sync();
+        return out;
+    };
+
+    // Neither needs scores: token 0 has no visible complete block, token 2,048 has exactly n_top_blocks, so the radix
+    // emits the dense prefix without reading the workspace.
+    for (const int64_t t : {int64_t(0), int64_t(2048)}) {
+        CAPTURE(t);
+        const int64_t count = std::min<int64_t>(t + 1, n_sel_max);
+        CHECK(sel_cnt[size_t(t)] == int32_t(count));
+        const auto r = row(t);
+        for (int64_t j = 0; j < count; ++j)
+            CHECK(r[size_t(j)] == int32_t(j));
+        for (int64_t j = count; j < n_sel_max; ++j)
+            CHECK(r[size_t(j)] == -1);
+    }
+
+    // Live tokens: tile 256's first token, the exact skip boundary, a later tile, and the last token. Compare the
+    // selected block set against the exact top-512 on host from the fp64 score formula.
+    const std::vector<int64_t> live{2051, 2055, 2176, 4096, 8191};
+    std::vector<int32_t> q_pos;
+    std::vector<float> q_sub;
+    for (const int64_t t : live) {
+        q_pos.push_back(int32_t(t));
+        q_sub.insert(q_sub.end(), q.begin() + t * n_idx_heads * idx_dim, q.begin() + (t + 1) * n_idx_heads * idx_dim);
+    }
+    const auto ref =
+        cpu_indexer_scores(q_sub, keys_rt, {}, q_pos, max_blocks, max_blocks, n_idx_heads, idx_dim, compress_ratio);
+    for (size_t i = 0; i < live.size(); ++i) {
+        const int64_t t = live[i];
+        CAPTURE(t);
+        const int64_t nv = (t + 1) / compress_ratio;
+        const int64_t tail_len = (t + 1) % compress_ratio;
+        CHECK(sel_cnt[size_t(t)] == int32_t(top_k + tail_len));
+
+        std::vector<int32_t> order(static_cast<size_t>(nv));
+        std::iota(order.begin(), order.end(), 0);
+        const float* srow = ref.data() + i * max_blocks;
+        std::stable_sort(order.begin(), order.end(), [srow](int32_t a, int32_t b) { return srow[a] > srow[b]; });
+        const std::set<int32_t> ref_blocks(order.begin(), order.begin() + n_top_blocks);
+
+        const auto r = row(t);
+        std::set<int32_t> got_blocks;
+        for (int64_t j = 0; j < n_top_blocks; ++j) {
+            const int32_t base = r[size_t(j * compress_ratio)];
+            REQUIRE(base % compress_ratio == 0);
+            for (int64_t e = 0; e < compress_ratio; ++e)
+                CHECK(r[size_t(j * compress_ratio + e)] == base + int32_t(e));
+            got_blocks.insert(base / int32_t(compress_ratio));
+        }
+        CHECK(got_blocks == ref_blocks);
+        for (int64_t e = 0; e < tail_len; ++e)
+            CHECK(r[size_t(top_k + e)] == int32_t(nv * compress_ratio + e));
+        for (int64_t j = top_k + tail_len; j < n_sel_max; ++j)
+            CHECK(r[size_t(j)] == -1);
+    }
+    std::printf("[oracle] qsa_idx_skip     T=%lld first_live_tile=256 live_sampled=%zu\n",
+                static_cast<long long>(n_tokens), live.size());
 }
 
 TEST_CASE("QSA indexer score replays a graph captured at depth 0 at a deep context") {
