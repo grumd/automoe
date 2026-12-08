@@ -197,6 +197,8 @@ const DeviceInfo& current_device_info() {
 }
 
 KernelOccupancy kernel_occupancy(const void* fn, int threads, size_t dynamic_smem) {
+    if (Status s = detail::init(); !s.ok())
+        fatal("kernel_occupancy: {}", s.error().message);
     cudaFuncAttributes attr{};
     AM_CUDA(cudaFuncGetAttributes(&attr, fn));
     int blocks = 0;
