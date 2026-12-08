@@ -330,7 +330,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                 "KLD(mean=%.4f med=%.4f max=%.3f)\n",
                 m_full.rel_rms, m_full.max_abs, t1_full, (long long)T_short, kl_full.mean, kl_full.median, kl_full.max);
     // Measured llama.cpp fused vs unfused on short: rel-RMS 0.17, top-1 52/54, KLD mean 0.21, med 0.014.
-    // Base 513ce81 for all three comparisons below is in the comment on the chunked one.
+    // Base 8968015 for all three comparisons below is in the comment on the chunked one.
     CHECK(m_full.rel_rms < 0.25);
     CHECK(t1_full >= 47);
     CHECK(kl_full.median < 0.05);
@@ -404,7 +404,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                 m_chk_vs_ref.rel_rms, m_chk_vs_ref.max_abs, t1_chk_vs_ref, (long long)T_short, kl_chk_vs_ref.mean,
                 kl_chk_vs_ref.median, kl_chk_vs_ref.max);
     CHECK(m_chk_vs_full.rel_rms < 0.25);
-    // Top-1 bounds sit 2 below the measured value on this branch. Base 513ce81 / branch, three comparisons:
+    // Top-1 bounds sit 2 below the measured value on this branch. Base 8968015 / branch, three comparisons:
     //   single-shot vs dump/short:        top1 49/54 (rel-RMS 1.92e-1, KLD med 0.019) -> 49/54 (1.99e-1, 0.021)
     //   chunked(32)+decode vs single:     top1 52/54 (rel-RMS 1.96e-1, KLD med 0.024) -> 45/54 (1.92e-1, 0.018)
     //   chunked(32)+decode vs dump/short: top1 48/54 (rel-RMS 1.90e-1, KLD med 0.018) -> 49/54 (1.96e-1, 0.012)
