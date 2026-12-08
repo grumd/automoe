@@ -179,4 +179,20 @@ struct QuantTraits<QuantType::IQ4_NL> {
     }
 };
 
+// Gather only: the full precision tables (engram/PLE grafts, and token_embd in some files). There is no block header,
+// so a "block" is the pair of values the gather kernel reads per call.
+template <>
+struct QuantTraits<QuantType::BF16> {
+    static constexpr int qk = 2;
+    static constexpr int qr = 2;
+
+    // bf16 -> f32 is the stored bits shifted into the high half; exact for every value.
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const uint16_t* x = (const uint16_t*)vx;
+        const int64_t i = qk * ib + iqs;
+        v.x = __uint_as_float(uint32_t(x[i + 0]) << 16);
+        v.y = __uint_as_float(uint32_t(x[i + 1]) << 16);
+    }
+};
+
 } // namespace am::kernels

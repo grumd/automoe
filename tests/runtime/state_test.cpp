@@ -599,7 +599,7 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
     auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
 
     // Verify pass: must NOT mutate committed slots.
-    kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), slots.ple_conv_base(0),
+    kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), QuantType::F16, slots.ple_conv_base(0),
                            slots.ple_conv_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr,
                            nullptr, scratch.ple_conv_base(0), scratch.entry_stride(), scratch.max_width(), -1, nullptr,
                            0, n_seqs, W, C, K, D, stream.get());
@@ -621,7 +621,7 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
         auto d_one_slot = upload(one_slot, stream);
         for (int t = 0; t < accepted_L[size_t(s)]; ++t) {
             const float* xt = as<float>(d_x.data()) + (int64_t(s) * W + t) * C;
-            kernels::ple_conv_silu(xt, as<uint16_t>(d_w.data()), ref_slots.ple_conv_base(0),
+            kernels::ple_conv_silu(xt, as<uint16_t>(d_w.data()), QuantType::F16, ref_slots.ple_conv_base(0),
                                    ref_slots.ple_conv_slot_stride(), as<int32_t>(d_one_slot.data()),
                                    as<float>(d_ref_out.data()), nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, 1,
                                    C, K, D, stream.get());

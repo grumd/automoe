@@ -1024,10 +1024,10 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     const std::vector<int32_t> slot_ids{slot};
     auto d_slot_ids = upload(slot_ids, stream);
 
-    kernels::ple_conv_silu(as<float>(d_normed.data()), as<uint16_t>(d_w_conv.data()), slots.ple_conv_base(0),
-                           slots.ple_conv_slot_stride(), as<int32_t>(d_slot_ids.data()), as<float>(d_conv_out.data()),
-                           nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, T, hc_dim, conv_kernel, ngram,
-                           stream.get());
+    kernels::ple_conv_silu(as<float>(d_normed.data()), as<uint16_t>(d_w_conv.data()), QuantType::F16,
+                           slots.ple_conv_base(0), slots.ple_conv_slot_stride(), as<int32_t>(d_slot_ids.data()),
+                           as<float>(d_conv_out.data()), nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, T, hc_dim,
+                           conv_kernel, ngram, stream.get());
 
     const auto ref_conv = dump.read_f32("ple_conv_out-1");
     const auto got_conv = download<float>(d_conv_out, ref_conv.size(), stream);
