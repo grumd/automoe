@@ -66,10 +66,46 @@ bool gpu_supports_ids(QuantType type);
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
 //   up to n_tokens tokens. Float types need none.
 
+// The q8_1 copy of one activation buffer, shared by several of its Q8_0 consumers. The model makes one per producer
+// (the contents of x must not change while it lives) and hands it to every consumer: the first one quantizes the
+// layout its path needs, the rest reuse it, so those bytes are quantized once instead of once per consumer. A
+// consumer whose path or layout differs quantizes its own copy, exactly as before. `buffer` is q8_1_bytes() of
+// fixed device memory (a step buffer), so captured decode graphs and the two-chunk prefill halves keep their
+// addresses.
+class Q8_1Activations {
+public:
+    Q8_1Activations() = default;
+    Q8_1Activations(const float* x, void* buffer, size_t bytes) : x_(x), buffer_(buffer), bytes_(bytes) {}
+    const float* x() const { return x_; }
+
+    // The matmuls' side of the buffer: the slot a consumer's q8_1 lives in, and whether it is already there; null
+    // when the buffer cannot hold the path, so the consumer quantizes its own. `path` is Path plus one (0 when
+    // empty), `layout` an MmqDsLayout. Not for model code.
+    void* slot(int64_t n_in, int64_t n_tokens, int path, int layout, bool& filled);
+
+private:
+    const float* x_ = nullptr;
+    void* buffer_ = nullptr;
+    size_t bytes_ = 0;
+    // What the buffer holds. Only the enqueue that fills it changes this, so a captured graph records one quantize
+    // per layout.
+    int64_t n_in_ = 0;
+    int64_t n_tokens_ = 0;
+    int path_ = 0;
+    int layout_ = -1;
+};
+
+// Bytes of the shared q8_1 buffer for a producer of n_in-wide rows and at most n_tokens tokens: the largest of the
+// layouts a consumer may ask for.
+size_t q8_1_bytes(int64_t n_in, int64_t n_tokens);
+
 // y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens. Float weights accumulate in fp32; BF16 batches past the
 // small-batch kernels round x to bf16, as ggml's cuBLAS path does.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
+// The same matmul, taking x's q8_1 from `qx` when qx already holds the layout this consumer's path needs, and
+// quantifying it there otherwise (see Q8_1Activations).
+void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
 // y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
@@ -80,6 +116,9 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
                                   int n_routes);
 void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
+                int n_routes, float* y, Workspace ws, cudaStream_t stream);
+// As above, reusing qx's q8_1 on the mmvq path (the route layouts depend on the ids and are never shared).
+void matmul_ids(const BankView& bank, int64_t max_used, Q8_1Activations& qx, const int32_t* ids, int64_t n_tokens,
                 int n_routes, float* y, Workspace ws, cudaStream_t stream);
 
 // Whether get_rows dequantizes `type` (Q8_0, IQ4_NL).

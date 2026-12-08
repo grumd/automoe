@@ -154,6 +154,9 @@ struct StepBuffers {
     float* residual = nullptr;
     float* xn = nullptr;
     float* x = nullptr;
+    // The shared q8_1 copy of x for its Q8_0 consumers (kernels::q8_1_bytes); matmul fills it once per producer.
+    void* q8_1 = nullptr;
+    size_t q8_1_bytes = 0;
     float* blk_out = nullptr;
     float* hc_down_inj = nullptr;
     float* hc_lo = nullptr;
@@ -458,6 +461,9 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, cons
     failed = failed || b.meta_bytes == SIZE_MAX;
     b.meta_dev = static_cast<std::byte*>(cv.take_bytes(b.meta_bytes));
     b.ple_iota = (has_ple && ple_iota_ids > 0) ? cv.take<int32_t>(ple_iota_ids) : nullptr;
+    // Last, so the other buffers keep the addresses they had before it existed.
+    b.q8_1_bytes = kernels::q8_1_bytes(c.n_embd, int64_t(T));
+    b.q8_1 = cv.take_bytes(b.q8_1_bytes);
 
     Carver ch(host);
     b.meta_host = static_cast<std::byte*>(ch.take_bytes(b.meta_bytes));
@@ -823,6 +829,11 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     const auto mm = [&](const kernels::WeightView& w, const float* x, float* y, int64_t n) {
         kernels::matmul(w, x, y, n, ws, stream);
     };
+    // b.x is one producer feeding several Q8_0 matmuls on the same path; the first fills the shared q8_1 copy and
+    // the rest read it (kernels/matmul.cu). A new `qx` starts a new producer's copy.
+    const auto mm_x = [&](kernels::Q8_1Activations& qx, const kernels::WeightView& w, float* y) {
+        kernels::matmul(w, qx, y, T, ws, stream);
+    };
 
     // 1. Attention HC mix
     if (!have_pre_norm)
@@ -841,8 +852,9 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t conv_dim = 2 * key_dim + value_dim;
         const int64_t qkvz_stride = conv_dim + value_dim;
 
-        mm(gw.qkv_gate.view(), b.x, b.gdn_qkvz, T);
-        mm(gw.beta_alpha.view(), b.x, b.gdn_ba, T);
+        kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
+        mm_x(xq, gw.qkv_gate.view(), b.gdn_qkvz);
+        mm_x(xq, gw.beta_alpha.view(), b.gdn_ba);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
         float* conv_snap = meta.snapshot_slot < 0 ? nullptr
@@ -911,9 +923,10 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
         const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
 
-        mm(qw.q.view(), b.x, b.qsa_qg, T);
-        mm(qw.k.view(), b.x, b.qsa_k, T);
-        mm(qw.v.view(), b.x, b.qsa_v, T);
+        kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
+        mm_x(xq, qw.q.view(), b.qsa_qg);
+        mm_x(xq, qw.k.view(), b.qsa_k);
+        mm_x(xq, qw.v.view(), b.qsa_v);
         mm(qw.index_q.view(), b.x, b.qsa_idx_q, T);
         mm(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T);
 
@@ -1002,12 +1015,14 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     if (dumper != nullptr)
         dumper->write_i32(std::format("ffn_moe_topk-{}", il), ids_dst, {c.n_expert_used, T, 1, 1}, stream);
 
-    mm(fw.shared_gate.view(), b.x, b.sh_gate, T);
-    mm(fw.shared_up.view(), b.x, b.sh_up, T);
+    kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
+    mm_x(xq, fw.shared_gate.view(), b.sh_gate);
+    mm_x(xq, fw.shared_up.view(), b.sh_up);
     kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream);
     mm(fw.shared_down.view(), b.sh_act, b.sh_out, T);
 
-    rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1);
+    rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1,
+                &xq);
     const float* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
     if (dumper != nullptr && ffn_peer != nullptr) {
         kernels::add_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
