@@ -251,7 +251,7 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q4_0;
         check_fails(tiny, {"per_layer_token_embd.weight", "Q4_0", "no GPU row gather"});
     }
-    SUBCASE("the PLE table width is not a whole number of blocks") {
+    SUBCASE("the PLE table has an odd row width") {
         // BF16 blocks are single values, so the parser accepts any width; the binder's even-width check is what
         // rejects an odd ple_head_dim (get_rows writes value pairs).
         tiny.types["per_layer_token_embd.weight"] = am::QuantType::BF16;

@@ -232,11 +232,11 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
         if (!kernels::gpu_gathers(type))
             return make_error("tensor '{}' has type {}, which has no GPU row gather", "per_layer_token_embd.weight",
                               type_name);
-        const int64_t block_elems = int64_t(quant_info(type)->block_elems);
+        // Block divisibility is already guaranteed by the parser and the shape pin above.
         const int64_t width = int64_t(c.ple_head_dim);
-        if (width % block_elems != 0 || width % 2 != 0)
-            return make_error("tensor '{}' has type {} with row width {}, expected a multiple of {} values",
-                              "per_layer_token_embd.weight", type_name, width, std::max<int64_t>(block_elems, 2));
+        if (width % 2 != 0)
+            return make_error("tensor '{}' has type {} with row width {}, expected a multiple of 2 values",
+                              "per_layer_token_embd.weight", type_name, width);
     }
 
     w.layers.assign(size_t(c.n_layer), {});
