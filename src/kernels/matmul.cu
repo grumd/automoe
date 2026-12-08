@@ -317,6 +317,7 @@ Status init() {
     if (few_row_device())
         mmq_few_init();
     AM_CHECK(gdn_init());
+    AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
