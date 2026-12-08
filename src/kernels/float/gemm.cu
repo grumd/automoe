@@ -369,8 +369,7 @@ using SimtSmall = SimtConfig<32, 32, 4, 4, 4>;
 
 template <class C>
 int64_t n_blocks(const GemmArgs& a) {
-    const int64_t tokens = a.config_tokens > 0 ? a.config_tokens : a.n_tokens;
-    return ((a.n_out + C::bm - 1) / C::bm) * ((tokens + C::bn - 1) / C::bn);
+    return ((a.n_out + C::bm - 1) / C::bm) * ((a.n_tokens + C::bn - 1) / C::bn);
 }
 
 template <class C, class Kernel, typename T>

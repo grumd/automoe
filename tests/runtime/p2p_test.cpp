@@ -49,9 +49,9 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
 
         for (int iter = 0; iter < 3; ++iter) {
             am::gpu::set_device(0);
-            CHECK(comm.reduce_f32(0, static_cast<const float*>(d0.data()), n, s0.get()) == nullptr);
+            CHECK(comm.reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get()) == nullptr);
             am::gpu::set_device(1);
-            CHECK(comm.reduce_f32(1, static_cast<const float*>(d1.data()), n, s1.get()) == nullptr);
+            CHECK(comm.reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get()) == nullptr);
         }
 
         std::vector<float> out0(un), out1(un);
@@ -85,9 +85,9 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
         s1.sync();
         for (int iter = 0; iter < 2; ++iter) {
             am::gpu::set_device(0);
-            const float* stage0 = comm.reduce_f32(0, static_cast<const float*>(d0.data()), n, s0.get());
+            const float* stage0 = comm.reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get());
             am::gpu::set_device(1);
-            const float* stage1 = comm.reduce_f32(1, static_cast<const float*>(d1.data()), n, s1.get());
+            const float* stage1 = comm.reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get());
             REQUIRE(stage0 != nullptr);
             REQUIRE(stage1 != nullptr);
             std::vector<float> peer0(un), peer1(un);
@@ -95,10 +95,11 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
             am::gpu::copy_async(peer1.data(), stage1, un * sizeof(float), s1);
             s0.sync();
             s1.sync();
-            CHECK(peer0[0] == h1[0]);
-            CHECK(peer1[0] == h0[0]);
-            CHECK(h0[0] + peer0[0] == h0[0] + h1[0]);
-            CHECK(h0[un - 1] + peer0[un - 1] == h0[un - 1] + h1[un - 1]);
+            for (int64_t i = 0; i < n; ++i) {
+                CHECK(peer0[size_t(i)] == h1[size_t(i)]);
+                CHECK(peer1[size_t(i)] == h0[size_t(i)]);
+                CHECK(h0[size_t(i)] + peer0[size_t(i)] == h0[size_t(i)] + h1[size_t(i)]);
+            }
         }
     }
 }
@@ -131,14 +132,14 @@ TEST_CASE("TpComm: LL all-reduce and logits gather inside CUDA graphs") {
     am::gpu::set_device(0);
     am::gpu::Graph::begin_capture(s0);
     for (int i = 0; i < 80; ++i)
-        comm.reduce_f32(0, static_cast<const float*>(x0.data()), n_embd, s0.get());
+        comm.reduce_f32(0, static_cast<float*>(x0.data()), n_embd, s0.get());
     comm.gather_logits_f32(0, static_cast<const float*>(loc0.data()), n_rows, half_vocab, 0, full_vocab, s0.get());
     auto g0 = am::gpu::Graph::end_capture(s0).value();
 
     am::gpu::set_device(1);
     am::gpu::Graph::begin_capture(s1);
     for (int i = 0; i < 80; ++i)
-        comm.reduce_f32(1, static_cast<const float*>(x1.data()), n_embd, s1.get());
+        comm.reduce_f32(1, static_cast<float*>(x1.data()), n_embd, s1.get());
     comm.gather_logits_f32(1, static_cast<const float*>(loc1.data()), n_rows, half_vocab, half_vocab, full_vocab,
                            s1.get());
     auto g1 = am::gpu::Graph::end_capture(s1).value();

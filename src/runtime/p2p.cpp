@@ -90,13 +90,13 @@ size_t TpComm::device_bytes() const {
     return impl_->per_gpu_bytes;
 }
 
-const float* TpComm::reduce_f32(int rank, const float* x, int64_t n_elems, cudaStream_t stream) const {
+const float* TpComm::reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const {
     if (n_elems <= 0)
         return nullptr;
     const auto& me = impl_->bufs[size_t(rank)];
     const auto& peer = impl_->bufs[size_t(1 - rank)];
     if (n_elems <= kLlSlotLines) {
-        kernels::p2p_allreduce_f32_ll(const_cast<float*>(x), n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
+        kernels::p2p_allreduce_f32_ll(x, n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
                                       static_cast<const uint2*>(me.ll_inbox->data()),
                                       static_cast<uint2*>(peer.ll_inbox->data()), kLlSlotLines, stream);
         return nullptr;

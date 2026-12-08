@@ -16,7 +16,6 @@
 #include "kernels/quant/quantize.cuh"
 
 #include <algorithm>
-#include <limits>
 #include <mutex>
 
 namespace am::kernels {
@@ -288,8 +287,7 @@ void check_float_call(const WeightView& w, const float* x, const Workspace& ws) 
         fatal("matmul: the workspace must be 256-byte aligned");
 }
 
-void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, cudaStream_t stream,
-                  int64_t config_tokens = 0) {
+void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, cudaStream_t stream) {
     const int64_t stride_row = int64_t(w.row_bytes / (w.type == QuantType::F32 ? 4 : 2));
     const FloatPath path = float_path(w, n_tokens);
     switch (path) {
@@ -301,7 +299,7 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         return;
     case FloatPath::gemm:
         gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
-              w.type == QuantType::BF16 && bf16_tensor_cores(device_cc()), config_tokens},
+              w.type == QuantType::BF16 && bf16_tensor_cores(device_cc())},
              stream);
         return;
     }
@@ -369,12 +367,11 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     return bytes;
 }
 
-void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream,
-            int64_t sched_tokens) {
+void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
     if (is_float(w.type)) {
         check_float_call(w, x, ws);
         if (n_tokens > 0)
-            float_matmul(w, x, y, n_tokens, stream, sched_tokens > 0 ? sched_tokens : n_tokens);
+            float_matmul(w, x, y, n_tokens, stream);
         return;
     }
     const QuantInfo& q = checked_info(w.type, w.n_in, "matmul");
@@ -548,76 +545,6 @@ void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const in
     a.ntj = (n_rows + J - 1) / J + n_used;
     a.J = J;
     mul_mat_q(a, stream);
-}
-
-namespace {
-
-// True when a launch of `n_tokens` rows would run stream-k with grid == tile count, so every tile's K reduction is
-// done by one block in the same order as the regular tiling (the fixup is never needed).
-bool mmq_tiles_regular(int J, int64_t n_out, int64_t n_in, int64_t n_tokens, bool fallback) {
-    const MmqConfig config = mmq_config(J, fallback);
-    if (config.J == 0)
-        return false;
-    if (!config.stream_k)
-        return true;
-    const int64_t nti = (n_out + config.I - 1) / config.I;
-    const int64_t ntj = (n_tokens + J - 1) / J;
-    const int64_t ntiles = ntj * nti;
-    const int64_t nsm = std::max(1, gpu::current_device_info().sm_count);
-    const int64_t nwaves = (ntiles + nsm - 1) / nsm;
-    if (ntiles > std::numeric_limits<int>::max() || ntiles <= 0)
-        return false;
-    const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm * nwaves);
-    const int64_t k_chunks = (n_in + MMQ_ITER_K - 1) / MMQ_ITER_K;
-    const int64_t nwork = ntiles * k_chunks;
-    const int64_t nblocks = tiles_efficiency_percent >= 90 ? ntiles : std::min(nsm, nwork);
-    return nblocks == ntiles;
-}
-
-} // namespace
-
-bool matmul_split_exact(QuantType type, int64_t n_out, int64_t n_in, int64_t n_full, int64_t n_half) {
-    if (n_half <= 0 || n_full != 2 * n_half || n_half % 128 != 0)
-        return false;
-    if (is_float(type)) {
-        // Both halves pass the small-batch paths and use the full range's tile config (sched_tokens).
-        return n_half > kFloatSmallMaxTokens;
-    }
-    const bool fallback = mmq_needs_fallback(n_out);
-    const int J_full = mmq_tile_width(type, n_full, fallback);
-    const int J_half = mmq_tile_width(type, n_half, fallback);
-    if (J_full != J_half)
-        return false;
-    return mmq_tiles_regular(J_full, n_out, n_in, n_full, fallback) &&
-           mmq_tiles_regular(J_half, n_out, n_in, n_half, fallback);
-}
-
-bool matmul_ids_split_exact(QuantType type, int64_t n_out, int64_t n_in, int64_t n_full, int64_t n_half,
-                            int n_routes, int64_t n_matrices) {
-    if (is_float(type) || n_routes <= 0 || n_matrices <= 0 || n_half <= 0 || n_full != 2 * n_half ||
-        n_half % 128 != 0)
-        return false;
-    const auto regular = [&](int64_t n_tokens) {
-        const int64_t n_rows = n_tokens * n_routes;
-        const int64_t n_used = used_matrices(n_matrices, n_matrices, n_rows);
-        const bool fallback = mmq_needs_fallback(n_out);
-        const int J = mmq_tile_width(type, (n_rows + n_used - 1) / n_used, fallback);
-        const MmqConfig config = mmq_config(J, fallback);
-        if (config.J == 0)
-            return false;
-        const int64_t nti = (n_out + config.I - 1) / config.I;
-        const int64_t ntj = (n_rows + J - 1) / J + n_used;
-        const int64_t ntiles = ntj * nti;
-        const int64_t nsm = std::max(1, gpu::current_device_info().sm_count);
-        const int64_t nwaves = (ntiles + nsm - 1) / nsm;
-        if (ntiles <= 0 || ntiles > std::numeric_limits<int>::max())
-            return false;
-        const int64_t eff = 100 * ntiles / (nsm * nwaves);
-        const int64_t k_chunks = (n_in + MMQ_ITER_K - 1) / MMQ_ITER_K;
-        const int64_t nblocks = eff >= 90 ? ntiles : std::min(nsm, ntiles * k_chunks);
-        return nblocks == ntiles;
-    };
-    return regular(n_full) && regular(n_half);
 }
 
 } // namespace am::kernels

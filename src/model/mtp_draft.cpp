@@ -197,15 +197,26 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
     AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
     if (n > 1) {
-        StepPlan p2;
-        p2.tokens = chunk.tokens.subspan(1);
-        p2.seqs = {{.state_slot = chunk.seqs[0].state_slot,
-                    .first_token = 0,
-                    .n_tokens = n - 1,
-                    .start_pos = start + 1,
-                    .kv_pages = chunk.seqs[0].kv_pages,
-                    .ple_prev_tokens = {}}};
-        AM_CHECK(run_step(p2, h_rest, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+        // One post-prefill pass per the largest step the model's currently mapped buffers can serve. Without the
+        // two-chunk trunk pipeline that is the whole chunk (`n - 1`), exactly as before; with it the trunk ran as two
+        // halves, so the MTP block runs one half-sized pass per half. The chunk residual is contiguous in both cases.
+        const int64_t capacity = std::max<int64_t>(1, ranks_[0].rank.model->prefill_step_capacity());
+        for (int64_t off = 1; off < n;) {
+            const int64_t len = std::min(capacity, n - off);
+            StepPlan p2;
+            p2.tokens = chunk.tokens.subspan(size_t(off), size_t(len));
+            p2.seqs = {{.state_slot = chunk.seqs[0].state_slot,
+                        .first_token = 0,
+                        .n_tokens = int(len),
+                        .start_pos = start + off,
+                        .kv_pages = chunk.seqs[0].kv_pages,
+                        .ple_prev_tokens = {}}};
+            std::vector<const float*> h_piece(ranks_.size());
+            for (size_t r = 0; r < ranks_.size(); ++r)
+                h_piece[r] = h_rest[r] + size_t(off - 1) * size_t(hc_dim_);
+            AM_CHECK(run_step(p2, h_piece, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+            off += len;
+        }
     }
 
     Slot& st = slots_[size_t(slot)];

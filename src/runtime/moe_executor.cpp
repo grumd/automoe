@@ -1195,7 +1195,18 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const int limit = max_tokens();
     if (n_tokens < 0 || n_tokens > limit)
         fatal("MoeExecutor::run: n_tokens {} out of range [0, {}]", n_tokens, limit);
-    if (impl_->prefill_serial) {
+    // The serialisation event must cover every exit, so an early return here cannot drop it.
+    struct SerialRecord {
+        bool active;
+        gpu::Event* event;
+        cudaStream_t stream;
+        ~SerialRecord() {
+            if (active)
+                event->record(stream);
+        }
+    } serial{impl_->prefill_serial && impl_->serial_event.has_value(),
+             impl_->serial_event ? &*impl_->serial_event : nullptr, stream};
+    if (serial.active) {
         // One MoE call at a time: the two pipeline chunks share the prefill scratch and the cache tables.
         impl_->serial_event->make_wait(stream);
     }
@@ -1269,8 +1280,6 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         impl_->buf_done_recorded[size_t(cur)] = true;
         kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                              out, n_tokens, top_k, n_embd, stream);
-        if (impl_->prefill_serial)
-            impl_->serial_event->record(stream);
         return;
     }
 
@@ -1331,8 +1340,6 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
                              out, n_tokens, top_k, n_embd, stream);
     }
-    if (impl_->prefill_serial)
-        impl_->serial_event->record(stream);
 }
 
 MoeCacheStats MoeExecutor::stats(cudaStream_t stream) const {

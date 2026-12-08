@@ -94,6 +94,7 @@ public:
     void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)
+    uint64_t pipelined_steps_for_test() const; // steps served by the two-chunk prefill pipeline
 
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
     // first step: forward() and the *_for_test calls fail without it.
@@ -108,9 +109,12 @@ public:
     // With `split`, maps two half-size buffer sets (the two-chunk prefill pipeline) instead of one full-size set.
     // Caller must fence the stream before shrinking.
     Status resize_prefill(int max_tokens, bool split = false);
-    // Whether this model can run the two-chunk prefill pipeline at `n_tokens` (TP=2, every matmul decomposition is
-    // token-count invariant, and the halves preserve the per-layer state order). Consulted before resize_prefill().
-    bool pipeline_capable(int64_t n_tokens) const;
+    // Whether this TP=2 model may run `n_tokens` as two equal contiguous halves, one layer apart. `min_tokens` is the
+    // caller's plan-derived profitability floor. Consulted before resize_prefill().
+    bool pipeline_capable(int64_t n_tokens, int64_t min_tokens) const;
+    // The largest single step the currently mapped buffers can serve (decode, the single prefill set, or one half of
+    // the pipeline). MTP's after_prefill uses it to split its post-prefill pass when the trunk ran split.
+    int64_t prefill_step_capacity() const;
     // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
     size_t step_bytes(const StepLimits& limits) const;
     // Exact ChunkPool chunks needed for elastic prefill at `max_tokens` (0 if <= decode max_tokens, SIZE_MAX on error).

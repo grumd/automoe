@@ -33,6 +33,12 @@ __global__ void k_sigmoid_mul_flat(const float* x, const float* __restrict__ gat
     out[i] = x[i] * (1.0f / (1.0f + expf(-gate[i])));
 }
 
+__global__ void k_add_inplace(float* dst, const float* __restrict__ src, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n)
+        dst[i] += src[i];
+}
+
 __global__ void k_sigmoid_mul_strided(const float* x, const float* __restrict__ gate, float* out, int64_t n_total,
                                       int64_t row_size, int64_t gate_stride) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -91,6 +97,14 @@ void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n_rows, 
     const int64_t blocks = (n_total + kActBlockSize - 1) / kActBlockSize;
     k_sigmoid_mul_strided<<<unsigned(blocks), kActBlockSize, 0, stream>>>(x, gate, out, n_total, row_size, gate_stride);
     gpu::check_last_error("sigmoid_mul");
+}
+
+void add_inplace(float* dst, const float* src, int64_t n, cudaStream_t stream) {
+    if (n <= 0)
+        return;
+    const int64_t blocks = (n + kActBlockSize - 1) / kActBlockSize;
+    k_add_inplace<<<unsigned(blocks), kActBlockSize, 0, stream>>>(dst, src, n);
+    gpu::check_last_error("add_inplace");
 }
 
 } // namespace am::kernels

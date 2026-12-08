@@ -21,4 +21,7 @@ void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n, cudaS
 void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n_rows, int64_t row_size, int64_t gate_stride,
                  cudaStream_t stream);
 
+// dst[i] += src[i] over n contiguous elements. Materialises an all-reduce peer partial before a debug dump.
+void add_inplace(float* dst, const float* src, int64_t n, cudaStream_t stream);
+
 } // namespace am::kernels

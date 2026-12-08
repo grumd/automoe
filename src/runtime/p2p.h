@@ -34,7 +34,7 @@ public:
     // For large tensors it copies this rank's partial into the peer's stage slot, waits at the peer's barrier, and
     // returns this rank's stage slot holding the peer's partial; the caller must add it to `x` (the model folds that
     // add into its consumer). Returns nullptr when the sum is already in `x` (the LL path, single GPU, or n <= 0).
-    const float* reduce_f32(int rank, const float* x, int64_t n_elems, cudaStream_t stream) const;
+    const float* reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
 
     // Registers rank 0's full logits destination buffer [n_out, n_vocab] (fixed DeviceBuffer address) so rank 1 can
     // write its vocab slice directly into it inside a captured graph.

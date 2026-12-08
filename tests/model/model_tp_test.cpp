@@ -11,6 +11,7 @@
 #include "runtime/state.h"
 #include "tiny_model.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,53 @@ double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
         ref2 += double(b[i]) * double(b[i]);
     }
     return ref2 > 0.0 ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+}
+
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    REQUIRE(a.size() == b.size());
+    double worst = 0.0;
+    for (size_t i = 0; i < a.size(); ++i)
+        worst = std::max(worst, std::abs(double(a[i]) - double(b[i])));
+    return worst;
+}
+
+int argmax_of(const std::vector<float>& v) {
+    return int(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+std::vector<int> top_k_indices(const std::vector<float>& v, size_t k) {
+    std::vector<int> idx(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        idx[i] = int(i);
+    const size_t n = std::min(k, idx.size());
+    std::partial_sort(idx.begin(), idx.begin() + n, idx.end(),
+                      [&](int a, int b) { return v[size_t(a)] > v[size_t(b)]; });
+    idx.resize(n);
+    return idx;
+}
+
+// KL(p || q) over the two rows' softmaxes, with the max shifted out for stability.
+double kl_divergence(const std::vector<float>& p_logits, const std::vector<float>& q_logits) {
+    REQUIRE(p_logits.size() == q_logits.size());
+    const auto softmax = [](const std::vector<float>& x) {
+        const float m = *std::max_element(x.begin(), x.end());
+        std::vector<double> out(x.size());
+        double sum = 0.0;
+        for (size_t i = 0; i < x.size(); ++i) {
+            out[i] = std::exp(double(x[i]) - double(m));
+            sum += out[i];
+        }
+        for (double& v : out)
+            v /= sum;
+        return out;
+    };
+    const auto p = softmax(p_logits);
+    const auto q = softmax(q_logits);
+    double kl = 0.0;
+    for (size_t i = 0; i < p.size(); ++i)
+        if (p[i] > 0.0)
+            kl += p[i] * std::log(p[i] / q[i]);
+    return kl;
 }
 
 } // namespace
@@ -209,4 +257,163 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
         s1.sync();
         CHECK(rel_rms(tp_dec, ref_dec) < 1e-2);
     }
+}
+
+TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    am::gpu::set_device(1);
+    must(am::kernels::init());
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+    const am::CpuInfo cpu = am::detect_cpu();
+    const uint64_t ram = am::test::default_ram_budget();
+
+    // A full plan chunk at the measured profitability floor: two equal halves, one layer apart.
+    constexpr int page_tokens = 64;
+    constexpr int N = 2048;
+    constexpr int half = N / 2;
+    constexpr int max_pages = N / page_tokens;
+    const am::StepLimits dec{.max_tokens = 8,
+                             .max_seqs = 2,
+                             .max_context = N,
+                             .max_logit_rows = 8,
+                             .page_tokens = page_tokens};
+    const am::StepLimits pre{.max_tokens = N,
+                             .max_seqs = 1,
+                             .max_context = N,
+                             .max_logit_rows = 1, // the pipeline returns the last token; reuse the decode logits
+                             .page_tokens = page_tokens};
+
+    const std::array<int, 2> devs = {0, 1};
+    am::TpComm comm_a = must(am::TpComm::create(devs));
+    am::TpComm comm_b = must(am::TpComm::create(devs));
+    am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
+    am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
+    am::gpu::ChunkPool pool0 = must(am::gpu::ChunkPool::create(0, size_t(512) << 20));
+    am::gpu::ChunkPool pool1 = must(am::gpu::ChunkPool::create(1, size_t(512) << 20));
+    must(q0.reserve_elastic(pool0, dec, pre));
+    must(q1.reserve_elastic(pool1, dec, pre));
+    comm_a.set_rank0_logits(q0.logits_ptr());
+    comm_b.set_rank0_logits(q0.logits_ptr());
+
+    am::ExpertStore store0 = must(am::ExpertStore::load(q0.moe_layers(), cpu, ram, 0, 2));
+    am::ExpertStore store1 = must(am::ExpertStore::load(q1.moe_layers(), cpu, ram, 1, 2));
+    // The pipeline serialises MoE calls across its two streams, which needs the elastic executor's serial event.
+    am::gpu::ChunkPool moe_pool0 = must(am::gpu::ChunkPool::create(0, size_t(256) << 20));
+    am::gpu::ChunkPool moe_pool1 = must(am::gpu::ChunkPool::create(1, size_t(256) << 20));
+    const size_t moe_cache0 = am::MoeExecutor::cache_floor_bytes(store0);
+    const size_t moe_cache1 = am::MoeExecutor::cache_floor_bytes(store1);
+    am::MoeExecutor moe0 =
+        must(am::MoeExecutor::create(store0, moe_pool0, /*max_decode_tokens=*/8, moe_cache0, moe_cache0, N));
+    am::MoeExecutor moe1 =
+        must(am::MoeExecutor::create(store1, moe_pool1, /*max_decode_tokens=*/8, moe_cache1, moe_cache1, N));
+    must(moe0.resize_prefill(N, /*need_stream_buf=*/false));
+    must(moe1.resize_prefill(N, /*need_stream_buf=*/false));
+    am::KvPool kv0 = must(am::KvPool::create(0, q0.config().kv_geometry(page_tokens), 40));
+    am::KvPool kv1 = must(am::KvPool::create(1, q1.config().kv_geometry(page_tokens), 40));
+    am::StateSlots st0 = must(am::StateSlots::create(0, q0.config().state_layout(), 2));
+    am::StateSlots st1 = must(am::StateSlots::create(1, q1.config().state_layout(), 2));
+    am::RowStore ple = must(am::RowStore::open(*q0.weights().global.ple_table, path, 2));
+
+    am::gpu::Stream s0 = must(am::gpu::Stream::create(0));
+    am::gpu::Stream s1 = must(am::gpu::Stream::create(1));
+    am::gpu::Stream s0b = must(am::gpu::Stream::create(0));
+    am::gpu::Stream s1b = must(am::gpu::Stream::create(1));
+
+    const am::ModelRuntime rt0{.moe = &moe0,
+                               .kv = &kv0,
+                               .states = &st0,
+                               .ple_rows = &ple,
+                               .tp = &comm_a,
+                               .tp_b = &comm_b,
+                               .stream_b = s0b.get()};
+    const am::ModelRuntime rt1{.moe = &moe1,
+                               .kv = &kv1,
+                               .states = &st1,
+                               .ple_rows = &ple,
+                               .ple_prefetched_raw = q0.ple_raw_ptr(),
+                               .tp = &comm_a,
+                               .tp_b = &comm_b,
+                               .stream_b = s1b.get()};
+
+    std::vector<int32_t> prompt(static_cast<size_t>(N));
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 11 + 5) % am::test::kForwardTinyVocab);
+    std::vector<int32_t> pages(static_cast<size_t>(max_pages));
+    for (int i = 0; i < max_pages; ++i)
+        pages[size_t(i)] = i;
+
+    const int64_t n_vocab = q0.config().n_vocab;
+    uint64_t pipeline_steps = q0.pipelined_steps_for_test();
+    const auto run = [&](bool split, int snap_pos) {
+        st0.reset(0, s0);
+        st0.reset(1, s0);
+        st1.reset(0, s1);
+        st1.reset(1, s1);
+        must(q0.resize_prefill(N, split));
+        must(q1.resize_prefill(N, split));
+        const am::StepPlan plan{
+            .tokens = prompt,
+            .seqs = {{.state_slot = 0,
+                      .first_token = 0,
+                      .n_tokens = N,
+                      .start_pos = 0,
+                      .kv_pages = pages,
+                      .ple_prev_tokens = {},
+                      .snapshot_slot = snap_pos >= 0 ? 1 : -1,
+                      .snapshot_pos = snap_pos}},
+            .all_logits = false};
+        const am::StepShape sh0 = must(q0.prepare(plan, rt0));
+        const am::StepShape sh1 = must(q1.prepare(plan, rt1));
+        const float* lg = must(q0.enqueue(sh0, rt0, s0.get()));
+        must(q1.enqueue(sh1, rt1, s1.get()));
+        q0.fence_staging(s0.get());
+        q1.fence_staging(s1.get());
+        std::vector<float> out(static_cast<size_t>(n_vocab));
+        am::gpu::copy_async(out.data(), lg, out.size() * sizeof(float), s0);
+        s0.sync();
+        s1.sync();
+        return out;
+    };
+
+    // Legality: an even TP=2 chunk at or above the floor, not an odd one or one below the floor.
+    CHECK(q0.pipeline_capable(N, half));
+    CHECK_FALSE(q0.pipeline_capable(N, N + 2));
+    CHECK_FALSE(q0.pipeline_capable(N - 1, 1));
+
+    for (const int snap : {-1, half, half + half / 2}) {
+        const std::vector<float> eager = run(/*split=*/false, snap);
+        const std::vector<float> pipe = run(/*split=*/true, snap);
+        const uint64_t after = q0.pipelined_steps_for_test();
+        CHECK(after > pipeline_steps);
+        pipeline_steps = after;
+
+        const double rms = rel_rms(pipe, eager);
+        const double worst = max_abs_diff(pipe, eager);
+        const double kl = kl_divergence(pipe, eager);
+        const auto top_pipe = top_k_indices(pipe, 10);
+        const auto top_eager = top_k_indices(eager, 10);
+        int overlap = 0;
+        for (int i : top_pipe)
+            overlap += std::ranges::find(top_eager, i) != top_eager.end() ? 1 : 0;
+        MESSAGE("snapshot " << snap << ": rel-RMS " << rms << ", max-abs " << worst << ", KL " << kl << ", argmax "
+                            << argmax_of(pipe) << "/" << argmax_of(eager) << ", top-10 overlap " << overlap << "/10");
+        // The schedule changes only launch decompositions; measured rel-RMS is ~1e-3 on the real model. Snapshots must
+        // not perturb the last token.
+        CHECK(rms < 2e-2);
+        CHECK(worst < 0.5);
+        CHECK(argmax_of(pipe) == argmax_of(eager));
+        CHECK(overlap >= 8);
+        CHECK(kl < 2e-2);
+    }
+
+    q0.release_elastic();
+    q1.release_elastic();
 }

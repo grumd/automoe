@@ -90,6 +90,9 @@ size_t sampler_bytes(int n_seqs, int verify_max_w, int64_t n_vocab) {
 }
 
 constexpr int kMaxNgramDraft = 7; // max verify width W = 8 (1 pending + 7 drafts) for n-gram speculation
+// The two-chunk prefill pipeline stops losing to the eager path at this chunk length. Measured on the reference
+// machine at 1k/2k/4k; below it the fill/drain layer outweighs the hidden all-reduce.
+constexpr int kPrefillPipelineMinTokens = 1024;
 
 struct Pending {
     Request request;
@@ -301,6 +304,7 @@ struct Engine::Impl {
     bool cur_prefill_streamed = false;
     bool cur_prefill_split = false;
     bool pipeline_enabled = true; // --debug pipeline=off
+    int pipeline_min_tokens = 0;  // plan-derived floor for the two-chunk pipeline
     std::string logit_dump;       // --debug logit-dump=FILE
     const float* last_logits = nullptr; // rank 0's logits row from the last eager step
     std::vector<Sequence*> step_batch;
@@ -774,7 +778,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
                 log_info("autotune: decode (batch={}) -> {}", shape.n_seqs,
                          cur ? std::format("split share {:.2f}", *cur) : std::string("plain (GPU-only)"));
             }
-        } else if (!decode && served && tune_cutoff && cutoff_tuner && dump == nullptr) {
+        } else if (!decode && served && tune_cutoff && cutoff_tuner && dump == nullptr && !cur_prefill_split) {
             if (cutoff_tuner->observe_chunk(int(step.tokens.size()), !cur_prefill_streamed, step_ms)) {
                 for (Rank& rk : ranks)
                     rk.moe->set_stream_cutoff(cutoff_tuner->cutoff());
@@ -967,14 +971,14 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, b
     return mc + ec;
 }
 
-// Whether this prefill chunk runs as two token halves, one layer apart (TP=2 only). The model rejects sizes whose
-// split would change a kernel's decomposition; the engine only splits the full solo chunk, not concurrent-cap chunks.
+// Whether this prefill chunk runs as two token halves, one layer apart (TP=2 only). Any solo chunk at or above the
+// plan-derived floor splits; the engine only asks for contiguous single-sequence chunks.
 bool Engine::Impl::want_prefill_split(int chunk_tokens) const {
     if (ranks.size() != 2 || !dump_dir.empty() || !pipeline_enabled)
         return false;
-    if (chunk_tokens <= 0 || chunk_tokens != plan.max_chunk || chunk_tokens > prefill_max_tokens)
+    if (chunk_tokens <= 0 || chunk_tokens > prefill_max_tokens)
         return false;
-    return r0().model->pipeline_capable(chunk_tokens);
+    return r0().model->pipeline_capable(chunk_tokens, pipeline_min_tokens);
 }
 
 // Chooses the largest prefill chunk of [start, end) up to min(remaining, cap) that fits free chunks plus borrowable
@@ -983,7 +987,12 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
                                        bool allow_probe) {
     const int64_t remaining = end - start;
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
-    const int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
+    int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
+    // Two equal halves need an even chunk. On TP=2 with the pipeline available, trim one token so a prompt-length
+    // chunk can split; the leftover token runs as the next (tiny) chunk in both A/B arms.
+    if (pipeline_enabled && want > 1 && want % 2 != 0 &&
+        r0().model->pipeline_capable(want - 1, pipeline_min_tokens))
+        --want;
 
     const size_t chunk = r0().chunk_pool->chunk_bytes();
     const size_t cur_pf = (r0().model->mapped_prefill_bytes() + r0().moe->mapped_prefill_bytes()) / chunk;
@@ -993,7 +1002,8 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
     const size_t avail = cur_pf + r0().chunk_pool->free_chunks() + borrowable;
 
     const auto try_size = [&](int t, bool streamed) {
-        return prefill_workspace_chunks(t, streamed, want_prefill_split(t)) <= avail;
+        const bool split = want_prefill_split(t);
+        return prefill_workspace_chunks(t, streamed && !split, split) <= avail;
     };
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
@@ -1624,6 +1634,10 @@ void Engine::Impl::prefill_step(Sequence& s) {
         return;
     }
     const bool split = want_prefill_split(n);
+    // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
+    // mapping it would only waste chunks and would mislabel the timed path as streamed.
+    if (split)
+        streamed = false;
     // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
     // prefill workspace borrows from the expert cache).
     const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
@@ -2129,16 +2143,6 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         m.ranks[r].store.emplace(std::move(store));
     }
     const Qwen4Config& c = m.r0().model->config();
-    if (tp_size == 2) {
-        // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
-        // peer add into its next kernel instead of a separate pass. Sized for the largest chunk the scheduler can
-        // hand over; the second context serves the pipeline's second chunk (half a chunk per call).
-        const int64_t stage_elems = int64_t(o.max_chunk) * int64_t(c.n_embd);
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems));
-        m.tp.emplace(std::move(comm));
-        AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
-        m.tp_b.emplace(std::move(comm_b));
-    }
     m.n_vocab = c.n_vocab;
     m.n_prev = std::max(0, c.ple_ngram - 1);
     m.use_mtp = m.r0().model->has_mtp();
@@ -2150,19 +2154,6 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();
-    if (const TensorInfo* table = m.r0().model->weights().global.ple_table) {
-        for (int d : devs)
-            AM_CHECK(gpu::probe_memops(d));
-        AM_TRY(gpu::Doorbell db, gpu::Doorbell::create());
-        m.ple_ready.emplace(std::move(db));
-        const int io_threads = std::max(1, int(cpu.physical_core_cpus.size()));
-        AM_TRY(RowStore rows, RowStore::open(*table, model.files()[size_t(table->file_index)], io_threads));
-        m.ple_rows.emplace(std::move(rows));
-        log_info("engine: PLE rows read from disk by {} I/O threads (one per physical core, from CpuInfo), "
-                 "overlapped via stream memops (probe ok)",
-                 io_threads);
-    }
-
     // 3. Validate KV geometry and explicit --max-context against model limits.
     if (c.index_compress_ratio > 0 && kPageTokens % c.index_compress_ratio != 0)
         return make_error("Engine::create: KV pages of {} tokens are not a multiple of the compress ratio {}",
@@ -2185,6 +2176,40 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.max_chunk = o.max_chunk;
     m.concurrent_max_chunk = std::min(o.concurrent_max_chunk, o.max_chunk);
     m.prefill_max_tokens = std::min(o.max_chunk, est_max_context);
+    // Plan-derived profitability floor for the two-chunk prefill pipeline: the largest chunk the scheduler
+    // can hand over, gated by the chunk length at which the fill/drain layer is paid for by the hidden reduces.
+    if (tp_size == 2) {
+        m.pipeline_min_tokens =
+            plan.max_chunk >= kPrefillPipelineMinTokens ? kPrefillPipelineMinTokens : plan.max_chunk + 1;
+        const bool split = m.r0().model->pipeline_capable(m.prefill_max_tokens, m.pipeline_min_tokens);
+        log_info("engine: prefill pipeline: chunks >= {} tokens run as two halves on two streams (measured crossover "
+                 "{} tokens at 1k/2k/4k; plan max chunk {}, context {}); {}",
+                 m.pipeline_min_tokens, kPrefillPipelineMinTokens, plan.max_chunk, est_max_context,
+                 split ? "enabled" : "never engages");
+        // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
+        // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
+        // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
+        const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(c.n_embd);
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems));
+        m.tp.emplace(std::move(comm));
+        if (split) {
+            AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
+            m.tp_b.emplace(std::move(comm_b));
+        }
+    }
+    if (const TensorInfo* table = m.r0().model->weights().global.ple_table) {
+        for (int d : devs)
+            AM_CHECK(gpu::probe_memops(d));
+        AM_TRY(gpu::Doorbell db, gpu::Doorbell::create());
+        m.ple_ready.emplace(std::move(db));
+        const int io_threads = std::max(1, int(cpu.physical_core_cpus.size()));
+        AM_TRY(RowStore rows, RowStore::open(*table, model.files()[size_t(table->file_index)], io_threads));
+        m.ple_rows.emplace(std::move(rows));
+        log_info("engine: PLE rows read from disk by {} I/O threads (one per physical core, from CpuInfo), "
+                 "overlapped via stream memops (probe ok)",
+                 io_threads);
+    }
+
     const KvGeometry kvg = c.kv_geometry(kPageTokens, m.use_mtp);
     const size_t full_kv_page_bytes = KvPool::page_stride_bytes(kvg);
     const size_t idx_kv_page_bytes = KvPool::idx_page_stride_bytes(kvg);
