@@ -163,7 +163,8 @@ public:
 
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,
-             const float* shared_gate_logits = nullptr, int64_t shared_gate_stride = 0);
+             const float* shared_gate_logits = nullptr, int64_t shared_gate_stride = 0,
+             kernels::Q8_1Activations* xq = nullptr);
 
     // Copies the counters back after the work queued on `stream`, and syncs it. Not for the hot path.
     MoeCacheStats stats(cudaStream_t stream) const;

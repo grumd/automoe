@@ -118,6 +118,222 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
 
 } // namespace
 
+// One producer's q8_1, shared by three consumers that all take the same path: the first quantizes the buffer, the
+// rest must reuse exactly those bytes and produce exactly the per-consumer output. Checked on every dense path
+// (mmvq, the few-row MMQ, MMQ at two tile widths), plus the fallback when a consumer's path needs another layout,
+// and the routed mmvq path sharing a dense consumer's buffer. The buffer is sized once (q8_1_bytes) and lives in
+// fixed device memory, like the step buffers the model hands it.
+TEST_CASE("a shared q8_1 buffer is bit-identical to the per-consumer quantize") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 2048;
+    const auto read = [&](const void* src, size_t bytes) {
+        std::vector<uint8_t> out(bytes);
+        gpu::copy_async(out.data(), src, bytes, stream);
+        stream.sync();
+        return out;
+    };
+    const auto read_f32 = [&](const void* src, size_t n) {
+        std::vector<float> out(n);
+        gpu::copy_async(out.data(), src, n * sizeof(float), stream);
+        stream.sync();
+        return out;
+    };
+    const auto copy = [&](gpu::DeviceBuffer& dst, const std::vector<uint8_t>& bytes) {
+        gpu::copy_async(dst.data(), bytes.data(), bytes.size(), stream);
+    };
+
+    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K}) {
+        // 1 and 2 tokens take mmvq, 16 the few-row MMQ, 64 and 512 MMQ.
+        for (const int64_t n_tokens : {int64_t(1), int64_t(2), int64_t(16), int64_t(64), int64_t(512)}) {
+            INFO(quant_info(type)->name, ", tokens ", n_tokens);
+            const int64_t n_out[] = {512, 256, 64};
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
+            std::vector<gpu::DeviceBuffer> weights;
+            std::vector<kernels::WeightView> views;
+            for (const int64_t o : n_out) {
+                const std::vector<uint8_t> q = random_blocks(type, size_t(o * n_in), uint64_t(o + n_tokens));
+                weights.push_back(must(gpu::DeviceBuffer::create(0, q.size())));
+                copy(weights.back(), q);
+                views.push_back({weights.back().data(), type, n_in, o, q.size() / size_t(o)});
+            }
+            gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+            gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
+            gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
+                0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
+            gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
+            gpu::DeviceBuffer qb = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
+            // The comparison below covers the whole buffer, so zero qa once: its tail past the region a path fills
+            // must be checked as zeros, not as whatever cudaMalloc returned (qb is zeroed before each fresh fill).
+            gpu::memset_async(qa.data(), 0, qa.bytes(), stream);
+            const kernels::Workspace wsv{ws.data(), ws.bytes()};
+            const float* x_dev = as<float>(xd.data());
+
+            kernels::Q8_1Activations qx(x_dev, qa.data(), qa.bytes());
+            for (int i = 0; i < 3; ++i) {
+                const int64_t y_floats = n_tokens * views[size_t(i)].n_out;
+                gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, y_floats * sizeof(float)));
+                gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
+                kernels::matmul(views[size_t(i)], qx, as<float>(yd.data()), n_tokens, wsv, stream.get());
+                // The per-consumer path on the same weight.
+                CHECK(read_f32(yd.data(), size_t(y_floats)) ==
+                      test::run_matmul(views[size_t(i)], x, n_tokens, stream));
+                // The buffer the consumer used equals one a fresh single-consumer view would fill.
+                kernels::Q8_1Activations fresh(x_dev, qb.data(), qb.bytes());
+                gpu::memset_async(qb.data(), 0, qb.bytes(), stream);
+                gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
+                kernels::matmul(views[size_t(i)], fresh, as<float>(yd.data()), n_tokens, wsv, stream.get());
+                CHECK(read(qa.data(), qa.bytes()) == read(qb.data(), qb.bytes()));
+            }
+        }
+    }
+
+    // A consumer on another layout falls back to its own copy: at 4 tokens Q8_0 takes mmvq and Q4_K the few-row MMQ.
+    constexpr int64_t n_tokens = 4, n_out = 256;
+    const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 21);
+    std::vector<gpu::DeviceBuffer> weights;
+    std::vector<kernels::WeightView> views;
+    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K}) {
+        const std::vector<uint8_t> q = random_blocks(type, size_t(n_out * n_in), uint64_t(type));
+        weights.push_back(must(gpu::DeviceBuffer::create(0, q.size())));
+        copy(weights.back(), q);
+        views.push_back({weights.back().data(), type, n_in, n_out, q.size() / size_t(n_out)});
+    }
+    gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+    gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
+    gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
+        0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
+                    kernels::matmul_workspace_bytes(QuantType::Q4_K, n_in, n_tokens))));
+    gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
+    gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
+    const kernels::Workspace wsv{ws.data(), ws.bytes()};
+    kernels::Q8_1Activations qx(as<float>(xd.data()), qa.data(), qa.bytes());
+    for (const kernels::WeightView& w : views) {
+        gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
+        kernels::matmul(w, qx, as<float>(yd.data()), n_tokens, wsv, stream.get());
+        CHECK(read_f32(yd.data(), size_t(n_tokens * n_out)) == test::run_matmul(w, x, n_tokens, stream));
+    }
+
+    // The routed mmvq layout is the dense one's: a decode step's shared expert fills the buffer and the routed
+    // experts reuse it.
+    {
+        constexpr int64_t ids_n_out = 256, n_routes = 4, n_matrices = 8, ids_n_tokens = 1;
+        std::mt19937 rng(17);
+        const std::vector<float> xi = test::random_floats(size_t(ids_n_tokens * n_in), 31);
+        const std::vector<uint8_t> q = random_blocks(QuantType::Q8_0, size_t(n_matrices * ids_n_out * n_in), 3);
+        const uint64_t row_bytes = q.size() / size_t(n_matrices * ids_n_out);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        copy(wd, q);
+        const kernels::WeightView dense{wd.data(), QuantType::Q8_0, n_in, ids_n_out, row_bytes};
+        const kernels::BankView bank{wd.data(), QuantType::Q8_0, n_in, ids_n_out, row_bytes,
+                                     row_bytes * ids_n_out, n_matrices};
+        const std::vector<int32_t> ids = test::random_ids(ids_n_tokens, n_matrices, n_routes, rng);
+        const std::vector<float> plain =
+            test::run_matmul_ids(bank, xi, ids, ids_n_tokens, n_routes, stream);
+        gpu::DeviceBuffer xdi = must(gpu::DeviceBuffer::create(0, xi.size() * sizeof(float)));
+        gpu::copy_async(xdi.data(), xi.data(), xi.size() * sizeof(float), stream);
+        gpu::DeviceBuffer idsd = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+        gpu::copy_async(idsd.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+        gpu::DeviceBuffer y = must(gpu::DeviceBuffer::create(0, size_t(ids_n_tokens * n_routes * ids_n_out) * 4));
+        gpu::DeviceBuffer wsi = must(gpu::DeviceBuffer::create(
+            0, kernels::matmul_ids_workspace_bytes(QuantType::Q8_0, n_in, n_matrices, n_matrices, ids_n_tokens,
+                                                   n_routes)));
+        gpu::DeviceBuffer qai = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, ids_n_tokens)));
+        const kernels::Workspace wsiv{wsi.data(), wsi.bytes()};
+        kernels::Q8_1Activations qxi(as<float>(xdi.data()), qai.data(), qai.bytes());
+        kernels::matmul(dense, qxi, as<float>(y.data()), ids_n_tokens, wsiv, stream.get());
+        gpu::memset_async(y.data(), 0, y.bytes(), stream);
+        kernels::matmul_ids(bank, n_matrices, qxi, as<int32_t>(idsd.data()), ids_n_tokens, n_routes,
+                            as<float>(y.data()), wsiv, stream.get());
+        CHECK(read_f32(y.data(), plain.size()) == plain);
+    }
+}
+
+// A buffer smaller than a consumer's path needs - a decode-sized one handed to a call with more tokens - makes every
+// consumer quantize into its workspace: the output is the plain call's, and the buffer is left untouched.
+TEST_CASE("a shared q8_1 buffer that is too small falls back to a per-consumer quantize") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 2048, n_tokens = 64, n_out = 256;
+    REQUIRE(kernels::q8_1_bytes(n_in, 1) < kernels::q8_1_bytes(n_in, n_tokens));
+    const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 41);
+    gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+    gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
+    gpu::DeviceBuffer small = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, 1)));
+    gpu::memset_async(small.data(), 0, small.bytes(), stream);
+    kernels::Q8_1Activations qx(as<float>(xd.data()), small.data(), small.bytes());
+    for (const QuantType type : {QuantType::Q8_0, QuantType::Q6_K}) {
+        INFO(quant_info(type)->name);
+        const std::vector<uint8_t> q = random_blocks(type, size_t(n_out * n_in), uint64_t(type));
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+        const kernels::WeightView w{wd.data(), type, n_in, n_out, q.size() / size_t(n_out)};
+        gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
+        gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
+        gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
+        kernels::matmul(w, qx, as<float>(yd.data()), n_tokens, {ws.data(), ws.bytes()}, stream.get());
+        std::vector<float> got(size_t(n_tokens * n_out));
+        gpu::copy_async(got.data(), yd.data(), got.size() * sizeof(float), stream);
+        stream.sync();
+        CHECK(got == test::run_matmul(w, x, n_tokens, stream));
+    }
+    // Nothing was written into the too-small buffer, so no consumer crossed its end.
+    std::vector<uint8_t> bytes(small.bytes());
+    gpu::copy_async(bytes.data(), small.data(), bytes.size(), stream);
+    stream.sync();
+    CHECK(std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0; }));
+}
+
+// Q8_0 and Q6_K both take the D4 MMQ activation layout, so consumers of two different types share one q8_1: the reuse
+// key is path and layout, not the weight type, so whichever runs first fills it and the other reuses it. The reference
+// GGUF's trunk consumers are all Q8_0, so only this case covers the cross-type sharing. Both orders, on the few-row
+// MMQ (16 tokens) and MMQ (64).
+TEST_CASE("consumers of different types share one D4 q8_1 layout") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 2048, n_out = 256;
+    for (const int64_t n_tokens : {int64_t(16), int64_t(64)}) {
+        INFO("tokens ", n_tokens);
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
+        gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+        gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
+        std::vector<gpu::DeviceBuffer> weights;
+        std::vector<kernels::WeightView> views;
+        for (const QuantType type : {QuantType::Q8_0, QuantType::Q6_K}) {
+            const std::vector<uint8_t> q = random_blocks(type, size_t(n_out * n_in), uint64_t(type));
+            weights.push_back(must(gpu::DeviceBuffer::create(0, q.size())));
+            gpu::copy_async(weights.back().data(), q.data(), q.size(), stream);
+            views.push_back({weights.back().data(), type, n_in, n_out, q.size() / size_t(n_out)});
+        }
+        gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
+        gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
+        gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
+            0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
+                        kernels::matmul_workspace_bytes(QuantType::Q6_K, n_in, n_tokens))));
+        for (const bool q6_first : {false, true}) {
+            INFO("Q6_K first: ", q6_first);
+            kernels::Q8_1Activations qx(as<float>(xd.data()), qa.data(), qa.bytes());
+            for (const kernels::WeightView& w : {views[q6_first ? 1 : 0], views[q6_first ? 0 : 1]}) {
+                gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
+                kernels::matmul(w, qx, as<float>(yd.data()), n_tokens, {ws.data(), ws.bytes()}, stream.get());
+                std::vector<float> got(size_t(n_tokens * n_out));
+                gpu::copy_async(got.data(), yd.data(), got.size() * sizeof(float), stream);
+                stream.sync();
+                CHECK(got == test::run_matmul(w, x, n_tokens, stream));
+            }
+        }
+    }
+}
+
+TEST_CASE("q8_1_bytes covers every smaller token count") {
+    gpu::set_device(0);
+    for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens)
+        CHECK(kernels::q8_1_bytes(2048, n_tokens) >= kernels::q8_1_bytes(2048, n_tokens - 1));
+}
+
 // MoeExecutor puts the slot tables, filled with 0xff, right after the last slot array: no matmul path
 // may use a byte past its matrix or bank. n_in is a multiple of 256, so MMQ's K tiles end inside each row, and rows
 // past n_out in a tile are clamped. 0xff after the end (NaN scales) must change nothing.

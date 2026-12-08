@@ -1189,7 +1189,7 @@ void MoeExecutor::end_prefill(cudaStream_t stream) {
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
                       float* out, cudaStream_t stream, const float* shared_out, const float* shared_gate_logits,
-                      int64_t shared_gate_stride) {
+                      int64_t shared_gate_stride, kernels::Q8_1Activations* xq) {
     if (n_tokens == 0)
         return;
     const int limit = max_tokens();
@@ -1220,6 +1220,15 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const int64_t n_ff = b.down.n_in;
     const int64_t n_embd = b.down.n_out;
     const kernels::Workspace ws{sc.ws, sc.ws_bytes};
+
+    // Gate and up both read x, and a caller that already quantized it for the shared expert lets them share that
+    // q8_1 instead of quantizing x twice (the routed layouts other than mmvq depend on the ids and are not shared).
+    const auto gate_up_mm = [&](const kernels::BankView& bank, const int32_t* ids, float* dst) {
+        if (xq != nullptr)
+            kernels::matmul_ids(bank, pool.n_expert, *xq, ids, n_tokens, top_k, dst, ws, stream);
+        else
+            kernels::matmul_ids(bank, pool.n_expert, x, ids, n_tokens, top_k, dst, ws, stream);
+    };
 
     // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with hit-D2D + H2D misses).
     // Never mutates the decode expert cache tables.
@@ -1268,11 +1277,11 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         const kernels::BankView down = stage_bank(b.down, 3);
 
         if (gate_up.data != nullptr) {
-            kernels::matmul_ids(gate_up, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+            gate_up_mm(gate_up, topk_ids, sc.gate_buf);
             kernels::swiglu(sc.gate_buf, sc.act_buf, n_rows, n_ff, stream);
         } else {
-            kernels::matmul_ids(gate, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.gate_buf, ws, stream);
-            kernels::matmul_ids(up, pool.n_expert, x, topk_ids, n_tokens, top_k, sc.up_buf, ws, stream);
+            gate_up_mm(gate, topk_ids, sc.gate_buf);
+            gate_up_mm(up, topk_ids, sc.up_buf);
             kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, n_rows, n_ff, stream);
         }
         kernels::matmul_ids(down, pool.n_expert, sc.act_buf, topk_ids, n_rows, 1, sc.routed_buf, ws, stream);
@@ -1324,11 +1333,11 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
 
     if (gate_up.data != nullptr) {
-        kernels::matmul_ids(gate_up, pool.n_expert, x, ids, n_tokens, top_k, sc.gate_buf, ws, stream);
+        gate_up_mm(gate_up, ids, sc.gate_buf);
         kernels::swiglu(sc.gate_buf, sc.act_buf, n_rows, n_ff, stream);
     } else {
-        kernels::matmul_ids(gate, pool.n_expert, x, ids, n_tokens, top_k, sc.gate_buf, ws, stream);
-        kernels::matmul_ids(up, pool.n_expert, x, ids, n_tokens, top_k, sc.up_buf, ws, stream);
+        gate_up_mm(gate, ids, sc.gate_buf);
+        gate_up_mm(up, ids, sc.up_buf);
         kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, n_rows, n_ff, stream);
     }
     kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, n_rows, 1, sc.routed_buf, ws, stream);

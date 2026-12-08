@@ -367,7 +367,23 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     return bytes;
 }
 
-void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+namespace {
+
+// The q8_1 bytes one path needs for a producer of n_in values and n_tokens tokens.
+size_t path_q8_1_bytes(Path path, int64_t n_in, int64_t n_tokens) {
+    switch (path) {
+    case Path::mmvq:
+        return mmvq_y_bytes(n_in, n_tokens);
+    case Path::few:
+        return mmq_few_y_bytes(n_in, n_tokens);
+    case Path::mmq:
+        break;
+    }
+    return mmq_y_bytes(n_in, n_tokens);
+}
+
+void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, float* y, int64_t n_tokens,
+                 Workspace ws, cudaStream_t stream) {
     if (is_float(w.type)) {
         check_float_call(w, x, ws);
         if (n_tokens > 0)
@@ -384,13 +400,23 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
     check_workspace(c, ws, "matmul");
     const int64_t stride_row = blocks(q, w.row_bytes, "matmul");
 
+    // A consumer of a shared producer takes the q8_1 the first consumer left; otherwise it quantizes its own.
+    void* qy = parts.y;
+    bool filled = false;
+    if (shared != nullptr) {
+        const int layout = path == Path::mmvq ? -1 : int(ds_layout(w.type));
+        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, layout, filled); s != nullptr)
+            qy = s;
+    }
+
     switch (path) {
     case Path::mmvq: {
-        quantize_row_q8_1(x, parts.y, w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
+        if (!filled)
+            quantize_row_q8_1(x, qy, w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
         MmvqArgs a{};
         a.type = w.type;
         a.x = w.data;
-        a.y = parts.y;
+        a.y = qy;
         a.dst = y;
         a.ncols_x = int(w.n_in);
         a.nrows_x = int(w.n_out);
@@ -403,11 +429,12 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
         return;
     }
     case Path::few: {
-        quantize_mmq_few_q8_1(x, parts.y, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream);
+        if (!filled)
+            quantize_mmq_few_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream);
         MmqFewArgs a{};
         a.type = w.type;
         a.x = static_cast<const char*>(w.data);
-        a.y = static_cast<const int4*>(parts.y);
+        a.y = static_cast<const int4*>(qy);
         a.dst = y;
         a.n_in = int(w.n_in);
         a.nrows_x = int(w.n_out);
@@ -423,11 +450,12 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
 
     const bool fallback = mmq_needs_fallback(w.n_out);
     const int J = mmq_tile_width(w.type, n_tokens, fallback);
-    quantize_mmq_q8_1(x, parts.y, ds_layout(w.type), w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
+    if (!filled)
+        quantize_mmq_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, padded(w.n_in), n_tokens, stream);
     MmqArgs a{};
     a.type = w.type;
     a.x = static_cast<const char*>(w.data);
-    a.y = static_cast<const int*>(parts.y);
+    a.y = static_cast<const int*>(qy);
     a.dst = y;
     a.tmp_fixup = parts.fixup;
     a.ncols_x = w.n_in;
@@ -439,6 +467,36 @@ void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Wor
     a.ntj = (n_tokens + J - 1) / J;
     a.J = J;
     mul_mat_q(a, stream);
+}
+
+} // namespace
+
+size_t q8_1_bytes(int64_t n_in, int64_t n_tokens) {
+    size_t bytes = std::max(path_q8_1_bytes(Path::mmvq, n_in, n_tokens), path_q8_1_bytes(Path::mmq, n_in, n_tokens));
+    if (n_in % QK_K == 0)
+        bytes = std::max(bytes, path_q8_1_bytes(Path::few, n_in, n_tokens));
+    return bytes;
+}
+
+void* Q8_1Activations::slot(int64_t n_in, int64_t n_tokens, int path, int layout, bool& filled) {
+    if (buffer_ == nullptr || path_q8_1_bytes(Path(path - 1), n_in, n_tokens) > bytes_)
+        return nullptr;
+    filled = path_ == path && layout_ == layout && n_in_ == n_in && n_tokens_ == n_tokens;
+    if (!filled) {
+        n_in_ = n_in;
+        n_tokens_ = n_tokens;
+        path_ = path;
+        layout_ = layout;
+    }
+    return buffer_;
+}
+
+void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+    matmul_impl(w, x, nullptr, y, n_tokens, ws, stream);
+}
+
+void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
+    matmul_impl(w, qx.x(), &qx, y, n_tokens, ws, stream);
 }
 
 size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t max_used,
@@ -458,8 +516,11 @@ size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_ma
     return bytes;
 }
 
-void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
-                int n_routes, float* y, Workspace ws, cudaStream_t stream) {
+namespace {
+
+void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_1Activations* shared,
+                     const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws,
+                     cudaStream_t stream) {
     const QuantInfo& q = checked_info(bank.type, bank.n_in, "matmul_ids");
     if (n_tokens <= 0 || n_routes <= 0)
         return;
@@ -474,11 +535,20 @@ void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const in
 
     switch (path) {
     case Path::mmvq: {
-        quantize_row_q8_1(x, parts.y, bank.n_in, bank.n_in, padded(bank.n_in), n_tokens, stream);
+        // The routed mmvq layout is the dense one's (one row per token), so a caller that already quantized x for
+        // its dense consumers shares it here. The route layouts below depend on the ids and are never shared.
+        void* qy = parts.y;
+        bool filled = false;
+        if (shared != nullptr) {
+            if (void* s = shared->slot(bank.n_in, n_tokens, int(Path::mmvq) + 1, -1, filled); s != nullptr)
+                qy = s;
+        }
+        if (!filled)
+            quantize_row_q8_1(x, qy, bank.n_in, bank.n_in, padded(bank.n_in), n_tokens, stream);
         MmvqArgs a{};
         a.type = bank.type;
         a.x = bank.data;
-        a.y = parts.y;
+        a.y = qy;
         a.ids = ids;
         a.dst = y;
         a.ncols_x = int(bank.n_in);
@@ -545,6 +615,18 @@ void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const in
     a.ntj = (n_rows + J - 1) / J + n_used;
     a.J = J;
     mul_mat_q(a, stream);
+}
+
+} // namespace
+
+void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
+                int n_routes, float* y, Workspace ws, cudaStream_t stream) {
+    matmul_ids_impl(bank, max_used, x, nullptr, ids, n_tokens, n_routes, y, ws, stream);
+}
+
+void matmul_ids(const BankView& bank, int64_t max_used, Q8_1Activations& qx, const int32_t* ids, int64_t n_tokens,
+                int n_routes, float* y, Workspace ws, cudaStream_t stream) {
+    matmul_ids_impl(bank, max_used, qx.x(), &qx, ids, n_tokens, n_routes, y, ws, stream);
 }
 
 } // namespace am::kernels
