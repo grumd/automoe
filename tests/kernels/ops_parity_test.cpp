@@ -532,8 +532,6 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
 
     const std::vector<int32_t> slot0{0};
     auto d_slot0 = upload(slot0, stream);
-    const size_t ws_bytes = kernels::gdn_chunked_workspace_bytes(1, T, n_v_heads, head_dim);
-    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
 
     for (int il : {0, 1, 38}) {
         CAPTURE(il);
@@ -607,7 +605,7 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
             }
         }
 
-        // 4. GDN core (both gdn_recurrent and gdn_chunked): output + final state
+        // 4. GDN core (gdn_recurrent, and gdn_prefill_recurrent which now serves prefill): output + final state
         {
             const auto q = dump.read_f32(std::format("q_conv_predelta-{}", il));
             const auto k = dump.read_f32(std::format("k_conv_predelta-{}", il));
@@ -640,21 +638,27 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
             CHECK(m_ro.rel_rms < 1e-4);
             CHECK(m_rs.rel_rms < 1e-4);
 
-            // gdn_chunked
-            auto d_s_chk = upload(s0, stream);
-            auto d_o_chk = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
-            kernels::gdn_chunked(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
-                                 as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_s_chk.data()),
-                                 state_elems, as<int32_t>(d_slot0.data()), as<float>(d_o_chk.data()), -1, nullptr, 0, 1,
-                                 T, n_v_heads, n_k_heads, head_dim, {d_ws.data(), ws_bytes}, stream.get());
-            const auto got_o_chk = download<float>(d_o_chk, ref_out.size(), stream);
-            const auto got_s_chk = download<float>(d_s_chk, ref_st.size(), stream);
-            const Metrics m_co = compare_f32(got_o_chk, ref_out);
-            const Metrics m_cs = compare_f32(got_s_chk, ref_st);
-            std::printf("[parity] L%02d gdn_chk_out     rel_rms=%.3e max_abs=%.3e\n", il, m_co.rel_rms, m_co.max_abs);
-            std::printf("[parity] L%02d gdn_chk_state   rel_rms=%.3e max_abs=%.3e\n", il, m_cs.rel_rms, m_cs.max_abs);
-            CHECK(m_co.rel_rms < 1e-4);
-            CHECK(m_cs.rel_rms < 1e-4);
+            // gdn_prefill_recurrent, the prefill path: bit-identical to gdn_recurrent and to the dump.
+            auto d_s_pre = upload(s0, stream);
+            auto d_o_pre = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
+            kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                           as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_s_pre.data()),
+                                           state_elems, as<int32_t>(d_slot0.data()), as<float>(d_o_pre.data()), -1,
+                                           nullptr, 0, 1, T, n_v_heads, n_k_heads, head_dim, stream.get());
+            const auto got_o_pre = download<float>(d_o_pre, ref_out.size(), stream);
+            const auto got_s_pre = download<float>(d_s_pre, ref_st.size(), stream);
+            const Metrics m_po = compare_f32(got_o_pre, ref_out);
+            const Metrics m_ps = compare_f32(got_s_pre, ref_st);
+            std::printf("[parity] L%02d gdn_pre_out     rel_rms=%.3e max_abs=%.3e bit_diffs=%zu (vs recurrent %zu)\n",
+                        il, m_po.rel_rms, m_po.max_abs, m_po.exact_mismatches,
+                        compare_f32(got_o_pre, got_o_rec).exact_mismatches);
+            std::printf("[parity] L%02d gdn_pre_state   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu (vs recurrent %zu)\n",
+                        il, m_ps.rel_rms, m_ps.max_abs, m_ps.exact_mismatches,
+                        compare_f32(got_s_pre, got_s_rec).exact_mismatches);
+            CHECK(m_po.rel_rms < 1e-4);
+            CHECK(m_ps.rel_rms < 1e-4);
+            CHECK(m_po.exact_mismatches == 0);
+            CHECK(m_ps.exact_mismatches == 0);
         }
 
         // 5. Gated out norm: attn_output + ssm_norm.weight + z -> final_output

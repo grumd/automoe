@@ -41,8 +41,9 @@ namespace {
 
 constexpr uint64_t kTensorAlign = 256; // every dense tensor starts 256-byte aligned in the arena
 constexpr size_t kScratchAlign = 256;
-// gdn_chunked's chunk: it runs for one sequence of at least this many tokens, and its snapshots land on multiples.
-constexpr int64_t kGdnChunkTokens = 64;
+// Prefill steps from this many tokens run gdn_prefill_recurrent (the token-serial recurrence); shorter ones keep
+// gdn_recurrent, so decode and verify shapes never change. It is the smallest chunk gdn_chunked ever served.
+constexpr int64_t kGdnPrefillTokens = 64;
 // Decode and verify steps (W <= 8) gather through the KV RAM tier's VRAM block cache; a longer prefill chunk reads
 // host K/V directly, since it would evict every cached block per chunk and gain nothing from the cache.
 constexpr int64_t kKvTierCachedStepMaxTokens = 16;
@@ -317,13 +318,10 @@ size_t compute_max_matmul_ws(const Qwen4Config& c, const Qwen4Weights& w, int64_
 // The shared workspace for every step within `L`. The QSA attend split count falls as T grows and the indexer's
 // scoring rows are capped, so neither is largest at the largest step: both are maximized over their ranges.
 size_t compute_step_ws(const Qwen4Config& c, const Qwen4Weights& w, const StepLimits& L) {
-    const bool has_gdn = std::ranges::any_of(c.layers, [](const LayerConfig& l) { return l.mixer == MixerKind::Gdn; });
     const bool has_qsa = std::ranges::any_of(c.layers, [](const LayerConfig& l) { return l.mixer == MixerKind::Qsa; });
     const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
     size_t ws = compute_max_matmul_ws(c, w, L.max_tokens);
     for (int64_t t = 1; t <= L.max_tokens; ++t) {
-        if (has_gdn && t >= kGdnChunkTokens) // gdn_chunked runs for one sequence of at least one chunk
-            ws = std::max(ws, kernels::gdn_chunked_workspace_bytes(1, t, c.ssm_n_v_head, c.ssm_state));
         if (has_qsa)
             ws = std::max(ws, kernels::qsa_attend_workspace_bytes(t, c.n_head, c.n_head_kv, c.head_dim, n_sel_max));
     }
@@ -586,14 +584,12 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         if (sl.snapshot_slot < 0 && sl.snapshot_pos < 0)
             continue;
         const int64_t at = sl.snapshot_pos - sl.start_pos;
-        if (n_seqs != 1 || n_seq_tokens < kGdnChunkTokens || at <= 0 || at > n_seq_tokens ||
-            at % kGdnChunkTokens != 0 || sl.snapshot_slot < 0 || sl.snapshot_slot == sl.state_slot ||
+        if (n_seqs != 1 || at <= 0 || at > n_seq_tokens || sl.snapshot_slot < 0 || sl.snapshot_slot == sl.state_slot ||
             (rt != nullptr && sl.snapshot_slot >= rt->states->n_slots()))
             return make_error(
-                "Qwen4::forward: a snapshot at position {} into slot {} needs one sequence of at least {} "
-                "tokens, a position a multiple of {} into its chunk [{}, {}), and another valid slot",
-                sl.snapshot_pos, sl.snapshot_slot, kGdnChunkTokens, kGdnChunkTokens, sl.start_pos,
-                sl.start_pos + n_seq_tokens);
+                "Qwen4::forward: a snapshot at position {} into slot {} needs one sequence with the position in "
+                "({}, {}), a positive offset into the chunk, and another valid slot",
+                sl.snapshot_pos, sl.snapshot_slot, sl.start_pos, sl.start_pos + n_seq_tokens);
         shape.snapshot_slot = sl.snapshot_slot;
         shape.snapshot_tokens = at;
     }
@@ -816,14 +812,14 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                           stream);
 
         const float* v_ptr = b.gdn_conv + 2 * key_dim;
-        if (rt.verify_scratch == nullptr && meta.n_seqs == 1 && meta.n_seq_tokens >= kGdnChunkTokens) {
+        if (rt.verify_scratch == nullptr && (meta.n_seq_tokens >= kGdnPrefillTokens || meta.snapshot_slot >= 0)) {
             float* state_snap = meta.snapshot_slot < 0 ? nullptr
                                                        : rt.states->gdn_state_base(gdn_idx) +
                                                              meta.snapshot_slot * rt.states->gdn_state_slot_stride();
-            kernels::gdn_chunked(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
-                                 rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),
-                                 meta.d_slot_ids, b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
-                                 meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, ws, stream);
+            kernels::gdn_prefill_recurrent(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
+                                           rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),
+                                           meta.d_slot_ids, b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
+                                           meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
         } else {
             float* stash_state = rt.verify_scratch != nullptr ? rt.verify_scratch->gdn_state_base(gdn_idx) : nullptr;
             kernels::gdn_recurrent(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,

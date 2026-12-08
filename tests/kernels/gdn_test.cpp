@@ -1,6 +1,6 @@
 // GDN kernel functional tests:
-// - gdn_chunked snapshot_pos at x64 boundaries (64 and 128 inside a 192-token chunk, and 192 at its end) matches
-//   running that prefix alone.
+// - gdn_prefill_recurrent is bit-identical to gdn_recurrent (outputs and final state) at prefill token counts.
+// - gdn_prefill_recurrent's state snapshot at any position matches running that prefix alone, bit for bit.
 // - gdn_conv_silu's snapshot is bit-identical to the history after a chunk ending at the snapshot.
 // - Zero-token / zero-seq guards on all GDN entry points.
 
@@ -66,17 +66,70 @@ void l2_normalize_rows(std::vector<float>& x, int64_t head_dim) {
     }
 }
 
-double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
-    REQUIRE(a.size() == b.size());
-    double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i)
-        m = std::max(m, std::abs(double(a[i]) - double(b[i])));
-    return m;
-}
-
 } // namespace
 
-TEST_CASE("gdn_chunked snapshot_pos at 64, 128 and 192 of a 192-token chunk matches prefix-only run") {
+TEST_CASE("gdn_prefill_recurrent is bit-identical to gdn_recurrent at prefill token counts") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_v_heads = 16;
+    constexpr int64_t n_k_heads = 8;
+    constexpr int64_t head_dim = 128;
+    constexpr int64_t state_elems = n_v_heads * head_dim * head_dim;
+
+    struct Case {
+        int64_t T;
+        int64_t n_seqs;
+    };
+    // The covered token counts, plus a multi-sequence step (the prefill kernel's grid covers it; gdn_chunked did not).
+    const Case cases[] = {{64, 1}, {128, 1}, {257, 1}, {1000, 1}, {16384, 1}, {130, 2}};
+
+    for (const Case& tc : cases) {
+        CAPTURE(tc.T);
+        CAPTURE(tc.n_seqs);
+        const uint64_t seed = uint64_t(tc.T * 31 + tc.n_seqs);
+        auto q = random_range(size_t(tc.n_seqs * tc.T * n_k_heads * head_dim), seed + 1, -1.0f, 1.0f);
+        auto k = random_range(size_t(tc.n_seqs * tc.T * n_k_heads * head_dim), seed + 2, -1.0f, 1.0f);
+        l2_normalize_rows(q, head_dim);
+        l2_normalize_rows(k, head_dim);
+        auto v = random_range(size_t(tc.n_seqs * tc.T * n_v_heads * head_dim), seed + 3, -1.0f, 1.0f);
+        auto g = random_range(size_t(tc.n_seqs * tc.T * n_v_heads), seed + 4, -1.5f, -0.02f);
+        auto beta = random_range(size_t(tc.n_seqs * tc.T * n_v_heads), seed + 5, 0.05f, 0.95f);
+        auto s0 = random_range(size_t(tc.n_seqs * state_elems), seed + 6, -0.2f, 0.2f);
+        std::vector<int32_t> slot_ids(size_t(tc.n_seqs));
+        for (int64_t s = 0; s < tc.n_seqs; ++s)
+            slot_ids[size_t(s)] = int32_t(tc.n_seqs - 1 - s);
+
+        auto d_q = upload(q, stream);
+        auto d_k = upload(k, stream);
+        auto d_v = upload(v, stream);
+        auto d_g = upload(g, stream);
+        auto d_beta = upload(beta, stream);
+        auto d_slots = upload(slot_ids, stream);
+        auto d_state_rec = upload(s0, stream);
+        auto d_state_pre = upload(s0, stream);
+        auto d_out_rec = must(gpu::DeviceBuffer::create(0, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim) * 4));
+        auto d_out_pre = must(gpu::DeviceBuffer::create(0, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim) * 4));
+
+        kernels::gdn_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                               as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_rec.data()),
+                               state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_rec.data()), nullptr, 0, 0,
+                               tc.n_seqs, tc.T, n_v_heads, n_k_heads, head_dim, stream.get());
+        kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                       as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_pre.data()),
+                                       state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_pre.data()), -1,
+                                       nullptr, 0, tc.n_seqs, tc.T, n_v_heads, n_k_heads, head_dim, stream.get());
+        const auto out_rec = download<float>(d_out_rec, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim), stream);
+        const auto out_pre = download<float>(d_out_pre, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim), stream);
+        const auto st_rec = download<float>(d_state_rec, size_t(tc.n_seqs * state_elems), stream);
+        const auto st_pre = download<float>(d_state_pre, size_t(tc.n_seqs * state_elems), stream);
+        CHECK(std::memcmp(out_rec.data(), out_pre.data(), out_rec.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(st_rec.data(), st_pre.data(), st_rec.size() * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE("gdn_prefill_recurrent state snapshot at any position matches a prefix-only run") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -104,22 +157,19 @@ TEST_CASE("gdn_chunked snapshot_pos at 64, 128 and 192 of a 192-token chunk matc
     auto d_g = upload(g, stream);
     auto d_beta = upload(beta, stream);
     auto d_slots = upload(slot_ids, stream);
-
-    const size_t ws_bytes = kernels::gdn_chunked_workspace_bytes(n_seqs, T, n_v_heads, head_dim);
-    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
     auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * n_v_heads * head_dim) * sizeof(float)));
 
-    for (int64_t snap_pos : {int64_t(64), int64_t(128), int64_t(192)}) {
+    // Not chunk-aligned, off the start, and the chunk end: any position in (0, T] must work.
+    for (int64_t snap_pos : {int64_t(1), int64_t(37), int64_t(64), int64_t(192)}) {
         CAPTURE(snap_pos);
 
-        // Full 192-token run with snapshot at snap_pos.
         auto d_state_full = upload(s0, stream);
         auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * state_elems) * sizeof(float)));
-        kernels::gdn_chunked(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
-                             as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_full.data()),
-                             state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), snap_pos,
-                             as<float>(d_snap.data()), state_elems, n_seqs, T, n_v_heads, n_k_heads, head_dim,
-                             {d_ws.data(), ws_bytes}, stream.get());
+        kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                       as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_full.data()),
+                                       state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), snap_pos,
+                                       as<float>(d_snap.data()), state_elems, n_seqs, T, n_v_heads, n_k_heads, head_dim,
+                                       stream.get());
         const auto got_snap = download<float>(d_snap, size_t(n_seqs * state_elems), stream);
 
         // Prefix-only run of length snap_pos (pack each sequence's first snap_pos tokens).
@@ -147,14 +197,13 @@ TEST_CASE("gdn_chunked snapshot_pos at 64, 128 and 192 of a 192-token chunk matc
         auto d_gp = upload(g_p, stream);
         auto d_bp = upload(b_p, stream);
         auto d_state_p = upload(s0, stream);
-        const size_t ws_p = kernels::gdn_chunked_workspace_bytes(n_seqs, snap_pos, n_v_heads, head_dim);
-        kernels::gdn_chunked(as<float>(d_qp.data()), 0, as<float>(d_kp.data()), 0, as<float>(d_vp.data()), 0,
-                             as<float>(d_gp.data()), as<float>(d_bp.data()), as<float>(d_state_p.data()), state_elems,
-                             as<int32_t>(d_slots.data()), as<float>(d_out.data()), -1, nullptr, 0, n_seqs, snap_pos,
-                             n_v_heads, n_k_heads, head_dim, {d_ws.data(), ws_p}, stream.get());
+        kernels::gdn_prefill_recurrent(as<float>(d_qp.data()), 0, as<float>(d_kp.data()), 0, as<float>(d_vp.data()), 0,
+                                       as<float>(d_gp.data()), as<float>(d_bp.data()), as<float>(d_state_p.data()),
+                                       state_elems, as<int32_t>(d_slots.data()), as<float>(d_out.data()), -1, nullptr,
+                                       0, n_seqs, snap_pos, n_v_heads, n_k_heads, head_dim, stream.get());
         const auto ref_snap = download<float>(d_state_p, size_t(n_seqs * state_elems), stream);
 
-        CHECK(max_abs_diff(got_snap, ref_snap) == 0.0);
+        CHECK(std::memcmp(got_snap.data(), ref_snap.data(), got_snap.size() * sizeof(float)) == 0);
     }
 }
 
@@ -238,10 +287,10 @@ TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
                            4, stream.get());
     kernels::gdn_recurrent(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                            0, 0, 0, 4, 8, 4, 64, stream.get());
-    kernels::gdn_chunked(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, -1,
-                         nullptr, 0, 1, 0, 8, 4, 64, {nullptr, 0}, stream.get());
+    kernels::gdn_prefill_recurrent(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                                   -1, nullptr, 0, 1, 0, 8, 4, 64, stream.get());
+    kernels::gdn_prefill_recurrent(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                                   -1, nullptr, 0, 0, 64, 8, 4, 64, stream.get());
     kernels::gdn_commit_verify(nullptr, 0, 4, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
-    CHECK(kernels::gdn_chunked_workspace_bytes(1, 64, 0, 128) == 0);
-    CHECK(kernels::gdn_chunked_workspace_bytes(1, 64, 8, -1) == 0);
     stream.sync();
 }

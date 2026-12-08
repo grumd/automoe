@@ -7,6 +7,7 @@
 #include "kernels/float/gemm.cuh"
 #include "kernels/float/mmf.cuh"
 #include "kernels/float/mmvf.cuh"
+#include "kernels/gdn.h"
 #include "kernels/kernels.h"
 #include "kernels/qsa.h"
 #include "kernels/quant/mmq.cuh"
@@ -315,6 +316,7 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
+    AM_CHECK(gdn_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "

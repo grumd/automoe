@@ -1,8 +1,9 @@
 // GDN ops against upstream ggml (llama.cpp c59af87cb) on its CUDA backend:
 // - gdn_gates vs ggml sigmoid / add + softplus + mul
 // - gdn_conv_silu vs ggml_ssm_conv + ggml_silu at conv_dim=8192, d_conv=4, T = 1, 7, 512, 4096
-// - gdn_recurrent and gdn_chunked vs ggml_gated_delta_net_ext at n_v_heads=32, n_k_heads=16, head_dim=128,
-//   T = 1, 7, 64, 130, 512, zero and non-zero initial states, n_seqs = 1 and 4.
+// - gdn_recurrent vs ggml_gated_delta_net_ext at n_v_heads=32, n_k_heads=16, head_dim=128,
+//   T = 1, 7, 64, 130, 512, zero and non-zero initial states, n_seqs = 1 and 4. (gdn_prefill_recurrent is
+//   bit-identical to gdn_recurrent, see gdn_test.)
 
 #include "../gpu/gpu_test.h"
 #include "ggml_oracle.h"
@@ -251,7 +252,7 @@ TEST_CASE("gdn_conv_silu matches ggml_ssm_conv + ggml_silu at conv_dim=8192, d_c
                 worst.max_abs, worst.exact_mismatches);
 }
 
-TEST_CASE("gdn_recurrent and gdn_chunked match ggml_gated_delta_net_ext at real shapes") {
+TEST_CASE("gdn_recurrent matches ggml_gated_delta_net_ext at real shapes") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -273,10 +274,6 @@ TEST_CASE("gdn_recurrent and gdn_chunked match ggml_gated_delta_net_ext at real 
 
     ErrorMetrics worst_rec_out{};
     ErrorMetrics worst_rec_st{};
-    ErrorMetrics worst_chk_out{};
-    ErrorMetrics worst_chk_st{};
-    ErrorMetrics worst_chk_vs_rec_out{};
-    ErrorMetrics worst_chk_vs_rec_st{};
 
     for (const Case& tc : cases) {
         CAPTURE(tc.T);
@@ -316,19 +313,7 @@ TEST_CASE("gdn_recurrent and gdn_chunked match ggml_gated_delta_net_ext at real 
         const auto got_rec_out = download<float>(d_out_rec, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim), stream);
         const auto got_rec_st = download<float>(d_state_rec, size_t(tc.n_seqs * state_elems), stream);
 
-        // 2. gdn_chunked
-        auto d_state_chk = upload(s0, stream);
-        auto d_out_chk = must(gpu::DeviceBuffer::create(0, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim) * 4));
-        const size_t ws_bytes = kernels::gdn_chunked_workspace_bytes(tc.n_seqs, tc.T, n_v_heads, head_dim);
-        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
-        kernels::gdn_chunked(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
-                             as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_chk.data()),
-                             state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_chk.data()), -1, nullptr, 0,
-                             tc.n_seqs, tc.T, n_v_heads, n_k_heads, head_dim, {d_ws.data(), ws_bytes}, stream.get());
-        const auto got_chk_out = download<float>(d_out_chk, size_t(tc.n_seqs * tc.T * n_v_heads * head_dim), stream);
-        const auto got_chk_st = download<float>(d_state_chk, size_t(tc.n_seqs * state_elems), stream);
-
-        // 3. ggml oracle: ggml_gated_delta_net_ext
+        // 2. ggml oracle: ggml_gated_delta_net_ext
         const oracle::Input in[] = {
             {GGML_TYPE_F32, {head_dim, n_k_heads, tc.T, tc.n_seqs}, q.data()},
             {GGML_TYPE_F32, {head_dim, n_k_heads, tc.T, tc.n_seqs}, k.data()},
@@ -347,39 +332,18 @@ TEST_CASE("gdn_recurrent and gdn_chunked match ggml_gated_delta_net_ext at real 
 
         const ErrorMetrics m_ro = compare_f32(got_rec_out.data(), ref.data(), out_n);
         const ErrorMetrics m_rs = compare_f32(got_rec_st.data(), ref.data() + out_n, st_n);
-        const ErrorMetrics m_co = compare_f32(got_chk_out.data(), ref.data(), out_n);
-        const ErrorMetrics m_cs = compare_f32(got_chk_st.data(), ref.data() + out_n, st_n);
-        const ErrorMetrics m_cro = compare_f32(got_chk_out, got_rec_out);
-        const ErrorMetrics m_crs = compare_f32(got_chk_st, got_rec_st);
 
         worst_rec_out.rel_rms = std::max(worst_rec_out.rel_rms, m_ro.rel_rms);
         worst_rec_out.max_abs = std::max(worst_rec_out.max_abs, m_ro.max_abs);
         worst_rec_st.rel_rms = std::max(worst_rec_st.rel_rms, m_rs.rel_rms);
         worst_rec_st.max_abs = std::max(worst_rec_st.max_abs, m_rs.max_abs);
-        worst_chk_out.rel_rms = std::max(worst_chk_out.rel_rms, m_co.rel_rms);
-        worst_chk_out.max_abs = std::max(worst_chk_out.max_abs, m_co.max_abs);
-        worst_chk_st.rel_rms = std::max(worst_chk_st.rel_rms, m_cs.rel_rms);
-        worst_chk_st.max_abs = std::max(worst_chk_st.max_abs, m_cs.max_abs);
-        worst_chk_vs_rec_out.rel_rms = std::max(worst_chk_vs_rec_out.rel_rms, m_cro.rel_rms);
-        worst_chk_vs_rec_out.max_abs = std::max(worst_chk_vs_rec_out.max_abs, m_cro.max_abs);
-        worst_chk_vs_rec_st.rel_rms = std::max(worst_chk_vs_rec_st.rel_rms, m_crs.rel_rms);
-        worst_chk_vs_rec_st.max_abs = std::max(worst_chk_vs_rec_st.max_abs, m_crs.max_abs);
 
-        // Note: ggml switches to its BF16-residual MMA chunked kernel for large T, so recurrent vs ggml can differ
-        // at ~1e-5..1e-4 on long sequences while chunked vs recurrent (both pure fp32) stays tighter.
+        // Note: ggml switches to its BF16-residual MMA chunked kernel for large T, so the fp32 recurrence can differ
+        // at ~1e-5..1e-4 on long sequences.
         CHECK(m_ro.rel_rms < 1e-4);
         CHECK(m_rs.rel_rms < 1e-4);
-        CHECK(m_co.rel_rms < 1e-4);
-        CHECK(m_cs.rel_rms < 1e-4);
-        CHECK(m_cro.rel_rms < 1e-4);
-        CHECK(m_crs.rel_rms < 1e-4);
     }
 
     std::printf("[oracle] gdn_recurrent vs ggml  out rel_rms=%.3e max_abs=%.3e | st rel_rms=%.3e max_abs=%.3e\n",
                 worst_rec_out.rel_rms, worst_rec_out.max_abs, worst_rec_st.rel_rms, worst_rec_st.max_abs);
-    std::printf("[oracle] gdn_chunked   vs ggml  out rel_rms=%.3e max_abs=%.3e | st rel_rms=%.3e max_abs=%.3e\n",
-                worst_chk_out.rel_rms, worst_chk_out.max_abs, worst_chk_st.rel_rms, worst_chk_st.max_abs);
-    std::printf("[oracle] gdn_chunked   vs rec   out rel_rms=%.3e max_abs=%.3e | st rel_rms=%.3e max_abs=%.3e\n",
-                worst_chk_vs_rec_out.rel_rms, worst_chk_vs_rec_out.max_abs, worst_chk_vs_rec_st.rel_rms,
-                worst_chk_vs_rec_st.max_abs);
 }

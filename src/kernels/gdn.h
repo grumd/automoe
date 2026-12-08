@@ -4,7 +4,8 @@
 // - gdn_gates: beta = sigmoid(beta_in), g = softplus(alpha_in + ssm_dt) * ssm_a
 // - gdn_conv_silu: causal depthwise 1D conv + SiLU with per-slot fp32 conv history (normal or verify)
 // - gdn_recurrent: recurrent gated delta rule for decode, short batches, and non-mutating verify
-// - gdn_chunked: chunked prefill gated delta rule (chunk size 64) with optional x64 state snapshot
+// - gdn_prefill_recurrent: the same recurrence for prefill, one block per (key head, 16-column block), state in
+//   registers, tokens staged ahead; any token count, any sequence count, optional state snapshot at any position
 // - gdn_commit_verify: device-indexed commit of verify scratch entries into committed slots
 
 #include "kernels/kernels.h"
@@ -38,8 +39,7 @@ void gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride, c
 //   stash_conv_out + (seq * stash_max_width + w) * stash_entry_stride.
 // - Optional snapshot (prefix cache): when snapshot_pos is in (0, n_seq_tokens], writes the (d_conv - 1) history
 //   at snapshot_pos tokens into each seq's chunk (the inputs before it, older ones from the slot's history before the
-//   chunk) into snapshot_out + seq * snapshot_slot_stride, as gdn_chunked's snapshot. Pass snapshot_pos = -1 when
-//   unused.
+//   chunk) into snapshot_out + seq * snapshot_slot_stride. Pass snapshot_pos = -1 when unused.
 void gdn_conv_silu(const float* qkv_in, int64_t qkv_in_stride, const float* weight, float* conv_state,
                    int64_t conv_state_slot_stride, const int32_t* slot_ids, float* qkv_out, float* stash_conv_out,
                    int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
@@ -64,20 +64,24 @@ void gdn_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t
                    int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads, int64_t n_k_heads,
                    int64_t head_dim, cudaStream_t stream);
 
-// Workspace bytes needed by gdn_chunked for the given shape (256-byte aligned).
-size_t gdn_chunked_workspace_bytes(int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads, int64_t head_dim);
-
-// Chunked prefill gated delta rule (chunk size 64) for n_seqs equal-length sequences.
-// Same tensor layouts and tiled head order as gdn_recurrent.
+// Token-serial prefill gated delta rule (the same recurrence as gdn_recurrent, bit for bit) for n_seqs equal-length
+// sequences of any n_seq_tokens >= 1. One block per (16-value-column block, key head, sequence), the state in
+// registers; q, k, v, g and beta are staged kPrefillStage tokens ahead. Same tensor layouts and tiled head order as
+// gdn_recurrent; it needs n_v_heads == 2 * n_k_heads, head_dim a multiple of 16, and q/k/v 16-byte aligned with token
+// strides a multiple of 4.
 // - Updates state[slot_ids[seq]] in place after all n_seq_tokens tokens.
-// - Optional snapshot: when snapshot_pos > 0 (must be a multiple of 64 and <= n_seq_tokens) and
-//   snapshot_state_out != nullptr, writes the state after token (snapshot_pos - 1) for each seq into
-//   snapshot_state_out + seq * snapshot_slot_stride. Pass snapshot_pos = -1 when unused.
-void gdn_chunked(const float* q, int64_t q_tok_stride, const float* k, int64_t k_tok_stride, const float* v,
-                 int64_t v_tok_stride, const float* g, const float* beta, float* state, int64_t state_slot_stride,
-                 const int32_t* slot_ids, float* out, int64_t snapshot_pos, float* snapshot_state_out,
-                 int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads,
-                 int64_t n_k_heads, int64_t head_dim, Workspace ws, cudaStream_t stream);
+// - Optional snapshot: when snapshot_pos is in (0, n_seq_tokens] and snapshot_state_out != nullptr, writes the state
+//   after token (snapshot_pos - 1) for each seq into snapshot_state_out + seq * snapshot_slot_stride, at any position.
+//   Pass snapshot_pos = -1 when unused.
+void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t k_tok_stride, const float* v,
+                           int64_t v_tok_stride, const float* g, const float* beta, float* state,
+                           int64_t state_slot_stride, const int32_t* slot_ids, float* out, int64_t snapshot_pos,
+                           float* snapshot_state_out, int64_t snapshot_slot_stride, int64_t n_seqs,
+                           int64_t n_seq_tokens, int64_t n_v_heads, int64_t n_k_heads, int64_t head_dim,
+                           cudaStream_t stream);
+
+// Called by kernels::init() once per device: logs the GDN prefill kernel's occupancy and block shape.
+Status gdn_init();
 
 // Copies stashed verify entries into committed slots on device (CUDA-graph capturable for any L in [0, max_accepted]).
 // For each seq in [0, n_seqs): if L = n_accepted_dev[seq] is in [1, max_accepted], copies n_elems floats from
