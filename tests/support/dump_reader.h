@@ -5,6 +5,7 @@
 
 #include "base/log.h"
 #include "base/result.h"
+#include "test_env.h"
 
 #include <array>
 #include <cstdint>
@@ -138,14 +139,7 @@ private:
     std::unordered_map<std::string, DumpTensorInfo> tensors_;
 };
 
-// Resolves $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/<split> (default $AUTOMOE_TEST_DATA).
-inline std::filesystem::path fixture_dump_dir(std::string_view split) {
-    const char* data = std::getenv("AUTOMOE_TEST_DATA");
-    const char* home = std::getenv("HOME");
-    const std::filesystem::path root = data != nullptr && *data != '\0' ? std::filesystem::path(data)
-                                       : home != nullptr ? std::filesystem::path(home) / ".temp-data"
-                                                         : std::filesystem::path(".temp-data");
-    return root / "fixtures" / "qwen4-35b-a3b-ud-q4_k_xl" / "dump" / split;
-}
+// Resolves $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/dump/<split> (default <repo>/.temp-data).
+// The definition lives in test_env.h; this header includes it so the dump reader's call sites stay short.
 
 } // namespace am::test

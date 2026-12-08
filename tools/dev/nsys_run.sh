@@ -12,7 +12,7 @@
 # Environment:
 #   BIN          server binary (default build/release/bin/automoe)
 #   GPUS         --gpus value (default 0,1; use 0 for one GPU)
-#   MODEL, PLE   GGUF paths (defaults: the reference UD-Q4_K_XL and engram Q8_0 in the HF hub)
+#   MODEL, PLE   GGUF paths (defaults: the reference UD-Q4_K_XL and engram Q8_0 in AUTOMOE_TEST_MODEL_DIR)
 #   GRAPH_TRACE  set to `node` for decode so the kernels inside CUDA graphs are listed
 #                (adds ~1 ms/step of tracer overhead; kernel durations stay valid)
 #   NSYS_EXTRA   extra `nsys profile` flags
@@ -37,8 +37,14 @@ GPUS=${GPUS:-0,1}
 TOKENS=${TOKENS:-64}
 SERVER_ARGS=${SERVER_ARGS:-}
 
-HUB=<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF
-MODEL=${MODEL:-$(ls -d $HUB/snapshots/*/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | head -1)}
+MODEL=${MODEL:-}
+if [[ -z $MODEL ]]; then
+  if [[ -z ${AUTOMOE_TEST_MODEL_DIR:-} ]]; then
+    echo "set MODEL or AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B-GGUF snapshot directory)" >&2
+    exit 2
+  fi
+  MODEL=$AUTOMOE_TEST_MODEL_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+fi
 SNAP=${SNAP:-$(dirname "$(dirname "$MODEL")")}
 PLE=${PLE:-$SNAP/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}
 

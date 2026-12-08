@@ -61,8 +61,12 @@ std::string detokenize(const am::Tokenizer& tok, const std::vector<int32_t>& ids
 } // namespace
 
 TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once") {
-    const std::vector<std::string> paths = am::test::reference_paths();
-    const am::GgufModel model = must(am::GgufModel::open(paths));
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(*paths));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     const auto chat = [&](const char* question) {
@@ -154,11 +158,15 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
 //   cache-off run too, so both runs take the same steps and must give bit-identical tokens.
 // - Realistic: the default chunking and the replies re-rendered through the chat template. The cache-on run computes
 //   each prompt as [P, n) instead of [0, n), and end-to-end logits depend on the step schedule (base chunkings already
-//   differ by rel-RMS 0.03-0.40, $AUTOMOE_TEST_DATA/t36_gap/logit_gap.txt), so a reply may diverge at a near-tie. It only
-//   reports.
+//   differ by rel-RMS 0.03-0.40, $AUTOMOE_TEST_DATA/t36_gap/logit_gap.txt), so a reply may diverge at a near-tie. It
+//   only reports.
 TEST_CASE("engine on UD-Q4_K_XL: 5-turn agent-like sessions with the prefix cache on and off") {
-    const std::vector<std::string> paths = am::test::reference_paths();
-    const am::GgufModel model = must(am::GgufModel::open(paths));
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(*paths));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
 
@@ -272,8 +280,12 @@ TEST_CASE("engine on UD-Q4_K_XL: 5-turn agent-like sessions with the prefix cach
 //   depend on the chunk length (the KV alone moves the logits by rel-RMS 0.1). That gap is
 //   reported and kept within layer_parity's chunked-vs-single-shot bound.
 TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit-exact") {
-    const std::vector<std::string> paths = am::test::reference_paths();
-    const am::GgufModel model = must(am::GgufModel::open(paths));
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(*paths));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     must(am::kernels::init());
     am::Qwen4 q = must(am::Qwen4::load(model, 0));
@@ -287,7 +299,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 8 * kN / kPage));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 8));
     must(q.reserve({.max_tokens = kN, .max_seqs = 1, .max_context = kN, .max_logit_rows = kN, .page_tokens = kPage}));
-    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, paths[1], 4));
+    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, (*paths)[1], 4));
     const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
     const size_t page = kv.page_stride_bytes();

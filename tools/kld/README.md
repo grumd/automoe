@@ -10,7 +10,7 @@ The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K
 
 ## Data
 
-All of it lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA/kld/`); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`.
+All of it lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`.
 
 | path | what |
 |---|---|
@@ -36,7 +36,7 @@ python3 -I tools/kld/kld.py kcheck                    # the K validation (writes
 ```
 
 - GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `record` 19 min, `score` 5 min for UD-Q4_K_XL and 17 min for BF16.
-- Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
+- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR` (the snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
 - Delete an output to redo it (`kcheck`: delete `kcheck/`). `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
 - The transcripts are not reproducible token for token: llama-server batches 16 requests whose logits depend on the batch. They are the corpus, so they are kept and hashed, never regenerated for a comparison.
 - To score another quant, add a run to `RUNS` in `kld.py` (its llama.cpp arguments and environment) and run `score`.

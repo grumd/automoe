@@ -18,8 +18,8 @@ Steps:
 Every step skips what is already done (a finished part, a finished transcript), so a stopped run resumes where it
 left off. Delete an output to redo it.
 
-Environment: AUTOMOE_TEST_DATA (default $AUTOMOE_TEST_DATA), AUTOMOE_TEST_LLAMA_CPP (default $AUTOMOE_TEST_LLAMA_CPP, built in build/),
-AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory of the HF cache).
+Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory).
 """
 import concurrent.futures
 import fcntl
@@ -34,11 +34,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'kld'
-DATA = Path(os.path.expanduser(os.environ.get('AUTOMOE_TEST_DATA', '$AUTOMOE_TEST_DATA')))
-LLAMA = Path(os.path.expanduser(os.environ.get('AUTOMOE_TEST_LLAMA_CPP', '$AUTOMOE_TEST_LLAMA_CPP')))
+sys.path.insert(0, str(REPO / 'tools'))
+from dev_env import data_root, llama_cpp, model_dir  # noqa: E402
+
+DATA = data_root()
+LLAMA = llama_cpp()
 BIN = LLAMA / 'build' / 'bin'
-AUTOMOE_TEST_MODEL_DIR = Path(os.environ.get('AUTOMOE_TEST_MODEL_DIR', '<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF/'
-                                'snapshots/85a51187d937d87d799be9a10fa30732ee31432c'))
+AUTOMOE_TEST_MODEL_DIR = model_dir()
 BF16 = AUTOMOE_TEST_MODEL_DIR / 'BF16' / 'Qwen4-35B-A3B-BF16-00001-of-00003.gguf'
 Q4 = AUTOMOE_TEST_MODEL_DIR / 'UD-Q4_K_XL' / 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
 ENGRAM = AUTOMOE_TEST_MODEL_DIR / 'engram' / 'Qwen4-35B-A3B-engram-Q8_0.gguf_file'

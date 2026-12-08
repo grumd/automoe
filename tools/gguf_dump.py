@@ -3,9 +3,9 @@
 
 Usage: python3 -I tools/gguf_dump.py <name> <model.gguf | first split part> [companion ...]
 
-Writes $AUTOMOE_TEST_DATA/fixtures/gguf/<name>.txt ($AUTOMOE_TEST_DATA defaults to $AUTOMOE_TEST_DATA). gguf-py comes
-from $GGUF_PY (default $AUTOMOE_TEST_LLAMA_CPP/gguf-py). Files are combined like GgufModel::open does: a first split
-part pulls in its siblings, other paths are companions, and a PLE-only companion replaces the main set's table.
+Writes $AUTOMOE_TEST_DATA/fixtures/gguf/<name>.txt ($AUTOMOE_TEST_DATA defaults to <repo>/.temp-data). gguf-py
+comes from $AUTOMOE_TEST_LLAMA_CPP/gguf-py. Files are combined like GgufModel::open does: a first split part pulls
+in its siblings, other paths are companions, and a PLE-only companion replaces the main set's table.
 
 One line each, fields separated by spaces:
   paths <input path>...                       absolute paths, as given
@@ -23,7 +23,10 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, os.path.expanduser(os.environ.get('GGUF_PY', '$AUTOMOE_TEST_LLAMA_CPP/gguf-py')))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dev_env import data_root, llama_cpp  # noqa: E402
+
+sys.path.insert(0, str(llama_cpp() / 'gguf-py'))
 from gguf import GGUFReader, GGUFValueType  # noqa: E402
 
 TYPE_NAMES = {
@@ -109,7 +112,7 @@ def main() -> None:
         shape = ','.join(str(int(d)) for d in t.shape)
         lines.append(f'tensor {t.name} {t.tensor_type.name} {shape} {i} {t.data_offset} {t.n_bytes} {sha256(head)}')
 
-    out = Path(os.environ.get('AUTOMOE_TEST_DATA', '$AUTOMOE_TEST_DATA')).expanduser() / 'fixtures' / 'gguf'
+    out = data_root() / 'fixtures' / 'gguf'
     out.mkdir(parents=True, exist_ok=True)
     out = out / f'{name}.txt'
     out.write_text('\n'.join(lines) + '\n')

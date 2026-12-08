@@ -3,7 +3,13 @@
 cmake_minimum_required(VERSION 3.28)
 project(automoe_fixtures LANGUAGES CXX)
 
-set(LLAMA_CPP_DIR "$ENV{AUTOMOE_TEST_LLAMA_CPP}" CACHE PATH "llama.cpp source tree (pinned commit)")
+set(LLAMA_CPP_DIR "" CACHE PATH "llama.cpp source tree (pinned commit)")
+if(NOT LLAMA_CPP_DIR AND DEFINED ENV{AUTOMOE_TEST_LLAMA_CPP})
+  set(LLAMA_CPP_DIR "$ENV{AUTOMOE_TEST_LLAMA_CPP}")
+endif()
+if(NOT LLAMA_CPP_DIR)
+  message(FATAL_ERROR "set AUTOMOE_TEST_LLAMA_CPP or pass -DLLAMA_CPP_DIR=<llama.cpp checkout>")
+endif()
 set(LLAMA_CPP_BUILD "${LLAMA_CPP_DIR}/build" CACHE PATH "llama.cpp build directory")
 set(LLAMA_LIB_DIR "${LLAMA_CPP_BUILD}/bin")
 

@@ -1,5 +1,6 @@
 // Compares GgufModel with llama.cpp's gguf-py on real files, through the summaries tools/gguf_dump.py writes to
 // $AUTOMOE_TEST_DATA/fixtures/gguf/*.txt. The format is described in that script.
+#include "../support/test_env.h"
 #include "gguf/gguf.h"
 #include "sha256.h"
 
@@ -17,15 +18,6 @@ using am::GgufType;
 using am::MetaValue;
 
 namespace {
-
-std::filesystem::path fixture_dir() {
-    const char* data = std::getenv("AUTOMOE_TEST_DATA");
-    const char* home = std::getenv("HOME");
-    const std::filesystem::path root = data != nullptr && *data != '\0' ? std::filesystem::path(data)
-                                       : home != nullptr ? std::filesystem::path(home) / ".temp-data"
-                                                         : std::filesystem::path(".temp-data");
-    return root / "fixtures" / "gguf";
-}
 
 // Printable ASCII stays, backslash and every other byte become escapes.
 std::string escape(std::string_view s) {
@@ -89,16 +81,16 @@ std::string excerpt(const std::string& line, size_t col) {
 } // namespace
 
 TEST_CASE("GgufModel matches gguf-py on the fixture models") {
-    const std::filesystem::path dir = fixture_dir();
+    const std::optional<std::filesystem::path> dir = am::test::gguf_fixture_dir();
+    if (!dir) {
+        am::test::skip("AUTOMOE_TEST_DATA (or .temp-data) has no GGUF fixtures");
+        return;
+    }
     std::vector<std::filesystem::path> fixtures;
-    if (std::filesystem::is_directory(dir))
-        for (const auto& e : std::filesystem::directory_iterator(dir))
-            if (e.path().extension() == ".txt")
-                fixtures.push_back(e.path());
+    for (const auto& e : std::filesystem::directory_iterator(*dir))
+        if (e.path().extension() == ".txt")
+            fixtures.push_back(e.path());
     std::sort(fixtures.begin(), fixtures.end());
-    REQUIRE_MESSAGE(!fixtures.empty(), "no GGUF fixtures in ", dir.string(),
-                    ". Generate them with `python3 -I tools/gguf_dump.py <name> <model.gguf> [companion ...]` "
-                    "or set AUTOMOE_TEST_DATA.");
 
     for (const auto& fixture : fixtures) {
         INFO("fixture ", fixture.string());

@@ -2,7 +2,7 @@
 
 Reference data from llama.cpp for the parity tests. The end-to-end KLD reference is not here: it is the BF16 top-K reference in `tools/kld/`, which replaced this directory's full-logit KLD base. The oracle is llama.cpp at commit `c59af87cb`, CUDA Release build in `$AUTOMOE_TEST_LLAMA_CPP/build`. The model is the reference file: `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (part 2 is never read) plus the engram PLE table `Qwen4-35B-A3B-engram-Q8_0.gguf_file`, loaded with `--ple`. Paths are in `docs/reference/qwen4-35b-a3b-ud-q4_k_xl.md`.
 
-The data lives in `$AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/` (default `$AUTOMOE_TEST_DATA` is `$AUTOMOE_TEST_DATA`). `manifest.sha256` lists every file with its SHA-256; check with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/fixtures/manifest.sha256`.
+The data lives in `$AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root). `manifest.sha256` lists every file with its SHA-256; check with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/fixtures/manifest.sha256`.
 
 ## Regenerating
 
@@ -15,7 +15,7 @@ python3 -I tools/fixtures/generate.py short      # one step; steps: build chat t
 - `parse_oracle MODEL.gguf < requests.jsonl` runs llama.cpp's chat output parser (as llama-server sets it up for the model's template, vocabulary only) on arbitrary text: one `{"text", "enable_thinking", "partial", "tools", "tool_choice"}` object per line in, one `{"message"}` or `{"error"}` per line out. It checked the hand-written parser cases of `text_unit` and the prefix and fuzz comparisons of ; it writes no fixture.
 - The GPU steps (`parser`, `short`, `code`, `long`) run on GPU 0 (`CUDA_VISIBLE_DEVICES=0`) under `flock /tmp/automoe-gpu.lock`.
 - Only `manifest` writes `manifest.sha256`. To check that a step reproduces its files, run the step, then `sha256sum -c --ignore-missing`.
-- Environment: `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP` (default `$AUTOMOE_TEST_LLAMA_CPP`), `AUTOMOE_TEST_MODEL_DIR` (the HF snapshot directory).
+- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR`.
 - The `run.txt` files hold the absolute paths of `$AUTOMOE_TEST_DATA` and the model files, so they reproduce byte for byte only with the same locations.
 
 Model settings of the dumps: `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` (dense weights, KV and compute on the GPU; routed experts in RAM, which llama.cpp copies to the GPU per ubatch for batches of 32 tokens and more). The MTP block (`blk.40`) is never run: llama.cpp skips its tensors at load ("unused tensor") and builds only the trunk graph.

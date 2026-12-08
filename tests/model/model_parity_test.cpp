@@ -2,6 +2,7 @@
 // against the inventory of tools/gguf_inventory.py. The files come from $AUTOMOE_TEST_MODEL_DIR, as in tools/kld.
 #include "../gpu/gpu_test.h"
 #include "../support/ram_budget.h"
+#include "../support/reference_model.h"
 #include "base/cpu.h"
 #include "base/time.h"
 #include "gpu/memory.h"
@@ -23,21 +24,6 @@ using am::test::must;
 
 namespace {
 
-std::vector<std::string> reference_paths() {
-    const char* env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
-    const std::filesystem::path dir =
-        env != nullptr && *env != '\0'
-            ? std::filesystem::path(env)
-            : std::filesystem::path("<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/"
-                                    "85a51187d937d87d799be9a10fa30732ee31432c");
-    std::vector<std::string> paths{(dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf").string(),
-                                   (dir / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file").string()};
-    for (const std::string& p : paths)
-        if (!std::filesystem::exists(p))
-            FAIL("reference model file not found: ", p, " (set AUTOMOE_TEST_MODEL_DIR to the Qwen4-35B-A3B-GGUF snapshot)");
-    return paths;
-}
-
 // The first and last 4 KiB of a dense tensor in VRAM equal the mapped file bytes.
 void check_ends(const am::DenseWeight& w, const am::gpu::Stream& stream) {
     REQUIRE(w.tensor != nullptr);
@@ -54,8 +40,12 @@ void check_ends(const am::DenseWeight& w, const am::gpu::Stream& stream) {
 } // namespace
 
 TEST_CASE("the reference model loads as the inventory describes") {
-    const std::vector<std::string> paths = reference_paths();
-    const am::GgufModel model = must(am::GgufModel::open(paths));
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(*paths));
 
     const am::Qwen4Config c = must(am::Qwen4Config::from_gguf(model));
     CHECK(c.n_layer == 40);

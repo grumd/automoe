@@ -8,7 +8,9 @@ automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp DEPS base 
 
 It links the listed modules and the shared doctest main, applies the project warnings and registers the executable with ctest under its labels.
 
-Helpers used by more than one module's tests live in `tests/support/` (the synthetic GGUF writer). `model_parity` and `text_parity` read the reference files from `$AUTOMOE_TEST_MODEL_DIR` (the `Qwen4-35B-A3B-GGUF` snapshot directory, default as in `tools/kld`); `text_parity` also reads the tokenizer and chat goldens from `$AUTOMOE_TEST_DATA`.
+Helpers used by more than one module's tests live in `tests/support/` (the synthetic GGUF writer). `model_parity` and `text_parity` read the reference files from `$AUTOMOE_TEST_MODEL_DIR` (the `Qwen4-35B-A3B-GGUF` snapshot directory); `text_parity` also reads the tokenizer and chat goldens from `$AUTOMOE_TEST_DATA` (default `.temp-data/` at the repo root).
+
+The inputs come from the environment (see `.env.example`). A test whose required variable is unset prints `[SKIP]` and CTest reports it as skipped; a variable that is set but does not point at the named files fails. `AUTOMOE_TEST_LLAMA_CPP` is only needed to build the oracle tests (otherwise they clone the pinned llama.cpp) and by the tools.
 
 `base_unit_taskset` reruns the `base` tests under `taskset -c 0,1`. It is registered only when `taskset` exists and the host has at least 2 logical CPUs, and it assumes CPUs 0 and 1 are in the allowed set.
 
@@ -24,13 +26,13 @@ Tiers are ctest labels.
 | `parity` | model files or fixtures in `$AUTOMOE_TEST_DATA` | `ctest --preset release -L parity` |
 | `e2e` | the reference model | `ctest --preset release -L e2e` |
 
-`ctest --preset release` runs everything; `ctest --preset debug` runs everything under ASan and UBSan. A test that can't find its resource fails with a message naming what is missing and how to provide it. It never passes silently.
+`ctest --preset release` runs everything; `ctest --preset debug` runs everything under ASan and UBSan. A test whose resource is not configured prints `[SKIP]` and CTest reports it as skipped; a variable that is set but does not point at the named files fails. It never passes silently.
 
 ## The ggml oracle
 
 `AUTOMOE_BUILD_ORACLE` (on in the `release` and `debug` presets) builds unmodified upstream ggml with its CUDA backend at the pinned llama.cpp commit (`cmake/oracle.cmake`) and links it only into oracle-labelled tests and their tools. Configure fails if the source isn't at that commit or has local changes in `ggml/`.
 
-Without further setup, configure clones llama.cpp. To build from a local checkout instead, add a git-ignored `CMakeUserPresets.json` with presets that set `FETCHCONTENT_SOURCE_DIR_LLAMA_CPP`, and configure with them once; the cache keeps the path for the normal presets:
+Configure uses `AUTOMOE_TEST_LLAMA_CPP` automatically when it is set (`cmake/oracle.cmake`); otherwise it clones llama.cpp. To point at a checkout another way, add a git-ignored `CMakeUserPresets.json` with presets that set `FETCHCONTENT_SOURCE_DIR_LLAMA_CPP`, and configure with them once; the cache keeps the path for the normal presets:
 
 ```json
 {

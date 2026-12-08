@@ -38,7 +38,6 @@ using namespace am;
 using am::test::as;
 using am::test::DumpReader;
 using am::test::must;
-using am::test::reference_paths;
 
 namespace {
 
@@ -173,23 +172,25 @@ RouterCompare compare_router(const std::vector<int32_t>& got_ids, const std::vec
 } // namespace
 
 TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and dump_dir") {
+    const std::optional<std::filesystem::path> short_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::filesystem::path> code_dir = am::test::fixture_dump_dir("code");
+    const std::optional<std::vector<std::string>> model_paths = am::test::reference_paths();
+    if (!short_dir || !code_dir || !model_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short/code dumps under AUTOMOE_TEST_DATA are required");
+        return;
+    }
+
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const std::filesystem::path short_dir = am::test::fixture_dump_dir("short");
-    const std::filesystem::path code_dir = am::test::fixture_dump_dir("code");
-    REQUIRE_MESSAGE(std::filesystem::exists(short_dir / "index.txt"), "short dump not found at ", short_dir.string());
-    REQUIRE_MESSAGE(std::filesystem::exists(code_dir / "index.txt"), "code dump not found at ", code_dir.string());
-
-    const DumpReader short_dump = must(DumpReader::open(short_dir));
-    const DumpReader code_dump = must(DumpReader::open(code_dir));
+    const DumpReader short_dump = must(DumpReader::open(*short_dir));
+    const DumpReader code_dump = must(DumpReader::open(*code_dir));
     const int64_t T_short = short_dump.n_tokens();
     REQUIRE(T_short == 54);
     REQUIRE(int64_t(short_dump.tokens().size()) == T_short);
 
-    const std::vector<std::string> model_paths = reference_paths();
-    const GgufModel model = must(GgufModel::open(model_paths));
+    const GgufModel model = must(GgufModel::open(*model_paths));
     Qwen4 q = must(Qwen4::load(model, 0));
     const Qwen4Config& c = q.config();
     REQUIRE(c.n_layer == 40);
@@ -205,7 +206,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                     .max_context = 4 * 64,
                     .max_logit_rows = kMaxTokens,
                     .page_tokens = 64}));
-    RowStore ple_rows = must(RowStore::open(*q.weights().global.ple_table, model_paths[1], 4));
+    RowStore ple_rows = must(RowStore::open(*q.weights().global.ple_table, (*model_paths)[1], 4));
 
     const ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
     const int slot0 = states.allocate();

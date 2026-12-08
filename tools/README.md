@@ -1,6 +1,6 @@
 # tools
 
-Developer scripts: GGUF inventory, reference fixture generation, plots. Python is allowed here and only here. Run scripts with `python -I`. Large outputs go to `$AUTOMOE_TEST_DATA`, never into the repo.
+Developer scripts: GGUF inventory, reference fixture generation, plots. Python is allowed here and only here. Run scripts with `python -I`. Large outputs go to `$AUTOMOE_TEST_DATA` (default `.temp-data/` at the repo root, git-ignored). The paths come from `.env.example`.
 
 `fixtures/manifest.sha256` lists the SHA-256 of every fixture, with paths relative to `$AUTOMOE_TEST_DATA`. Check it with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/fixtures/manifest.sha256`.
 

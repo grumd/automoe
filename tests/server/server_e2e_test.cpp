@@ -118,7 +118,12 @@ Json finish_of(const Streamed& s) {
 } // namespace
 
 TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
-    const am::GgufModel model = must(am::GgufModel::open(am::test::reference_paths()));
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(*paths));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     // Disable online auto-tuning so non-streaming and streaming greedy runs execute on the same backend.

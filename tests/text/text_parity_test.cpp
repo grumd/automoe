@@ -1,6 +1,9 @@
 // Tokenizer, chat template and output parser parity with llama.cpp on the reference GGUF, through the goldens in
-// $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl (tools/fixtures/README.md). The model comes from $AUTOMOE_TEST_MODEL_DIR.
+// $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl (tools/fixtures/README.md). The model comes from
+// $AUTOMOE_TEST_MODEL_DIR.
 #include "../gpu/gpu_test.h"
+#include "../support/reference_model.h"
+#include "../support/test_env.h"
 #include "base/time.h"
 #include "text/chat_template.h"
 #include "text/qwen_output.h"
@@ -20,27 +23,30 @@ namespace fs = std::filesystem;
 namespace {
 
 fs::path model_path() {
-    const char* env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
-    const fs::path dir = env != nullptr && *env != '\0'
-                             ? fs::path(env)
-                             : fs::path("<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/"
-                                        "85a51187d937d87d799be9a10fa30732ee31432c");
-    const fs::path p = dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
-    if (!fs::exists(p))
-        FAIL("reference model file not found: ", p.string(), " (set AUTOMOE_TEST_MODEL_DIR to the Qwen4-35B-A3B-GGUF snapshot)");
-    return p;
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths)
+        FAIL("reference model path requested after the test passed its input check");
+    return fs::path(paths->front());
 }
 
 fs::path fixture_dir() {
-    const char* data = std::getenv("AUTOMOE_TEST_DATA");
-    const char* home = std::getenv("HOME");
-    const fs::path root = data != nullptr && *data != '\0' ? fs::path(data)
-                          : home != nullptr                ? fs::path(home) / ".temp-data"
-                                                           : fs::path(".temp-data");
-    const fs::path dir = root / "fixtures" / "qwen4-35b-a3b-ud-q4_k_xl";
-    if (!fs::exists(dir))
-        FAIL("fixtures not found: ", dir.string(), " (set AUTOMOE_TEST_DATA, see tools/fixtures/README.md)");
-    return dir;
+    const std::optional<fs::path> dir = am::test::fixture_root();
+    if (!dir)
+        FAIL("fixture path requested after the test passed its input check");
+    return *dir;
+}
+
+// Skips the test when the model or the goldens are not configured.
+bool missing_inputs() {
+    if (!am::test::reference_paths()) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return true;
+    }
+    if (!am::test::fixture_root()) {
+        am::test::skip("AUTOMOE_TEST_DATA (or .temp-data) has no reference fixtures");
+        return true;
+    }
+    return false;
 }
 
 const fs::path repo_fixtures = fs::path(AUTOMOE_SOURCE_DIR) / "tools" / "fixtures";
@@ -107,6 +113,8 @@ const Reference& reference() {
 } // namespace
 
 TEST_CASE("the corpus tokenizes as llama-tokenize does, and round-trips") {
+    if (missing_inputs())
+        return;
     const am::Tokenizer& t = reference().tokenizer;
     CHECK(t.vocab_size() == 248320);
     CHECK(t.eos() == 248046);
@@ -132,6 +140,8 @@ TEST_CASE("the corpus tokenizes as llama-tokenize does, and round-trips") {
 }
 
 TEST_CASE("the chat goldens render and tokenize as llama-server does") {
+    if (missing_inputs())
+        return;
     const Reference& ref = reference();
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(ref.model, ref.tokenizer));
     for (const char* name : {"system_user", "multi_turn", "tool_call", "reasoning_on", "reasoning_off", "reasoning_low",
@@ -146,6 +156,8 @@ TEST_CASE("the chat goldens render and tokenize as llama-server does") {
 }
 
 TEST_CASE("the dump prompts tokenize to the dumped tokens") {
+    if (missing_inputs())
+        return;
     const am::Tokenizer& t = reference().tokenizer;
     const fs::path dumps = fixture_dir() / "dump";
     CHECK(t.encode(slurp(fixture_dir() / "chat" / "system_user.prompt.txt"), true) ==
@@ -170,6 +182,8 @@ TEST_CASE("the dump prompts tokenize to the dumped tokens") {
 }
 
 TEST_CASE("the recorded replies parse to llama-server's messages") {
+    if (missing_inputs())
+        return;
     using Json = nlohmann::ordered_json;
     const Reference& ref = reference();
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(ref.model, ref.tokenizer));

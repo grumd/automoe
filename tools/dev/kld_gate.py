@@ -6,7 +6,7 @@ quant, pooled and in every corpus part. The llama.cpp means are the `q4-fused` r
 docs/reference/kld.md; pass --llama-cpp-q4-k-xl to use another reference table.
 
 Usage:
-    tools/dev/kld_gate.py $AUTOMOE_TEST_DATA/kld/scores/automoe-0047
+    tools/dev/kld_gate.py .temp-data/kld/scores/automoe-0047
     tools/dev/kld_gate.py <dir> --parts wiki,code        # an iteration subset, pooled is then over those parts
     tools/dev/kld_gate.py <dir> --record                 # print the markdown table for the task Outcome
 

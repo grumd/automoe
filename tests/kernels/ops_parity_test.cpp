@@ -4,6 +4,7 @@
 
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
+#include "../support/reference_model.h"
 #include "gguf/gguf.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -43,19 +44,6 @@ namespace {
 
 constexpr float kRmsEps = 1e-6f;
 constexpr float kRopeBase = 1e7f;
-
-std::filesystem::path reference_gguf_path() {
-    const char* env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
-    const std::filesystem::path dir =
-        env != nullptr && *env != '\0'
-            ? std::filesystem::path(env)
-            : std::filesystem::path("<hf-hub>/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/"
-                                    "85a51187d937d87d799be9a10fa30732ee31432c");
-    const std::filesystem::path p = dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
-    if (!std::filesystem::exists(p))
-        FAIL("reference model file not found: ", p.string(), " (set AUTOMOE_TEST_MODEL_DIR)");
-    return p;
-}
 
 struct Metrics {
     double rel_rms = 0.0;
@@ -333,9 +321,14 @@ TEST_CASE("ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)"
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const DumpReader dump = must(DumpReader::open(am::test::fixture_dump_dir("short")));
-    const std::vector<std::string> model_paths{reference_gguf_path().string()};
-    const GgufModel model = must(GgufModel::open(model_paths));
+    const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::vector<std::string>> model_paths = am::test::reference_paths();
+    if (!dump_dir || !model_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short dump under AUTOMOE_TEST_DATA are required");
+        return;
+    }
+    const DumpReader dump = must(DumpReader::open(*dump_dir));
+    const GgufModel model = must(GgufModel::open(*model_paths));
     const int64_t T = dump.n_tokens();
     REQUIRE(T == 54);
 
@@ -406,9 +399,14 @@ TEST_CASE("HC ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QS
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const DumpReader dump = must(DumpReader::open(am::test::fixture_dump_dir("short")));
-    const std::vector<std::string> model_paths{reference_gguf_path().string()};
-    const GgufModel model = must(GgufModel::open(model_paths));
+    const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::vector<std::string>> model_paths = am::test::reference_paths();
+    if (!dump_dir || !model_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short dump under AUTOMOE_TEST_DATA are required");
+        return;
+    }
+    const DumpReader dump = must(DumpReader::open(*dump_dir));
+    const GgufModel model = must(GgufModel::open(*model_paths));
     const int64_t T = dump.n_tokens();
     REQUIRE(T == 54);
     constexpr int64_t n_embd = 2048;
@@ -514,9 +512,14 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const DumpReader dump = must(DumpReader::open(am::test::fixture_dump_dir("short")));
-    const std::vector<std::string> model_paths{reference_gguf_path().string()};
-    const GgufModel model = must(GgufModel::open(model_paths));
+    const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::vector<std::string>> model_paths = am::test::reference_paths();
+    if (!dump_dir || !model_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short dump under AUTOMOE_TEST_DATA are required");
+        return;
+    }
+    const DumpReader dump = must(DumpReader::open(*dump_dir));
+    const GgufModel model = must(GgufModel::open(*model_paths));
     const int64_t T = dump.n_tokens();
     REQUIRE(T == 54);
 
@@ -714,12 +717,15 @@ float fp16_bits_to_f32(uint16_t h) {
 } // namespace
 
 TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B short dump") {
-    const std::filesystem::path dump_dir = am::test::fixture_dump_dir("short");
-    REQUIRE_MESSAGE(std::filesystem::exists(dump_dir / "index.txt"), "dump not found at ", dump_dir.string());
+    const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::vector<std::string>> model_paths = am::test::reference_paths();
+    if (!dump_dir || !model_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short dump under AUTOMOE_TEST_DATA are required");
+        return;
+    }
 
-    const DumpReader dump = must(DumpReader::open(dump_dir));
-    const std::vector<std::string> model_paths{reference_gguf_path().string()};
-    const GgufModel model = must(GgufModel::open(model_paths));
+    const DumpReader dump = must(DumpReader::open(*dump_dir));
+    const GgufModel model = must(GgufModel::open(*model_paths));
 
     gpu::set_device(0);
     must(kernels::init());
@@ -864,18 +870,17 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const std::filesystem::path dump_dir = am::test::fixture_dump_dir("short");
-    const DumpReader dump = must(DumpReader::open(dump_dir));
+    const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
+    const std::optional<std::vector<std::string>> reference = am::test::reference_paths();
+    if (!dump_dir || !reference) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR and the short dump under AUTOMOE_TEST_DATA are required");
+        return;
+    }
+    const DumpReader dump = must(DumpReader::open(*dump_dir));
     const int64_t T = dump.n_tokens();
     REQUIRE(int64_t(dump.tokens().size()) == T);
 
-    const std::filesystem::path main_gguf = reference_gguf_path();
-    const std::filesystem::path engram_gguf =
-        main_gguf.parent_path().parent_path() / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file";
-    if (!std::filesystem::exists(engram_gguf))
-        FAIL("engram file not found: ", engram_gguf.string());
-
-    const std::vector<std::string> paths{main_gguf.string(), engram_gguf.string()};
+    const std::vector<std::string>& paths = *reference;
     const GgufModel model = must(GgufModel::open(paths));
 
     // Read PLE hash config from GGUF metadata.

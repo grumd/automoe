@@ -11,11 +11,14 @@ function(automoe_test name)
   add_executable(${name} ${T_SOURCES})
   automoe_warnings(${name})
   target_link_libraries(${name} PRIVATE automoe_doctest_main)
+  # The default data root is repo-local and git-ignored; $AUTOMOE_TEST_DATA overrides it at run time.
+  target_compile_definitions(${name} PRIVATE AUTOMOE_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/.temp-data")
   foreach(dep IN LISTS T_DEPS)
     target_link_libraries(${name} PRIVATE automoe_${dep})
   endforeach()
   add_test(NAME ${name} COMMAND ${name})
-  set_tests_properties(${name} PROPERTIES LABELS "${T_LABELS}")
+  set_tests_properties(${name} PROPERTIES LABELS "${T_LABELS}"
+    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]")
 endfunction()
 
 add_executable(header_check header_check.cpp)

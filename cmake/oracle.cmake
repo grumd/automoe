@@ -1,8 +1,12 @@
 # Unmodified upstream ggml at the pinned llama.cpp commit, linked only into oracle tests.
-# Set FETCHCONTENT_SOURCE_DIR_LLAMA_CPP to a local llama.cpp checkout at this commit to skip the clone
-# (CMakeUserPresets.json, see tests/README.md).
+# A local checkout can come from AUTOMOE_TEST_LLAMA_CPP (used when FETCHCONTENT_SOURCE_DIR_LLAMA_CPP is not
+# set); otherwise FetchContent clones the pinned commit.
 
 set(AUTOMOE_LLAMA_CPP_COMMIT c59af87cb91392d754ec61674829e3cd2644682c)
+
+if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_LLAMA_CPP AND DEFINED ENV{AUTOMOE_TEST_LLAMA_CPP})
+  set(FETCHCONTENT_SOURCE_DIR_LLAMA_CPP "$ENV{AUTOMOE_TEST_LLAMA_CPP}")
+endif()
 
 include(FetchContent)
 
