@@ -809,7 +809,7 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     float* stash_ple = rt.verify_scratch != nullptr ? rt.verify_scratch->ple_conv_base(ple_idx) : nullptr;
     const int64_t stash_stride = rt.verify_scratch != nullptr ? rt.verify_scratch->entry_stride() : 0;
     const int64_t stash_w = rt.verify_scratch != nullptr ? rt.verify_scratch->max_width() : 0;
-    kernels::ple_conv_silu(b.ple_conv_in, static_cast<const uint16_t*>(pw.conv1d.data),
+    kernels::ple_conv_silu(b.ple_conv_in, static_cast<const uint16_t*>(pw.conv1d.data), pw.conv1d.tensor->type,
                            rt.states->ple_conv_base(ple_idx), rt.states->ple_conv_slot_stride(), meta.d_slot_ids,
                            nullptr, b.ple_gated, residual, stash_ple, stash_stride, stash_w, meta.snapshot_tokens,
                            conv_snap, 0, meta.n_seqs, meta.n_seq_tokens, hc_dim, c.ple_conv_kernel, c.ple_ngram,
@@ -1239,9 +1239,12 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         if (c.layers[size_t(il)].mixer == MixerKind::Gdn && lw.gdn.conv1d.tensor->type != QuantType::F32)
             return make_error("'{}' has type {}, expected F32 for GDN conv1d", lw.gdn.conv1d.tensor->name,
                               quant_info(lw.gdn.conv1d.tensor->type)->name);
-        if (c.layers[size_t(il)].ple && lw.ple.conv1d.tensor->type != QuantType::F16)
-            return make_error("'{}' has type {}, expected F16 for PLE conv1d", lw.ple.conv1d.tensor->name,
-                              quant_info(lw.ple.conv1d.tensor->type)->name);
+        if (c.layers[size_t(il)].ple) {
+            const QuantType ple_conv = lw.ple.conv1d.tensor->type;
+            if (ple_conv != QuantType::F16 && ple_conv != QuantType::BF16)
+                return make_error("'{}' has type {}, expected F16 or BF16 for PLE conv1d", lw.ple.conv1d.tensor->name,
+                                  quant_info(ple_conv)->name);
+        }
     }
 
     // Vocab slice (full vocab when tp_size == 1).

@@ -60,6 +60,10 @@ void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_c
         fatal("get_rows: no GPU kernel for this quant type");
     if (n_cols % q->block_elems != 0 || row_bytes < am::row_bytes(*q, n_cols))
         fatal("get_rows: rows of {} values in {} bytes are not whole blocks", n_cols, row_bytes);
+    // Every gather kernel writes two values per step, so a row must hold an even count: BF16 (block_elems 1) would
+    // otherwise write one float into the next id's row, and for the last id past the allocation.
+    if (n_cols % 2 != 0)
+        fatal("get_rows: rows of {} values are not an even count (the kernels write value pairs)", n_cols);
     if (n_ids <= 0)
         return;
     const dim3 block_dims(kBlockSize, 1, 1);

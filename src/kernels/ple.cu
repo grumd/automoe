@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
 
 namespace am::kernels {
 
@@ -20,6 +21,11 @@ constexpr int kConvBlockSize = 128;
 
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
+}
+
+// Both PLE conv weight formats widen to fp32 once per thread; the conv arithmetic is fp32 either way.
+__device__ __forceinline__ float w16_to_f32(uint16_t bits, bool bf16) {
+    return bf16 ? __bfloat162float(__ushort_as_bfloat16(bits)) : __half2float(__ushort_as_half(bits));
 }
 
 bool is_aligned16(const void* p) {
@@ -108,11 +114,11 @@ __device__ __forceinline__ void write_conv_outputs(int64_t idx, float val, float
 
 // Fast path for Qwen4 PLE (kernel_size = 4, dilation = 3, hist = 9): short sequences & verify mode.
 template <int kKernel, int kDilation>
-__global__ void k_ple_conv_silu_short(const float* x, const __half* __restrict__ weight, float* conv_state,
-                                      int64_t conv_state_slot_stride, const int32_t* __restrict__ slot_ids,
-                                      float* conv_out, const float* gated, float* residual, float* stash_conv_out,
-                                      int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seq_tokens,
-                                      int64_t channels) {
+__global__ void k_ple_conv_silu_short(const float* x, const uint16_t* __restrict__ weight, bool bf16,
+                                      float* conv_state, int64_t conv_state_slot_stride,
+                                      const int32_t* __restrict__ slot_ids, float* conv_out, const float* gated,
+                                      float* residual, float* stash_conv_out, int64_t stash_entry_stride,
+                                      int64_t stash_max_width, int64_t n_seq_tokens, int64_t channels) {
     constexpr int kHist = (kKernel - 1) * kDilation;
     const int64_t c = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels)
@@ -121,10 +127,10 @@ __global__ void k_ple_conv_silu_short(const float* x, const __half* __restrict__
     const int64_t slot = int64_t(slot_ids[seq]);
 
     float w[kKernel];
-    const __half* w_row = weight + c * kKernel;
+    const uint16_t* w_row = weight + c * kKernel;
 #pragma unroll
     for (int k = 0; k < kKernel; ++k)
-        w[k] = __half2float(w_row[k]);
+        w[k] = w16_to_f32(w_row[k], bf16);
 
     float* slot_state = conv_state + slot * conv_state_slot_stride;
     float hist[kHist];
@@ -168,8 +174,9 @@ __global__ void k_ple_conv_silu_short(const float* x, const __half* __restrict__
 // Long-sequence prefill fast path (normal mode only): parallelizes across channels and token tiles.
 // conv_state is read-only here; k_ple_conv_update_state updates conv_state afterwards.
 template <int kKernel, int kDilation, int kTokTile>
-__global__ void k_ple_conv_silu_long(const float* x, const __half* __restrict__ weight, const float* conv_state,
-                                     int64_t conv_state_slot_stride, const int32_t* __restrict__ slot_ids,
+__global__ void k_ple_conv_silu_long(const float* x, const uint16_t* __restrict__ weight, bool bf16,
+                                     const float* conv_state, int64_t conv_state_slot_stride,
+                                     const int32_t* __restrict__ slot_ids,
                                      float* conv_out, const float* gated, float* residual, int64_t n_seq_tokens,
                                      int64_t channels) {
     constexpr int kHist = (kKernel - 1) * kDilation;
@@ -182,10 +189,10 @@ __global__ void k_ple_conv_silu_long(const float* x, const __half* __restrict__ 
     const int64_t t_end = (t0 + kTokTile < n_seq_tokens) ? (t0 + kTokTile) : n_seq_tokens;
 
     float w[kKernel];
-    const __half* w_row = weight + c * kKernel;
+    const uint16_t* w_row = weight + c * kKernel;
 #pragma unroll
     for (int k = 0; k < kKernel; ++k)
-        w[k] = __half2float(w_row[k]);
+        w[k] = w16_to_f32(w_row[k], bf16);
 
     const float* slot_state = conv_state + slot * conv_state_slot_stride;
     const int64_t tok_base = seq * n_seq_tokens;
@@ -234,8 +241,9 @@ __global__ void k_ple_conv_update_state(const float* x, float* conv_state, int64
 }
 
 // General fallback for arbitrary kernel_size >= 1 and dilation >= 1.
-__global__ void k_ple_conv_silu_general(const float* x, const __half* __restrict__ weight, float* conv_state,
-                                        int64_t conv_state_slot_stride, const int32_t* __restrict__ slot_ids,
+__global__ void k_ple_conv_silu_general(const float* x, const uint16_t* __restrict__ weight, bool bf16,
+                                        float* conv_state, int64_t conv_state_slot_stride,
+                                        const int32_t* __restrict__ slot_ids,
                                         float* conv_out, const float* gated, float* residual, float* stash_conv_out,
                                         int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seq_tokens,
                                         int64_t channels, int64_t kernel_size, int64_t dilation) {
@@ -253,7 +261,7 @@ __global__ void k_ple_conv_silu_general(const float* x, const __half* __restrict
             const int64_t pos = t - (kernel_size - 1 - k) * dilation;
             const float x_val =
                 pos < 0 ? slot_state[(pos + hist_len) * channels + c] : x[(tok_base + pos) * channels + c];
-            sum += x_val * __half2float(weight[c * kernel_size + k]);
+            sum += x_val * w16_to_f32(weight[c * kernel_size + k], bf16);
         }
         const int64_t idx = (tok_base + t) * channels + c;
         write_conv_outputs(idx, silu_f32(sum), conv_out, gated, residual);
@@ -308,11 +316,12 @@ void ple_gate(const float* key, const float* query, const float* value, float* g
     gpu::check_last_error("ple_gate");
 }
 
-void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, int64_t conv_state_slot_stride,
-                   const int32_t* slot_ids, float* conv_out, const float* gated, float* residual, float* stash_conv_out,
-                   int64_t stash_entry_stride, int64_t stash_max_width, int64_t snapshot_pos, float* snapshot_out,
-                   int64_t snapshot_slot_stride, int64_t n_seqs, int64_t n_seq_tokens, int64_t channels,
-                   int64_t kernel_size, int64_t dilation, cudaStream_t stream) {
+void ple_conv_silu(const float* x, const uint16_t* weight, QuantType weight_type, float* conv_state,
+                   int64_t conv_state_slot_stride, const int32_t* slot_ids, float* conv_out, const float* gated,
+                   float* residual, float* stash_conv_out, int64_t stash_entry_stride, int64_t stash_max_width,
+                   int64_t snapshot_pos, float* snapshot_out, int64_t snapshot_slot_stride, int64_t n_seqs,
+                   int64_t n_seq_tokens, int64_t channels, int64_t kernel_size, int64_t dilation,
+                   cudaStream_t stream) {
     if (n_seqs < 0 || n_seq_tokens < 0)
         fatal("ple_conv_silu: negative n_seqs ({}) or n_seq_tokens ({})", n_seqs, n_seq_tokens);
     if (n_seqs == 0 || n_seq_tokens == 0)
@@ -324,6 +333,8 @@ void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, in
         fatal("ple_conv_silu: residual and gated must both be non-null or both nullptr");
     if (conv_out == nullptr && residual == nullptr)
         fatal("ple_conv_silu: at least one of conv_out or (residual, gated) must be non-null");
+    if (weight_type != QuantType::F16 && weight_type != QuantType::BF16)
+        fatal("ple_conv_silu: weight type {} is not F16 or BF16", quant_info(weight_type)->name);
 
     int64_t hist_len = 0;
     if (__builtin_mul_overflow(kernel_size - 1, dilation, &hist_len))
@@ -339,7 +350,7 @@ void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, in
                               snapshot_out, snapshot_slot_stride, n_seqs, n_seq_tokens, snapshot_pos, channels,
                               hist_len, stream);
 
-    const auto* w_half = reinterpret_cast<const __half*>(weight);
+    const bool bf16 = weight_type == QuantType::BF16;
     const unsigned ch_blocks = unsigned((channels + kConvBlockSize - 1) / kConvBlockSize);
 
     if (kernel_size == 4 && dilation == 3) {
@@ -348,8 +359,8 @@ void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, in
             const unsigned tok_blocks = unsigned((n_seq_tokens + kTokTile - 1) / kTokTile);
             const dim3 grid(ch_blocks, tok_blocks, unsigned(n_seqs));
             k_ple_conv_silu_long<4, 3, kTokTile>
-                <<<grid, kConvBlockSize, 0, stream>>>(x, w_half, conv_state, conv_state_slot_stride, slot_ids, conv_out,
-                                                      gated, residual, n_seq_tokens, channels);
+                <<<grid, kConvBlockSize, 0, stream>>>(x, weight, bf16, conv_state, conv_state_slot_stride, slot_ids,
+                                                      conv_out, gated, residual, n_seq_tokens, channels);
             gpu::check_last_error("ple_conv_silu_long");
 
             const dim3 upd_grid(ch_blocks, unsigned(n_seqs), 1);
@@ -359,15 +370,15 @@ void ple_conv_silu(const float* x, const uint16_t* weight, float* conv_state, in
         } else {
             const dim3 grid(ch_blocks, unsigned(n_seqs), 1);
             k_ple_conv_silu_short<4, 3><<<grid, kConvBlockSize, 0, stream>>>(
-                x, w_half, conv_state, conv_state_slot_stride, slot_ids, conv_out, gated, residual, stash_conv_out,
-                stash_entry_stride, stash_max_width, n_seq_tokens, channels);
+                x, weight, bf16, conv_state, conv_state_slot_stride, slot_ids, conv_out, gated, residual,
+                stash_conv_out, stash_entry_stride, stash_max_width, n_seq_tokens, channels);
             gpu::check_last_error("ple_conv_silu_short");
         }
     } else {
         const dim3 grid(ch_blocks, unsigned(n_seqs), 1);
         k_ple_conv_silu_general<<<grid, kConvBlockSize, 0, stream>>>(
-            x, w_half, conv_state, conv_state_slot_stride, slot_ids, conv_out, gated, residual, stash_conv_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, channels, kernel_size, dilation);
+            x, weight, bf16, conv_state, conv_state_slot_stride, slot_ids, conv_out, gated, residual,
+            stash_conv_out, stash_entry_stride, stash_max_width, n_seq_tokens, channels, kernel_size, dilation);
         gpu::check_last_error("ple_conv_silu_general");
     }
 }

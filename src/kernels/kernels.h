@@ -126,11 +126,12 @@ void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const in
 void matmul_ids(const BankView& bank, int64_t max_used, Q8_1Activations& qx, const int32_t* ids, int64_t n_tokens,
                 int n_routes, float* y, Workspace ws, cudaStream_t stream);
 
-// Whether get_rows dequantizes `type` (Q8_0, IQ4_NL).
+// Whether get_rows dequantizes `type` (the AM_GPU_GATHER_TYPES set, quant_types.h).
 bool gpu_gathers(QuantType type);
 
 // out[r, c] = table[ids[r], c] dequantized to f32, for r < n_ids and c < n_cols. Table rows are row_bytes apart and
-// hold n_cols values (whole blocks); ids must be valid rows. The table may be in VRAM or mapped pinned host memory.
+// hold n_cols values (an even count of whole blocks); ids must be valid rows. The table may be in VRAM or mapped
+// pinned host memory.
 void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_cols, const int32_t* ids, int64_t n_ids,
               float* out, cudaStream_t stream);
 
