@@ -2,7 +2,8 @@
 
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mma.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to the int8 tiles of the Turing+ MMQ path and the bf16 tiles of the Ampere+ float matmuls.
+// Trimmed to the int8 tiles of the Turing+ MMQ path, the bf16 tiles of the Ampere+ float matmuls, and the f16 tiles of
+// the Ampere+ QSA prompt attention. The loaders index the lane by threadIdx.x, so their blocks are (32, warps).
 //
 // Primitives for the tensor core PTX instructions, used like nvcuda::wmma but with a well-defined memory layout
 // (https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-multiply-accumulate-operation-using-mma-instruction).
@@ -116,6 +117,19 @@ static __device__ __forceinline__ void mma(tile<16, 8, int>& D, const tile<16, 8
 #endif
 }
 
+// Loads a 16x16 f16 A tile from a row-major matrix stored as [rows][stride] half2, transposed: the result is
+// M^T, i.e. A(m, k) = M(k, m). The four 8x8 sub-tiles come back in the A fragment order (m, m+8) x (k, k+8).
+// Like the other loaders it takes threadIdx.x as the lane, so the block is (32, warps).
+template <typename T>
+static __device__ __forceinline__ void load_ldmatrix_trans(tile<16, 8, T>& t, const T* __restrict__ xs0,
+                                                           const int stride) {
+    int* xi = (int*)t.x;
+    const int* xs = (const int*)xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(xi[0]), "=r"(xi[2]), "=r"(xi[1]), "=r"(xi[3])
+                 : "l"(xs));
+}
+
 // bf16 inputs with fp32 accumulation (Ampere+).
 static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16, 8, nv_bfloat162>& A,
                                            const tile<8, 8, nv_bfloat162>& B) {
@@ -126,6 +140,23 @@ static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16,
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, "
         "%2, "
         "%3};"
+        : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]));
+#else
+    (void)D, (void)A, (void)B;
+    NO_DEVICE_CODE;
+#endif
+}
+
+// f16 inputs with fp32 accumulation (Ampere+).
+static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16, 8, __half2>& A,
+                                           const tile<8, 8, __half2>& B) {
+#if __CUDA_ARCH__ >= CC_AMPERE
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    int* Dxi = (int*)D.x;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, "
+        "%2, %3};"
         : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3])
         : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]));
 #else

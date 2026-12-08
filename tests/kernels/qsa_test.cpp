@@ -20,6 +20,7 @@
 #include <cstring>
 #include <doctest.h>
 #include <numeric>
+#include <random>
 #include <vector>
 
 using namespace am;
@@ -303,11 +304,142 @@ TEST_CASE("QSA strided Q ([q|gate]) and split-K vs single-block consistency") {
     kernels::qsa_attend_sparse(as<float>(d_q_big.data()), 0, 0, slabs.k(), slabs.k_page_stride, slabs.v(),
                                slabs.k_page_stride, as<int32_t>(d_sel_big.data()), as<int32_t>(d_cnt_big.data()),
                                nullptr, as<int32_t>(d_pt.data()), n_pages, as<float>(d_out_big.data()), T_big, ctx,
-                               page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {}, stream.get());
+                               page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {}, stream.get(),
+                               kernels::AttendPath::simt);
 
     const auto out_single_all = download<float>(d_out_big, size_t(n_q_heads * head_dim), stream);
     CHECK(max_abs_diff(out_split, out_single_all) < 1e-5);
 }
+
+TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, GQA groups, split-K)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    if (!kernels::qsa_attend_tensor_core_supported()) {
+        MESSAGE("this build and device have no tensor-core attention kernel; the SIMT path covers them");
+        return;
+    }
+
+    constexpr int64_t page_tokens = 64;
+
+    // Runs one input shape through both kernels with identical inputs and reports the per-row difference. `counts`
+    // are cycled over the tokens so one call covers full 16-cell tiles, partial tails, empty selections and counts
+    // past the split boundaries.
+    auto run_case = [&](const char* name, int64_t head_dim, int64_t n_q_heads, int64_t n_kv_heads, int64_t ctx,
+                        int64_t T, std::vector<int64_t> counts, uint64_t seed) {
+        const uint64_t n_pages = uint64_t((ctx + page_tokens - 1) / page_tokens);
+        const int64_t n_sel_max = ctx;
+        auto slabs = PagedSlabs::create(int64_t(n_pages), page_tokens, n_kv_heads, head_dim, 128, 4);
+        std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+        for (uint64_t i = 0; i < n_pages; ++i)
+            pt[size_t(i)] = int32_t((i * 7 + 3) % n_pages);
+        auto d_pt = upload(pt, stream);
+
+        std::vector<int32_t> kv_pos(static_cast<size_t>(ctx));
+        std::iota(kv_pos.begin(), kv_pos.end(), 0);
+        auto d_kv_pos = upload(kv_pos, stream);
+        auto d_k = upload(random_floats(size_t(ctx * n_kv_heads * head_dim), seed + 1), stream);
+        auto d_v = upload(random_floats(size_t(ctx * n_kv_heads * head_dim), seed + 2), stream);
+        kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), nullptr, as<int32_t>(d_kv_pos.data()),
+                               nullptr, as<int32_t>(d_pt.data()), int64_t(n_pages), slabs.k(), slabs.k_page_stride,
+                               slabs.v(), slabs.k_page_stride, nullptr, 0, ctx, page_tokens, n_kv_heads, head_dim, 0,
+                               stream.get());
+
+        std::mt19937 rng{uint32_t(seed)};
+        std::vector<int32_t> all_pos(static_cast<size_t>(ctx));
+        std::iota(all_pos.begin(), all_pos.end(), 0);
+        std::vector<int32_t> sel(size_t(T * n_sel_max), -1);
+        std::vector<int32_t> cnt(static_cast<size_t>(T));
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t n = std::min({counts[size_t(t) % counts.size()], ctx, n_sel_max});
+            std::shuffle(all_pos.begin(), all_pos.end(), rng);
+            std::copy(all_pos.begin(), all_pos.begin() + n, sel.begin() + t * n_sel_max);
+            cnt[size_t(t)] = int32_t(n);
+        }
+        auto d_q = upload(random_floats(size_t(T * n_q_heads * head_dim), seed + 3), stream);
+        auto d_sel = upload(sel, stream);
+        auto d_cnt = upload(cnt, stream);
+
+        const size_t ws_bytes =
+            std::max<size_t>(kernels::qsa_attend_workspace_bytes(T, n_q_heads, n_kv_heads, head_dim, n_sel_max), 256);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+        auto d_out_simt = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * head_dim) * sizeof(float)));
+        auto d_out_tc = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * head_dim) * sizeof(float)));
+        auto d_out_auto = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * head_dim) * sizeof(float)));
+
+        auto run = [&](kernels::AttendPath path, float* out) {
+            kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, slabs.k(), slabs.k_page_stride, slabs.v(),
+                                       slabs.k_page_stride, as<int32_t>(d_sel.data()), as<int32_t>(d_cnt.data()),
+                                       nullptr, as<int32_t>(d_pt.data()), int64_t(n_pages), out, T, n_sel_max,
+                                       page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {d_ws.data(), ws_bytes},
+                                       stream.get(), path);
+        };
+        run(kernels::AttendPath::simt, as<float>(d_out_simt.data()));
+        run(kernels::AttendPath::tensor_core, as<float>(d_out_tc.data()));
+        run(kernels::AttendPath::auto_select, as<float>(d_out_auto.data()));
+
+        const auto simt = download<float>(d_out_simt, size_t(T * n_q_heads * head_dim), stream);
+        const auto tc = download<float>(d_out_tc, size_t(T * n_q_heads * head_dim), stream);
+        const auto auto_out = download<float>(d_out_auto, size_t(T * n_q_heads * head_dim), stream);
+
+        // Non-vacuity: forcing tensor_core must not be the SIMT kernel in disguise, or every bound below compares SIMT
+        // with itself.
+        CHECK(tc != simt);
+
+        double worst_rel = 0.0;
+        double worst_abs = 0.0;
+        double pooled_err = 0.0;
+        double pooled_ref = 0.0;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t h = 0; h < n_q_heads; ++h) {
+                const float* a = simt.data() + (t * n_q_heads + h) * head_dim;
+                const float* b = tc.data() + (t * n_q_heads + h) * head_dim;
+                double err = 0.0;
+                double ref = 0.0;
+                double max_abs = 0.0;
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    const double e = double(b[d]) - double(a[d]);
+                    err += e * e;
+                    ref += double(a[d]) * double(a[d]);
+                    max_abs = std::max(max_abs, std::abs(e));
+                }
+                pooled_err += err;
+                pooled_ref += ref;
+                worst_rel = std::max(worst_rel, ref > 0.0 ? std::sqrt(err / ref) : (err > 0.0 ? 1.0 : 0.0));
+                worst_abs = std::max(worst_abs, max_abs);
+            }
+        }
+        const double pooled_rel = pooled_ref > 0.0 ? std::sqrt(pooled_err / pooled_ref) : 0.0;
+        std::printf("[tc-parity] %-22s worst rel %.3e pooled rel %.3e max abs %.3e\n", name, worst_rel, pooled_rel,
+                    worst_abs);
+        // f16 Q and P are staged as hi/lo pairs, so what is left is the fp32 accumulation order: ~1e-6 rel-RMS here
+        // against 2.5e-4 with a single f16 operand.
+        CHECK(worst_rel < 3e-5);
+        CHECK(worst_abs < 2e-5);
+        CHECK(pooled_rel < 5e-6);
+
+        // Dispatch: auto takes the tensor-core kernel from kQsaAttendTcMinTokens tokens on, the SIMT kernel below it.
+        const auto& expect = T >= kernels::kQsaAttendTcMinTokens ? tc : simt;
+        CHECK(auto_out == expect);
+    };
+
+    // Split-K with one query (64 splits), all tail residues, empty and full selections.
+    run_case("t=1 hd=256 gqa8", 256, 16, 2, 2051, 1, {2051, 0, 15, 16, 17, 33}, 11);
+    // A few tokens: split-K gives 9 splits; the selection lengths differ per token.
+    run_case("t=8 hd=256 gqa8", 256, 16, 2, 2051, 8, {2051, 2048, 31, 17, 16, 1, 0, 432}, 12);
+    // The dispatch boundary: the last SIMT step width and the first tensor-core one.
+    run_case("t=15 hd=256 gqa8", 256, 16, 2, 2051, 15, {2051, 2048, 33}, 18);
+    run_case("t=16 hd=256 gqa8", 256, 16, 2, 2051, 16, {2051, 2048, 33}, 19);
+    // 64 tokens still split twice on this 68-SM device (the 2 x SM block target wants 136, the grid has 128).
+    run_case("t=64 hd=256 gqa8", 256, 16, 2, 2051, 64, {2051, 2048, 33}, 13);
+    // One CTA per token (single pass), a full GQA group and the 256 head dim.
+    run_case("t=128 hd=256 gqa8", 256, 16, 2, 2051, 128, {2051, 2048, 33}, 20);
+    // Partial GQA groups exercise the padded MMA columns; head dims 64 and 128 use fewer MMA steps.
+    run_case("t=5 hd=128 gqa8", 128, 8, 1, 259, 5, {259, 16, 1}, 14);
+    run_case("t=3 hd=64 gqa4", 64, 4, 1, 99, 3, {99, 15, 0}, 15);
+    run_case("t=2 hd=256 gqa1", 256, 2, 2, 257, 2, {257, 33}, 16);
+    run_case("t=2 hd=256 gqa3", 256, 3, 1, 257, 2, {257, 32}, 17);
+};
 
 TEST_CASE("QSA decode CUDA graph capture and replay (n_seqs = 1..8)") {
     gpu::set_device(0);
@@ -455,26 +587,24 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     auto d_sel_cache = upload(sel_pos, stream);
 
     const auto mirror = [&] {
-        kernels::qsa_kv_tier_mirror(static_cast<const uint16_t*>(d_k_host.data()), k_page_stride,
-                                    static_cast<const uint16_t*>(d_v_host.data()), k_page_stride,
-                                    static_cast<const int32_t*>(d_positions.data()), nullptr,
-                                    static_cast<const int32_t*>(d_page_table.data()), 2,
-                                    static_cast<const int32_t*>(d_b2s.data()),
-                                    static_cast<uint16_t*>(d_k_vram.data()), static_cast<uint16_t*>(d_v_vram.data()),
-                                    4, page_tokens, compress, n_kv_heads, head_dim, stream.get());
+        kernels::qsa_kv_tier_mirror(
+            static_cast<const uint16_t*>(d_k_host.data()), k_page_stride, static_cast<const uint16_t*>(d_v_host.data()),
+            k_page_stride, static_cast<const int32_t*>(d_positions.data()), nullptr,
+            static_cast<const int32_t*>(d_page_table.data()), 2, static_cast<const int32_t*>(d_b2s.data()),
+            static_cast<uint16_t*>(d_k_vram.data()), static_cast<uint16_t*>(d_v_vram.data()), 4, page_tokens, compress,
+            n_kv_heads, head_dim, stream.get());
     };
     const auto resolve = [&] {
-        kernels::qsa_kv_tier_resolve(static_cast<const uint16_t*>(d_k_host.data()), k_page_stride,
-                                     static_cast<const uint16_t*>(d_v_host.data()), k_page_stride,
-                                     static_cast<const int32_t*>(d_sel_pos.data()), nullptr,
-                                     static_cast<const int32_t*>(d_page_table.data()), 2,
-                                     static_cast<int32_t*>(d_b2s.data()), static_cast<int32_t*>(d_slot_block.data()),
-                                     static_cast<int32_t*>(d_slot_stamp.data()),
-                                     static_cast<int32_t*>(d_slot_ref.data()), static_cast<int32_t*>(d_ctl.data()),
-                                     static_cast<int32_t*>(d_miss_block.data()),
-                                     static_cast<int32_t*>(d_miss_slot.data()), static_cast<uint16_t*>(d_k_vram.data()),
-                                     static_cast<uint16_t*>(d_v_vram.data()), static_cast<int32_t*>(d_sel_cache.data()),
-                                     1, 4, page_tokens, compress, n_slots, n_kv_heads, head_dim, stream.get());
+        kernels::qsa_kv_tier_resolve(
+            static_cast<const uint16_t*>(d_k_host.data()), k_page_stride, static_cast<const uint16_t*>(d_v_host.data()),
+            k_page_stride, static_cast<const int32_t*>(d_sel_pos.data()), nullptr,
+            static_cast<const int32_t*>(d_page_table.data()), 2, static_cast<int32_t*>(d_b2s.data()),
+            static_cast<int32_t*>(d_slot_block.data()), static_cast<int32_t*>(d_slot_stamp.data()),
+            static_cast<int32_t*>(d_slot_ref.data()), static_cast<int32_t*>(d_ctl.data()),
+            static_cast<int32_t*>(d_miss_block.data()), static_cast<int32_t*>(d_miss_slot.data()),
+            static_cast<uint16_t*>(d_k_vram.data()), static_cast<uint16_t*>(d_v_vram.data()),
+            static_cast<int32_t*>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots, n_kv_heads, head_dim,
+            stream.get());
     };
 
     mirror(); // no resident block yet: nothing to copy
@@ -495,10 +625,8 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     const auto v_vram = download<uint16_t>(d_v_vram, size_t(n_slots * block_elems), stream);
     for (int64_t t = 0; t < 4; ++t)
         for (int64_t d = 0; d < tok_elems; ++d) {
-            CHECK(k_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] ==
-                  host_k[size_t(t * tok_elems + d)]);
-            CHECK(v_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] ==
-                  host_v[size_t(t * tok_elems + d)]);
+            CHECK(k_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] == host_k[size_t(t * tok_elems + d)]);
+            CHECK(v_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] == host_v[size_t(t * tok_elems + d)]);
         }
 
     // Invalidating page 0 drops the mapping and frees the slot for reuse.

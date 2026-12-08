@@ -292,13 +292,16 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
 
         const size_t att_ws = kernels::qsa_attend_workspace_bytes(nq, n_q_heads, n_kv_heads, head_dim, n_sel_max);
         auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(att_ws, 256)));
-        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
-                                   as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
-                                   as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
-                                   as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads, head_dim,
-                                   0.0f, {d_ws.data(), att_ws}, stream.get());
+        auto run_attend = [&](kernels::AttendPath path) {
+            kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
+                                       as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
+                                       as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                       as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads,
+                                       head_dim, 0.0f, {d_ws.data(), att_ws}, stream.get(), path);
+            return download<float>(d_out, size_t(nq * n_q_heads * head_dim), stream);
+        };
 
-        const auto got = download<float>(d_out, size_t(nq * n_q_heads * head_dim), stream);
+        const auto got = run_attend(kernels::AttendPath::simt);
         const auto sel_pos = download<int32_t>(d_sel_pos, size_t(nq * n_sel_max), stream);
         const auto sel_cnt = download<int32_t>(d_sel_cnt, size_t(nq), stream);
 
@@ -311,10 +314,21 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
 
         const auto ref = cpu_gqa_fp64(q, k_rt, v_rt, sel_pos, sel_cnt, nq, n_sel_max, n_q_heads, n_kv_heads, head_dim);
         const Metrics m = compare_f32(got, ref);
-        std::printf("[oracle] qsa_dense_equiv   ctx=%-4lld nq=%-2lld rel_rms=%.3e max_abs=%.3e\n",
+        // The tensor-core path keeps Q and the probabilities in fp32 through an f16 hi/lo split (K/V are exactly f16
+        // in both paths), so against the fp64 reference it differs only by the operands' ~2^-22 residue and the fp32
+        // accumulation order. Gated on the dispatch's own predicate: where it is false, forcing the tensor-core path
+        // silently runs the SIMT kernel (`qsa.h`) and the bound would compare SIMT with itself.
+        std::printf("[oracle] qsa_dense_equiv   ctx=%-4lld nq=%-2lld rel_rms=%.3e max_abs=%.3e",
                     static_cast<long long>(ctx), static_cast<long long>(nq), m.rel_rms, m.max_abs);
         CHECK(m.rel_rms < 1e-5);
         CHECK(m.max_abs < 1e-4);
+        if (kernels::qsa_attend_tensor_core_supported()) {
+            const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
+            std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
+            CHECK(m_tc.rel_rms < 2e-6);
+            CHECK(m_tc.max_abs < 1e-5);
+        }
+        std::printf("\n");
     }
 }
 
@@ -404,16 +418,19 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
                                 as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), nq, ctx, page_tokens,
                                 n_idx_heads, idx_dim, compress_ratio, top_k, {d_ws.data(), idx_ws}, stream.get());
 
-    kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
-                               as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
-                               as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
-                               as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads, head_dim,
-                               0.0f, {d_ws.data(), att_ws}, stream.get());
+    auto run_attend = [&](kernels::AttendPath path) {
+        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
+                                   as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
+                                   as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                   as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads, head_dim,
+                                   0.0f, {d_ws.data(), att_ws}, stream.get(), path);
+        return download<float>(d_out, size_t(nq * n_q_heads * head_dim), stream);
+    };
 
     const auto scores = download<float>(d_scores, size_t(nq * (ctx / compress_ratio)), stream);
     const auto sel_pos = download<int32_t>(d_sel_pos, size_t(nq * n_sel_max), stream);
     const auto sel_cnt = download<int32_t>(d_sel_cnt, size_t(nq), stream);
-    const auto got = download<float>(d_out, size_t(nq * n_q_heads * head_dim), stream);
+    const auto got = run_attend(kernels::AttendPath::simt);
 
     constexpr int64_t n_blocks_total = ctx / compress_ratio; // 2048
     for (int64_t i = 0; i < nq; ++i) {
@@ -448,7 +465,16 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
 
     const auto ref = cpu_gqa_fp64(q, k_rt, v_rt, sel_pos, sel_cnt, nq, n_sel_max, n_q_heads, n_kv_heads, head_dim);
     const Metrics m = compare_f32(got, ref);
-    std::printf("[oracle] qsa_sparse_8192   nq=4  rel_rms=%.3e max_abs=%.3e\n", m.rel_rms, m.max_abs);
+    std::printf("[oracle] qsa_sparse_8192   nq=4  rel_rms=%.3e max_abs=%.3e", m.rel_rms, m.max_abs);
     CHECK(m.rel_rms < 1e-5);
     CHECK(m.max_abs < 1e-4);
+    // Gated on the dispatch's own predicate: where it is false, forcing the tensor-core path silently runs the SIMT
+    // kernel (`qsa.h`) and the bound would compare SIMT with itself.
+    if (kernels::qsa_attend_tensor_core_supported()) {
+        const Metrics m_tc = compare_f32(run_attend(kernels::AttendPath::tensor_core), ref);
+        std::printf(" | tc rel_rms=%.3e max_abs=%.3e", m_tc.rel_rms, m_tc.max_abs);
+        CHECK(m_tc.rel_rms < 2e-6);
+        CHECK(m_tc.max_abs < 1e-5);
+    }
+    std::printf("\n");
 }
