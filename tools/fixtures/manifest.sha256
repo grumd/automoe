@@ -1,5 +1,5 @@
-750a039e67f3e0f326657e452a32b3b4e5062691f06e770714e409bfbe7c8ae3  fixtures/gguf/qwen3.8-27b-ud-q6_k.txt
-d53e63e7a721216f9f0e9c300c5355b33ac5c29e78d5d786ce4dd06b4de0b813  fixtures/gguf/qwen3.8-27b-ud-q6_k-with-qwen4-engram.txt
+fe5c90949384c4b3d5f57b092f3e43343930b78ad2a6dbdd01d880b2d497f494  fixtures/gguf/nemotron-3.5-bolt-e4b-heretic-q8_0.txt
+0bd1bda320301d312e14f43902b85828eaefe6307ebb2e64844b4b1e861df5bb  fixtures/gguf/nemotron-3.5-bolt-e4b-heretic-q8_0-with-qwen4-engram.txt
 7e991e80a4753e4133d0f2d60b831abef53a528320f464e90bd86a568b2c3b09  fixtures/gguf/swift-1.5-flash-next-iq3_s-split.txt
 82acb33b843dad6c6a253e502175df42c50988c8a62320fb75c967df12d10457  fixtures/qwen4-35b-a3b-ud-q4_k_xl/chat/content_parts.prompt.txt
 412324cce283333c96c15c5d45d70d90ac82e3ebb8ba291277863ef761acdb30  fixtures/qwen4-35b-a3b-ud-q4_k_xl/chat/content_parts.tokens.txt
