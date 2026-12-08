@@ -266,4 +266,8 @@ void copy_peer_async(void* dst, int dst_device, const void* src, int src_device,
     AM_CUDA(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, stream.get()));
 }
 
+void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t bytes, cudaStream_t stream) {
+    AM_CUDA(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, stream));
+}
+
 } // namespace am::gpu

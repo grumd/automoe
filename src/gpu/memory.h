@@ -104,5 +104,6 @@ private:
 
 Status enable_peer_access(int device, int peer);
 void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t bytes, const Stream& stream);
+void copy_peer_async(void* dst, int dst_device, const void* src, int src_device, size_t bytes, cudaStream_t stream);
 
 } // namespace am::gpu

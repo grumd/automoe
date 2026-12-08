@@ -12,10 +12,10 @@ void p2p_allreduce_f32_ll(float* x, int64_t n_elems, uint64_t* seq_dev, const ui
                           int64_t slot_lines, cudaStream_t stream);
 
 // Two-rank FP32 all-reduce for arbitrarily large tensors via a 2-slot P2P staging buffer of `stage_elems` floats per
-// parity slot (`2 * stage_elems` total per rank). Uses full-bandwidth float4 P2P stores + 2-slot LL barrier, with no
-// host sync or cross-stream CUDA events.
-void p2p_allreduce_f32_staged(float* x, int64_t n_elems, uint64_t* seq_dev, float* my_stage, float* peer_stage,
-                              int64_t stage_elems, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream);
+// parity slot (`2 * stage_elems` total per rank). The caller copies its partial into the peer's stage slot (a peer
+// DMA copy) and then calls this barrier; the consumer adds the peer partial from its own stage slot. Full duplex,
+// no host sync and no cross-stream CUDA events.
+void p2p_stage_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream);
 
 // Copies [n_rows, row_elems] from `src` (row stride `src_stride`) to `dst` (row stride `dst_stride`).
 // Works for both local device-to-device and P2P writes.

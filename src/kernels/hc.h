@@ -27,18 +27,21 @@ void hc_pre_gated(const float* xn, const float* gate, float* out, int64_t n_embd
                   cudaStream_t stream);
 
 // Post-mixer combine (in-place update on residual):
-//   residual[t, s, i] += block_out[t, i] * 2.0f * sigmoid(inject[t * inject_stride + s] * inject_scale)
-// inject_stride == 0 means contiguous (hc); otherwise inject_stride >= hc.
+//   residual[t, s, i] += (block_out[t, i] + block_out_peer[t, i]) * 2.0f * sigmoid(inject[t * inject_stride + s] *
+//   inject_scale)
+// `block_out_peer` (when non-null) is this rank's slot of the peer's all-reduce partial, so the sum is fused here
+// instead of in a separate pass. inject_stride == 0 means contiguous (hc); otherwise inject_stride >= hc.
 void hc_post(float* residual, const float* block_out, const float* inject, int64_t inject_stride, float inject_scale,
-             int64_t n_embd, int64_t hc, int64_t n_tokens, cudaStream_t stream);
+             int64_t n_embd, int64_t hc, int64_t n_tokens, cudaStream_t stream,
+             const float* block_out_peer = nullptr);
 
 // Fused post-mixer combine + grouped RMS norm:
 // Updates residual in-place as hc_post and writes the per-stream RMS norm of the updated residual to xn_out,
-// scaled by gamma[s * n_embd + i] when gamma != nullptr.
+// scaled by gamma[s * n_embd + i] when gamma != nullptr. `block_out_peer` as in hc_post.
 // inject_stride == 0 means contiguous (hc); otherwise inject_stride >= hc.
 void hc_post_rms_norm(float* residual, const float* block_out, const float* inject, int64_t inject_stride,
                       float inject_scale, const float* gamma, float eps, float* xn_out, int64_t n_embd, int64_t hc,
-                      int64_t n_tokens, cudaStream_t stream);
+                      int64_t n_tokens, cudaStream_t stream, const float* block_out_peer = nullptr);
 
 // Builds MTP eh_proj input [n_tokens * hc, 2 * n_embd]:
 //   out[(t * hc + s) * 2 * n_embd + i]          = e_norm[t * n_embd + i]

@@ -27,15 +27,15 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
         return;
 
     const std::array<int, 2> devs = {0, 1};
-    auto comm_res = am::TpComm::create(devs);
+    auto comm_res = am::TpComm::create(devs, 4500000);
     REQUIRE(comm_res.ok());
     const am::TpComm& comm = comm_res.value();
 
     auto s0 = am::gpu::Stream::create(0).value();
     auto s1 = am::gpu::Stream::create(1).value();
 
-    // Test both LL path (<= 65536) and staged path (> 65536, including multi-chunk > 2M)
-    for (int64_t n : {int64_t(2048), int64_t(16384), int64_t(65536), int64_t(100003), int64_t(4500000)}) {
+    // LL path (<= 65536): the sum lands in place, so three rounds compound.
+    for (int64_t n : {int64_t(2048), int64_t(16384), int64_t(65536)}) {
         const size_t un = size_t(n);
         std::vector<float> h0(un), h1(un);
         for (int64_t i = 0; i < n; ++i) {
@@ -47,12 +47,11 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
         am::gpu::copy_async(d0.data(), h0.data(), un * sizeof(float), s0);
         am::gpu::copy_async(d1.data(), h1.data(), un * sizeof(float), s1);
 
-        // Run 3 consecutive rounds to test parity slot wrap-around.
         for (int iter = 0; iter < 3; ++iter) {
             am::gpu::set_device(0);
-            comm.all_reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get());
+            CHECK(comm.reduce_f32(0, static_cast<const float*>(d0.data()), n, s0.get()) == nullptr);
             am::gpu::set_device(1);
-            comm.all_reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get());
+            CHECK(comm.reduce_f32(1, static_cast<const float*>(d1.data()), n, s1.get()) == nullptr);
         }
 
         std::vector<float> out0(un), out1(un);
@@ -66,6 +65,40 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
             const float expected = 4.0f * (h0[size_t(i)] + h1[size_t(i)]);
             CHECK(out0[size_t(i)] == out1[size_t(i)]);
             CHECK(out0[size_t(i)] == doctest::Approx(expected).epsilon(1e-6f));
+        }
+    }
+
+    // Staged path (> 65536): the peer partial lands in this rank's stage slot; the caller adds it. Two rounds
+    // exercise the parity slots.
+    for (int64_t n : {int64_t(100003), int64_t(4500000)}) {
+        const size_t un = size_t(n);
+        std::vector<float> h0(un), h1(un);
+        for (int64_t i = 0; i < n; ++i) {
+            h0[size_t(i)] = float((i * 17) % 1000 - 500) * 0.01f;
+            h1[size_t(i)] = float((i * 31) % 1000 - 500) * 0.01f;
+        }
+        auto d0 = am::gpu::DeviceBuffer::create(0, un * sizeof(float)).value();
+        auto d1 = am::gpu::DeviceBuffer::create(1, un * sizeof(float)).value();
+        am::gpu::copy_async(d0.data(), h0.data(), un * sizeof(float), s0);
+        am::gpu::copy_async(d1.data(), h1.data(), un * sizeof(float), s1);
+        s0.sync();
+        s1.sync();
+        for (int iter = 0; iter < 2; ++iter) {
+            am::gpu::set_device(0);
+            const float* stage0 = comm.reduce_f32(0, static_cast<const float*>(d0.data()), n, s0.get());
+            am::gpu::set_device(1);
+            const float* stage1 = comm.reduce_f32(1, static_cast<const float*>(d1.data()), n, s1.get());
+            REQUIRE(stage0 != nullptr);
+            REQUIRE(stage1 != nullptr);
+            std::vector<float> peer0(un), peer1(un);
+            am::gpu::copy_async(peer0.data(), stage0, un * sizeof(float), s0);
+            am::gpu::copy_async(peer1.data(), stage1, un * sizeof(float), s1);
+            s0.sync();
+            s1.sync();
+            CHECK(peer0[0] == h1[0]);
+            CHECK(peer1[0] == h0[0]);
+            CHECK(h0[0] + peer0[0] == h0[0] + h1[0]);
+            CHECK(h0[un - 1] + peer0[un - 1] == h0[un - 1] + h1[un - 1]);
         }
     }
 }
@@ -98,14 +131,14 @@ TEST_CASE("TpComm: LL all-reduce and logits gather inside CUDA graphs") {
     am::gpu::set_device(0);
     am::gpu::Graph::begin_capture(s0);
     for (int i = 0; i < 80; ++i)
-        comm.all_reduce_f32(0, static_cast<float*>(x0.data()), n_embd, s0.get());
+        comm.reduce_f32(0, static_cast<const float*>(x0.data()), n_embd, s0.get());
     comm.gather_logits_f32(0, static_cast<const float*>(loc0.data()), n_rows, half_vocab, 0, full_vocab, s0.get());
     auto g0 = am::gpu::Graph::end_capture(s0).value();
 
     am::gpu::set_device(1);
     am::gpu::Graph::begin_capture(s1);
     for (int i = 0; i < 80; ++i)
-        comm.all_reduce_f32(1, static_cast<float*>(x1.data()), n_embd, s1.get());
+        comm.reduce_f32(1, static_cast<const float*>(x1.data()), n_embd, s1.get());
     comm.gather_logits_f32(1, static_cast<const float*>(loc1.data()), n_rows, half_vocab, half_vocab, full_vocab,
                            s1.get());
     auto g1 = am::gpu::Graph::end_capture(s1).value();

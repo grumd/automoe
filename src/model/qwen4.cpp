@@ -778,6 +778,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
 
     // 2. Token mixer (GDN or QSA)
+    const float* mixer_peer = nullptr;
     if (lc.mixer == MixerKind::Gdn) {
         const GdnWeights& gw = lw.gdn;
         const int64_t key_dim = int64_t(c.ssm_n_k_head) * c.ssm_state;
@@ -839,8 +840,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         kernels::rms_norm(b.gdn_out, gw.norm.f32(), b.gdn_normed, T * c.ssm_n_v_head, c.ssm_state, 1, c.rms_eps, z_ep,
                           stream);
         kernels::matmul(gw.out.view(), b.gdn_normed, b.blk_out, T, ws, stream);
-        if (rt.tp != nullptr)
-            rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
+        mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr)
             dumper->write_f32(std::format("linear_attn_out-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
     } else {
@@ -910,15 +910,14 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         kernels::sigmoid_mul(b.qsa_attn_out, b.qsa_qg + c.head_dim, b.qsa_attn_out, T * c.n_head, c.head_dim,
                              2 * c.head_dim, stream);
         kernels::matmul(qw.out.view(), b.qsa_attn_out, b.blk_out, T, ws, stream);
-        if (rt.tp != nullptr)
-            rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
+        mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr)
             dumper->write_f32(std::format("attn_output-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
     }
 
     // 3. Attention HC combine + FFN HC norm
     kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, lw.hc_ffn.norm.f32(),
-                              c.rms_eps, b.xn, c.n_embd, hc, T, stream);
+                              c.rms_eps, b.xn, c.n_embd, hc, T, stream, mixer_peer);
     if (dumper != nullptr)
         dumper->write_f32(std::format("hc_combine-{}", il), residual, {c.n_embd, hc, T, 1}, stream);
 
@@ -943,17 +942,17 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     kernels::matmul(fw.shared_down.view(), b.sh_act, b.sh_out, T, ws, stream);
 
     rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1);
-    if (rt.tp != nullptr)
-        rt.tp->all_reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream);
+    const float* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
     if (dumper != nullptr)
         dumper->write_f32(std::format("ffn_out-{}", il), b.blk_out, {c.n_embd, T, 1, 1}, stream);
 
     // 6. FFN HC combine (fused with next norm unless followed by PLE or running in isolation)
     if (next_norm_gamma != nullptr) {
         kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, next_norm_gamma,
-                                  c.rms_eps, b.xn, c.n_embd, hc, T, stream);
+                                  c.rms_eps, b.xn, c.n_embd, hc, T, stream, ffn_peer);
     } else {
-        kernels::hc_post(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, c.n_embd, hc, T, stream);
+        kernels::hc_post(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, c.n_embd, hc, T, stream,
+                         ffn_peer);
     }
     if (dumper != nullptr)
         dumper->write_f32(std::format("l_last-{}", il), residual, {c.n_embd, hc, T, 1}, stream);

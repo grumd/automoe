@@ -18,9 +18,10 @@ namespace am {
 class TpComm {
 public:
     static constexpr int64_t kLlSlotLines = 65536;    // 32 tokens x 2048 floats (512 KiB/slot, 1 MiB/GPU)
-    static constexpr int64_t kStageElems = 2 << 20;   // 2M floats = 8 MiB/slot, 16 MiB/GPU
+    static constexpr int64_t kStageElems = 2 << 20;   // fallback stage size: 2M floats = 8 MiB/slot, 16 MiB/GPU
 
-    static Result<TpComm> create(std::span<const int> devices);
+    // `stage_elems` is the largest tensor one all_reduce_f32 call may hand over (one per parity slot).
+    static Result<TpComm> create(std::span<const int> devices, int64_t stage_elems = kStageElems);
     TpComm(TpComm&&) noexcept;
     TpComm& operator=(TpComm&&) noexcept;
     ~TpComm();
@@ -29,9 +30,11 @@ public:
     int device(int rank) const;
     size_t device_bytes() const; // fixed P2P VRAM per GPU
 
-    // In-place FP32 sum across both ranks on `rank`'s stream. Dispatches to the 1-CTA LL kernel for
-    // `n_elems <= kLlSlotLines` and to the chunked staged kernel for larger tensors.
-    void all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
+    // In-place FP32 sum across both ranks on `rank`'s stream for small tensors (the 1-CTA LL kernel).
+    // For large tensors it copies this rank's partial into the peer's stage slot, waits at the peer's barrier, and
+    // returns this rank's stage slot holding the peer's partial; the caller must add it to `x` (the model folds that
+    // add into its consumer). Returns nullptr when the sum is already in `x` (the LL path, single GPU, or n <= 0).
+    const float* reduce_f32(int rank, const float* x, int64_t n_elems, cudaStream_t stream) const;
 
     // Registers rank 0's full logits destination buffer [n_out, n_vocab] (fixed DeviceBuffer address) so rank 1 can
     // write its vocab slice directly into it inside a captured graph.

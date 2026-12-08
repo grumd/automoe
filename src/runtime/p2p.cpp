@@ -13,37 +13,43 @@ namespace am {
 
 struct TpComm::Impl {
     std::array<int, 2> devices = {0, 0};
+    int64_t stage_elems = 0;
     struct RankBufs {
         std::optional<gpu::DeviceBuffer> ll_inbox;    // 2 * kLlSlotLines uint2s
         std::optional<gpu::DeviceBuffer> ll_seq;      // 1 uint64_t
-        std::optional<gpu::DeviceBuffer> stage;       // 2 * kStageElems floats
+        std::optional<gpu::DeviceBuffer> stage;       // 2 * stage_elems floats
         std::optional<gpu::DeviceBuffer> stage_flag;  // 2 uint2s
-        std::optional<gpu::DeviceBuffer> stage_seq;   // 1 uint64_t
         std::optional<gpu::DeviceBuffer> logits_flag; // 2 uint2s
         std::optional<gpu::DeviceBuffer> logits_seq;  // 1 uint64_t
     };
     std::array<RankBufs, 2> bufs;
+    // Host-side sequence per rank for the staged path: its slot and flag are known before the DMA copy is enqueued. The
+    // two ranks drive it in lockstep (one engine thread), so each rank's counter and flags match the peer's.
+    mutable std::array<uint64_t, 2> stage_seq = {0, 0};
     size_t per_gpu_bytes = 0;
     float* rank0_logits = nullptr;
 };
 
-Result<TpComm> TpComm::create(std::span<const int> devices) {
+Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems) {
     if (devices.size() != 2)
         return make_error("TpComm: expected 2 devices, got {}", devices.size());
     if (devices[0] == devices[1])
         return make_error("TpComm: duplicate device ordinal {}", devices[0]);
+    if (stage_elems <= 0 || stage_elems > (int64_t(1) << 31))
+        return make_error("TpComm: invalid stage size {}", stage_elems);
 
     AM_CHECK(gpu::enable_peer_access(devices[0], devices[1]));
     AM_CHECK(gpu::enable_peer_access(devices[1], devices[0]));
 
     auto impl = std::make_unique<Impl>();
     impl->devices = {devices[0], devices[1]};
+    impl->stage_elems = stage_elems;
 
     const size_t ll_bytes = size_t(2) * size_t(kLlSlotLines) * sizeof(uint2);
-    const size_t stage_bytes = size_t(2) * size_t(kStageElems) * sizeof(float);
+    const size_t stage_bytes = size_t(2) * size_t(stage_elems) * sizeof(float);
     const size_t flag_bytes = 2 * sizeof(uint2);
     const size_t seq_bytes = sizeof(uint64_t);
-    impl->per_gpu_bytes = ll_bytes + stage_bytes + 2 * flag_bytes + 3 * seq_bytes;
+    impl->per_gpu_bytes = ll_bytes + stage_bytes + 2 * flag_bytes + 2 * seq_bytes;
 
     for (int r = 0; r < 2; ++r) {
         const int dev = devices[size_t(r)];
@@ -52,7 +58,6 @@ Result<TpComm> TpComm::create(std::span<const int> devices) {
         AM_TRY(b.ll_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
         AM_TRY(b.stage, gpu::DeviceBuffer::create(dev, stage_bytes));
         AM_TRY(b.stage_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
-        AM_TRY(b.stage_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
         AM_TRY(b.logits_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
         AM_TRY(b.logits_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
 
@@ -60,7 +65,6 @@ Result<TpComm> TpComm::create(std::span<const int> devices) {
         gpu::memset_async(b.ll_inbox->data(), 0, ll_bytes, s);
         gpu::memset_async(b.ll_seq->data(), 0, seq_bytes, s);
         gpu::memset_async(b.stage_flag->data(), 0, flag_bytes, s);
-        gpu::memset_async(b.stage_seq->data(), 0, seq_bytes, s);
         gpu::memset_async(b.logits_flag->data(), 0, flag_bytes, s);
         gpu::memset_async(b.logits_seq->data(), 0, seq_bytes, s);
         s.sync();
@@ -86,22 +90,29 @@ size_t TpComm::device_bytes() const {
     return impl_->per_gpu_bytes;
 }
 
-void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const {
+const float* TpComm::reduce_f32(int rank, const float* x, int64_t n_elems, cudaStream_t stream) const {
     if (n_elems <= 0)
-        return;
+        return nullptr;
     const auto& me = impl_->bufs[size_t(rank)];
     const auto& peer = impl_->bufs[size_t(1 - rank)];
     if (n_elems <= kLlSlotLines) {
-        kernels::p2p_allreduce_f32_ll(x, n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
+        kernels::p2p_allreduce_f32_ll(const_cast<float*>(x), n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
                                       static_cast<const uint2*>(me.ll_inbox->data()),
                                       static_cast<uint2*>(peer.ll_inbox->data()), kLlSlotLines, stream);
-    } else {
-        kernels::p2p_allreduce_f32_staged(x, n_elems, static_cast<uint64_t*>(me.stage_seq->data()),
-                                          static_cast<float*>(me.stage->data()),
-                                          static_cast<float*>(peer.stage->data()), kStageElems,
-                                          static_cast<const uint2*>(me.stage_flag->data()),
-                                          static_cast<uint2*>(peer.stage_flag->data()), stream);
+        return nullptr;
     }
+    if (n_elems > impl_->stage_elems)
+        fatal("TpComm::reduce_f32: {} elements exceed the {}-element stage", n_elems, impl_->stage_elems);
+    const uint64_t seq = ++impl_->stage_seq[size_t(rank)];
+    const uint32_t flag = uint32_t(seq) == 0u ? 1u : uint32_t(seq);
+    const int slot = int(seq & 1u);
+    float* my_stage = static_cast<float*>(me.stage->data()) + int64_t(slot) * impl_->stage_elems;
+    float* peer_stage = static_cast<float*>(peer.stage->data()) + int64_t(slot) * impl_->stage_elems;
+    gpu::copy_peer_async(peer_stage, impl_->devices[size_t(1 - rank)], x, impl_->devices[size_t(rank)],
+                         size_t(n_elems) * sizeof(float), stream);
+    kernels::p2p_stage_barrier(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
+                               static_cast<uint2*>(peer.stage_flag->data()), stream);
+    return my_stage;
 }
 
 void TpComm::set_rank0_logits(float* ptr) {

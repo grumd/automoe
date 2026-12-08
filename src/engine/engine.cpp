@@ -2052,11 +2052,6 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         return mx;
     };
 
-    if (tp_size == 2) {
-        AM_TRY(TpComm comm, TpComm::create(devs));
-        m.tp.emplace(std::move(comm));
-    }
-
     AM_TRY(const uint64_t ram_total, total_ram_bytes());
     if (o.keep_free_ram_bytes >= ram_total)
         return make_error("too little memory for the minimum configuration: --keep-free-ram-mib {} keeps all of the "
@@ -2088,6 +2083,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         m.ranks[r].store.emplace(std::move(store));
     }
     const Qwen4Config& c = m.r0().model->config();
+    if (tp_size == 2) {
+        // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
+        // peer add into its next kernel instead of a separate pass.
+        AM_TRY(TpComm comm, TpComm::create(devs, int64_t(o.max_chunk) * int64_t(c.n_embd)));
+        m.tp.emplace(std::move(comm));
+    }
     m.n_vocab = c.n_vocab;
     m.n_prev = std::max(0, c.ple_ngram - 1);
     m.use_mtp = m.r0().model->has_mtp();

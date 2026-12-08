@@ -174,6 +174,77 @@ TEST_CASE("hc_down_silu matches CPU fp64 reference for contiguous, in-place, and
     }
 }
 
+TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-identically") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    struct Case {
+        int64_t n_embd;
+        int64_t hc;
+        int64_t T;
+        bool with_gamma;
+    };
+    const Case cases[] = {
+        {2048, 4, 7, true},   // strided merged down_inject, vec path
+        {130, 4, 5, true},    // scalar path
+        {2048, 4, 3, false},  // hc_post (no norm) path
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.n_embd);
+        CAPTURE(c.T);
+        const int64_t T = c.T;
+        const int64_t n_embd = c.n_embd;
+        const int64_t hc = c.hc;
+        const int64_t stride = 260;
+        const int64_t low_rank = stride - hc;
+        const size_t res_n = size_t(T * hc * n_embd);
+        const size_t blk_n = size_t(T * n_embd);
+
+        auto residual = random_floats(res_n, uint64_t(n_embd * 13 + hc * 5 + T));
+        auto block_out = random_floats(blk_n, uint64_t(n_embd * 19 + T + 1));
+        auto peer = random_floats(blk_n, uint64_t(n_embd * 31 + T + 4));
+        auto lo_inject = random_floats(size_t(T * stride), uint64_t(n_embd * 23 + stride + 2));
+        auto gamma = random_floats(size_t(hc * n_embd), uint64_t(n_embd * 29 + hc + 3));
+        std::vector<float> block_sum(blk_n);
+        for (size_t i = 0; i < blk_n; ++i)
+            block_sum[i] = block_out[i] + peer[i];
+
+        auto d_res_ref = upload(residual, stream);
+        auto d_sum = upload(block_sum, stream);
+        auto d_res_peer = upload(residual, stream);
+        auto d_blk = upload(block_out, stream);
+        auto d_peer = upload(peer, stream);
+        auto d_lo_inj = upload(lo_inject, stream);
+        auto d_gamma = upload(gamma, stream);
+        auto d_xn_ref = must(gpu::DeviceBuffer::create(0, res_n * sizeof(float)));
+        auto d_xn_peer = must(gpu::DeviceBuffer::create(0, res_n * sizeof(float)));
+        const float* d_inj = as<float>(d_lo_inj.data()) + low_rank;
+        const float* d_g = c.with_gamma ? as<float>(d_gamma.data()) : nullptr;
+
+        if (c.with_gamma) {
+            kernels::hc_post_rms_norm(as<float>(d_res_ref.data()), as<float>(d_sum.data()), d_inj, stride, 0.25f, d_g,
+                                      kRmsEps, as<float>(d_xn_ref.data()), n_embd, hc, T, stream.get());
+            kernels::hc_post_rms_norm(as<float>(d_res_peer.data()), as<float>(d_blk.data()), d_inj, stride, 0.25f, d_g,
+                                      kRmsEps, as<float>(d_xn_peer.data()), n_embd, hc, T, stream.get(),
+                                      as<float>(d_peer.data()));
+        } else {
+            kernels::hc_post(as<float>(d_res_ref.data()), as<float>(d_sum.data()), d_inj, stride, 0.25f, n_embd, hc, T,
+                             stream.get());
+            kernels::hc_post(as<float>(d_res_peer.data()), as<float>(d_blk.data()), d_inj, stride, 0.25f, n_embd, hc, T,
+                             stream.get(), as<float>(d_peer.data()));
+        }
+        const auto res_ref = download<float>(d_res_ref, res_n, stream);
+        const auto res_peer = download<float>(d_res_peer, res_n, stream);
+        CHECK(compare_f32(res_peer, res_ref).exact_mismatches == 0);
+        if (c.with_gamma) {
+            const auto xn_ref = download<float>(d_xn_ref, res_n, stream);
+            const auto xn_peer = download<float>(d_xn_peer, res_n, stream);
+            CHECK(compare_f32(xn_peer, xn_ref).exact_mismatches == 0);
+        }
+    }
+}
+
 TEST_CASE("hc_post_rms_norm matches hc_post + rms_norm bit-identically across shapes and alignments") {
     gpu::set_device(0);
     must(kernels::init());
