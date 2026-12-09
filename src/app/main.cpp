@@ -35,6 +35,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
   --spec LIST                speculative decoding: off, mtp, ngram, or mtp,ngram (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
+  --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
   --help                     this text
 )";
@@ -70,6 +71,7 @@ struct Cli {
     bool spec_mtp = false;
     bool spec_ngram = false;
     int spec_mtp_n_max = 2;
+    int spec_ngram_n_max = 8;
     float spec_mtp_p_min = 0.5f;
     bool help = false;
 };
@@ -251,6 +253,11 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
             if (!n || *n < 1 || *n > 8)
                 return am::make_error("--spec-mtp-n-max {}: expected an integer in [1, 8]", value);
             cli.spec_mtp_n_max = *n;
+        } else if (arg == "--spec-ngram-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 16)
+                return am::make_error("--spec-ngram-n-max {}: expected an integer in [1, 16]", value);
+            cli.spec_ngram_n_max = *n;
         } else if (arg == "--spec-mtp-p-min") {
             const std::optional<float> p = to_number<float>(value);
             if (!p || *p < 0.0f || *p > 1.0f)
@@ -357,6 +364,7 @@ int run(int argc, char** argv) {
                                            .spec_mtp = cli.spec_mtp,
                                            .spec_ngram = cli.spec_ngram,
                                            .spec_mtp_n_max = cli.spec_mtp_n_max,
+                                           .spec_ngram_n_max = cli.spec_ngram_n_max,
                                            .spec_mtp_p_min = cli.spec_mtp_p_min,
                                            .kv_ram_offload = cli.kv_ram_offload});
     if (!engine) {

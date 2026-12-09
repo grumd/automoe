@@ -242,6 +242,64 @@ void MtpDraft::after_decode(int slot, std::span<const ModelRuntime> rts) {
     st.has_h = true;
 }
 
+Status MtpDraft::after_plain(int slot, int64_t p, std::span<const int32_t> tokens, std::span<const int32_t> pages,
+                             int state_slot, std::span<const ModelRuntime> rts) {
+    if (!valid(slot) || !valid_rts(rts))
+        return make_error("MtpDraft::after_plain: slot {} or {} runtimes for {} ranks", slot, rts.size(),
+                          ranks_.size());
+    Slot& st = slots_[size_t(slot)];
+    // A verify round that accepted every draft leaves the chain one position short (the last committed token has no
+    // MTP KV yet); catch that up first, exactly as draft() does, then run the plain step's own token.
+    if (st.has_h && st.has_prev && p >= 1 && st.kv_len + 1 == p) {
+        const int32_t prev = tokens[size_t(p - 1)];
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            h_in[r] = prev_h(r, slot);
+        StepPlan sp;
+        sp.tokens = std::span(&prev, 1);
+        sp.seqs = {{.state_slot = state_slot,
+                    .first_token = 0,
+                    .n_tokens = 1,
+                    .start_pos = p - 1,
+                    .kv_pages = pages,
+                    .ple_prev_tokens = {}}};
+        const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
+        if (!caught.ok())
+            return caught;
+        st.kv_len = p;
+    }
+    if (st.has_h && st.kv_len == p) {
+        // h(slot) is the hidden at p-1, the input the trunk's own step for this token used.
+        const int32_t token = tokens[size_t(p)];
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            h_in[r] = h(r, slot);
+        StepPlan sp;
+        sp.tokens = std::span(&token, 1);
+        sp.seqs = {{.state_slot = state_slot,
+                    .first_token = 0,
+                    .n_tokens = 1,
+                    .start_pos = p,
+                    .kv_pages = pages,
+                    .ple_prev_tokens = {}}};
+        const Status stp = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
+        if (!stp.ok())
+            return stp;
+        st.kv_len = p + 1;
+    }
+    const size_t h_bytes = size_t(hc_dim_) * sizeof(float);
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        RankState& rk = ranks_[r];
+        gpu::set_device(rk.rank.device);
+        if (st.has_h)
+            gpu::copy_async(prev_h(r, slot), h(r, slot), h_bytes, *rk.rank.stream);
+        gpu::copy_async(h(r, slot), rk.rank.model->decode_residual_ptr(), h_bytes, *rk.rank.stream);
+    }
+    st.has_prev = st.has_h;
+    st.has_h = true;
+    return {};
+}
+
 Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_t> tokens,
                               std::span<const int32_t> drafts, bool from_ngram, std::span<const int32_t> pages,
                               int state_slot, std::span<const ModelRuntime> rts) {
@@ -251,6 +309,57 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
     Slot& st = slots_[size_t(slot)];
     const int64_t n_done = C + L;
     const size_t h_bytes = size_t(hc_dim_) * sizeof(float);
+
+    // An n-gram round commits tokens the MTP block never saw. Replay them through the MTP block BEFORE the residual
+    // history moves, so its QSA KV ends exactly at n_done instead of leaving the drafter behind for the rest of the
+    // request: token C is fed the stored h (the hidden at C-1), token C+i (i >= 1) the verify window's
+    // final residual row i-1. `kv_len == C` means the chain was in sync when the window started; a chain that is
+    // already behind cannot be rebuilt from this window, and the caller then keeps paying plain steps.
+    if (from_ngram && st.has_h && st.has_prev && st.kv_len + 1 == C) {
+        // A one-position deficit (one plain step since the last round, before after_plain existed or after a step
+        // that could not draft): the token at C-1 and the hidden before it are still available.
+        const int32_t tok = tokens[size_t(C - 1)];
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            h_in[r] = prev_h(r, slot);
+        StepPlan sp;
+        sp.tokens = std::span(&tok, 1);
+        sp.seqs = {{.state_slot = state_slot,
+                    .first_token = 0,
+                    .n_tokens = 1,
+                    .start_pos = C - 1,
+                    .kv_pages = pages,
+                    .ple_prev_tokens = {}}};
+        const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
+        if (!caught.ok())
+            return make_error("MtpDraft::after_verify: one-token catch-up at {} failed: {}", C - 1, caught.error().message);
+        st.kv_len = C;
+    }
+    if (from_ngram && st.has_h && st.kv_len == C) {
+        for (int64_t p = C; p < n_done; ++p) {
+            const int32_t tok = p == C ? tokens[size_t(C)] : drafts[size_t(p - C - 1)];
+            std::vector<const float*> h_in(ranks_.size());
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                RankState& rk = ranks_[r];
+                gpu::set_device(rk.rank.device);
+                const float* res = rk.rank.model->decode_residual_ptr();
+                h_in[r] = p == C ? h(r, slot) : res + size_t(p - C - 1) * hc_dim_;
+            }
+            StepPlan sp;
+            sp.tokens = std::span(&tok, 1);
+            sp.seqs = {{.state_slot = state_slot,
+                        .first_token = 0,
+                        .n_tokens = 1,
+                        .start_pos = p,
+                        .kv_pages = pages,
+                        .ple_prev_tokens = {}}};
+            const Status synced = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
+            if (!synced.ok())
+                return make_error("MtpDraft::after_verify: n-gram sync at {} failed: {}", p, synced.error().message);
+            st.kv_len = p + 1;
+        }
+    }
+
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
@@ -265,32 +374,6 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
     st.has_h = true;
     if (st.kv_len > n_done)
         st.kv_len = n_done;
-    if (from_ngram && st.kv_len < n_done) {
-        // Sync the MTP KV for the tokens the n-gram round committed, so MTP stays ready for the next round.
-        const int64_t n_sync = n_done - st.kv_len;
-        if (n_sync > 0 && n_sync <= L) {
-            std::vector<int32_t> sync_toks;
-            sync_toks.reserve(size_t(n_sync));
-            for (int64_t p = st.kv_len; p < n_done; ++p)
-                sync_toks.push_back(p == C ? tokens[size_t(C)] : drafts[size_t(p - C - 1)]);
-            // Token C uses the old h (now in prev_h when L == 1); skip the multi-token sync if L > 1.
-            if (st.kv_len == C && n_sync == 1 && st.has_prev) {
-                std::vector<const float*> h_in(ranks_.size());
-                for (size_t r = 0; r < ranks_.size(); ++r)
-                    h_in[r] = prev_h(r, slot);
-                StepPlan sp;
-                sp.tokens = sync_toks;
-                sp.seqs = {{.state_slot = state_slot,
-                            .first_token = 0,
-                            .n_tokens = 1,
-                            .start_pos = C,
-                            .kv_pages = pages,
-                            .ple_prev_tokens = {}}};
-                if (run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
-                    st.kv_len = C + 1;
-            }
-        }
-    }
     return {};
 }
 

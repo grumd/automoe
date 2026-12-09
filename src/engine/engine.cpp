@@ -90,7 +90,7 @@ size_t sampler_bytes(int n_seqs, int verify_max_w, int64_t n_vocab) {
     return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) + spec_meta + align_up(ws);
 }
 
-constexpr int kMaxNgramDraft = 7; // max verify width W = 8 (1 pending + 7 drafts) for n-gram speculation
+constexpr int kMaxNgramDraft = 16; // hard cap for --spec-ngram-n-max (DraftPolicy::kMaxWidth)
 // The two-chunk prefill pipeline stops losing to the eager path at this chunk length. Measured on the reference
 // machine at 1k/2k/4k; below it the fill/drain layer outweighs the hidden all-reduce.
 constexpr int kPrefillPipelineMinTokens = 1024;
@@ -165,6 +165,15 @@ struct Sequence {
     // Speculative decoding.
     SuffixDrafter drafter;
     int mtp_slot = -1; // this sequence's MtpDraft chain, -1 when MTP is off
+    // Speculation, per request (logged at finish; the engine keeps the session totals).
+    uint64_t spec_rounds = 0;
+    uint64_t spec_plain = 0;
+    uint64_t spec_ngram = 0;
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
+    uint64_t spec_mtp_ready_miss = 0; // n-gram had no window and the MTP chain was not ready
+    uint64_t spec_mtp_fail = 0;       // n-gram had no window, the MTP draft call failed
+    uint64_t spec_mtp_gated = 0;      // n-gram had no window, every MTP draft was below p_min
     // Per-request speed reports.
     SpeedMeter prefill_speed;
     SpeedMeter decode_speed;
@@ -286,6 +295,7 @@ struct Engine::Impl {
     bool use_mtp = false;
     bool use_ngram = false;
     int mtp_k = 0;
+    int ngram_k = 0;             // --spec-ngram-n-max: n-gram drafts per round
     float mtp_p_min = 0.0f;      // drop MTP drafts below this proposal probability
     int verify_max_w = 1;        // 1 when speculation is off
     std::optional<MtpDraft> mtp; // the model's MTP draft chains, one per running sequence
@@ -684,13 +694,13 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         AM_CHECK(capture_arm(false, rk.decode_graphs));
         if (r < cpu_pools.size() && cpu_pools[r].has_value())
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
-        if (use_mtp && mtp_k > 0 && rk.verify_scratch.has_value()) {
+        if (verify_max_w > 1 && rk.verify_scratch.has_value()) {
             const ModelRuntime verify_rt = runtime(r, ple_ready ? 1 : 0, nullptr, /*verify=*/true);
             auto capture_verify_arm = [&](bool split, std::vector<std::vector<gpu::Graph>>& out_graphs) -> Status {
                 rk.moe->set_decode_use_cpu(split);
                 if (split)
                     rk.moe->begin_decode_step(1, /*use_cpu=*/false);
-                for (int w = 2; w <= mtp_k + 1; ++w) {
+                for (int w = 2; w <= verify_max_w; ++w) {
                     out_graphs.emplace_back();
                     for (int bucket_ctx : graph_buckets) {
                         gpu::Graph::begin_capture(*rk.stream);
@@ -1578,6 +1588,15 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         else if (reason == FinishReason::Cancelled)
             log_decode_final(s, "cancelled");
     }
+    const uint64_t req_rounds = s.spec_rounds + s.spec_plain;
+    if (req_rounds > 0) {
+        const double pct = s.spec_drafted > 0 ? 100.0 * double(s.spec_accepted) / double(s.spec_drafted) : 0.0;
+        log_info("req {}: speculate {} rounds ({} plain, {} n-gram), {} drafts, {} accepted ({:.1f}%), "
+                 "{:.2f} tokens/round; mtp misses: ready {}, fail {}, gated {}",
+                 s.id, req_rounds, s.spec_plain, s.spec_ngram, s.spec_drafted, s.spec_accepted, pct,
+                 double(req_rounds + s.spec_accepted) / double(req_rounds), s.spec_mtp_ready_miss, s.spec_mtp_fail,
+                 s.spec_mtp_gated);
+    }
     // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
     size_t own_from = size_t(s.cached_tokens / kPageTokens);
     std::vector<int32_t> dups;
@@ -1891,7 +1910,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         rk.moe->begin_decode_step(seq, use_cpu);
 
     Status enqueued;
-    const bool graphed = use_graphs && use_mtp && W >= 2 && W <= mtp_k + 1 && !r0().verify_graphs.empty();
+    const bool graphed = use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty();
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -1959,19 +1978,30 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         mtp_rts = mtp_runtimes();
     MtpDraft::Proposal proposal;
     const MtpDraft::Proposal* proposal_ptr = nullptr;
-    if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && mtp->ready(s.mtp_slot) && max_k >= 1) {
-        const int mk = std::min(mtp_k, max_k);
-        if (grow_pages(s, s.n_done + mk + 1) && mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot,
-                                                           sampling_of(s), mtp_p_min, proposal, mtp_rts)) {
-            drafts = proposal.tokens;
-            spec_gated += uint64_t(proposal.gated);
-            proposal_ptr = &proposal;
+    if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && max_k >= 1) {
+        if (!mtp->ready(s.mtp_slot)) {
+            ++s.spec_mtp_ready_miss;
+        } else {
+            const int mk = std::min(mtp_k, max_k);
+            if (grow_pages(s, s.n_done + mk + 1)) {
+                if (mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, sampling_of(s), mtp_p_min,
+                               proposal, mtp_rts)) {
+                    drafts = proposal.tokens;
+                    spec_gated += uint64_t(proposal.gated);
+                    if (proposal.tokens.empty())
+                        ++s.spec_mtp_gated;
+                    proposal_ptr = &proposal;
+                } else {
+                    ++s.spec_mtp_fail;
+                }
+            }
         }
     }
 
     if (drafts.empty()) {
         // Plain W = 1 decode step.
         ++spec_plain;
+        ++s.spec_plain;
         step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
         step_prev.resize(size_t(n_prev));
         step_params.assign(1, sampling_of(s));
@@ -1989,8 +2019,15 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
             finish(s, FinishReason::Error, ids.error().message);
             return;
         }
-        if (use_mtp && s.mtp_slot >= 0)
-            mtp->after_decode(s.mtp_slot, mtp_rts);
+        if (use_mtp && s.mtp_slot >= 0) {
+            if (use_ngram && mtp->ready(s.mtp_slot)) {
+                const Status synced = mtp->after_plain(s.mtp_slot, s.n_done, s.tokens, s.pages, s.slot, mtp_rts);
+                if (!synced)
+                    log_warn("engine: MTP plain-step sync failed: {}", synced.error().message);
+            } else {
+                mtp->after_decode(s.mtp_slot, mtp_rts);
+            }
+        }
         note_decode(s, 1, round_sw.elapsed_ms());
         ++s.n_done;
         take_token(s, ids.value()[0]);
@@ -2027,6 +2064,11 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     ++spec_rounds;
     spec_drafted += uint64_t(W - 1);
     spec_accepted += uint64_t(L - 1);
+    ++s.spec_rounds;
+    s.spec_drafted += uint64_t(W - 1);
+    s.spec_accepted += uint64_t(L - 1);
+    if (from_ngram)
+        ++s.spec_ngram;
     const double round_ms = round_sw.elapsed_ms();
     if (use_ngram) {
         draft_policy.observe_cost(W, round_ms);
@@ -2243,7 +2285,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.use_ngram = spec && want_ngram;
     m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
     m.mtp_p_min = o.spec_mtp_p_min;
-    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? kMaxNgramDraft + 1 : 1});
+    m.ngram_k = m.use_ngram ? std::clamp(o.spec_ngram_n_max, 1, kMaxNgramDraft) : 0;
+    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1});
     m.draft_policy = DraftPolicy(m.verify_max_w);
     if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
@@ -2960,7 +3003,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (m.verify_max_w > 1) {
         log_info("speculative decoding: MTP {}, n-gram {}, W={}, scratch {:.0f} MiB/GPU",
                  m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
-                 m.use_ngram ? std::format("on (max {} drafts)", kMaxNgramDraft) : std::string("off"), m.verify_max_w,
+                 m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"), m.verify_max_w,
                  mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");
