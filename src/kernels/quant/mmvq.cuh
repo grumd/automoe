@@ -50,9 +50,6 @@ struct MmvqPlan {
 // layout).
 MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in);
 
-// The plan rule at startup, with the row lengths each type's one-block-pass covers.
-void mmvq_log_plan();
-
 // `plan` overrides the shape's plan; the default carries it. Only the shape gate and the schedule-parity test pass
 // one: the model takes the plan mmvq_plan picks.
 void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan = {});

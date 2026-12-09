@@ -753,15 +753,10 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
 Status gdn_init() {
     static std::once_flag logged;
     std::call_once(logged, [] {
-        const gpu::KernelOccupancy occ =
-            gpu::kernel_occupancy(reinterpret_cast<const void*>(k_gdn_prefill_recurrent<128, kPrefillCols>),
-                                  kPrefillThreads, 0);
-        const int sms = gpu::current_device_info().sm_count;
-        log_info("kernels: GDN prefill is one block per (key head, {}-column block), {} B smem: {} threads of 8 row "
-                 "groups x 4 columns per warp (gdn_recurrent's reduction tree, no per-token barrier), {} block(s)/SM "
-                 "on the {} SMs of the first init device, so the model's grid is one wave while it fits (64 blocks at "
-                 "head dim 128, 8 key heads)",
-                 kPrefillCols, occ.static_smem, kPrefillThreads, occ.blocks_per_sm, sms);
+        const gpu::KernelOccupancy occ = gpu::kernel_occupancy(
+            reinterpret_cast<const void*>(k_gdn_prefill_recurrent<128, kPrefillCols>), kPrefillThreads, 0);
+        log_info("kernels: GDN prefill {} threads, {} blocks/SM, {:.0f} KiB smem", kPrefillThreads, occ.blocks_per_sm,
+                 double(occ.static_smem) / 1024.0);
     });
     return {};
 }

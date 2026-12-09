@@ -276,8 +276,8 @@ Result<std::unique_ptr<Server>> Server::bind(Engine& engine, const Tokenizer& to
                               m.options.port);
         m.port = m.options.port;
     }
-    log_info("http: {} worker threads (the sequence cap {} plus {} for queued requests, /v1/models and /health)",
-             m.threads, engine.memory_plan().max_seqs, kExtraHttpThreads);
+    log_info("http: {} worker threads ({} sequences + {})", m.threads, engine.memory_plan().max_seqs,
+             kExtraHttpThreads);
     return std::unique_ptr<Server>(new Server(std::move(impl)));
 }
 

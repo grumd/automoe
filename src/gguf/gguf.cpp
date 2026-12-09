@@ -513,8 +513,8 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         return make_error("{}: {}", impl->paths[arch_file], arch.error().message);
     impl->arch = arch.value();
 
-    log_info("gguf: {} file(s), {} tensors, {} metadata keys, arch {}, opened in {:.1f} ms", impl->paths.size(),
-             impl->tensors.size(), impl->meta.size(), impl->arch, timer.elapsed_ms());
+    log_info("gguf: {} file(s), {} tensors, {}, {:.1f} ms", impl->paths.size(), impl->tensors.size(), impl->arch,
+             timer.elapsed_ms());
     return GgufModel(std::move(impl));
 }
 

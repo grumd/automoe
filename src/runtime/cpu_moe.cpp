@@ -530,8 +530,7 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
         impl->workers.emplace_back([p = impl.get(), t] { p->helper_loop(t); });
     impl->watchdog = std::thread([p = impl.get()] { p->watchdog_loop(); });
 
-    log_info("cpu moe pool: {} pinned workers ({} physical cores, ISA {}, max_tokens={})", chosen, phys,
-             cpu_isa_name(kernels::cpu_quant_isa()), max_tokens);
+    log_info("cpu moe pool: {} workers, {}, max {} tokens", chosen, cpu_isa_name(kernels::cpu_quant_isa()), max_tokens);
     return CpuMoePool(std::move(impl));
 }
 

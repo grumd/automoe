@@ -70,7 +70,7 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems)
         s.sync();
     }
 
-    log_info("p2p: enabled between GPU {} and GPU {} ({:.1f} MiB/GPU fixed buffers)", devices[0], devices[1],
+    log_info("p2p: GPU {} <-> GPU {}, {:.1f} MiB fixed buffers", devices[0], devices[1],
              double(impl->per_gpu_bytes) / double(1 << 20));
     return TpComm(std::move(impl));
 }

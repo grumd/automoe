@@ -84,7 +84,6 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
                                       uint64_t ram_budget_bytes, int tp_rank, int tp_size) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("ExpertStore: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
-    const Stopwatch timer;
     auto impl = std::make_unique<Impl>();
     int max_layer = -1;
     for (const MoeLayerDesc& d : layers)
@@ -190,15 +189,12 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
         ++n;
     }
     const std::string tp_tag = tp_size > 1 ? std::format(" [TP {}/{}]", tp_rank, tp_size) : std::string();
-    log_info("experts{}: {} MoE layers, {} B ({:.2f} GiB) in pinned RAM; RAM budget {:.2f} GiB ({}, {:.2f} GiB was "
-             "available)",
-             tp_tag, layers.size(), total, gib(total), gib(budget),
-             budget < ram_budget_bytes ? "capped by available RAM" : "total RAM minus the reserve", gib(available));
+    log_info("experts{}: {} layers, {:.2f} GiB pinned of {:.2f} GiB budget ({})", tp_tag, layers.size(), gib(total),
+             gib(budget), budget < ram_budget_bytes ? "capped by available RAM" : "RAM minus reserve");
     for (const auto& [name, layout] : layouts)
         log_info("experts{}: layout {}: {} B per expert, {} layers", tp_tag, name, layout.first, layout.second);
-    log_info("experts{}: pinned in {:.0f} ms, copied in {:.0f} ms ({:.1f} GB/s) by {} I/O threads (one per physical "
-             "core, from CpuInfo); load {:.0f} ms",
-             tp_tag, alloc_ms, copy_ms, double(total) / (copy_ms * 1e6), threads, timer.elapsed_ms());
+    log_info("experts{}: pinned {:.0f} ms, copied {:.0f} ms ({:.1f} GB/s), {} I/O threads", tp_tag, alloc_ms, copy_ms,
+             double(total) / (copy_ms * 1e6), threads);
     return ExpertStore(std::move(impl));
 }
 

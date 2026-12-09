@@ -320,14 +320,9 @@ Status init() {
     AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
-        mmvq_log_plan();
-        log_info("kernels: float matmuls take the tiled GEMM above {} tokens, and BF16 on tensor cores above {} unless "
-                 "mmvf fits in one wave of the {} SMs (the crossover measured on the reference GPU)",
-                 kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, gpu::current_device_info().sm_count);
-        log_info("kernels: QSA attention takes the tensor-core kernel from {} tokens per step on Ampere and newer "
-                 "(twice the decode/verify step ceiling of 8; the measured kernel crossover is below it); fewer "
-                 "tokens keep the SIMT kernel",
-                 kQsaAttendTcMinTokens);
+        log_info("kernels: crossovers (measured): float GEMM {} tokens, BF16 tensor cores {} tokens, QSA attention {} "
+                 "tokens",
+                 kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, kQsaAttendTcMinTokens);
     });
     return {};
 }

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <deque>
 #include <format>
@@ -99,6 +100,44 @@ constexpr int kPrefillPipelineMinTokens = 1024;
 // a pool (the cost of a needless pool is sleeping threads; the cost of a missing one is a GPU-only engine).
 constexpr size_t kEstSplitGraphReserveBytes = size_t(512) << 20;
 
+// Per-request speed reports: decode every 5 s, prefill at every chunk boundary.
+constexpr int64_t kDecodeReportNs = 5'000'000'000;
+// UTF-8 plus-minus, so the source stays ASCII.
+constexpr const char* kPlusMinus = "\xC2\xB1";
+
+// Throughput of one request's own steps: total tokens over total time, with the sample SD of the per-step rates.
+struct SpeedMeter {
+    int64_t tokens = 0;
+    double ms = 0.0;
+    int samples = 0;
+    double mean_tps = 0.0;
+    double tps_m2 = 0.0;
+
+    void observe(int n, double elapsed_ms) {
+        if (n <= 0 || elapsed_ms <= 0.0)
+            return;
+        tokens += n;
+        ms += elapsed_ms;
+        ++samples;
+        const double tps = 1000.0 * double(n) / elapsed_ms;
+        const double delta = tps - mean_tps;
+        mean_tps += delta / double(samples);
+        tps_m2 += delta * (tps - mean_tps);
+    }
+
+    double tps() const { return ms > 0.0 ? 1000.0 * double(tokens) / ms : 0.0; }
+    double sd() const {
+        if (samples < 2)
+            return 0.0;
+        const double var = tps_m2 / double(samples - 1);
+        return var > 0.0 ? std::sqrt(var) : 0.0;
+    }
+};
+
+std::string speed_text(const SpeedMeter& meter) {
+    return std::format("{:.0f}{}{:.0f} t/s", meter.tps(), kPlusMinus, meter.sd());
+}
+
 struct Pending {
     Request request;
     std::shared_ptr<Channel> channel;
@@ -126,9 +165,40 @@ struct Sequence {
     // Speculative decoding.
     SuffixDrafter drafter;
     int mtp_slot = -1; // this sequence's MtpDraft chain, -1 when MTP is off
+    // Per-request speed reports.
+    SpeedMeter prefill_speed;
+    SpeedMeter decode_speed;
+    int64_t decode_report_ns = 0;
 
     bool prefilling() const { return n_done < n_prompt; }
 };
+
+void log_prefill(const Sequence& s) {
+    log_info("req {}: prefill {} ({}/{} tokens, {} cached, {:.1f} s)", s.id, speed_text(s.prefill_speed),
+             s.n_done - s.cached_tokens, s.n_prompt - s.cached_tokens, s.cached_tokens, s.prefill_speed.ms / 1000.0);
+}
+
+// Adds one decode step or speculative round and reports every 5 s of decode time.
+void note_decode(Sequence& s, int tokens, double elapsed_ms) {
+    s.decode_speed.observe(tokens, elapsed_ms);
+    const int64_t now = now_ns();
+    if (s.decode_report_ns == 0) {
+        s.decode_report_ns = now;
+        return;
+    }
+    if (now - s.decode_report_ns < kDecodeReportNs)
+        return;
+    s.decode_report_ns = now;
+    log_info("req {}: decode {} ({} tokens)", s.id, speed_text(s.decode_speed), s.decode_speed.tokens);
+}
+
+void log_decode_final(const Sequence& s, const char* state) {
+    if (s.decode_speed.samples == 0)
+        log_info("req {}: decode {}, n/a (0 tokens)", s.id, state);
+    else
+        log_info("req {}: decode {}, {} ({} tokens, {:.1f} s)", s.id, state, speed_text(s.decode_speed),
+                 s.decode_speed.tokens, s.decode_speed.ms / 1000.0);
+}
 
 struct PleReadAhead {
     bool valid = false;
@@ -1108,12 +1178,6 @@ Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed, 
     cur_prefill_tokens = chunk_tokens;
     cur_prefill_streamed = streamed;
     cur_prefill_split = split;
-    if (split) {
-        const size_t single = prefill_workspace_chunks(chunk_tokens, streamed, false);
-        log_info("engine: prefill pipeline: two {} token chunks on two streams, one layer apart ({} of {} pool chunks; "
-                 "{} unchunked)",
-                 chunk_tokens / 2, need, r0().chunk_pool->total_chunks(), single);
-    }
     record_snapshot();
     return {};
 }
@@ -1258,9 +1322,9 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
         }
     }
     record_snapshot();
-    log_info("elastic: grow kv {} -> {} pages ({} -> {} tokens), states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
-             old_pages, r0().kv->n_pages(), old_pages * kPageTokens, r0().kv->n_pages() * kPageTokens, old_slots,
-             r0().states->n_slots(), gib(int64_t(old_cache)), gib(int64_t(r0().moe->cache_bytes())));
+    log_info("elastic: kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB", old_pages * kPageTokens,
+             r0().kv->n_pages() * kPageTokens, old_slots, r0().states->n_slots(), gib(int64_t(old_cache)),
+             gib(int64_t(r0().moe->cache_bytes())));
     return true;
 }
 
@@ -1406,7 +1470,7 @@ void Engine::Impl::shrink_states_to_held() {
             fatal("elastic: StateSlots shrink failed: {}", st.error().message);
     }
     record_snapshot();
-    log_info("elastic: states {} -> {} slots (the highest held, cached tips moved to RAM)", old_slots, n_slots);
+    log_info("elastic: states {} -> {} slots", old_slots, n_slots);
 }
 
 // A state slot for a snapshot, or -1 when none can be had: snapshots are best effort.
@@ -1471,10 +1535,9 @@ void Engine::Impl::shrink_at_idle() {
         }
     }
     record_snapshot();
-    log_info("elastic: idle shrink kv {} -> {} pages ({} -> {} tokens), states {} -> {} slots, cache {:.2f} -> {:.2f} "
-             "GiB",
-             old_pages, r0().kv->n_pages(), old_pages * kPageTokens, r0().kv->n_pages() * kPageTokens, old_slots,
-             r0().states->n_slots(), gib(int64_t(old_cache)), gib(int64_t(r0().moe->cache_bytes())));
+    log_info("elastic: idle shrink kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
+             old_pages * kPageTokens, r0().kv->n_pages() * kPageTokens, old_slots, r0().states->n_slots(),
+             gib(int64_t(old_cache)), gib(int64_t(r0().moe->cache_bytes())));
 }
 
 std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t start, int32_t* out) const {
@@ -1509,6 +1572,12 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
                        .prompt_tokens = s.n_prompt,
                        .completion_tokens = s.n_generated,
                        .cached_tokens = s.cached_tokens});
+    if (s.n_generated > 0) {
+        if (reason == FinishReason::Stop || reason == FinishReason::Length)
+            log_decode_final(s, "finished");
+        else if (reason == FinishReason::Cancelled)
+            log_decode_final(s, "cancelled");
+    }
     // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
     size_t own_from = size_t(s.cached_tokens / kPageTokens);
     std::vector<int32_t> dups;
@@ -1598,7 +1667,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     if (s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
     if (hit.tokens > 0) {
-        const bool from_ram = !hit.host_pages.empty() || hit.snapshot_at == PageLocation::Host;
         if (!hit.host_pages.empty()) {
             std::vector<int32_t> pages;
             for (size_t i = 0; i < hit.host_pages.size(); ++i) {
@@ -1621,10 +1689,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
         } else {
             copy_state_slot(s.slot, hit.snapshot_slot);
         }
-        if (from_ram) {
-            log_info("prefix cache: restoring {} tokens from RAM ({} pages{})", hit.tokens, hit.host_pages.size(),
-                     hit.snapshot_at == PageLocation::Host ? " and the snapshot" : "");
-        }
     } else {
         reset_state_slot(s.slot);
     }
@@ -1645,6 +1709,7 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
 }
 
 void Engine::Impl::prefill_step(Sequence& s) {
+    const Stopwatch chunk_sw;
     const int64_t start = s.n_done;
     bool others_decoding = false;
     for (const Sequence& other : running) {
@@ -1743,6 +1808,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
         if (Status st = mtp->after_prefill(s.mtp_slot, step_plan, start, n, rts); !st)
             log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
     }
+    s.prefill_speed.observe(n, chunk_sw.elapsed_ms());
+    log_prefill(s);
     s.tip_written = s.tip_written || hook;
     if (last)
         take_token(s, ids.value()[0]);
@@ -1924,6 +1991,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         }
         if (use_mtp && s.mtp_slot >= 0)
             mtp->after_decode(s.mtp_slot, mtp_rts);
+        note_decode(s, 1, round_sw.elapsed_ms());
         ++s.n_done;
         take_token(s, ids.value()[0]);
         return;
@@ -1959,11 +2027,13 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     ++spec_rounds;
     spec_drafted += uint64_t(W - 1);
     spec_accepted += uint64_t(L - 1);
+    const double round_ms = round_sw.elapsed_ms();
     if (use_ngram) {
-        draft_policy.observe_cost(W, round_sw.elapsed_ms());
+        draft_policy.observe_cost(W, round_ms);
         if (from_ngram)
             draft_policy.observe_round(W - 1, L - 1, ngram_match);
     }
+    note_decode(s, L, round_ms);
 
     for (int j = 0; j < L && !s.done; ++j)
         take_token(s, spec_out_tokens_host[j]);
@@ -2006,6 +2076,7 @@ void Engine::Impl::decode_step() {
                                   .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
     }
     step_plan.tokens = step_tokens;
+    const Stopwatch step_sw;
     auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
     if (!ids) {
         log_error("engine: decode step failed: {}", ids.error().message);
@@ -2013,7 +2084,9 @@ void Engine::Impl::decode_step() {
             finish(*s, FinishReason::Error, ids.error().message);
         return;
     }
+    const double step_ms = step_sw.elapsed_ms();
     for (size_t i = 0; i < batch.size(); ++i) {
+        note_decode(*batch[i], 1, step_ms);
         ++batch[i]->n_done;
         if (use_mtp && batch[i]->mtp_slot >= 0)
             mtp->invalidate(batch[i]->mtp_slot);
@@ -2056,7 +2129,6 @@ void Engine::Impl::finish_all(const std::string& error) {
 }
 
 Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options) {
-    const Stopwatch timer;
     const EngineOptions& o = options;
     if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
         o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
@@ -2120,18 +2192,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             plan.budget = d_budget;
             engine_budget = d_eng;
         }
-        log_info("memory plan: VRAM budget {:.2f} GiB on device {}: total {:.2f} GiB minus --keep-free-vram-mib {} is "
-                 "{:.2f} GiB; the CUDA context takes {:.0f} MiB (measured: the free VRAM a second context takes); "
-                 "{:.2f} GiB was free after it, of which the driver grants {:.2f} GiB (measured, it keeps {:.0f} MiB); "
-                 "{}",
-                 gib(int64_t(d_budget)), d, gib(int64_t(d_total)), o.keep_free_vram_bytes >> 20,
-                 gib(int64_t(vram_by_reserve)), mib(int64_t(d_ctx)), gib(int64_t(d_free)), gib(int64_t(d_alloc)),
-                 mib(int64_t(d_free - d_alloc)),
-                 vram_by_reserve <= vram_by_free
-                     ? "the reserve bounds it"
-                     : std::format("free VRAM bounds it (context plus what the driver grants), {:.2f} GiB short (the "
-                                   "driver, other processes)",
-                                   gib(int64_t(vram_by_reserve - vram_by_free))));
+        log_info("memory plan: VRAM {:.2f} GiB (device {}), reserve {:.2f} GiB, budget {:.2f} GiB; context {:.2f} "
+                 "GiB, driver grants {:.2f} GiB; {}",
+                 gib(int64_t(d_total)), d, gib(int64_t(o.keep_free_vram_bytes)), gib(int64_t(d_budget)),
+                 gib(int64_t(d_ctx)), gib(int64_t(d_alloc)),
+                 vram_by_reserve <= vram_by_free ? "reserve bounds it"
+                                                 : std::format("free VRAM bounds it ({:.2f} GiB short)",
+                                                               gib(int64_t(vram_by_reserve - vram_by_free))));
     }
     const auto used = [&] {
         int64_t mx = 0;
@@ -2147,9 +2214,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           o.keep_free_ram_bytes >> 20, mib(int64_t(ram_total)));
     const uint64_t ram_budget = ram_total - o.keep_free_ram_bytes;
     plan.ram_budget = ram_budget;
-    log_info("memory plan: RAM budget {:.2f} GiB: total {:.2f} GiB minus --keep-free-ram-mib {}, capped by what is "
-             "available when the experts are pinned",
-             gib(int64_t(ram_budget)), gib(int64_t(ram_total)), o.keep_free_ram_bytes >> 20);
+    log_info("memory plan: RAM {:.2f} GiB, reserve {:.2f} GiB, budget {:.2f} GiB", gib(int64_t(ram_total)),
+             gib(int64_t(o.keep_free_ram_bytes)), gib(int64_t(ram_budget)));
 
     // 2. The model, its experts in pinned RAM and the PLE rows on disk.
     // Speculation is opt-in (--spec). Dumps are per-step, so they disable it; warn rather than surprise.
@@ -2213,10 +2279,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         // chunk at or above the floor fits the plan (the scheduler trims an odd prompt chunk to the even size).
         const int split_chunk = m.prefill_max_tokens % 2 == 0 ? m.prefill_max_tokens : m.prefill_max_tokens - 1;
         const bool split = m.r0().model->pipeline_capable(split_chunk, m.pipeline_min_tokens);
-        log_info("engine: prefill pipeline: chunks >= {} tokens run as two halves on two streams (measured crossover "
-                 "{} tokens at 1k/2k/4k; plan max chunk {}, context {}); {}",
-                 m.pipeline_min_tokens, kPrefillPipelineMinTokens, plan.max_chunk, est_max_context,
-                 split ? "enabled" : "never engages");
+        log_info("engine: prefill pipeline from {} tokens (max chunk {}, context {}): {}", m.pipeline_min_tokens,
+                 plan.max_chunk, est_max_context, split ? "enabled" : "never engages");
         // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
         // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
         // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
@@ -2236,9 +2300,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         const int io_threads = std::max(1, int(cpu.physical_core_cpus.size()));
         AM_TRY(RowStore rows, RowStore::open(*table, model.files()[size_t(table->file_index)], io_threads));
         m.ple_rows.emplace(std::move(rows));
-        log_info("engine: PLE rows read from disk by {} I/O threads (one per physical core, from CpuInfo), "
-                 "overlapped via stream memops (probe ok)",
-                 io_threads);
+        log_info("engine: PLE rows: {} I/O threads", io_threads);
     }
 
     const KvGeometry kvg = c.kv_geometry(kPageTokens, m.use_mtp);
@@ -2726,21 +2788,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             rk.store->bytes() > 0 ? double(rk.moe->cache_bytes()) / double(rk.store->bytes()) : 1.0;
         std::string pool_state;
         if (m.cpu_pools[r]) {
-            std::string core_list;
-            for (int core : m.cpu_pools[r]->cores()) {
-                if (!core_list.empty())
-                    core_list += ",";
-                core_list += std::to_string(core);
-            }
-            pool_state =
-                std::format("on ({} workers on cores [{}]; {})", m.cpu_pools[r]->n_threads(), core_list,
-                            cpu_force_pool && cpu_experts_fit ? "explicit --debug share"
-                                                              : "store exceeds the cache bound at the target context");
+            pool_state = std::format("on ({} workers{})", m.cpu_pools[r]->n_threads(),
+                                     cpu_force_pool && cpu_experts_fit ? ", --debug" : ", store > cache bound");
         } else {
             pool_state = std::format("off ({})", cpu_pool_off_reason);
         }
-        log_info("cpu offload rank {}/{}: store {:.2f} GiB, cache capacity bound {:.2f} GiB at target context {} "
-                 "tokens, residency {:.0f}%, pool {}",
+        log_info("cpu offload rank {}/{}: {:.2f} GiB store, {:.2f} GiB cache bound at {} tokens, {:.0f}% residency, "
+                 "pool {}",
                  r, m.ranks.size(), gib(int64_t(rk.store->bytes())), gib(cpu_cache_bound), cpu_target_context,
                  residency * 100.0, pool_state);
     }
@@ -2762,11 +2816,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             const HostProfile& hp = prof.value();
             m.host_profile.emplace(hp);
             tp_params = derive_initial_params(hp, init_residency, c.n_expert, c.n_expert_used);
-            log_info("host profile: PCIe Gen{} x{}, H2D {:.1f} GB/s ({:.0f} us/exp), CPU {} ({} workers, {} phys "
-                     "cores) {:.1f} GB/s ({:.0f} us/exp @1t, +{:.1f} us/tok), concurrent H2D {:.1f} + CPU {:.1f} GB/s",
+            log_info("host profile: PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, {:.1f} GB/s "
+                     "({:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",
                      hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa), hp.cpu_workers,
-                     hp.physical_cores, hp.cpu_gb_s, hp.cpu_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s,
-                     hp.concurrent_cpu_gb_s);
+                     hp.cpu_gb_s, hp.cpu_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s, hp.concurrent_cpu_gb_s);
         } else {
             log_warn("autotune: host probe skipped ({})", prof.error().message);
         }
@@ -2835,28 +2888,23 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.sync_all_streams();
 
     log_info(
-        "autotune: decode={}, routed prefill={}, stream cutoff={} tokens ({}, cache residency {:.0f}%)",
+        "autotune: decode {}, routed prefill {}, cutoff {} tokens ({}), cache residency {:.0f}%",
         o.decode_fetch_share
-            ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug decode-share)")
-                                            : std::format("split {:.2f} (--debug decode-share)", *o.decode_fetch_share))
+            ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug)")
+                                            : std::format("split {:.2f} (--debug)", *o.decode_fetch_share))
             : (m.tune_decode.load()
-                   ? std::format("online A/B seeded at {}", tp_params.decode_share
-                                                                ? std::format("split {:.2f}", *tp_params.decode_share)
-                                                                : std::string("plain"))
-                   : (m.has_cpu_pools() ? std::string("plain (autotune off)")
-                                        : std::string("plain (no CPU pool)"))),
+                   ? (tp_params.decode_share ? std::format("split {:.2f} (online)", *tp_params.decode_share)
+                                             : std::string("plain (online)"))
+                   : (m.has_cpu_pools() ? std::string("plain (autotune off)") : std::string("plain (no CPU pool)"))),
         o.routed_fetch_share
-            ? (*o.routed_fetch_share < 0.0f
-                   ? std::string("GPU-only (--debug routed-share)")
-                   : std::format("hybrid {:.2f} (--debug routed-share)", *o.routed_fetch_share))
+            ? (*o.routed_fetch_share < 0.0f ? std::string("GPU-only (--debug)")
+                                            : std::format("hybrid {:.2f} (--debug)", *o.routed_fetch_share))
             : (!run_probe || !m.host_profile
                    ? (m.has_cpu_pools() ? std::string("GPU-only (autotune off)")
                                         : std::string("GPU-only (no CPU pool)"))
-                   : (m.routed_use_cpu ? std::format("hybrid {:.2f} (from HostProfile)", *tp_params.routed_share)
-                                       : std::string("GPU-only (high cache residency)"))),
-        init_cutoff,
-        o.stream_cutoff ? "--debug stream-cutoff" : (m.tune_cutoff ? "online CutoffTuner" : "default, autotune off"),
-        init_residency * 100.0);
+                   : (m.routed_use_cpu ? std::format("hybrid {:.2f} (probe)", *tp_params.routed_share)
+                                       : std::string("GPU-only (high residency)"))),
+        init_cutoff, o.stream_cutoff ? "--debug" : (m.tune_cutoff ? "online" : "default"), init_residency * 100.0);
 
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
     const Stopwatch capture;
@@ -2877,89 +2925,55 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.left = engine_budget - used_final;
     m.record_snapshot();
 
-    log_info("engine: {} GPU(s), sequence cap {} ({}), max_context {} ({}, {} pages of {}, initial {} tokens), prefill "
-             "chunks of up to {} tokens (solo) / {} tokens (concurrent)",
-             tp_size, cap,
-             cap == o.max_seqs ? std::to_string(o.max_seqs)
-                               : std::format("lowered from {}: states and step buffers don't fit next to the cache "
-                                             "floor",
-                                             o.max_seqs),
-             plan.max_context, o.max_context > 0 ? "from --max-context" : "auto: largest fitting elastic pool",
-             max_pages, kPageTokens, plan.initial_kv_tokens, m.prefill_max_tokens, m.concurrent_max_chunk);
+    log_info("engine: {} GPU{}, {} sequences{}, context {} ({}), prefill chunk {} solo / {} concurrent", tp_size,
+             tp_size == 1 ? "" : "s", cap,
+             cap == o.max_seqs ? std::string() : std::format(" (lowered from {})", o.max_seqs), plan.max_context,
+             o.max_context > 0 ? "from --max-context" : "auto", m.prefill_max_tokens, m.concurrent_max_chunk);
     if (m.use_graphs)
-        log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s) ({}), "
-                 "captured in {:.0f} ms (valid across elastic resizes); prefill chunks run eagerly",
-                 cap, m.graph_buckets.size(), m.has_cpu_pools() ? "plain + CPU-split arms" : "plain arm", capture_ms);
+        log_info("engine: decode graphs 1..{} sequences x {} bucket{}, {:.0f} ms capture, {}; prefill eager", cap,
+                 m.graph_buckets.size(), m.graph_buckets.size() == 1 ? "" : "s", capture_ms,
+                 m.has_cpu_pools() ? "plain + CPU-split" : "plain");
     else
-        log_info("engine: decode steps run eagerly ({})",
-                 o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
-    log_info("memory plan: CUDA context {:.2f} GiB (measured, see the budget)", gib(int64_t(plan.context)));
-    log_info("memory plan: dense weights {:.2f} GiB/GPU (the model's dense tensors)", gib(int64_t(plan.dense)));
-    log_info("memory plan: fixed decode workspace {:.0f} MiB (step buffers for up to {} sequences at context {}: "
-             "{:.0f} MiB; expert tables and decode scratch {:.0f} MiB; sampler {:.0f} MiB; P2P {:.0f} MiB; prefill "
-             "workspace is elastic)",
-             mib(int64_t(plan.workspace)), cap, plan.max_context, mib(int64_t(m.r0().model->fixed_step_bytes())),
-             mib(int64_t(m.r0().moe->scratch_bytes())), mib(int64_t(m.sampler_dev->bytes())), mib(int64_t(p2p_bytes)));
-    if (m.use_graphs)
-        log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
-                 mib(int64_t(plan.graphs)));
-    log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} chunks of {} MiB, sized after {:.0f} ms warm-up):",
-             gib(int64_t(plan.elastic_pool)), m.r0().chunk_pool->total_chunks(), unit >> 20, warm_ms);
-    log_info("memory plan:   KV {:.2f} GiB/GPU mapped ({} / {} tokens, {} / {} pages x {} QSA layers)",
-             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, m.initial_kv_pages, max_pages,
-             kvg.n_attn_layers);
-    log_info("memory plan:   states {:.2f} GiB/GPU mapped (1 / {} slots x {:.1f} MiB)", gib(int64_t(plan.states)),
-             max_slots, mib(int64_t(m.r0().states->bytes_per_slot())));
-    log_info("memory plan:   expert cache {:.2f} GiB/GPU logical, {:.2f} GiB/GPU mapped ({}; floor {:.2f} GiB); {} "
-             "chunks free",
+        log_info("engine: decode eager ({})", o.decode_graphs ? "dump syncs in-step" : "--debug graphs=off");
+    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, workspace {:.0f} MiB, graphs {:.0f} MiB",
+             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), mib(int64_t(plan.workspace)),
+             mib(int64_t(plan.graphs)));
+    log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} x {} MiB, sized after {:.0f} ms warm-up): KV {:.2f} GiB "
+             "mapped ({}/{} tokens), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
+             "mapped ({}, floor {:.2f} GiB), {} chunks free",
+             gib(int64_t(plan.elastic_pool)), m.r0().chunk_pool->total_chunks(), unit >> 20, warm_ms,
+             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, gib(int64_t(plan.states)), max_slots,
              gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
-             o.cache_bytes > 0 ? "capped by --debug cache-mib" : "reclaims all remaining chunks",
-             gib(int64_t(plan.cache_floor)), m.r0().chunk_pool->free_chunks());
-    log_info("memory plan: unaccounted {:.0f} MiB (measured use minus the regions: kernel local memory, allocation "
-             "rounding); {:.0f} MiB of the budget left free",
-             mib(plan.unaccounted), mib(plan.left));
+             o.cache_bytes > 0 ? "capped by --debug cache-mib" : "all remaining chunks", gib(int64_t(plan.cache_floor)),
+             m.r0().chunk_pool->free_chunks());
+    log_info("memory plan: unaccounted {:.0f} MiB, {:.0f} MiB free", mib(plan.unaccounted), mib(plan.left));
     if (m.cache) {
-        const MoeCacheStats stats = m.r0().moe->stats(m.r0().stream->get());
-        int expert_slots = 0;
-        for (const MoeCacheStats::Pool& pool : stats.pools)
-            expert_slots += pool.slots;
-        const double slot_bytes = expert_slots > 0 ? double(m.r0().moe->cache_bytes()) / expert_slots : 0.0;
-        log_info("prefix cache: one snapshot per request at its turn edge (the last page boundary {} "
-                 "tokens or more before the prompt end), {} B ({:.1f} MiB/GPU) = {:.1f} expert slots of {:.2f} MiB "
-                 "(the cache's mean); conversation tips stay in VRAM until a request needs the memory, older snapshots "
-                 "live in RAM at least {} tokens apart",
-                 PrefixCache::kTurnEdgeMargin, m.r0().states->bytes_per_slot(),
-                 mib(int64_t(m.r0().states->bytes_per_slot())),
-                 slot_bytes > 0.0 ? double(m.r0().states->bytes_per_slot()) / slot_bytes : 0.0,
-                 slot_bytes / double(1 << 20), o.older_snapshot_spacing);
-        log_info("prefix cache: RAM tier {:.2f} GiB (the RAM budget {:.2f} GiB minus {:.2f} GiB of pinned experts, "
-                 "capped by available RAM), pinned memory in blocks of {:.1f} MiB pinned on first use",
-                 gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)), gib(int64_t(plan.ram_pinned)),
+        log_info("prefix cache: snapshot per request at turn edge (>= {} tokens), {:.1f} MiB/GPU; older snapshots in "
+                 "RAM, >= {} tokens apart",
+                 PrefixCache::kTurnEdgeMargin, mib(int64_t(m.r0().states->bytes_per_slot())), o.older_snapshot_spacing);
+        log_info("prefix cache: RAM tier {:.2f} GiB of {:.2f} GiB budget, {:.1f} MiB blocks pinned on first use",
+                 gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)),
                  mib(int64_t(m.r0().host_tier->block_bytes())));
     } else {
         log_info("prefix cache: off (--debug prefix-cache=off)");
     }
     if (m.verify_max_w > 1) {
-        log_info("speculative decoding: MTP={}, n-gram={} (max verify width W={}, verify scratch {:.0f} "
-                 "MiB/GPU)",
-                 m.use_mtp ? std::format("on (--spec-mtp-n-max {}, W={})", m.mtp_k, m.mtp_k + 1) : std::string("off"),
-                 m.use_ngram ? std::format("on (max {} drafts, adaptive DraftPolicy)", kMaxNgramDraft)
-                             : std::string("off"),
-                 m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
+        log_info("speculative decoding: MTP {}, n-gram {}, W={}, scratch {:.0f} MiB/GPU",
+                 m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
+                 m.use_ngram ? std::format("on (max {} drafts)", kMaxNgramDraft) : std::string("off"), m.verify_max_w,
+                 mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");
     }
     if (use_kv_tier) {
-        log_info("KV RAM tier: on ({}, {:.2f} GiB pinned host K/V per GPU, {:.0f} MiB VRAM block cache = "
-                 "{} blocks x {} tok/layer)",
-                 o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto: target context exceeds VRAM KV",
-                 gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())),
-                 kKvTierCacheBlocks, c.index_compress_ratio);
+        log_info(
+            "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
+            o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
+            gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())), kKvTierCacheBlocks,
+            c.index_compress_ratio);
     } else {
-        log_info("KV RAM tier: off ({})",
-                 o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto: target context fits VRAM KV");
+        log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
     }
-    log_info("engine: ready in {:.0f} ms", timer.elapsed_ms());
     return Engine(std::move(impl));
 }
 

@@ -1225,7 +1225,6 @@ void copy_tiled_rows(std::byte* dst, const std::byte* src, uint64_t row_b, int64
 Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int tp_size, bool load_mtp) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("Qwen4::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
-    const Stopwatch timer;
     auto impl = std::make_unique<Impl>();
     impl->device = device;
     impl->tp_rank = tp_rank;
@@ -1484,10 +1483,8 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
              "heads x {}",
              tp_tag, lc.n_expert, lc.n_expert_used, lc.expert_ffn, lc.shared_ffn, lc.n_head, lc.n_head_kv,
              lc.head_dim, lc.ssm_n_v_head, lc.ssm_n_k_head, lc.ssm_state);
-    log_info("model{}: {} dense tensors, {} B ({:.2f} GiB) in VRAM on device {}, uploaded in {:.0f} ms ({:.1f} GB/s); "
-             "load {:.0f} ms",
-             tp_tag, dense.size(), tensor_bytes, gib(tensor_bytes), device, upload_ms,
-             double(tensor_bytes) / (upload_ms * 1e6), timer.elapsed_ms());
+    log_info("model{}: {:.2f} GiB dense on GPU {}, {:.0f} ms ({:.1f} GB/s)", tp_tag, gib(tensor_bytes), device,
+             upload_ms, double(tensor_bytes) / (upload_ms * 1e6));
     return Qwen4(std::move(impl));
 }
 

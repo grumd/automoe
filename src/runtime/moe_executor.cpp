@@ -669,10 +669,9 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
     // PCIe 4.0 x8), so every SM gets one; the blocks share whatever the call misses.
     impl->fetch_blocks = gpu::current_device_info().sm_count;
 
-    log_info("expert cache: {} B ({:.2f} GiB) requested, {} B ({:.2f} GiB) in {} pools ({:.2f} GiB mapped), split by "
-             "layer count; floor {} B ({:.2f} GiB); fixed tables and decode scratch {:.0f} MiB",
-             initial_cache_bytes, gib(initial_cache_bytes), impl->cache_bytes, gib(impl->cache_bytes), lay.plans.size(),
-             gib(needed_chunks * impl->chunk_bytes), cache_floor_from_plans(lay.plans),
+    log_info("expert cache: {:.2f} GiB requested / {:.2f} GiB actual in {} pools ({:.2f} GiB mapped), floor {:.2f} "
+             "GiB, tables/scratch {:.0f} MiB",
+             gib(initial_cache_bytes), gib(impl->cache_bytes), lay.plans.size(), gib(needed_chunks * impl->chunk_bytes),
              gib(cache_floor_from_plans(lay.plans)), double(lay.total) / double(1 << 20));
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
         const MoeExecutor::Impl::Pool& pool = impl->pools[pi];
@@ -682,9 +681,6 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                  lay.plans[pi].slot_bytes, gib(uint64_t(pool.n_slots) * lay.plans[pi].slot_bytes),
                  100.0 * double(pool.n_slots) / double(experts), experts);
     }
-    log_info("expert cache: misses are fetched by {} blocks of 256 threads, one per SM (from the device); "
-             "streamed prefill cutoff {} tokens (2-layer double buffer {:.0f} MiB elastic)",
-             impl->fetch_blocks, impl->stream_cutoff, double(2 * stream_layer) / double(1 << 20));
     return impl;
 }
 

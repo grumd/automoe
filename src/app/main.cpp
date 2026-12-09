@@ -301,8 +301,8 @@ int run(int argc, char** argv) {
 
     am::log_info("automoe {}", AUTOMOE_VERSION);
     const am::CpuInfo cpu = am::detect_cpu();
-    am::log_info("cpu: {}, isa {} (detected at run time), {} logical cpus, {} physical cores, L3 {} MiB", cpu.name,
-                 am::cpu_isa_name(cpu.isa), cpu.logical_cpus, cpu.physical_core_cpus.size(), cpu.l3_bytes >> 20);
+    am::log_info("cpu: {}, {}, {} cpus, {} cores, L3 {} MiB", cpu.name, am::cpu_isa_name(cpu.isa), cpu.logical_cpus,
+                 cpu.physical_core_cpus.size(), cpu.l3_bytes >> 20);
     am::Result<std::vector<am::gpu::DeviceInfo>> devices = am::gpu::list_devices();
     if (!devices) {
         am::log_error("{}", devices.error().message);
@@ -314,21 +314,18 @@ int run(int argc, char** argv) {
             return 1;
         }
         const am::gpu::DeviceInfo& d = devices.value()[size_t(g)];
-        am::log_info("gpu {}: {}, SM {}.{}, {} SMs, {} MiB VRAM, {} now (idle links train down), {} max, bus {}", g,
-                     d.name, d.cc_major, d.cc_minor, d.sm_count, d.vram_total >> 20,
+        am::log_info("gpu {}: {}, SM {}.{}, {} SMs, {:.1f} GiB VRAM, {} (max {}), {}", g, d.name, d.cc_major,
+                     d.cc_minor, d.sm_count, double(d.vram_total) / double(1ll << 30),
                      link(am::gpu::read_link_now(d.pci_bus_id)), link(d.link_max), d.pci_bus_id);
     }
     am::log_info("budgets: --keep-free-vram-mib {} ({}), --keep-free-ram-mib {} ({})", cli.keep_free_vram.mib,
                  source(cli.keep_free_vram), cli.keep_free_ram.mib, source(cli.keep_free_ram));
 
-    const am::Stopwatch open_timer;
     am::Result<am::GgufModel> model = am::GgufModel::open(cli.models);
     if (!model) {
         am::log_error("{}", model.error().message);
         return 1;
     }
-    const double open_ms = open_timer.elapsed_ms();
-    const am::Stopwatch text_timer;
     am::Result<am::Tokenizer> tokenizer = am::Tokenizer::from_gguf(model.value());
     if (!tokenizer) {
         am::log_error("{}", tokenizer.error().message);
@@ -339,9 +336,7 @@ int run(int argc, char** argv) {
         am::log_error("{}", chat_template.error().message);
         return 1;
     }
-    const double text_ms = text_timer.elapsed_ms();
 
-    const am::Stopwatch engine_timer;
     am::Result<am::Engine> engine =
         am::Engine::create(model.value(), {.device = cli.gpus.front(),
                                            .devices = cli.gpus,
@@ -368,24 +363,20 @@ int run(int argc, char** argv) {
         am::log_error("{}", engine.error().message);
         return 1;
     }
-    const double engine_ms = engine_timer.elapsed_ms();
-
     am::ServeOptions options{.host = cli.host,
                              .port = cli.port,
                              .model_id = std::filesystem::path(cli.models.front()).filename().string(),
                              .sampling = am::sampling_defaults(model.value())};
     const am::kernels::SamplingParams& s = options.sampling;
-    am::log_info("sampling defaults for fields a request leaves out: temperature {}, top_k {}, top_p {}, min_p {} "
-                 "(the GGUF's general.sampling.* where set, else llama.cpp's defaults)",
-                 s.temperature, s.top_k, s.top_p, s.min_p);
+    am::log_info("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}", s.temperature, s.top_k, s.top_p,
+                 s.min_p);
     am::Result<std::unique_ptr<am::Server>> server =
         am::Server::bind(engine.value(), tokenizer.value(), chat_template.value(), std::move(options));
     if (!server) {
         am::log_error("{}", server.error().message);
         return 1;
     }
-    am::log_info("startup: {:.0f} ms (GGUF open {:.0f} ms, tokenizer and chat template {:.0f} ms, engine {:.0f} ms)",
-                 startup.elapsed_ms(), open_ms, text_ms, engine_ms);
+    am::log_info("startup: {:.0f} ms", startup.elapsed_ms());
     am::log_info("listening on http://{}:{}", cli.host, server.value()->port());
 
     am::Server& srv = *server.value();

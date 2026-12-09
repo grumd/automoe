@@ -11,9 +11,6 @@
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
 
-#include <format>
-#include <string>
-
 namespace am::kernels {
 
 namespace {
@@ -463,45 +460,6 @@ MmvqPlan mmvq_plan(QuantType type, int ncols_dst, int64_t n_in) {
     default:
         fatal("mmvq_plan: no kernel for this quant type");
     }
-}
-
-void mmvq_log_plan() {
-    // The two row-length thresholds per type, at the plan's warp count for one token: one warp's K pass, and the whole
-    // block's.
-    const auto passes = [](QuantType type, int warps) {
-        switch (type) {
-#define AM_MMVQ_PASSES_CASE_(name)                                                                                     \
-    case QuantType::name: {                                                                                            \
-        using T = QuantTraits<QuantType::name>;                                                                        \
-        const int blocks = T::vdr_mmvq * WARP_SIZE / T::qi;                                                            \
-        return std::pair{blocks * T::qk, warps * blocks * T::qk};                                                      \
-    }
-            AM_GPU_QUANT_TYPES(AM_MMVQ_PASSES_CASE_)
-#undef AM_MMVQ_PASSES_CASE_
-        default:
-            return std::pair{0, 0};
-        }
-    };
-    std::string warp_values, block_values;
-    const mmvq_parameter_table_id table = current_table_id();
-    constexpr QuantType kTypes[] = {
-#define AM_TYPE_(name) QuantType::name,
-        AM_GPU_QUANT_TYPES(AM_TYPE_)
-#undef AM_TYPE_
-    };
-    for (const QuantType type : kTypes) {
-        const auto [warp, block] = passes(type, calc_nwarps(type, 1, table));
-        if (!warp_values.empty()) {
-            warp_values += ", ";
-            block_values += ", ";
-        }
-        warp_values += std::format("{} {}", quant_info(type)->name, warp);
-        block_values += std::format("{} {}", quant_info(type)->name, block);
-    }
-    log_info("kernels: mmvq keeps one row per block and splits the row's K across the block's warps, except at one "
-             "token: a row one warp's K pass spans takes one row per warp ({} values), a row one block pass spans takes "
-             "two rows per block ({} values), and a longer row keeps one row per block",
-             warp_values, block_values);
 }
 
 void mul_mat_vec_q(const MmvqArgs& args, cudaStream_t stream, MmvqPlan plan) {

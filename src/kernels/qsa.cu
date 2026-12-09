@@ -1177,11 +1177,7 @@ Status qsa_init() {
         const gpu::KernelOccupancy occ =
             gpu::kernel_occupancy(reinterpret_cast<const void*>(&k_qsa_indexer_score<128>), kScoreBlockSize, 0);
         const int ctas = std::min(kScoreCtasPerSm, std::max(1, occ.blocks_per_sm));
-        log_info("kernels: QSA indexer scores {} tokens x {} pooled blocks per CTA (one warp per token, two whole "
-                 "dots per lane, {} B smem): {} block(s)/SM, so the launch grid is {} CTAs/SM x {} SMs, bounded by "
-                 "n_tokens and the device n_visible",
-                 kScoreTokens, kScoreBlocks, occ.static_smem, occ.blocks_per_sm, ctas,
-                 gpu::current_device_info().sm_count);
+        log_info("kernels: QSA indexer {} tokens x {} blocks/CTA, {} CTAs/SM", kScoreTokens, kScoreBlocks, ctas);
     });
     return {};
 }
