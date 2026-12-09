@@ -49,3 +49,6 @@ Configure uses `AUTOMOE_TEST_LLAMA_CPP` automatically when it is set (`cmake/ora
 `tests/oracle/ggml_oracle.h` runs one ggml op on the CUDA backend from host arrays and quantizes with ggml's reference code; later kernel tasks reuse it.
 
 `kernels_matmul_bench` (built with the oracle, not registered with ctest) times the matmuls against ggml: `flock /tmp/automoe-gpu.lock build/release/bin/kernels_matmul_bench`.
+
+`sampler_bench` (not registered with ctest) times `sample_tokens` / `sample_draft` / `sample_greedy` for one sequence at the model's vocabulary over the sampling parameter combinations a request uses: `flock /tmp/automoe-gpu.lock build/release/bin/sampler_bench` (`--vocab N`, `--peak LOGIT`, `--json`). It warms the GPU for ~1.5 s per case because it idles at its base clock between runs.
+
