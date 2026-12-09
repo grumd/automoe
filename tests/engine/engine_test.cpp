@@ -662,8 +662,12 @@ TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk 
 TEST_CASE("engine: plain and CPU-split decode graphs switch without re-capture") {
     TinyFixture fx;
     const std::vector<int32_t> prompt = prompt_of(32, 19);
+    // Cache at the floor so the fit test creates the CPU pool on this otherwise fully resident
+    // tiny model; uncapped it would (correctly) create none and there would be no split arm to switch to.
+    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
 
-    Running r(fx.create({.max_seqs = 2, .max_context = 256, .decode_graphs = true, .decode_fetch_share = -1.0f}));
+    Running r(fx.create(
+        {.max_seqs = 2, .max_context = 256, .cache_bytes = floor, .decode_graphs = true, .decode_fetch_share = -1.0f}));
     const uint64_t captures_after_init = am::gpu::Graph::capture_count();
 
     // Plain arm.
@@ -692,14 +696,47 @@ TEST_CASE("engine: auto-tuner explores decode share without graph re-capture") {
     TinyFixture fx;
     const std::vector<int32_t> prompt = prompt_of(32, 23);
 
+    // Cache at the floor so a CPU pool exists for the probe/tuner (fit test); uncapped tiny is
+    // fully resident and would have no pool to tune.
+    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
     // Run 40 decode steps so ShareTuner executes multiple 8-step blocks and switches arms cleanly.
-    Running r(fx.create({.max_seqs = 2, .max_context = 256, .decode_graphs = true, .autotune = true}));
+    Running r(
+        fx.create({.max_seqs = 2, .max_context = 256, .cache_bytes = floor, .decode_graphs = true, .autotune = true}));
     const uint64_t captures_after_init = am::gpu::Graph::capture_count();
 
     const Output out = collect(*r.submit(greedy(prompt, 40)));
     CHECK(out.finish.reason == am::FinishReason::Length);
     CHECK(out.tokens.size() == 40);
     CHECK(am::gpu::Graph::capture_count() == captures_after_init);
+}
+
+TEST_CASE("engine: a fully resident model creates no CPU pool or split graphs") {
+    TinyFixture fx;
+    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
+    const std::vector<int32_t> prompt = prompt_of(32, 24);
+
+    // Uncapped tiny model: the whole store fits at the target context, so no pool is created and only the
+    // plain graph arm is captured (in warm-up and again for the permanent executors).
+    const uint64_t before_uncapped = am::gpu::Graph::capture_count();
+    const Output plain_out = [&] {
+        Running r(fx.create({.max_seqs = 2, .max_context = 256, .decode_graphs = true, .autotune = false}));
+        return collect(*r.submit(greedy(prompt, 8)));
+    }();
+    const uint64_t uncapped_dCaptures = am::gpu::Graph::capture_count() - before_uncapped;
+    CHECK(plain_out.finish.reason == am::FinishReason::Length);
+
+    // The same model capped at the cache floor does not fit, so a pool is created and the split arm is
+    // captured as well: strictly more captures, and the plain-plan tokens are unchanged.
+    const uint64_t before_capped = am::gpu::Graph::capture_count();
+    const Output capped_out = [&] {
+        Running r(fx.create(
+            {.max_seqs = 2, .max_context = 256, .cache_bytes = floor, .decode_graphs = true, .autotune = false}));
+        return collect(*r.submit(greedy(prompt, 8)));
+    }();
+    const uint64_t capped_dCaptures = am::gpu::Graph::capture_count() - before_capped;
+    CHECK(capped_out.finish.reason == am::FinishReason::Length);
+    CHECK(capped_dCaptures > uncapped_dCaptures);
+    CHECK(capped_out.tokens == plain_out.tokens);
 }
 
 // Prefix cache.

@@ -822,6 +822,100 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
     CHECK(misses(exec.stats(stream.get())) == misses_before_check);
 }
 
+TEST_CASE("two TP-sliced stores + two pools: each pool reads its own shard") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 512;
+    constexpr int n_expert = 24, top_k = 2, max_tokens = 8;
+
+    Banks banks(3);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 1200);
+    const CpuInfo cpu = detect_cpu();
+    REQUIRE(cpu.physical_core_cpus.size() >= 3);
+    ExpertStore store0 = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget(), 0, 2));
+    ExpertStore store1 = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget(), 1, 2));
+    CHECK(store0.bytes() == store1.bytes());
+
+    // The shards really differ: a byte checksum over each rank's down bank must disagree.
+    const auto bank_checksum = [](const ExpertStore& store) {
+        const ExpertStore::LayerBanks& b = store.host_banks(0);
+        const auto* p = static_cast<const uint8_t*>(b.down.data);
+        uint64_t sum = 0;
+        for (size_t i = 0; i < b.down.matrix_bytes * size_t(b.down.n_matrices); ++i)
+            sum += p[i];
+        return sum;
+    };
+    CHECK(bank_checksum(store0) != bank_checksum(store1));
+
+    // Disjoint explicit core lanes (the engine partition contract), copied by each pool.
+    const std::vector<int> lane0{cpu.physical_core_cpus[1]};
+    const std::vector<int> lane1{cpu.physical_core_cpus[2]};
+    CpuMoePool pool0 = must(CpuMoePool::create(store0, cpu, /*n_threads=*/0, max_tokens, lane0));
+    CpuMoePool pool1 = must(CpuMoePool::create(store1, cpu, /*n_threads=*/0, max_tokens, lane1));
+    CHECK(pool0.n_threads() == 1);
+    CHECK(pool1.n_threads() == 1);
+    REQUIRE(pool0.cores().size() == 1);
+    REQUIRE(pool1.cores().size() == 1);
+    CHECK(pool0.cores()[0] == lane0[0]);
+    CHECK(pool1.cores()[0] == lane1[0]);
+    CHECK(pool0.cores()[0] != pool1.cores()[0]);
+
+    constexpr int64_t T = 4;
+    std::mt19937 rng(777);
+    const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+    const std::vector<float> hx = random_floats(size_t(T * n_embd), 4242);
+    std::vector<float> hw(size_t(T * top_k));
+    for (size_t i = 0; i < hw.size(); ++i)
+        hw[i] = 0.05f + 0.1f * float(i % size_t(top_k));
+
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    gpu::copy_async(in.x.data(), hx.data(), hx.size() * sizeof(float), stream);
+    gpu::copy_async(in.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    gpu::copy_async(in.w.data(), hw.data(), hw.size() * sizeof(float), stream);
+    stream.sync();
+
+    auto rel_rms = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = double(got[i]) - double(ref[i]);
+            d2 += d * d;
+            r2 += double(ref[i]) * double(ref[i]);
+        }
+        return r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+    };
+
+    const std::vector<float> ref0 = oracle(store0.host_banks(0), in, T, false, stream);
+    const std::vector<float> ref1 = oracle(store1.host_banks(0), in, T, false, stream);
+    CHECK(rel_rms(ref0, ref1) > 0.08);
+
+    // Each pool's synchronous compute matches its own shard's oracle (and not the other's).
+    std::vector<float> out0(size_t(T * n_embd)), out1(size_t(T * n_embd));
+    pool0.run_layer_sync(0, hx.data(), ids.data(), hw.data(), int(T), out0.data());
+    pool1.run_layer_sync(0, hx.data(), ids.data(), hw.data(), int(T), out1.data());
+    CHECK(rel_rms(out0, ref0) <= 0.08);
+    CHECK(rel_rms(out1, ref1) <= 0.08);
+    CHECK(rel_rms(out0, ref1) > 0.08);
+    CHECK(rel_rms(out1, ref0) > 0.08);
+    CHECK(rel_rms(out0, out1) > 0.08);
+
+    // Executor-level: each pool attached to its own executor at share 0 (all routes on CPU) likewise
+    // matches only its own shard. A wrong-shard attach would be caught by the cross checks above.
+    uint64_t seq = 0;
+    for (const auto& [store, pool, ref] : std::vector<std::tuple<ExpertStore*, CpuMoePool*, const std::vector<float>*>>{
+             {&store0, &pool0, &ref0}, {&store1, &pool1, &ref1}}) {
+        MoeExecutor exec = must(MoeExecutor::create(*store, 0, max_tokens, MoeExecutor::cache_floor_bytes(*store)));
+        must(exec.attach_cpu_pool(pool));
+        exec.set_decode_fetch_share(0.0f, stream.get());
+        exec.set_decode_use_cpu(true);
+        stream.sync();
+        exec.begin_decode_step(++seq, /*use_cpu=*/true);
+        const std::vector<float> got = run(exec, 0, in, T, false, n_embd, stream);
+        exec.end_decode_step();
+        CHECK(rel_rms(got, *ref) <= 0.08);
+    }
+}
+
 TEST_CASE("tuner: probe_host measures H2D and CPU bandwidth on the host") {
     gpu::set_device(0);
     must(kernels::init());

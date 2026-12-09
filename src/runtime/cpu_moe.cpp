@@ -451,7 +451,8 @@ CpuMoePool::CpuMoePool(CpuMoePool&&) noexcept = default;
 CpuMoePool& CpuMoePool::operator=(CpuMoePool&&) noexcept = default;
 CpuMoePool::~CpuMoePool() = default;
 
-Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& cpu, int n_threads, int max_tokens) {
+Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& cpu, int n_threads, int max_tokens,
+                                      std::span<const int> cores) {
     if (max_tokens < 1)
         return make_error("CpuMoePool::create: max_tokens {} must be >= 1", max_tokens);
 
@@ -479,7 +480,8 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
     }
 
     const int phys = std::max(1, int(cpu.physical_core_cpus.size()));
-    const int chosen = n_threads > 0 ? std::min(n_threads, phys) : std::max(1, phys - 1);
+    const int chosen = !cores.empty() ? (n_threads > 0 ? std::min(n_threads, int(cores.size())) : int(cores.size()))
+                                      : (n_threads > 0 ? std::min(n_threads, phys) : std::max(1, phys - 1));
 
     auto impl = std::make_unique<Impl>();
     impl->store = &store;
@@ -489,8 +491,11 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
     impl->max_embd = max_embd;
     impl->max_ff = max_ff;
 
-    // Assign physical cores from the back so core 0 stays free for the engine thread.
-    if (!cpu.physical_core_cpus.empty()) {
+    if (!cores.empty()) {
+        // The caller owns the partition (e.g. one lane per TP rank); copy the chosen prefix so it may free its set.
+        impl->core_ids.assign(cores.begin(), cores.begin() + chosen);
+    } else if (!cpu.physical_core_cpus.empty()) {
+        // Assign physical cores from the back so core 0 stays free for the engine thread.
         impl->core_ids.reserve(size_t(chosen));
         for (int i = 0; i < chosen; ++i) {
             const size_t idx = cpu.physical_core_cpus.size() - 1 - size_t(i);
@@ -532,6 +537,10 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
 
 int CpuMoePool::n_threads() const {
     return impl_->n_threads;
+}
+
+std::span<const int> CpuMoePool::cores() const {
+    return impl_->core_ids;
 }
 
 CpuIsa CpuMoePool::isa() const {

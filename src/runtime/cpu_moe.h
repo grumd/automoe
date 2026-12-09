@@ -19,12 +19,19 @@ class CpuMoePool {
 public:
     // Creates a pool over `store`'s pinned host expert banks. `store` must outlive the pool.
     // `n_threads <= 0` chooses max(1, physical_cores - 1), leaving one physical core for the engine thread.
-    static Result<CpuMoePool> create(const ExpertStore& store, const CpuInfo& cpu, int n_threads, int max_tokens);
+    // `cores` is the explicit set of physical core ids the pool may pin (copied); with a non-empty set,
+    // `n_threads <= 0` uses the whole set and a positive `n_threads` is clamped to the set size. An empty
+    // set keeps the default above (workers pinned from the back of the physical cores, core 0 free).
+    static Result<CpuMoePool> create(const ExpertStore& store, const CpuInfo& cpu, int n_threads, int max_tokens,
+                                     std::span<const int> cores = {});
     CpuMoePool(CpuMoePool&&) noexcept;
     CpuMoePool& operator=(CpuMoePool&&) noexcept;
     ~CpuMoePool();
 
     int n_threads() const;
+    // The physical core ids the workers are pinned to, in worker order (coordinator first); empty when the
+    // host reports no physical cores.
+    std::span<const int> cores() const;
     CpuIsa isa() const;
 
     // Binds the mapped-pinned mailbox and per-layer done doorbells for GPU-driven hybrid decode steps.
