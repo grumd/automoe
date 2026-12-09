@@ -30,13 +30,19 @@ TEST_CASE("tuner: derive_initial_params picks plain at high residency and hybrid
         .pcie = {.gen = 4, .width = 8},
     };
 
-    // High residency (80%): plain decode and GPU-only routed prefill.
-    const am::TunedParams high = am::derive_initial_params(host, 0.80, 128, 4);
+    // High residency (90%, above the 0.85 knee): plain decode and GPU-only routed prefill.
+    const am::TunedParams high = am::derive_initial_params(host, 0.90, 128, 4);
     CHECK(high.cpu_workers == 7);
     CHECK(!high.decode_share.has_value());
     CHECK(!high.routed_share.has_value());
     CHECK(high.stream_cutoff >= 512);
     CHECK(high.stream_cutoff <= 4096);
+
+    // Just below the knee (80%): hybrid is seeded and ShareTuner can still fall back to plain. The old 70%
+    // cutoff seeded this plain, which left a non-fitting ~72% config (2x 10 GB) unprobed forever.
+    const am::TunedParams knee = am::derive_initial_params(host, 0.80, 128, 4);
+    CHECK(knee.decode_share.has_value());
+    CHECK(knee.routed_share.has_value());
 
     // Low residency (25%): hybrid decode and hybrid routed prefill.
     const am::TunedParams low = am::derive_initial_params(host, 0.25, 128, 4);

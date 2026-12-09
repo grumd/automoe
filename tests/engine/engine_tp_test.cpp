@@ -138,3 +138,77 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     t1.join();
     t2.join();
 }
+
+TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybrid and plain") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+
+    // The cache floor forces the residency fit test to create a pool on every rank: the tiny
+    // store does not fit in a one-layer-per-pool cache. Uncapped it is fully resident and gets no pool.
+    const uint64_t floor = [&] {
+        am::Engine probe = must(am::Engine::create(
+            gguf, {.device = 0, .max_seqs = 2, .max_context = 512, .max_chunk = 128, .autotune = false}));
+        return probe.memory_plan().cache_floor;
+    }();
+
+    const am::EngineOptions base{.device = 0,
+                                 .max_seqs = 2,
+                                 .max_context = 512,
+                                 .max_chunk = 128,
+                                 .cache_bytes = floor,
+                                 .decode_graphs = true,
+                                 .autotune = false,
+                                 .decode_fetch_share = 0.5f,
+                                 .probe_min_h2d_s = 0.0,
+                                 .prefix_cache = false};
+    am::EngineOptions hybrid2 = base;
+    hybrid2.devices = {0, 1};
+    am::EngineOptions plain1 = base;
+    plain1.decode_fetch_share = -1.0f;
+    am::EngineOptions plain2 = plain1;
+    plain2.devices = {0, 1};
+
+    am::Engine eng_h1 = must(am::Engine::create(gguf, base));
+    am::Engine eng_h2 = must(am::Engine::create(gguf, hybrid2));
+    am::Engine eng_p1 = must(am::Engine::create(gguf, plain1));
+    am::Engine eng_p2 = must(am::Engine::create(gguf, plain2));
+    std::thread th1([&] { eng_h1.run(); });
+    std::thread th2([&] { eng_h2.run(); });
+    std::thread tp1([&] { eng_p1.run(); });
+    std::thread tp2([&] { eng_p2.run(); });
+
+    std::vector<int32_t> prompt(96);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
+    const am::kernels::SamplingParams greedy{.temperature = 0.0f};
+    const am::Request req{.prompt = prompt, .sampling = greedy, .max_tokens = 12, .stop_tokens = {}};
+    auto [tok_h1, fin_h1] = run_req(eng_h1, req);
+    auto [tok_h2, fin_h2] = run_req(eng_h2, req);
+    auto [tok_p1, fin_p1] = run_req(eng_p1, req);
+    auto [tok_p2, fin_p2] = run_req(eng_p2, req);
+    CHECK(fin_h1.reason == am::FinishReason::Length);
+    CHECK(fin_h2.reason == am::FinishReason::Length);
+    CHECK(fin_p1.reason == am::FinishReason::Length);
+    CHECK(fin_p2.reason == am::FinishReason::Length);
+    // Per-rank pools compute each rank's shard: TP=2 hybrid is token-equal to 1-GPU hybrid (the tiny
+    // model's logits are far from ties, as the TP=2 parity test above relies on).
+    CHECK(tok_h2 == tok_h1);
+    // Plain-arm control at TP=2 with the same floor cache still matches the plain tokens, and the hybrid
+    // arm does not change the distribution on this model.
+    CHECK(tok_p2 == tok_p1);
+    CHECK(tok_h1 == tok_p1);
+
+    eng_h1.stop();
+    eng_h2.stop();
+    eng_p1.stop();
+    eng_p2.stop();
+    th1.join();
+    th2.join();
+    tp1.join();
+    tp2.join();
+}

@@ -93,6 +93,11 @@ constexpr int kMaxNgramDraft = 7; // max verify width W = 8 (1 pending + 7 draft
 // The two-chunk prefill pipeline stops losing to the eager path at this chunk length. Measured on the reference
 // machine at 1k/2k/4k; below it the fill/drain layer outweighs the hidden all-reduce.
 constexpr int kPrefillPipelineMinTokens = 1024;
+// Conservative per-rank estimate of one CPU-split decode/verify graph set, subtracted in the CPU-pool fit
+// bound. Split graphs are captured during warm-up, before the measured graph reserve exists; the
+// measured plain set on the reference config is ~262 MiB, so 512 MiB over-estimates and errs toward creating
+// a pool (the cost of a needless pool is sleeping threads; the cost of a missing one is a GPU-only engine).
+constexpr size_t kEstSplitGraphReserveBytes = size_t(512) << 20;
 
 struct Pending {
     Request request;
@@ -159,11 +164,11 @@ struct Engine::Impl {
         std::optional<gpu::Stream> stream;
         std::optional<gpu::Stream> stream_b; // two-chunk prefill: the second chunk's stream (TP=2 only)
         std::optional<gpu::Event> step_done;
-        std::vector<gpu::Graph> decode_graphs;        // plain arm: [bucket * max_seqs + (n - 1)]
-        std::vector<gpu::Graph> decode_split_graphs;  // CPU-split arm (1-GPU only)
+        std::vector<gpu::Graph> decode_graphs;                    // plain arm: [bucket * max_seqs + (n - 1)]
+        std::vector<gpu::Graph> decode_split_graphs;              // CPU-split arm (ranks with a pool)
         std::vector<std::vector<gpu::Graph>> verify_graphs;       // MTP verify plain: [W - 2][bucket]
-        std::vector<std::vector<gpu::Graph>> verify_split_graphs; // MTP verify CPU-split (1-GPU only): [W - 2][bucket]
-        std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (1 seq x verify_max_w)
+        std::vector<std::vector<gpu::Graph>> verify_split_graphs; // MTP verify CPU-split: [W - 2][bucket]
+        std::optional<VerifyScratch> verify_scratch;              // non-mutating verify stash (1 seq x verify_max_w)
         std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 int32s (slot, n_acc) for StateSlots::commit
     };
 
@@ -182,8 +187,9 @@ struct Engine::Impl {
     std::optional<gpu::Doorbell> ple_ready;
     std::array<std::optional<gpu::PinnedBuffer>, 2> ple_ahead_buf;
     std::optional<RowStore> ple_rows;
-    // cpu_pool and tp outlive ranks (~MoeExecutor unbinds from cpu_pool; models reference tp).
-    std::optional<CpuMoePool> cpu_pool;
+    // cpu_pools (one per rank over that rank's sliced store) and tp outlive ranks (~MoeExecutor
+    // unbinds from its pool; models reference tp). Indexed by rank; all-or-none across ranks.
+    std::vector<std::optional<CpuMoePool>> cpu_pools;
     std::optional<TpComm> tp;
     std::optional<TpComm> tp_b; // the second stream's communicator (two-chunk prefill)
     std::vector<Rank> ranks;
@@ -235,6 +241,14 @@ struct Engine::Impl {
 
     Rank& r0() { return ranks[0]; }
     const Rank& r0() const { return ranks[0]; }
+    // Pools are created symmetrically (all ranks or none), so rank 0's presence decides.
+    bool has_cpu_pools() const { return !cpu_pools.empty() && cpu_pools[0].has_value(); }
+    // The one shared "fully resident" predicate: every expert fits in the VRAM cache. The pool
+    // fit test in create() is this predicate's conservative pre-warmup bound estimate, used only because the
+    // cache does not exist yet when pools must be created so warm-up can capture the split arm.
+    bool cache_fully_resident() const {
+        return r0().store && r0().store->bytes() > 0 && r0().moe && r0().moe->cache_bytes() >= r0().store->bytes();
+    }
     void sync_all_streams() {
         for (Rank& rk : ranks) {
             if (rk.stream_b)
@@ -303,9 +317,9 @@ struct Engine::Impl {
     int cur_prefill_tokens = 0;
     bool cur_prefill_streamed = false;
     bool cur_prefill_split = false;
-    bool pipeline_enabled = true; // --debug pipeline=off
-    int pipeline_min_tokens = 0;  // plan-derived floor for the two-chunk pipeline
-    std::string logit_dump;       // --debug logit-dump=FILE
+    bool pipeline_enabled = true;       // --debug pipeline=off
+    int pipeline_min_tokens = 0;        // plan-derived floor for the two-chunk pipeline
+    std::string logit_dump;             // --debug logit-dump=FILE
     const float* last_logits = nullptr; // rank 0's logits row from the last eager step
     std::vector<Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
@@ -381,7 +395,7 @@ struct Engine::Impl {
             Status r1_st;
             std::thread t1([&] {
                 gpu::set_device(ranks[1].device);
-                ranks[1].moe->set_decode_use_cpu(false);
+                ranks[1].moe->set_decode_use_cpu(use_cpu);
                 r1_st = enqueue(1, shape);
             });
             gpu::set_device(ranks[0].device);
@@ -405,7 +419,8 @@ struct Engine::Impl {
     void sync_step_done() {
         for (Rank& rk : ranks)
             rk.step_done->sync();
-        r0().moe->end_decode_step();
+        for (Rank& rk : ranks)
+            rk.moe->end_decode_step();
     }
     StepShape verify_shape(int W, int max_context) const {
         return {.n_seqs = 1, .n_seq_tokens = W, .max_context = max_context, .all_logits = true};
@@ -597,7 +612,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         rk.moe->set_routed_use_cpu(false);
         rk.moe->set_prefill_streamed(false);
         AM_CHECK(capture_arm(false, rk.decode_graphs));
-        if (r == 0 && cpu_pool.has_value())
+        if (r < cpu_pools.size() && cpu_pools[r].has_value())
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
         if (use_mtp && mtp_k > 0 && rk.verify_scratch.has_value()) {
             const ModelRuntime verify_rt = runtime(r, ple_ready ? 1 : 0, nullptr, /*verify=*/true);
@@ -620,11 +635,11 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
                 return {};
             };
             AM_CHECK(capture_verify_arm(false, rk.verify_graphs));
-            if (r == 0 && cpu_pool.has_value())
+            if (r < cpu_pools.size() && cpu_pools[r].has_value())
                 AM_CHECK(capture_verify_arm(true, rk.verify_split_graphs));
         }
         rk.moe->set_decode_use_cpu(false);
-        rk.moe->set_routed_use_cpu(r == 0 ? routed_use_cpu : false);
+        rk.moe->set_routed_use_cpu(routed_use_cpu);
     }
     if (first) {
         uint64_t max_graph_bytes = 0;
@@ -729,22 +744,26 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     std::copy(params.begin(), params.end(), params_host);
 
     const bool active_decode_tuner =
-        decode && served && cpu_pool.has_value() && tune_decode.load(std::memory_order_acquire) && dump == nullptr;
+        decode && served && has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump == nullptr;
     float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
     if (active_decode_tuner) {
         const std::optional<float> arm = share_tuner_for(shape.n_seqs, 1).arm();
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
-    const bool use_cpu = decode && cpu_pool.has_value() && chosen_share >= 0.0f && dump == nullptr;
+    const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
     const bool prefill_routed_cpu =
-        !decode && cpu_pool.has_value() && routed_use_cpu && dump == nullptr && !cur_prefill_streamed;
+        !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr && !cur_prefill_streamed;
     for (Rank& rk : ranks)
         rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);
     if (use_cpu && chosen_share != applied_decode_share) {
-        r0().moe->set_decode_fetch_share(chosen_share, r0().stream->get());
+        for (Rank& rk : ranks) {
+            gpu::set_device(rk.device);
+            rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
+        }
         applied_decode_share = chosen_share;
     }
-    r0().moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
+    for (Rank& rk : ranks)
+        rk.moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
 
     Status enqueued;
     if (decode && use_graphs) {
@@ -752,8 +771,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (r == 0 && use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx]
-                                                                          : rk.decode_graphs[idx];
+            return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
         });
     } else {
         const StepShape launch_shape = decode ? decode_shape(shape.n_seqs, max_context) : shape;
@@ -1014,8 +1032,7 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
     // copying all experts through the streaming double buffer on every chunk.
-    const bool full_cache =
-        tune_cutoff && r0().store && r0().store->bytes() > 0 && r0().moe->cache_bytes() >= r0().store->bytes();
+    const bool full_cache = tune_cutoff && cache_fully_resident();
     const int cutoff = r0().moe->stream_cutoff();
     const bool want_routed =
         full_cache ? true
@@ -1166,9 +1183,12 @@ void Engine::Impl::record_snapshot() {
                 const TunedParams tp_p = derive_initial_params(*host_profile, res, r0().model->config().n_expert,
                                                                r0().model->config().n_expert_used);
                 routed_use_cpu = tp_p.routed_share.has_value();
-                r0().moe->set_routed_use_cpu(routed_use_cpu);
-                if (tp_p.routed_share)
-                    r0().moe->set_routed_fetch_share(*tp_p.routed_share, r0().stream->get());
+                for (Rank& rk : ranks) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_routed_use_cpu(routed_use_cpu);
+                    if (tp_p.routed_share)
+                        rk.moe->set_routed_fetch_share(*tp_p.routed_share, rk.stream->get());
+                }
             }
         }
     }
@@ -1784,20 +1804,24 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         }
     }
 
-    const bool active_tuner = cpu_pool.has_value() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
+    const bool active_tuner = has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
     float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
     if (active_tuner) {
         const std::optional<float> arm = share_tuner_for(1, W).arm();
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
-    const bool use_cpu = cpu_pool.has_value() && chosen_share >= 0.0f && dump_dir.empty();
+    const bool use_cpu = has_cpu_pools() && chosen_share >= 0.0f && dump_dir.empty();
     for (Rank& rk : ranks)
         rk.moe->set_prefill_streamed(false);
     if (use_cpu && chosen_share != applied_decode_share) {
-        r0().moe->set_decode_fetch_share(chosen_share, r0().stream->get());
+        for (Rank& rk : ranks) {
+            gpu::set_device(rk.device);
+            rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
+        }
         applied_decode_share = chosen_share;
     }
-    r0().moe->begin_decode_step(seq, use_cpu);
+    for (Rank& rk : ranks)
+        rk.moe->begin_decode_step(seq, use_cpu);
 
     Status enqueued;
     const bool graphed = use_graphs && use_mtp && W >= 2 && W <= mtp_k + 1 && !r0().verify_graphs.empty();
@@ -1805,9 +1829,8 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (r == 0 && use_cpu && !rk.verify_split_graphs.empty())
-                       ? rk.verify_split_graphs[size_t(W - 2)][bucket]
-                       : rk.verify_graphs[size_t(W - 2)][bucket];
+            return (use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[size_t(W - 2)][bucket]
+                                                                : rk.verify_graphs[size_t(W - 2)][bucket];
         });
     } else {
         const StepShape launch_shape = verify_shape(W, plan.max_context);
@@ -1871,9 +1894,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     const MtpDraft::Proposal* proposal_ptr = nullptr;
     if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && mtp->ready(s.mtp_slot) && max_k >= 1) {
         const int mk = std::min(mtp_k, max_k);
-        if (grow_pages(s, s.n_done + mk + 1) &&
-            mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, sampling_of(s), mtp_p_min, proposal,
-                       mtp_rts)) {
+        if (grow_pages(s, s.n_done + mk + 1) && mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot,
+                                                           sampling_of(s), mtp_p_min, proposal, mtp_rts)) {
             drafts = proposal.tokens;
             spec_gated += uint64_t(proposal.gated);
             proposal_ptr = &proposal;
@@ -2337,13 +2359,108 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.pipeline_enabled = o.prefill_pipeline;
     m.logit_dump = o.logit_dump;
     m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
-    m.routed_use_cpu = tp_size == 1 && o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
-    if (tp_size == 1 && m.r0().store->layer_end() > 0) {
-        if (auto pool = CpuMoePool::create(*m.r0().store, cpu, o.cpu_threads, decode_max_tok))
-            m.cpu_pool.emplace(std::move(pool).value());
-        else
-            log_warn("engine: CPU MoE offload disabled ({})", pool.error().message);
+    m.routed_use_cpu = o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
+
+    // CPU expert offload is sized by residency, not topology: one pool per rank over that rank's
+    // sliced store, created only when the experts cannot fit at the target context (the conservative bound
+    // below, the pre-warmup estimate of cache_fully_resident()). TP=1 and TP=2 only - this engine rejects
+    // more than two GPUs above. An explicit --debug CPU share forces creation so the A/B switches stay
+    // meaningful on a fully resident config.
+    const bool cpu_has_moe = m.r0().store->layer_end() > 0;
+    const int cpu_target_context = o.max_context > 0 ? est_max_context : std::min(est_max_context, 262144);
+    const bool cpu_force_pool = (o.decode_fetch_share && *o.decode_fetch_share >= 0.0f) ||
+                                (o.routed_fetch_share && *o.routed_fetch_share >= 0.0f);
+    uint64_t cpu_max_store_bytes = 0;
+    for (const Rank& rk : m.ranks)
+        cpu_max_store_bytes = std::max(cpu_max_store_bytes, rk.store->bytes());
+    int64_t cpu_cache_bound = 0;
+    {
+        const size_t step_est = m.r0().model->step_bytes(m.decode_limits(cap, est_max_context));
+        if (step_est != SIZE_MAX && moe_scratch != SIZE_MAX) {
+            const uint64_t target_kv_bytes = uint64_t(cpu_target_context / kPageTokens) * uint64_t(kv_page_bytes);
+            const uint64_t state_bytes_total = uint64_t(cap) * uint64_t(seq_slots) * uint64_t(state_bytes);
+            int64_t b = engine_budget - used() - int64_t(step_est) - int64_t(ple_iota_extra) - int64_t(moe_scratch) -
+                        int64_t(target_kv_bytes) - int64_t(state_bytes_total) - int64_t(kEstSplitGraphReserveBytes);
+            if (target_kv_bytes > uint64_t(std::numeric_limits<int64_t>::max()) ||
+                state_bytes_total > uint64_t(std::numeric_limits<int64_t>::max()))
+                b = -1;
+            if (o.cache_bytes > 0)
+                b = std::min(b, int64_t(o.cache_bytes));
+            if (o.max_pool_bytes > 0)
+                b = std::min(b, int64_t(o.max_pool_bytes));
+            cpu_cache_bound = std::max<int64_t>(0, b);
+        }
     }
+    const bool cpu_experts_fit = cpu_max_store_bytes <= uint64_t(cpu_cache_bound);
+    // Every rank's banks must have CPU kernels; one unsupported rank disables the CPU path on all ranks
+    // (lockstep symmetry), logged per rank below.
+    std::string cpu_unsupported;
+    for (size_t r = 0; r < m.ranks.size() && cpu_unsupported.empty(); ++r) {
+        const ExpertStore& store = *m.ranks[r].store;
+        for (int l = 0; l < store.layer_end() && cpu_unsupported.empty(); ++l) {
+            if (!store.has_layer(l))
+                continue;
+            const ExpertStore::LayerBanks& b = store.host_banks(l);
+            const auto unsupported = [&](const char* what, QuantType t) {
+                const QuantInfo* q = quant_info(t);
+                cpu_unsupported = std::format("rank {} layer {} {} type {} has no CPU kernel", r, l, what,
+                                              q != nullptr ? std::string(q->name) : std::string("unknown"));
+            };
+            if (b.gate_up.data != nullptr) {
+                if (!kernels::cpu_supports(b.gate_up.type))
+                    unsupported("gate_up", b.gate_up.type);
+            } else if (!kernels::cpu_supports(b.gate.type)) {
+                unsupported("gate", b.gate.type);
+            } else if (!kernels::cpu_supports(b.up.type)) {
+                unsupported("up", b.up.type);
+            }
+            if (cpu_unsupported.empty() && !kernels::cpu_supports(b.down.type))
+                unsupported("down", b.down.type);
+        }
+    }
+    // Core partition: physical core 0 (the first entry) stays with the engine thread; the
+    // remaining physical cores split evenly across ranks, leftovers unassigned. Symmetric lanes only.
+    std::vector<std::vector<int>> cpu_lanes;
+    cpu_lanes.resize(size_t(tp_size));
+    {
+        const int phys = int(cpu.physical_core_cpus.size());
+        if (phys >= 2) {
+            const int per_rank = std::max(1, (phys - 1) / tp_size);
+            for (int r = 0; r < tp_size; ++r) {
+                const int begin = 1 + r * per_rank;
+                if (begin < phys) {
+                    const int end = std::min(phys, begin + per_rank);
+                    cpu_lanes[size_t(r)].assign(cpu.physical_core_cpus.begin() + begin,
+                                                cpu.physical_core_cpus.begin() + end);
+                }
+            }
+        }
+    }
+    m.cpu_pools.resize(size_t(tp_size));
+    std::string cpu_pool_fail;
+    if (cpu_has_moe && cpu_unsupported.empty() && (!cpu_experts_fit || cpu_force_pool)) {
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            auto pool = CpuMoePool::create(*m.ranks[r].store, cpu, o.cpu_threads, decode_max_tok, cpu_lanes[r]);
+            if (!pool) {
+                cpu_pool_fail = std::format("rank {}: {}", r, pool.error().message);
+                for (auto& p : m.cpu_pools)
+                    p.reset();
+                break;
+            }
+            m.cpu_pools[r].emplace(std::move(pool).value());
+        }
+        if (!cpu_pool_fail.empty())
+            log_warn("engine: CPU MoE offload disabled on all ranks ({})", cpu_pool_fail);
+    }
+    std::string cpu_pool_off_reason;
+    if (!cpu_has_moe)
+        cpu_pool_off_reason = "no MoE layers";
+    else if (!cpu_unsupported.empty())
+        cpu_pool_off_reason = cpu_unsupported;
+    else if (!cpu_pool_fail.empty())
+        cpu_pool_off_reason = cpu_pool_fail;
+    else if (cpu_experts_fit && !cpu_force_pool)
+        cpu_pool_off_reason = "experts fit at the target context";
 
     const Stopwatch warm;
     int64_t graph_reserve = 0;
@@ -2385,8 +2502,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             rk.moe.emplace(std::move(temp_moe));
             rk.moe->set_stream_cutoff(o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff));
             rk.moe->set_routed_use_cpu(false);
-            if (r == 0 && m.cpu_pool)
-                AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pool));
+            if (m.cpu_pools[r])
+                AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
         }
         if (m.tp)
             m.tp->set_rank0_logits(m.r0().model->logits_ptr());
@@ -2598,14 +2715,42 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         AM_TRY(MoeExecutor moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok, max_cache_req,
                                                     init_cache_lo, m.prefill_max_tokens));
         rk.moe.emplace(std::move(moe));
-        if (r == 0 && m.cpu_pool)
-            AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pool));
+        if (m.cpu_pools[r])
+            AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
+    }
+
+    // One line per rank: store, cache bound at the target context, residency, pool and why, cores.
+    for (size_t r = 0; r < m.ranks.size(); ++r) {
+        const Rank& rk = m.ranks[r];
+        const double residency =
+            rk.store->bytes() > 0 ? double(rk.moe->cache_bytes()) / double(rk.store->bytes()) : 1.0;
+        std::string pool_state;
+        if (m.cpu_pools[r]) {
+            std::string core_list;
+            for (int core : m.cpu_pools[r]->cores()) {
+                if (!core_list.empty())
+                    core_list += ",";
+                core_list += std::to_string(core);
+            }
+            pool_state =
+                std::format("on ({} workers on cores [{}]; {})", m.cpu_pools[r]->n_threads(), core_list,
+                            cpu_force_pool && cpu_experts_fit ? "explicit --debug share"
+                                                              : "store exceeds the cache bound at the target context");
+        } else {
+            pool_state = std::format("off ({})", cpu_pool_off_reason);
+        }
+        log_info("cpu offload rank {}/{}: store {:.2f} GiB, cache capacity bound {:.2f} GiB at target context {} "
+                 "tokens, residency {:.0f}%, pool {}",
+                 r, m.ranks.size(), gib(int64_t(rk.store->bytes())), gib(cpu_cache_bound), cpu_target_context,
+                 residency * 100.0, pool_state);
     }
 
     // Startup HostProfile probe and initial TunedParams derivation (ARCHITECTURE.md section 6).
-    const bool run_probe = m.cpu_pool.has_value() && o.autotune && o.dump_dir.empty();
+    // The probe runs on rank 0's pool only (host symmetric), so cpu_workers/cpu_us reflect the
+    // per-rank worker count; the derived share is then applied to every rank below.
+    const bool run_probe = m.has_cpu_pools() && o.autotune && o.dump_dir.empty();
     TunedParams tp_params{
-        .cpu_workers = m.cpu_pool ? m.cpu_pool->n_threads() : 0,
+        .cpu_workers = m.has_cpu_pools() ? m.cpu_pools[0]->n_threads() : 0,
         .decode_share = std::nullopt,
         .routed_share = 0.35f,
         .stream_cutoff = MoeExecutor::kDefaultStreamCutoff,
@@ -2613,7 +2758,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const double init_residency =
         m.r0().store->bytes() > 0 ? double(m.r0().moe->cache_bytes()) / double(m.r0().store->bytes()) : 1.0;
     if (run_probe) {
-        if (auto prof = probe_host(*m.r0().store, *m.cpu_pool, m.device, cpu, o.probe_min_h2d_s)) {
+        if (auto prof = probe_host(*m.r0().store, *m.cpu_pools[0], m.device, cpu, o.probe_min_h2d_s)) {
             const HostProfile& hp = prof.value();
             m.host_profile.emplace(hp);
             tp_params = derive_initial_params(hp, init_residency, c.n_expert, c.n_expert_used);
@@ -2631,31 +2776,47 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (o.decode_fetch_share.has_value()) {
         m.tune_decode.store(false, std::memory_order_release);
         m.decode_share_cfg.store(*o.decode_fetch_share, std::memory_order_release);
-        if (m.cpu_pool && *o.decode_fetch_share >= 0.0f) {
-            m.r0().moe->set_decode_fetch_share(*o.decode_fetch_share, m.r0().stream->get());
+        if (m.has_cpu_pools() && *o.decode_fetch_share >= 0.0f) {
+            for (Rank& rk : m.ranks) {
+                gpu::set_device(rk.device);
+                rk.moe->set_decode_fetch_share(*o.decode_fetch_share, rk.stream->get());
+            }
             m.applied_decode_share = *o.decode_fetch_share;
         }
     } else if (run_probe && m.host_profile) {
         m.decode_seed_index = ShareTuner::snap(tp_params.decode_share);
         m.tune_decode.store(true, std::memory_order_release);
         if (tp_params.decode_share) {
-            m.r0().moe->set_decode_fetch_share(*tp_params.decode_share, m.r0().stream->get());
+            for (Rank& rk : m.ranks) {
+                gpu::set_device(rk.device);
+                rk.moe->set_decode_fetch_share(*tp_params.decode_share, rk.stream->get());
+            }
             m.applied_decode_share = *tp_params.decode_share;
         }
     }
 
     if (o.routed_fetch_share.has_value()) {
         m.tune_routed = false;
-        m.routed_use_cpu = m.cpu_pool.has_value() && *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
-        m.r0().moe->set_routed_use_cpu(m.routed_use_cpu);
-        if (m.cpu_pool && *o.routed_fetch_share >= 0.0f)
-            m.r0().moe->set_routed_fetch_share(*o.routed_fetch_share, m.r0().stream->get());
+        m.routed_use_cpu = m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
+        for (Rank& rk : m.ranks)
+            rk.moe->set_routed_use_cpu(m.routed_use_cpu);
+        if (m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f) {
+            for (Rank& rk : m.ranks) {
+                gpu::set_device(rk.device);
+                rk.moe->set_routed_fetch_share(*o.routed_fetch_share, rk.stream->get());
+            }
+        }
     } else if (run_probe && m.host_profile) {
         m.tune_routed = true;
         m.routed_use_cpu = tp_params.routed_share.has_value();
-        m.r0().moe->set_routed_use_cpu(m.routed_use_cpu);
-        if (tp_params.routed_share)
-            m.r0().moe->set_routed_fetch_share(*tp_params.routed_share, m.r0().stream->get());
+        for (Rank& rk : m.ranks)
+            rk.moe->set_routed_use_cpu(m.routed_use_cpu);
+        if (tp_params.routed_share) {
+            for (Rank& rk : m.ranks) {
+                gpu::set_device(rk.device);
+                rk.moe->set_routed_fetch_share(*tp_params.routed_share, rk.stream->get());
+            }
+        }
     } else {
         m.routed_use_cpu = false;
         for (Rank& rk : m.ranks)
@@ -2682,13 +2843,15 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                    ? std::format("online A/B seeded at {}", tp_params.decode_share
                                                                 ? std::format("split {:.2f}", *tp_params.decode_share)
                                                                 : std::string("plain"))
-                   : (tp_size > 1 ? std::string("plain (TP=2 GPU-only)") : std::string("plain (autotune off)"))),
+                   : (m.has_cpu_pools() ? std::string("plain (autotune off)")
+                                        : std::string("plain (no CPU pool)"))),
         o.routed_fetch_share
             ? (*o.routed_fetch_share < 0.0f
                    ? std::string("GPU-only (--debug routed-share)")
                    : std::format("hybrid {:.2f} (--debug routed-share)", *o.routed_fetch_share))
             : (!run_probe || !m.host_profile
-                   ? (tp_size > 1 ? std::string("GPU-only (TP=2)") : std::string("GPU-only (autotune off)"))
+                   ? (m.has_cpu_pools() ? std::string("GPU-only (autotune off)")
+                                        : std::string("GPU-only (no CPU pool)"))
                    : (m.routed_use_cpu ? std::format("hybrid {:.2f} (from HostProfile)", *tp_params.routed_share)
                                        : std::string("GPU-only (high cache residency)"))),
         init_cutoff,
@@ -2726,7 +2889,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (m.use_graphs)
         log_info("engine: decode steps replay a CUDA graph per sequence count 1..{} across {} context bucket(s) ({}), "
                  "captured in {:.0f} ms (valid across elastic resizes); prefill chunks run eagerly",
-                 cap, m.graph_buckets.size(), m.cpu_pool ? "plain + CPU-split arms" : "plain arm", capture_ms);
+                 cap, m.graph_buckets.size(), m.has_cpu_pools() ? "plain + CPU-split arms" : "plain arm", capture_ms);
     else
         log_info("engine: decode steps run eagerly ({})",
                  o.decode_graphs ? "--debug dump syncs inside the step" : "--debug graphs=off");
@@ -2736,8 +2899,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
              "{:.0f} MiB; expert tables and decode scratch {:.0f} MiB; sampler {:.0f} MiB; P2P {:.0f} MiB; prefill "
              "workspace is elastic)",
              mib(int64_t(plan.workspace)), cap, plan.max_context, mib(int64_t(m.r0().model->fixed_step_bytes())),
-             mib(int64_t(m.r0().moe->scratch_bytes())), mib(int64_t(m.sampler_dev->bytes())),
-             mib(int64_t(p2p_bytes)));
+             mib(int64_t(m.r0().moe->scratch_bytes())), mib(int64_t(m.sampler_dev->bytes())), mib(int64_t(p2p_bytes)));
     if (m.use_graphs)
         log_info("memory plan: decode graphs {:.0f} MiB (measured: free VRAM before and after their first capture)",
                  mib(int64_t(plan.graphs)));
@@ -2941,8 +3103,7 @@ void Engine::run() {
     }
     const uint64_t rounds = m.spec_rounds + m.spec_plain;
     if (rounds > 0) {
-        const double accepted_pct =
-            m.spec_drafted > 0 ? 100.0 * double(m.spec_accepted) / double(m.spec_drafted) : 0.0;
+        const double accepted_pct = m.spec_drafted > 0 ? 100.0 * double(m.spec_accepted) / double(m.spec_drafted) : 0.0;
         log_info("speculative decoding: {} rounds ({} plain), {} drafts, {} accepted ({:.1f}% of drafts, {:.2f} "
                  "tokens/round)",
                  rounds, m.spec_plain, m.spec_drafted, m.spec_accepted, accepted_pct,

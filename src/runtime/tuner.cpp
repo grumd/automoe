@@ -191,9 +191,12 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
     const double denom = profile.cpu_us + profile.fetch_us;
     const double balanced = denom > 0.0 ? (profile.cpu_us / denom) : 0.25;
 
-    // High VRAM cache residency (>70% of experts fit in VRAM) or no usable CPU pool: miss rate is low so plain decode
-    // and GPU-only routed prefill start ahead; ShareTuner and CutoffTuner still probe alternatives online.
-    if (cache_residency >= 0.70 || profile.cpu_workers <= 0 || profile.cpu_gb_s <= 0.0 || profile.cpu_us <= 0.0) {
+    // High VRAM cache residency or no usable CPU pool: miss rate is low so plain decode and GPU-only routed
+    // prefill start ahead; ShareTuner and CutoffTuner still probe alternatives online. The 0.85 knee is
+    // measured: plain won by ~9% at 94% residency and hybrid by +3.5% at 66%, so seeding
+    // hybrid below the knee is recoverable by the tuner's plain arm while seeding off above the old 70%
+    // cutoff left a non-fitting ~72% config (2x 10 GB) unprobed forever.
+    if (cache_residency >= 0.85 || profile.cpu_workers <= 0 || profile.cpu_gb_s <= 0.0 || profile.cpu_us <= 0.0) {
         out.decode_share = std::nullopt;
         out.routed_share = std::nullopt;
         out.stream_cutoff = 2048;
