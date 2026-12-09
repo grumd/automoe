@@ -257,7 +257,8 @@ Result<std::unique_ptr<Server>> Server::bind(Engine& engine, const Tokenizer& to
                              {"data", Json::array({{{"id", m.options.model_id},
                                                     {"object", "model"},
                                                     {"created", m.created},
-                                                    {"owned_by", "automoe"}}})}};
+                                                    {"owned_by", "automoe"},
+                                                    {"max_model_len", m.engine.memory_plan().max_context}}})}};
         res.set_content(models.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json");
     });
     // The server exists only once the engine is up.

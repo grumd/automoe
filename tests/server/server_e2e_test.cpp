@@ -146,7 +146,9 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         CHECK(Json::parse(health->body) == Json{{"status", "ok"}});
         const httplib::Result models = cli.Get("/v1/models");
         REQUIRE(models);
-        CHECK(Json::parse(models->body)["data"][0]["id"] == "ref");
+        const Json listed = Json::parse(models->body)["data"][0];
+        CHECK(listed["id"] == "ref");
+        CHECK(listed["max_model_len"] == engine.memory_plan().max_context);
     }
 
     // Streaming and not give the same text at temperature 0, and the same usage.
