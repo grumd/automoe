@@ -392,8 +392,6 @@ FewInfo few_info(QuantType type) {
     }
 }
 
-} // namespace
-
 bool mmq_few_supports(QuantType type) {
     switch (type) {
 #define AM_CASE_(name)                                                                                                 \
@@ -405,6 +403,8 @@ bool mmq_few_supports(QuantType type) {
         return false;
     }
 }
+
+} // namespace
 
 bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bool routed, const void* x,
                   uint64_t row_bytes, uint64_t matrix_bytes) {

@@ -31,9 +31,6 @@ struct MmqFewArgs {
     int npairs_max;           // routed
 };
 
-// Whether this type has a few-row kernel (AM_GPU_FEW_TYPES); the callers fall back to mmvq/MMQ for the others.
-bool mmq_few_supports(QuantType type);
-
 // Whether the few-row MMQ can multiply this weight with ncols columns (routed: tokens), apart from the device and
 // the per-type thresholds (matmul.cu): row length, whole ring stages, alignment.
 bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bool routed, const void* x,
