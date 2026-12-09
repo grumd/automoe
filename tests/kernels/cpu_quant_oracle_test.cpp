@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <doctest.h>
 #include <ggml.h>
 #include <random>
@@ -95,10 +96,12 @@ TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_m
     const std::vector<CpuIsa> isas = supported_isas();
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+    std::printf("%-12s %-5s %12s %12s\n", "cpu_gemm", "type", "max rel-RMS", "max abs");
 
     for (QuantType type : kCpuTypes) {
         const QuantInfo* qi = quant_info(type);
         REQUIRE(qi != nullptr);
+        ErrorStats worst_deq;
 
         for (Shape s : kExpertShapes) {
             const uint64_t rb = row_bytes(*qi, s.n_in);
@@ -131,6 +134,8 @@ TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_m
 
                     const ErrorStats err_deq = compare(got, ref_deq);
                     const ErrorStats err_cuda = compare(got, ref_cuda);
+                    worst_deq.rel_rms = std::max(worst_deq.rel_rms, err_deq.rel_rms);
+                    worst_deq.max_abs = std::max(worst_deq.max_abs, err_deq.max_abs);
                     CAPTURE(qi->name);
                     CAPTURE(s.n_in);
                     CAPTURE(s.n_out);
@@ -144,5 +149,7 @@ TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_m
                 }
             }
         }
+        std::printf("%-12s %-5.*s %12.3e %12.3e\n", "cpu_gemm", int(qi->name.size()), qi->name.data(),
+                    worst_deq.rel_rms, worst_deq.max_abs);
     }
 }

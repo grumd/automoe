@@ -86,16 +86,8 @@ void gemm_q4_0_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in
             const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
             const __m128i lo = _mm_and_si128(q, vmask);
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), vmask);
-            const int64_t off = b * 32;
 
-            const __m512 w0 = _mm512_fmsub_ps(u8x16_to_f32(lo), vd, vb);
-            const __m512 w1 = _mm512_fmsub_ps(u8x16_to_f32(hi), vd, vb);
-
-            for (int k = 0; k < NT; ++k) {
-                const float* x = x_ptrs[t0 + k] + off;
-                acc[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x), acc[k]);
-                acc[k] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + 16), acc[k]);
-            }
+            accum_subblock32_u8_avx512<NT>(_mm256_set_m128i(hi, lo), vd, vb, x_ptrs, t0, b * 32, acc);
         }
         const int64_t out_r = r - row_begin;
         for (int k = 0; k < NT; ++k)

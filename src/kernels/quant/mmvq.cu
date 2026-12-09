@@ -484,7 +484,12 @@ void mmvq_log_plan() {
     };
     std::string warp_values, block_values;
     const mmvq_parameter_table_id table = current_table_id();
-    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0}) {
+    constexpr QuantType kTypes[] = {
+#define AM_TYPE_(name) QuantType::name,
+        AM_GPU_QUANT_TYPES(AM_TYPE_)
+#undef AM_TYPE_
+    };
+    for (const QuantType type : kTypes) {
         const auto [warp, block] = passes(type, calc_nwarps(type, 1, table));
         if (!warp_values.empty()) {
             warp_values += ", ";

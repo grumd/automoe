@@ -145,8 +145,7 @@ Path dense_path(const WeightView& w, int64_t n_tokens) {
 Path routed_path(const BankView& b, int64_t n_tokens) {
     if (n_tokens <= kMmvqMaxTokensRouted)
         return Path::mmvq;
-    if (few_row_device() && mmq_few_supports(b.type) &&
-        size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
+    if (few_row_device() && size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
     return Path::mmq;

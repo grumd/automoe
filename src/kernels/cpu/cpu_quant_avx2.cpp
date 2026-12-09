@@ -104,20 +104,8 @@ void gemm_q4_0_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, 
             const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
             const __m128i lo = _mm_and_si128(q, vmask);
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), vmask);
-            const int64_t off = b * 32;
 
-            const __m256 w0 = _mm256_fmsub_ps(u8x8_to_f32(lo), vd, vb);
-            const __m256 w1 = _mm256_fmsub_ps(u8x8_to_f32(_mm_srli_si128(lo, 8)), vd, vb);
-            const __m256 w2 = _mm256_fmsub_ps(u8x8_to_f32(hi), vd, vb);
-            const __m256 w3 = _mm256_fmsub_ps(u8x8_to_f32(_mm_srli_si128(hi, 8)), vd, vb);
-
-            for (int k = 0; k < NT; ++k) {
-                const float* x = x_ptrs[t0 + k] + off;
-                acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[k]);
-                acc[k] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[k]);
-                acc[k] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x + 16), acc[k]);
-                acc[k] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), acc[k]);
-            }
+            accum_subblock32_u8_avx2<NT>(_mm256_set_m128i(hi, lo), vd, vb, x_ptrs, t0, b * 32, acc);
         }
         const int64_t out_r = r - row_begin;
         for (int k = 0; k < NT; ++k)

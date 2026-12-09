@@ -42,7 +42,6 @@ static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(const int* v, const i
 }
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
-#define VDR_Q4_0_Q8_1_MMQ 4
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(const int* v, const int* u, const float& d4,
