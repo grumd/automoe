@@ -23,7 +23,8 @@ struct QuantTraits;
 //     into a ring of few_nstages stages, and has 32-row tiles if few_tall
 //   vec_dot_few: the few-row MMQ product of one unit of 256 values (Ampere+)
 //   few_min_tokens: dense matmuls of this many tokens and more (up to 24) take the few-row MMQ on Ampere to
-//     Blackwell (ggml_cuda_mmq_few_min_ncols at c59af87cb)
+//     Blackwell (ggml_cuda_mmq_few_min_ncols at c59af87cb). Only the types of AM_GPU_FEW_TYPES have a few-row
+//     kernel; the others (Q4_0) take mmvq or MMQ at every token count.
 // Gather types (AM_GPU_GATHER_TYPES) also have:
 //   qr, dequantize: dequantize(x, ib, iqs, v) sets v to the values at iqs and iqs + (qr == 1 ? 1 : qk / 2) of block
 //     ib, as fp32 (get_rows)
@@ -65,6 +66,28 @@ struct QuantTraits<QuantType::Q8_0> {
     static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
                                                        float (&sum)[ncg][4]) {
         mmq_few_vec_dot_q8_0<ncg>(x, yf, sum);
+    }
+};
+
+template <>
+struct QuantTraits<QuantType::Q4_0> {
+    using block = block_q4_0;
+    static constexpr int qk = QK4_0;
+    static constexpr int qi = QI4_0;
+    static constexpr int vdr_mmvq = VDR_Q4_0_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q4_0_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q4_0<QuantType::Q4_0, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q4_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4>(x, y, sum, k00);
     }
 };
 

@@ -15,6 +15,7 @@ struct CpuQuantOps {
     GemmFn q4_k = nullptr;
     GemmFn q5_k = nullptr;
     GemmFn q6_k = nullptr;
+    GemmFn q4_0 = nullptr;
 };
 
 const CpuQuantOps& ops_scalar();

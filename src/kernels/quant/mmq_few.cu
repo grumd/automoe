@@ -385,7 +385,7 @@ FewInfo few_info(QuantType type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
         return few_info_of<QuantType::name>();
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_FEW_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
         fatal("mul_mat_q_few: no kernel for this quant type");
@@ -394,8 +394,22 @@ FewInfo few_info(QuantType type) {
 
 } // namespace
 
+bool mmq_few_supports(QuantType type) {
+    switch (type) {
+#define AM_CASE_(name)                                                                                                 \
+    case QuantType::name:                                                                                              \
+        return true;
+        AM_GPU_FEW_TYPES(AM_CASE_)
+#undef AM_CASE_
+    default:
+        return false;
+    }
+}
+
 bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bool routed, const void* x,
                   uint64_t row_bytes, uint64_t matrix_bytes) {
+    if (!mmq_few_supports(type))
+        return false;
     if (n_in % QK_K != 0 || ncols < 1 || ncols > MMQ_FEW_MAX_NCG * MMQ_FEW_NCOLS)
         return false;
     // With fewer than 8 units of 256 values per row the warps idle; routed splits the rows instead.
@@ -436,7 +450,7 @@ void mul_mat_q_few(const MmqFewArgs& args, cudaStream_t stream) {
     case QuantType::name:                                                                                              \
         mul_mat_q_few_type<QuantType::name>(args, stream);                                                             \
         break;
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_FEW_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
         fatal("mul_mat_q_few: no kernel for this quant type");
@@ -446,7 +460,7 @@ void mul_mat_q_few(const MmqFewArgs& args, cudaStream_t stream) {
 
 void mmq_few_init() {
 #define AM_CASE_(name) mmq_few_init_type<QuantType::name>();
-    AM_GPU_QUANT_TYPES(AM_CASE_)
+    AM_GPU_FEW_TYPES(AM_CASE_)
 #undef AM_CASE_
     gpu::check_last_error("mmq_few_init");
 }

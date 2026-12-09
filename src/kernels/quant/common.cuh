@@ -66,6 +66,9 @@ constexpr int highest_compiled_arch(int arch) {
 #define QK8_0 32
 #define QR8_0 1
 #define QI8_0 (QK8_0 / (4 * QR8_0))
+#define QK4_0 32
+#define QR4_0 2
+#define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QK8_1 32
 #define QR8_1 1
 #define QI8_1 (QK8_1 / (4 * QR8_1))
@@ -87,6 +90,13 @@ struct block_q8_0 {
     int8_t qs[QK8_0];
 };
 static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0);
+
+// Matmul only: 4-bit values biased by 8, low nibble first (ggml's block_q4_0).
+struct block_q4_0 {
+    half d;
+    uint8_t qs[QK4_0 / 2];
+};
+static_assert(sizeof(block_q4_0) == sizeof(half) + QK4_0 / 2);
 
 // Gathered only (token embeddings): 4-bit indices into kvalues_iq4nl.
 struct block_iq4_nl {

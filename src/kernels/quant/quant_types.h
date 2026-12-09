@@ -3,11 +3,16 @@
 // The quant types that have GPU matmul kernels. gpu_supports(), every dispatch switch and the oracle test iterate
 // this list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its
 // ported device functions (ARCHITECTURE.md section 3, variation points).
-#define AM_GPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
+#define AM_GPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0)
+
+// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0 has no few-row kernel in llama.cpp
+// (ggml_cuda_mmq_few_min_ncols returns 0), so its verify-width matmuls take MMQ; the list keeps the few-row
+// dispatch switches from instantiating a kernel that does not exist.
+#define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows). Each needs QuantTraits::qr and
 // QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0, Q5_1) has nothing else.
 #define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(IQ4_NL) X(BF16) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
 
 // The quant types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this list.
-#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
+#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0)

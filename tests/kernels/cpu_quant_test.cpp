@@ -60,6 +60,8 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
             uint8_t* blk = row + size_t(b) * qi->block_bytes;
             if (type == QuantType::Q8_0) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
+            } else if (type == QuantType::Q4_0) {
+                store_u16(blk, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q4_K || type == QuantType::Q5_K) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
                 store_u16(blk + 2, f32_to_f16(scale_dist(rng)));

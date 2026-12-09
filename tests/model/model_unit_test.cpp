@@ -224,8 +224,8 @@ TEST_CASE("tensor errors name the tensor") {
         check_fails(tiny, {"blk.0.ssm_norm.weight", "F16", "expected F32"});
     }
     SUBCASE("a matmul weight of a type without GPU kernels") {
-        tiny.types["blk.0.ssm_out.weight"] = am::QuantType::Q4_0;
-        check_fails(tiny, {"blk.0.ssm_out.weight", "Q4_0"});
+        tiny.types["blk.0.ssm_out.weight"] = am::QuantType::Q4_1;
+        check_fails(tiny, {"blk.0.ssm_out.weight", "Q4_1"});
     }
     SUBCASE("a router that isn't F32 (it shares a matmul with the F32 shared-expert scale)") {
         tiny.types["blk.1.ffn_gate_inp.weight"] = am::QuantType::BF16;
