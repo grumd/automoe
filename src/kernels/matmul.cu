@@ -64,7 +64,7 @@ int few_min_tokens_dense(QuantType type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
         return QuantTraits<QuantType::name>::few_min_tokens;
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_FEW_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
         return 0;
