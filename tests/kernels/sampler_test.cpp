@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <doctest.h>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <ranges>
@@ -288,6 +289,83 @@ TEST_CASE("sample_tokens stochastic: top_k=1, filtering vs CPU fp64, determinism
                 max_err = std::max(max_err, std::abs(emp - ref[size_t(i)]));
             }
             CHECK(max_err < 0.035);
+        }
+    }
+
+    SUBCASE("truncation keeps exactly the reference support") {
+        // 512 tokens so the log-probability histogram's cut lands mid-vocabulary, with the histogram's own
+        // approximation (bins, one bin of slack) as the thing under test: the drawn set must be exactly the
+        // reference support, never wider (the cut over-keeping) and never narrower (the cut under-keeping).
+        constexpr int64_t n_vocab = 512;
+        constexpr int64_t n_draws = 4000;
+        std::mt19937 rng(99);
+        std::normal_distribution<float> dist(0.0f, 2.0f);
+        std::vector<float> logits(static_cast<size_t>(n_vocab));
+        for (float& v : logits)
+            v = dist(rng);
+        logits[7] = logits[300] = 3.0f; // a tie the reference breaks to the lower id
+        logits[5] = 5.0f;
+
+        struct Case {
+            const char* name;
+            kernels::SamplingParams p;
+        };
+        const std::vector<Case> cases = {
+            {"top_k 8", {.temperature = 1.0f, .top_k = 8}},
+            {"top_k 1", {.temperature = 1.0f, .top_k = 1}},
+            {"top_p 0.9", {.temperature = 1.0f, .top_p = 0.9f}},
+            {"top_p 0.6", {.temperature = 1.0f, .top_p = 0.6f}},
+            {"min_p 0.02", {.temperature = 1.0f, .min_p = 0.02f}},
+            {"top_k 30 + top_p 0.9 + min_p 0.005", {.temperature = 1.0f, .top_k = 30, .top_p = 0.9f, .min_p = 0.005f}},
+            {"top_p 0.95 at temperature 2", {.temperature = 2.0f, .top_p = 0.95f}},
+            {"top_k 0.5 temperature", {.temperature = 0.5f, .top_k = 12, .top_p = 1.0f}},
+        };
+
+        std::vector<float> batch_logits(size_t(n_draws * n_vocab));
+        for (int64_t d = 0; d < n_draws; ++d)
+            std::copy(logits.begin(), logits.end(), batch_logits.begin() + d * n_vocab);
+        auto d_logits = upload(batch_logits, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_draws) * sizeof(int32_t)));
+        const size_t ws_bytes = kernels::sample_workspace_bytes(n_draws, n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+
+        for (const Case& tc : cases) {
+            CAPTURE(tc.name);
+            const std::vector<double> ref = cpu_ref_probs(logits, tc.p);
+            std::vector<kernels::SamplingParams> params(size_t(n_draws), tc.p);
+            for (int64_t d = 0; d < n_draws; ++d) {
+                params[size_t(d)].seed = 424242;
+                params[size_t(d)].step = uint64_t(d);
+            }
+            auto d_params = upload(params, stream);
+            kernels::sample_tokens(static_cast<const float*>(d_logits.data()), n_draws, n_vocab,
+                                   static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                   static_cast<int32_t*>(d_out.data()), d_ws.data(), ws_bytes, stream.get());
+            const std::vector<int32_t> draws = download<int32_t>(d_out, size_t(n_draws), stream);
+
+            std::vector<int> counts(size_t(n_vocab), 0);
+            for (int32_t id : draws) {
+                REQUIRE(id >= 0);
+                REQUIRE(id < n_vocab);
+                counts[size_t(id)]++;
+            }
+            int n_support = 0;
+            for (int64_t i = 0; i < n_vocab; ++i) {
+                const double want = ref[size_t(i)];
+                const int got = counts[size_t(i)];
+                CAPTURE(i);
+                if (want > 0.0) {
+                    ++n_support;
+                    if (want * double(n_draws) >= 20.0) // expected to appear
+                        CHECK(got > 0);
+                    CHECK(std::abs(double(got) / double(n_draws) - want) < 0.02);
+                } else {
+                    CHECK(got == 0);
+                }
+            }
+            CHECK(n_support >= 1);
+            // The tied pair is either both in or both out, in reference order.
+            CHECK((counts[7] > 0) == (counts[300] > 0));
         }
     }
 

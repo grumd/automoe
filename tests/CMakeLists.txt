@@ -81,6 +81,12 @@ automoe_warnings(automoe_decode)
 target_link_libraries(automoe_decode PRIVATE automoe_engine automoe_text)
 target_compile_definitions(automoe_decode PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+# Sampler timing: per-parameter sample_tokens/sample_draft cost at the model's vocabulary, not a ctest
+# test.
+add_executable(sampler_bench bench/sampler_bench.cpp)
+automoe_warnings(sampler_bench)
+target_link_libraries(sampler_bench PRIVATE automoe_kernels)
+
 # The mmvq shape gate: per-shape plans at the model's shapes, not a ctest test.
 add_executable(gemv_shape_gate bench/gemv_gate.cu)
 automoe_warnings(gemv_shape_gate)
