@@ -330,6 +330,38 @@ void gemm_q6_k_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, in
         weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
 }
 
+// BF16 has no block layout: widen the stored values to fp32 and accumulate in fp32, 8 values per step.
+template <int NT>
+void gemm_bf16_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        int64_t i = 0;
+        for (; i + 8 <= n_in; i += 8) {
+            const __m128i w16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * i));
+            const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w16), 16));
+            for (int k = 0; k < NT; ++k)
+                acc[k] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x_ptrs[t0 + k] + i), acc[k]);
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k) {
+            float sum = hsum256_ps(acc[k]);
+            for (int64_t j = i; j < n_in; ++j)
+                sum += bf16_to_fp32_scalar(load_u16(row + 2 * j)) * x_ptrs[t0 + k][j];
+            out[int64_t(t0 + k) * out_stride + out_r] = sum;
+        }
+    }
+}
+
+void gemm_bf16_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                    const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    dispatch_tiles<gemm_bf16_avx2_t<1>, gemm_bf16_avx2_t<2>, gemm_bf16_avx2_t<3>, gemm_bf16_avx2_t<4>>(
+        weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
+}
+
 } // namespace
 
 const CpuQuantOps& ops_avx2() {
@@ -339,6 +371,7 @@ const CpuQuantOps& ops_avx2() {
         .q5_k = gemm_q5_k_avx2,
         .q6_k = gemm_q6_k_avx2,
         .q4_0 = gemm_q4_0_avx2,
+        .bf16 = gemm_bf16_avx2,
     };
     return kOps;
 }

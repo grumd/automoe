@@ -1,7 +1,8 @@
 #pragma once
 
-// CPU quantized matmul kernels for expert computation (ARCHITECTURE.md sections 3, 5).
-// Activations stay in fp32; runtime ISA dispatch selects Scalar, Avx2, or Avx512 once at startup.
+// CPU matmul kernels for expert computation (ARCHITECTURE.md sections 3, 5).
+// Activations stay in fp32; runtime ISA dispatch selects Scalar, Avx2, or Avx512 once at startup. Quantized types
+// dequantize their blocks; BF16 widens the stored values.
 
 #include "base/cpu.h"
 #include "gguf/quant.h"

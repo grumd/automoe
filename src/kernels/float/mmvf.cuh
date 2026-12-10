@@ -18,17 +18,27 @@ namespace am::kernels {
 // count; ncols_x must be even. Up to MMVF_ONE_ROW_MAX_BATCH_SIZE tokens this is ggml's kernel. Past that, each block
 // takes several rows and a chunk of the tokens, so that the rows share each load of y; that variant is automoe's own
 // and its sums meet in another order than ggml's.
+//
+// With ids (an expert bank), each (token, route) column t * n_routes + j reads matrix ids[t * ids_stride + j] of the
+// bank, the activations of token t, and writes n_out floats at (t * n_routes + j) * n_out. A negative id skips the
+// column. The routed launch takes several rows per block like the multi-token variant; its sums meet in another order
+// than ggml's per-row routed kernel.
 struct MmvfArgs {
     QuantType type; // F32, F16 or BF16
     const void* x;
     const float* y;
+    const int32_t* ids; // nullptr for a plain matmul
     float* dst;
     int64_t ncols_x;        // n_in
     int64_t nrows_x;        // n_out
-    int ncols_dst;          // tokens, <= MMVF_MAX_BATCH_SIZE
+    int ncols_dst;          // tokens, <= MMVF_MAX_BATCH_SIZE without ids
     int64_t stride_row_x;   // in elements
     int64_t stride_col_y;   // in floats, between tokens
     int64_t stride_col_dst; // in floats, between tokens
+    // ids only:
+    int64_t stride_channel_x;   // in elements, between matrices of the bank
+    int64_t stride_channel_dst; // in floats, between routes (n_out)
+    int64_t ids_stride;         // between tokens in ids (n_routes)
 };
 
 void mul_mat_vec_f(const MmvfArgs& args, cudaStream_t stream);

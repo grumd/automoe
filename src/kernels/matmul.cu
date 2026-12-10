@@ -295,9 +295,21 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
     const int64_t stride_row = int64_t(w.row_bytes / (w.type == QuantType::F32 ? 4 : 2));
     const FloatPath path = float_path(w, n_tokens);
     switch (path) {
-    case FloatPath::mmvf:
-        mul_mat_vec_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
+    case FloatPath::mmvf: {
+        MmvfArgs a{};
+        a.type = w.type;
+        a.x = w.data;
+        a.y = x;
+        a.dst = y;
+        a.ncols_x = w.n_in;
+        a.nrows_x = w.n_out;
+        a.ncols_dst = int(n_tokens);
+        a.stride_row_x = stride_row;
+        a.stride_col_y = w.n_in;
+        a.stride_col_dst = w.n_out;
+        mul_mat_vec_f(a, stream);
         return;
+    }
     case FloatPath::mmf:
         mul_mat_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
@@ -347,7 +359,7 @@ bool gpu_supports(QuantType type) {
 }
 
 bool gpu_supports_ids(QuantType type) {
-    return gpu_supports(type) && !is_float(type);
+    return gpu_supports(type);
 }
 
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.
@@ -542,8 +554,10 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
     mul_mat_vec_q_pair(a, b, stream);
 }
 
-size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_matrices, int64_t max_used,
+size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used,
                                   int64_t n_tokens, int n_routes) {
+    if (is_float(type))
+        return 0; // the routed float kernel has no workspace
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
@@ -561,9 +575,44 @@ size_t matmul_ids_workspace_bytes(QuantType /*type*/, int64_t n_in, int64_t n_ma
 
 namespace {
 
+// Float expert banks take the routed mmvf family: one block per (row group, token x route column), weights widened
+// to fp32 and the activations of that token summed in fp32. This is the bank path for BF16 experts (the MTP block of
+// 16 bit quants); it needs no workspace.
+void matmul_ids_float(const BankView& bank, const float* x, const int32_t* ids, int64_t n_tokens, int n_routes,
+                      float* y, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_routes <= 0)
+        return;
+    const uint64_t elem = bank.type == QuantType::F32 ? 4 : 2;
+    if (bank.n_in % 2 != 0)
+        fatal("matmul_ids: n_in {} of a float bank is odd", bank.n_in);
+    if (uintptr_t(x) % 16 != 0)
+        fatal("matmul_ids: activations must be 16-byte aligned");
+    if (bank.row_bytes % elem != 0 || bank.matrix_bytes % elem != 0 || bank.row_bytes < uint64_t(bank.n_in) * elem)
+        fatal("matmul_ids: float bank rows must be whole elements");
+    MmvfArgs a{};
+    a.type = bank.type;
+    a.x = bank.data;
+    a.y = x;
+    a.ids = ids;
+    a.dst = y;
+    a.ncols_x = bank.n_in;
+    a.nrows_x = bank.n_out;
+    a.ncols_dst = int(n_tokens);
+    a.stride_row_x = int64_t(bank.row_bytes / elem);
+    a.stride_channel_x = int64_t(bank.matrix_bytes / elem);
+    a.stride_channel_dst = bank.n_out;
+    a.ids_stride = n_routes;
+    mul_mat_vec_f(a, stream);
+}
+
 void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_1Activations* shared,
                      const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws,
                      cudaStream_t stream) {
+    if (is_float(bank.type)) {
+        (void)shared;
+        matmul_ids_float(bank, x, ids, n_tokens, n_routes, y, stream);
+        return;
+    }
     const QuantInfo& q = checked_info(bank.type, bank.n_in, "matmul_ids");
     if (n_tokens <= 0 || n_routes <= 0)
         return;

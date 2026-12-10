@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <doctest.h>
 #include <random>
 #include <string>
@@ -292,6 +293,110 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
                     CHECK(e_skip.rel_rms <= kMaxRelRms);
                 }
             }
+        }
+    }
+    summary.print();
+}
+
+// The float expert banks. BF16 is what UD-Q8_K_XL's MTP block carries; F32 and F16 go through the same routed
+// kernel. ggml's mul_mat_id takes mmf (which rounds x to the weight's type) or its sorted cuBLAS fallback (also
+// rounded x), so the comparison to ggml uses the dense BF16 bound; against an fp64 reference with the stored weights
+// widened exactly, the kernel is bounded by its fp32 accumulation.
+TEST_CASE("matmul_ids matches ggml mul_mat_id for float banks") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 3000;
+    std::mt19937 rng(9);
+    for (const QuantType type : {QuantType::BF16, QuantType::F16, QuantType::F32}) {
+        const double max_rel = type == QuantType::BF16 ? kBf16XMaxRelRms : 2e-3;
+        const bool f32 = type == QuantType::F32;
+        const auto decode = [&](const std::vector<uint8_t>& q, size_t i) {
+            if (f32)
+                return double(reinterpret_cast<const float*>(q.data())[i]);
+            const uint16_t h = reinterpret_cast<const uint16_t*>(q.data())[i];
+            if (type == QuantType::BF16)
+                return double(test::from_bf16(h));
+            return double(__half2float(*reinterpret_cast<const __half*>(&h)));
+        };
+        for (const Shape s : kExpertShapes) {
+            const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), kExperts * s.n_out, s.n_in, seed++);
+            const size_t matrix_bytes = q.size() / size_t(kExperts);
+            gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));
+            gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
+            gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
+            std::memcpy(pinned.host(), q.data(), q.size());
+            kernels::BankView view{vram.data(), type, s.n_in, s.n_out, matrix_bytes / size_t(s.n_out), matrix_bytes,
+                                   kExperts};
+            kernels::BankView view_pinned = view;
+            view_pinned.data = pinned.device_ptr();
+
+            for (const int64_t n_tokens : kTokens) {
+                if (n_tokens > 512)
+                    continue;
+                INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+                const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
+                const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
+                const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, kExperts, 1}, q.data()},
+                                            {GGML_TYPE_F32, {s.n_in, 1, n_tokens, 1}, x.data()},
+                                            {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
+                const std::vector<float> want =
+                    oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
+
+                const std::vector<float> got = test::run_matmul_ids(view, x, ids, n_tokens, kRoutes, dev.stream);
+                const std::vector<float> got_pinned =
+                    test::run_matmul_ids(view_pinned, x, ids, n_tokens, kRoutes, dev.stream);
+                const Err e = compare(got, want);
+                summary.add("matmul_ids float", type, e);
+                CHECK(e.rel_rms <= max_rel);
+                CHECK(got_pinned == got);
+
+                // The first token through every route in fp64: the kernel's own error, without ggml's x rounding.
+                if (n_tokens == 1) {
+                    std::vector<float> ref(size_t(kRoutes * s.n_out));
+                    for (int r = 0; r < kRoutes; ++r)
+                        for (int64_t o = 0; o < s.n_out; ++o) {
+                            double acc = 0.0;
+                            for (int64_t i = 0; i < s.n_in; ++i)
+                                acc += decode(q, size_t((ids[size_t(r)] * s.n_out + o) * s.n_in + i)) *
+                                       double(x[size_t(i)]);
+                            ref[size_t(r * s.n_out + o)] = float(acc);
+                        }
+                    const Err e_fp64 =
+                        compare(std::vector<float>(got.begin(), got.begin() + std::ptrdiff_t(ref.size())), ref);
+                    summary.add("matmul_ids fp64", type, e_fp64);
+                    CHECK(e_fp64.rel_rms <= 1e-5);
+                }
+            }
+
+            // Routes with a negative id are skipped, the rest still match ggml.
+            const std::vector<float> x = test::random_floats(size_t(8 * s.n_in), seed++);
+            const std::vector<int32_t> ids = test::random_ids(8, kExperts, kRoutes, rng);
+            std::vector<int32_t> ids_skip = ids;
+            for (size_t r = 0; r < ids_skip.size(); r += 3)
+                ids_skip[r] = -1;
+            const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, kExperts, 1}, q.data()},
+                                        {GGML_TYPE_F32, {s.n_in, 1, 8, 1}, x.data()},
+                                        {GGML_TYPE_I32, {kRoutes, 8, 1, 1}, ids.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
+            const std::vector<float> got_skip =
+                test::run_matmul_ids(view, x, ids_skip, 8, kRoutes, dev.stream, test::kSentinel);
+            size_t touched = 0;
+            std::vector<float> got_kept, want_kept;
+            for (size_t r = 0; r < ids_skip.size(); ++r)
+                for (size_t o = 0; o < size_t(s.n_out); ++o) {
+                    const size_t i = r * size_t(s.n_out) + o;
+                    if (ids_skip[r] < 0) {
+                        touched += got_skip[i] != test::kSentinel;
+                    } else {
+                        got_kept.push_back(got_skip[i]);
+                        want_kept.push_back(want[i]);
+                    }
+                }
+            CHECK(touched == 0);
+            const Err e_skip = compare(got_kept, want_kept);
+            summary.add("matmul_ids-1 float", type, e_skip);
+            CHECK(e_skip.rel_rms <= max_rel);
         }
     }
     summary.print();

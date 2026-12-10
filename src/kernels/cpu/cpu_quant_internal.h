@@ -16,6 +16,7 @@ struct CpuQuantOps {
     GemmFn q5_k = nullptr;
     GemmFn q6_k = nullptr;
     GemmFn q4_0 = nullptr;
+    GemmFn bf16 = nullptr; // a float type: the stored values are widened, with no block layout
 };
 
 const CpuQuantOps& ops_scalar();
@@ -57,6 +58,14 @@ inline uint16_t load_u16(const uint8_t* p) {
     uint16_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
+}
+
+// Exact IEEE 754 bfloat16 -> binary32 conversion: the stored bits are the top half of the float.
+inline float bf16_to_fp32_scalar(uint16_t h) {
+    const uint32_t bits = uint32_t(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
 }
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {

@@ -231,9 +231,9 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.types["blk.1.ffn_gate_inp.weight"] = am::QuantType::BF16;
         check_fails(tiny, {"blk.1.ffn_gate_inp.weight", "BF16", "expected F32"});
     }
-    SUBCASE("an expert bank of a float type (matmul_ids is quantized only)") {
+    SUBCASE("an expert bank of a float type (the routed float matmul takes it)") {
         tiny.types["blk.2.ffn_up_exps.weight"] = am::QuantType::BF16;
-        check_fails(tiny, {"blk.2.ffn_up_exps.weight", "BF16", "expert matmul"});
+        CHECK(load_error(tiny).empty());
     }
     SUBCASE("a matmul weight of F16 (the float matmul takes it)") {
         tiny.types["blk.0.ssm_out.weight"] = am::QuantType::F16;
