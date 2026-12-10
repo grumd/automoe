@@ -42,6 +42,7 @@ enum MmqSramLayout {
     MMQ_SRAM_LAYOUT_Q8_0,
     MMQ_SRAM_LAYOUT_Q8_1,
     MMQ_SRAM_LAYOUT_Q6_K,
+    MMQ_SRAM_LAYOUT_Q3_K, // one scale per 16 values
 };
 
 static constexpr __host__ __device__ int mmq_sram_stride(MmqSramLayout layout) {
@@ -52,12 +53,15 @@ static constexpr __host__ __device__ int mmq_sram_stride(MmqSramLayout layout) {
         return 2 * MMQ_TILE_NE_K + 2 * MMQ_TILE_NE_K / QI8_1 + 4;
     case MMQ_SRAM_LAYOUT_Q6_K:
         return 2 * MMQ_TILE_NE_K + MMQ_TILE_NE_K / QI6_K + MMQ_TILE_NE_K / 8 + 7;
+    case MMQ_SRAM_LAYOUT_Q3_K:
+        return 2 * MMQ_TILE_NE_K + MMQ_TILE_NE_K / 2 + 4;
     }
     return -1;
 }
 static_assert(mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0) % 8 == 4);
 static_assert(mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_1) % 8 == 4);
 static_assert(mmq_sram_stride(MMQ_SRAM_LAYOUT_Q6_K) % 8 == 4);
+static_assert(mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K) % 8 == 4);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Tile configs. They change only speed, register pressure and shared memory use, never results.
