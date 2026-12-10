@@ -48,6 +48,10 @@ private:
 // Unified addressing: host, pinned and device pointers of any device, in any direction.
 void copy_async(void* dst, const void* src, size_t bytes, const Stream& stream);
 void copy_async(void* dst, const void* src, size_t bytes, cudaStream_t stream);
+// Rows of `width` bytes between row strides `dst_pitch` and `src_pitch` (bytes). Returns the CUDA error instead of
+// aborting, so a dump path can fail its step rather than write a stale buffer.
+Status copy_2d_async(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t height,
+                     cudaStream_t stream);
 void memset_async(void* dst, int value, size_t bytes, const Stream& stream);
 void memset_async(void* dst, int value, size_t bytes, cudaStream_t stream);
 

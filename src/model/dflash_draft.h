@@ -5,6 +5,7 @@
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
 #include "model/dflash_weights.h"
+#include "model/qwen4.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,16 +16,14 @@
 
 namespace am {
 
-class Qwen4;
-struct ModelRuntime;
-
 // The target model's token embeddings and LM head, which the draft reads and never owns. A thin view over
 // Qwen4::embed_tokens / Qwen4::project_logits, keeping the draft's own interface.
 class DflashHead {
 public:
-    // `target` and `rt` must outlive the head; the target's fixed decode logits buffers must be reserved.
-    // `max_tokens` bounds one projection (the draft block's size).
-    static Result<DflashHead> create(Qwen4& target, const ModelRuntime& rt, int max_tokens);
+    // `target` must outlive the head; the target's fixed decode logits buffers must be reserved. `rt` is copied
+    // (the engine's runtime() returns by value). `max_tokens` bounds one projection (the draft block's size), and
+    // `draft_vocab` must fit the target's table.
+    static Result<DflashHead> create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab);
 
     // out[t, :] = token_embd[ids[t], :] dequantized to fp32, [n_tokens, n_embd].
     void embed_tokens(const int32_t* ids, float* out, int n_tokens, cudaStream_t stream) const;
@@ -34,7 +33,7 @@ public:
 
 private:
     Qwen4* target_ = nullptr;
-    const ModelRuntime* rt_ = nullptr;
+    ModelRuntime rt_{};
     int max_tokens_ = 0;
 };
 

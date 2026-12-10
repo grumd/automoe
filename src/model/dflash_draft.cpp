@@ -67,12 +67,15 @@ int argmax_first(const float* row, int n) {
 // ---------------------------------------------------------------------------------------------------------------------
 // DflashHead
 
-Result<DflashHead> DflashHead::create(Qwen4& target, const ModelRuntime& rt, int max_tokens) {
+Result<DflashHead> DflashHead::create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab) {
     if (max_tokens <= 0)
         return make_error("dflash head: token rows {} is invalid", max_tokens);
+    if (draft_vocab <= 0 || draft_vocab > target.config().n_vocab)
+        return make_error("dflash head: draft vocabulary {} does not fit the target's {} rows", draft_vocab,
+                          target.config().n_vocab);
     DflashHead h;
     h.target_ = &target;
-    h.rt_ = &rt;
+    h.rt_ = rt;
     h.max_tokens_ = max_tokens;
     return h;
 }
@@ -86,7 +89,7 @@ Result<const float*> DflashHead::project_logits(const float* h, int n_tokens, cu
         return make_error("dflash head: project_logits needs hidden rows");
     if (n_tokens > max_tokens_)
         return make_error("dflash head: {} rows exceed the {} allocated", n_tokens, max_tokens_);
-    return target_->project_logits(h, n_tokens, *rt_, stream);
+    return target_->project_logits(h, n_tokens, rt_, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

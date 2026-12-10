@@ -508,7 +508,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         const size_t top_k = size_t(c.selector_top_k);
 
         DflashModel model = must(DflashModel::create(draft, {0, 1, max_inject}));
-        model.set_head(must(DflashHead::create(target, target_rt, B)));
+        model.set_head(must(DflashHead::create(target, target_rt, B, c.n_vocab)));
         MESSAGE(std::string(variant.name), ": ring ", double(model.ring_bytes()) / (1024.0 * 1024.0), " MiB (",
                 model.max_seqs(), " seqs x ", model.ring_tokens(), " tokens), weights ",
                 double(model.weight_bytes()) / (1024.0 * 1024.0), " MiB, scratch ",
@@ -759,7 +759,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
             }
             if (std::strcmp(prompt, "8k") == 0) {
                 DflashModel timed_model = must(DflashModel::create(draft, {0, 1, max_inject}));
-                timed_model.set_head(must(DflashHead::create(target, target_rt, B)));
+                timed_model.set_head(must(DflashHead::create(target, target_rt, B, c.n_vocab)));
                 const Stopwatch injection_timer;
                 for (int64_t first = 0; first < T; first += max_inject) {
                     const int n = int(std::min<int64_t>(max_inject, T - first));

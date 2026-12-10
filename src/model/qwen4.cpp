@@ -132,18 +132,20 @@ public:
 
     // Rows of `ne[0]` floats separated by `row_stride` floats: the interleaved tap scratch dumps as a contiguous
     // [n_embd, rows] tensor, the fixture's layout.
-    void write_f32_strided(std::string_view name, const float* dev_ptr, int64_t row_stride,
-                           std::array<int64_t, 4> ne, cudaStream_t stream) {
+    Status write_f32_strided(std::string_view name, const float* dev_ptr, int64_t row_stride,
+                             std::array<int64_t, 4> ne, cudaStream_t stream) {
         const int64_t rows = ne[1] * ne[2] * ne[3];
         const size_t row_bytes = size_t(ne[0]) * sizeof(float);
         const size_t nbytes = row_bytes * size_t(rows);
         host_buf_.resize(nbytes);
         if (nbytes > 0) {
-            cudaMemcpy2DAsync(host_buf_.data(), row_bytes, dev_ptr, size_t(row_stride) * sizeof(float), row_bytes,
-                              size_t(rows), cudaMemcpyDeviceToHost, stream);
+            // A failed copy leaves no index entry or binary rows behind: the step fails instead.
+            AM_CHECK(gpu::copy_2d_async(host_buf_.data(), row_bytes, dev_ptr, size_t(row_stride) * sizeof(float),
+                                        row_bytes, size_t(rows), stream));
             gpu::sync_stream(stream);
         }
         write_host(name, "f32", ne, nbytes);
+        return {};
     }
 
 private:
@@ -1721,6 +1723,7 @@ size_t Qwen4::dflash_bytes() const {
 void Qwen4::embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaStream_t stream) const {
     if (ids_dev == nullptr || out == nullptr || n_tokens <= 0)
         return;
+    gpu::set_device(impl_->device);
     const Qwen4Config& c = impl_->config;
     const DenseWeight& e = impl_->weights.global.token_embd;
     const uint64_t row_b = row_bytes(*quant_info(e.tensor->type), c.n_embd);
@@ -1730,6 +1733,7 @@ void Qwen4::embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaS
 Result<const float*> Qwen4::project_logits(const float* h, int n_tokens, const ModelRuntime& rt,
                                            cudaStream_t stream) {
     Impl& m = *impl_;
+    gpu::set_device(m.device);
     if (n_tokens <= 0)
         return make_error("Qwen4::project_logits: {} rows", n_tokens);
     if (m.scratch.limits.max_tokens == 0)
@@ -2251,10 +2255,10 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
             // longer than the window keeps only its tail; the dump carries those rows.
             impl_->capture_tap(s.residual, tap, meta.T, tap_keep, 0, stream);
             if (dump_ptr != nullptr)
-                dump_ptr->write_f32_strided(
+                AM_CHECK(dump_ptr->write_f32_strided(
                     std::format("layer_inp-{}", il),
                     static_cast<const float*>(impl_->tap_buf->data()) + int64_t(tap) * c.n_embd,
-                    int64_t(impl_->tap_dim()), {c.n_embd, tap_keep, 1, 1}, stream);
+                    int64_t(impl_->tap_dim()), {c.n_embd, tap_keep, 1, 1}, stream));
         }
         if (lc.ple) {
             impl_->run_ple(s, il, ple_idx, rt, meta, s.residual, stream, dump_ptr);
