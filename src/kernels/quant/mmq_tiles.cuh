@@ -202,6 +202,89 @@ static __device__ __forceinline__ void mmq_vec_dot_q8_0_q8_1_mma(const int* __re
     }
 }
 
+// IQ2_XS and IQ2_S have one scale per 16 values, so each m16n8k16 step (four ints, 16 values) multiplies its own
+// scale dA and the activation scale dB is shared by the two steps of a 32-value group.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_vec_dot_q8_0_16_q8_1_mma(const int* __restrict__ x,
+                                                                    const int* __restrict__ y, float* __restrict__ sum,
+                                                                    const int k00) {
+    typedef tile<16, 4, int> tile_A;
+    typedef tile<8, 4, int> tile_B;
+    typedef tile<16, 8, int> tile_C;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+    constexpr int rows_per_warp = mmq_get_config(type, J, fallback).rows_per_warp();
+    constexpr int ntx = rows_per_warp / tile_C::I; // Number of x minitiles per warp.
+
+    y += (threadIdx.y % ntx) * (tile_C::J * MMQ_TILE_Y_K);
+
+    const int* x_qs = (const int*)x;
+    const float* x_df = (const float*)x_qs + 2 * MMQ_TILE_NE_K;
+    const int* y_qs = (const int*)y + 4;
+    const float* y_df = (const float*)y;
+
+    const int i0 = (threadIdx.y / ntx) * rows_per_warp;
+
+    tile_A A[ntx][8];
+    float dA[ntx][tile_C::ne / 2][8];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+            const int k0 = k00 + k01;
+
+            load_ldmatrix(A[n][k01 / 4 + 0], x_qs + (i0 + n * tile_A::I) * sram_stride + (k0 + 0), sram_stride);
+            load_ldmatrix(A[n][k01 / 4 + 1], x_qs + (i0 + n * tile_A::I) * sram_stride + (k0 + tile_A::J), sram_stride);
+        }
+
+#pragma unroll
+        for (int l = 0; l < tile_C::ne / 2; ++l) {
+            const int i = i0 + n * tile_C::I + tile_C::get_i(2 * l);
+
+#pragma unroll
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+                const int k0 = k00 + k01;
+
+                dA[n][l][k01 / 4] = x_df[i * sram_stride + k0 / 4];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+            tile_B B[2];
+            float dB[tile_C::ne / 2];
+
+            // Here load_generic is faster than load_ldmatrix.
+            load_generic(B[0], y_qs + j0 * MMQ_TILE_Y_K + 0 + k01, MMQ_TILE_Y_K);
+            load_generic(B[1], y_qs + j0 * MMQ_TILE_Y_K + tile_B::J + k01, MMQ_TILE_Y_K);
+
+#pragma unroll
+            for (int l = 0; l < tile_C::ne / 2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+
+                dB[l] = y_df[j * MMQ_TILE_Y_K + k01 / QI8_1];
+            }
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C[2];
+                mma::mma(C[0], A[n][k01 / 4 + 0], B[0]);
+                mma::mma(C[1], A[n][k01 / 4 + 1], B[1]);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0 / tile_C::J + n) * tile_C::ne + l] +=
+                        dB[l % 2] * (C[0].x[l] * dA[n][l / 2][k01 / 4 + 0] + C[1].x[l] * dA[n][l / 2][k01 / 4 + 1]);
+                }
+            }
+        }
+    }
+}
+
 // ---- Q4_K, Q5_K
 static __device__ __forceinline__ int unpack_scales_q45_K(const int* scales, const int ksc) {
     // scale arrangement after the following two lines:
@@ -575,6 +658,168 @@ static __device__ __forceinline__ void mmq_load_tiles_iq4_xs(const char* __restr
                        (((bxi->scales_h >> (2 * (threadIdx.x % 8))) & 0x03) << 4);
 
         x_df[i * sram_stride + threadIdx.x % 8] = d * (ls - 32);
+    }
+}
+
+// IQ2_XXS: the signed codebook entries go straight into the Q8_0 int8 MMA tile; the per-32-value scale
+// d * (2*ls + 1) / 8 sits where Q8_0 keeps its 8 block scales.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq2_xxs(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                              const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XXS)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq2_xxs* bxi = mmq_x_row<block_iq2_xxs>(x, kbx0, i, stride);
+
+        const int q2 = get_int_b2(bxi->qs, 2 * kqsx + 0);
+        const uint8_t* aux8 = (const uint8_t*)&q2;
+        const uint32_t aux32 = get_int_b2(bxi->qs, 2 * kqsx + 1);
+
+#pragma unroll
+        for (int l = 0; l < QR2_XXS; ++l) {
+            const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
+
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
+
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 0)] = grid0;
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 1)] = grid1;
+        }
+
+        const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
+        const float d = __half2float(bxi->d);
+        x_df[i * sram_stride + kqsx] = d * ls / 8; // (d * scale + d / 2) / 4
+    }
+}
+
+// IQ2_XS: same signed codebook entries in the Q3_K tile layout, which keeps one scale per 16 values: the two nibbles of
+// scales[kqsx] are the 16-value halves of the sub-block.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq2_xs(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                             const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XS)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq2_xs* bxi = mmq_x_row<block_iq2_xs>(x, kbx0, i, stride);
+
+        const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2 * kqsx + 0), get_int_b2(bxi->qs, 2 * kqsx + 1));
+        const uint16_t* q2 = (const uint16_t*)&q2_packed;
+
+#pragma unroll
+        for (int l = 0; l < QR2_XS; ++l) {
+            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
+            const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 0)] = grid_l;
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 1)] = grid_h;
+        }
+
+        const int ls = bxi->scales[kqsx];
+        const float d = __half2float(bxi->d);
+        x_df[i * sram_stride + 2 * kqsx + 0] = ((ls & 0x0F) * d + d / 2) / 4;
+        x_df[i * sram_stride + 2 * kqsx + 1] = ((ls >> 4) * d + d / 2) / 4;
+    }
+}
+
+// IQ2_S: 8-bit indices with two high bits from qh and full sign bytes, in the Q3_K tile layout (one scale per 16
+// values).
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq2_s(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                            const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_S)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq2_s* bxi = mmq_x_row<block_iq2_s>(x, kbx0, i, stride);
+
+        const int qs_packed = get_int_b2(bxi->qs, kqsx);
+        const uint8_t* qs = (const uint8_t*)&qs_packed;
+
+        const int qh = bxi->qh[kqsx];
+
+        const int signs_packed_32 = get_int_b2(bxi->qs, QK_K / 32 + kqsx);
+        const uint8_t* signs_packed_8 = (const uint8_t*)&signs_packed_32;
+
+#pragma unroll
+        for (int l = 0; l < QR2_S; ++l) {
+            const int* grid_pos = (const int*)(iq2s_grid + (qs[l] | ((qh << (8 - 2 * l)) & 0x300)));
+
+            const int signs0 =
+                __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+            const int signs1 =
+                __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+
+            const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
+            const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 0)] = grid_l;
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 1)] = grid_h;
+        }
+
+        const int ls = bxi->scales[kqsx];
+        const float d = __half2float(bxi->d);
+        x_df[i * sram_stride + 2 * kqsx + 0] = ((ls & 0x0F) * d + d / 2) / 4;
+        x_df[i * sram_stride + 2 * kqsx + 1] = ((ls >> 4) * d + d / 2) / 4;
     }
 }
 

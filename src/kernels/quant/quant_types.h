@@ -4,11 +4,12 @@
 // this list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its
 // ported device functions (ARCHITECTURE.md section 3, variation points). F32, F16 and BF16 have their own float
 // matmul path and are not in this list; expert banks of those types take the routed float matmul in matmul_ids.
-#define AM_GPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)
+#define AM_GPU_QUANT_TYPES(X)                                                                                          \
+    X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S)
 
-// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0 and IQ3_XXS have no few-row kernel in llama.cpp
-// (ggml_cuda_mmq_few_min_ncols returns 0), so their verify-width matmuls take MMQ; the list keeps the few-row
-// dispatch switches from instantiating a kernel that does not exist.
+// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0, IQ3_XXS and the IQ2 types have no few-row kernel in
+// llama.cpp (ggml_cuda_mmq_few_min_ncols returns 0), so their verify-width matmuls take MMQ; the list keeps the
+// few-row dispatch switches from instantiating a kernel that does not exist.
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
