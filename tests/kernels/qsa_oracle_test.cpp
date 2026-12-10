@@ -384,7 +384,7 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
     kernels::qsa_pool_keys(as<uint16_t>(d_idx_raw.data()), idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
                            as<int32_t>(d_all_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
                            as<uint16_t>(d_idx_pool.data()), idx_pool_page_stride, ctx, page_tokens, idx_dim,
-                           compress_ratio, stream.get());
+                           compress_ratio, nullptr, 0, nullptr, stream.get());
 
     // 4 query positions covering all 4 tail lengths: 1, 2, 3, 0 -> 2049, 2050, 2051, 2048 selected tokens.
     const std::vector<int32_t> q_pos{8188, 8189, 8190, 8191};

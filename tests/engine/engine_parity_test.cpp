@@ -323,7 +323,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     };
     // Computes tokens [start, end) on `slot` and `pages`; returns every row's logits.
     const auto run = [&](int start, int end, int slot, std::span<const int32_t> pages, int snapshot_slot = -1,
-                         int64_t snapshot_pos = -1) {
+                         int64_t snapshot_tok = -1) {
         am::StepPlan plan;
         plan.tokens = std::span(tokens).subspan(size_t(start), size_t(end - start));
         plan.seqs = {{.state_slot = slot,
@@ -334,7 +334,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
                       .ple_prev_tokens = start == 0 ? std::span<const int32_t>()
                                                     : std::span(tokens).subspan(size_t(start - n_prev), size_t(n_prev)),
                       .snapshot_slot = snapshot_slot,
-                      .snapshot_pos = snapshot_pos}};
+                      .snapshot_tok = snapshot_tok}};
         plan.all_logits = true;
         const float* d = must(q.forward(plan, rt, stream.get()));
         std::vector<float> out(size_t(end - start) * size_t(c.n_vocab));

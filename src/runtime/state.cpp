@@ -773,13 +773,13 @@ const int32_t* KvPool::tier_zero_page() const {
                                             impl_->tier_layout.zero_page_off);
 }
 
-void KvPool::tier_mirror(int attn_layer, const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+void KvPool::tier_mirror(int attn_layer, const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                          int64_t page_table_stride, int64_t n_tokens, cudaStream_t stream) const {
     impl_->check_layer(attn_layer, "tier_mirror");
     std::byte* lb = impl_->tier_layer_base(attn_layer);
     const TierCacheLayout& tl = impl_->tier_layout;
     const KvGeometry& g = impl_->geometry;
-    kernels::qsa_kv_tier_mirror(k_base(attn_layer), k_page_stride(), v_base(attn_layer), v_page_stride(), positions,
+    kernels::qsa_kv_tier_mirror(k_base(attn_layer), k_page_stride(), v_base(attn_layer), v_page_stride(), cells,
                                 seq_ids, page_table, page_table_stride,
                                 reinterpret_cast<const int32_t*>(lb + tl.b2s_off),
                                 reinterpret_cast<uint16_t*>(lb + tl.k_vram_off),

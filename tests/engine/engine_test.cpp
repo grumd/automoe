@@ -16,9 +16,11 @@
 #include "runtime/state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <doctest.h>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <string>
@@ -1174,4 +1176,89 @@ TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
     const auto eng = am::Engine::create(*fx.model, opt);
     REQUIRE(!eng);
     CHECK(eng.error().message.find("no MTP") != std::string::npos);
+}
+
+TEST_CASE("engine: a position table drives cells and IMROPE positions separately and skips the prefix cache") {
+    TinyFixture fx;
+    constexpr int kChunk = 64, kPage = 64, kContext = 256;
+    // Four cells that are one image-like 2x2 block: one temporal position, y/x from the grid. The block's first cell
+    // is cell 0, so qsa_pool_keys rotates the completed block at (2, 2, 2, 0).
+    std::vector<int32_t> pos4{2, 2, 2, 0, 2, 2, 3, 0, 2, 3, 2, 0, 2, 3, 3, 0};
+    std::vector<int32_t> pool4;
+    for (int i = 0; i < 4; ++i)
+        pool4.insert(pool4.end(), {2, 2, 2, 0});
+    const std::vector<int32_t> prompt = prompt_of(4, 11);
+
+    std::vector<float> direct;
+    {
+        am::Qwen4 q = must(am::Qwen4::load(*fx.model, 0));
+        const am::Qwen4Config& c = q.config();
+        am::ExpertStore store =
+            must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+        am::MoeExecutor moe =
+            must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
+        am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 1));
+        am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 1));
+        am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
+        must(q.reserve(
+            {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
+        const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+        const int slot = states.allocate();
+        const int32_t pages[1] = {kv.allocate()};
+        states.reset(slot, stream);
+        am::StepPlan plan;
+        plan.tokens = prompt;
+        plan.seqs = {{.state_slot = slot,
+                      .first_token = 0,
+                      .n_tokens = int(prompt.size()),
+                      .start_pos = 2,
+                      .start_tok = 0,
+                      .positions = pos4,
+                      .pool_positions = pool4,
+                      .kv_pages = pages,
+                      .ple_prev_tokens = {}}};
+        const float* logits = must(q.forward(plan, rt, stream.get()));
+        direct.resize(size_t(c.n_vocab));
+        am::gpu::copy_async(direct.data(), logits, direct.size() * sizeof(float), stream);
+        stream.sync();
+    }
+
+    const std::string dump = fx.dir.file("position_table_logits.bin");
+    Running r(fx.create({.max_seqs = 2,
+                         .max_context = kContext,
+                         .max_chunk = kChunk,
+                         .logit_dump = dump,
+                         .autotune = false}));
+    am::Request req = greedy(prompt, 1);
+    req.prompt_positions = {{2, 2, 2, 0}, {2, 2, 3, 0}, {2, 3, 2, 0}, {2, 3, 3, 0}};
+    req.next_pos = 5; // p + 2 + max(nx, ny) for p = 1, a 2x2 grid
+    const Output out = collect(*r.submit(std::move(req)));
+    REQUIRE(out.finish.reason == am::FinishReason::Length);
+    CHECK(out.finish.prompt_tokens == 4); // cells, not temporal positions
+    CHECK(out.finish.cached_tokens == 0);
+
+    std::ifstream in(dump, std::ios::binary);
+    REQUIRE(in.good());
+    std::vector<float> engine(direct.size());
+    in.read(reinterpret_cast<char*>(engine.data()), std::streamsize(engine.size() * sizeof(float)));
+    REQUIRE(size_t(in.gcount()) == engine.size() * sizeof(float));
+    CHECK(engine == direct); // the engine's first prefill step is the direct plan, bit for bit
+
+    SUBCASE("a request with a position table never matches or inserts in the prefix cache") {
+        // A long text prompt writes a tip at the 64-cell page boundary; the same ids then hit it. The same ids with a
+        // position table must not match that tip (its KV was computed with text positions), so cached_tokens stays 0.
+        const std::vector<int32_t> long_prompt = prompt_of(80, 23);
+        const Output text1 = collect(*r.submit(greedy(long_prompt, 1)));
+        CHECK(text1.finish.cached_tokens == 0);
+        const Output text2 = collect(*r.submit(greedy(long_prompt, 1)));
+        CHECK(text2.finish.cached_tokens == 64);
+        am::Request image = greedy(long_prompt, 1);
+        image.prompt_positions.assign(long_prompt.size(), {0, 0, 0, 0});
+        for (size_t i = 0; i < image.prompt_positions.size(); ++i)
+            image.prompt_positions[i] = {int32_t(i), int32_t(i), int32_t(i), int32_t(i)};
+        const Output image_out = collect(*r.submit(std::move(image)));
+        CHECK(image_out.finish.prompt_tokens == 80);
+        CHECK(image_out.finish.cached_tokens == 0);
+    }
 }

@@ -257,7 +257,10 @@ struct StepMeta {
     bool all_logits = false;
 
     const int32_t* d_tokens = nullptr;
-    const int32_t* d_positions = nullptr;
+    const int32_t* d_cells = nullptr;   // KV cells: pages, indexer pool membership and selection
+    const int32_t* d_pos[4] = {};       // IMROPE sections (t, y, x, z), each [T]
+    const int32_t* d_pool_pos[4] = {};  // block-first 4-tuple per token for the pooled indexer key, each [T]
+    bool mrope = false;                 // the staged positions may differ by section
     const int32_t* d_seq_ids = nullptr;
     const int32_t* d_slot_ids = nullptr;
     const int32_t* d_page_table = nullptr;
@@ -345,13 +348,16 @@ size_t compute_step_ws(const Qwen4Config& c, const Qwen4Weights& w, const StepLi
 }
 
 // Metadata for a step of T tokens and n_seqs sequences with page_stride pages each; SIZE_MAX when it overflows.
-size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stride, int32_t** tok, int32_t** pos,
-                   int32_t** seq, int32_t** slot, int32_t** pt) {
+// The layout is fixed (cells and the four position sections always exist) so a captured shape's pointers stay valid.
+size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stride, int32_t** tok, int32_t** cells,
+                   int32_t** pos, int32_t** pool_pos, int32_t** seq, int32_t** slot, int32_t** pt) {
     Carver cv(base);
     size_t pt_count = 0;
     const bool overflow = __builtin_mul_overflow(size_t(n_seqs), size_t(page_stride), &pt_count);
     *tok = cv.take<int32_t>(size_t(T));
-    *pos = cv.take<int32_t>(size_t(T));
+    *cells = cv.take<int32_t>(size_t(T));
+    *pos = cv.take<int32_t>(size_t(4 * T));
+    *pool_pos = cv.take<int32_t>(size_t(4 * T));
     *seq = cv.take<int32_t>(size_t(T));
     *slot = cv.take<int32_t>(size_t(n_seqs));
     *pt = cv.take<int32_t>(pt_count);
@@ -457,8 +463,10 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, cons
                    ? cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_vocab))
                    : nullptr;
     b.local_logits = (tp_size > 1) ? cv.take<float>(size_t(L.max_logit_rows) * size_t(local_vocab)) : nullptr;
-    int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
-    b.meta_bytes = layout_meta(nullptr, L.max_tokens, L.max_seqs, max_pages, &tok, &pos, &seq, &slot, &pt);
+    int32_t *tok = nullptr, *cells = nullptr, *pos = nullptr, *pool_pos = nullptr, *seq = nullptr, *slot = nullptr,
+            *pt = nullptr;
+    b.meta_bytes =
+        layout_meta(nullptr, L.max_tokens, L.max_seqs, max_pages, &tok, &cells, &pos, &pool_pos, &seq, &slot, &pt);
     failed = failed || b.meta_bytes == SIZE_MAX;
     b.meta_dev = static_cast<std::byte*>(cv.take_bytes(b.meta_bytes));
     b.ple_iota = (has_ple && ple_iota_ids > 0) ? cv.take<int32_t>(ple_iota_ids) : nullptr;
@@ -553,8 +561,11 @@ Result<const StepBuffers*> Qwen4::Impl::select_buffers(const StepShape& shape, b
     if (scratch.prefill_split_tokens > 0 && fits_prefill(scratch.prefill_mapped_tokens)) {
         if (T <= scratch.prefill_split_tokens)
             return &scratch.prefill_split[0];
-        if (T == 2 * scratch.prefill_split_tokens && shape.n_seqs == 1)
+        if (T == 2 * scratch.prefill_split_tokens && shape.n_seqs == 1) {
+            if (shape.position_table)
+                return make_error("Qwen4::forward: a position table cannot use the two-chunk prefill pipeline");
             return static_cast<const StepBuffers*>(nullptr);
+        }
         return make_error("Qwen4::forward: the split prefill buffers serve at most {} tokens, or their exact solo {} "
                           "shape with one sequence; this step has {} tokens and {} sequences",
                           scratch.prefill_split_tokens, 2 * scratch.prefill_split_tokens, T, shape.n_seqs);
@@ -591,7 +602,9 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     }
 
     int64_t max_context = 0;
+    int64_t max_position = 0;
     int64_t page_table_stride = 1;
+    bool position_table = false;
     for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
         if (sl.n_tokens != n_seq_tokens)
@@ -602,28 +615,52 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
                               s_idx * n_seq_tokens);
         if (sl.start_pos < 0)
             return make_error("Qwen4::forward: seq {} has negative start_pos {}", s_idx, sl.start_pos);
-        max_context = std::max(max_context, sl.start_pos + sl.n_tokens);
+        const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
+        if (start_tok < 0)
+            return make_error("Qwen4::forward: seq {} has negative start_tok {}", s_idx, start_tok);
+        if (!sl.positions.empty()) {
+            if (n_seqs != 1)
+                return make_error("Qwen4::forward: a position table needs one sequence, got {}", n_seqs);
+            if (sl.positions.size() != size_t(4 * n_seq_tokens) ||
+                (!sl.pool_positions.empty() && sl.pool_positions.size() != sl.positions.size()))
+                return make_error("Qwen4::forward: seq {} positions need 4 values per token and pool positions "
+                                  "either none or the same count",
+                                  s_idx);
+            position_table = true;
+            for (int32_t v : sl.positions)
+                max_position = std::max(max_position, int64_t(v) + 1);
+        } else {
+            if (!sl.pool_positions.empty())
+                return make_error("Qwen4::forward: seq {} has pool positions without a position table", s_idx);
+            max_position = std::max(max_position, sl.start_pos + sl.n_tokens);
+        }
+        max_context = std::max(max_context, start_tok + sl.n_tokens);
         page_table_stride = std::max(page_table_stride, int64_t(sl.kv_pages.size()));
     }
     if (n_seqs * n_seq_tokens != T)
         return make_error("Qwen4::forward: sum of seq n_tokens ({}) != plan.tokens.size() ({})", n_seqs * n_seq_tokens,
                           T);
+    if (max_position > int64_t(std::numeric_limits<int32_t>::max()))
+        return make_error("Qwen4::forward: position bound {} does not fit int32", max_position);
     const StepLimits& lim = scratch.limits;
     StepShape shape{.n_seqs = int(n_seqs),
                     .n_seq_tokens = int(n_seq_tokens),
                     .max_context = max_context,
-                    .all_logits = plan.all_logits};
+                    .all_logits = plan.all_logits,
+                    .position_table = position_table,
+                    .max_position = max_position};
     for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
-        if (sl.snapshot_slot < 0 && sl.snapshot_pos < 0)
+        if (sl.snapshot_slot < 0 && sl.snapshot_tok < 0)
             continue;
-        const int64_t at = sl.snapshot_pos - sl.start_pos;
+        const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
+        const int64_t at = sl.snapshot_tok - start_tok;
         if (n_seqs != 1 || at <= 0 || at > n_seq_tokens || sl.snapshot_slot < 0 || sl.snapshot_slot == sl.state_slot ||
             (rt != nullptr && sl.snapshot_slot >= rt->states->n_slots()))
             return make_error(
-                "Qwen4::forward: a snapshot at position {} into slot {} needs one sequence with the position in "
+                "Qwen4::forward: a snapshot at cell {} into slot {} needs one sequence with the cell in "
                 "({}, {}), a positive offset into the chunk, and another valid slot",
-                sl.snapshot_pos, sl.snapshot_slot, sl.start_pos, sl.start_pos + n_seq_tokens);
+                sl.snapshot_tok, sl.snapshot_slot, start_tok, start_tok + n_seq_tokens);
         shape.snapshot_slot = sl.snapshot_slot;
         shape.snapshot_tokens = at;
     }
@@ -669,11 +706,11 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             if (sl.state_slot < 0 || sl.state_slot >= rt->states->n_slots())
                 return make_error("Qwen4::forward: seq {} state_slot {} out of range [0, {})", s_idx, sl.state_slot,
                                   rt->states->n_slots());
-            const int64_t end_pos = sl.start_pos + sl.n_tokens;
-            const int64_t need_pages = (end_pos + kvg.page_tokens - 1) / kvg.page_tokens;
+            const int64_t end_tok = (sl.start_tok < 0 ? sl.start_pos : sl.start_tok) + sl.n_tokens;
+            const int64_t need_pages = (end_tok + kvg.page_tokens - 1) / kvg.page_tokens;
             if (int64_t(sl.kv_pages.size()) < need_pages)
-                return make_error("Qwen4::forward: seq {} has {} KV pages, need {} for end_pos {}", s_idx,
-                                  sl.kv_pages.size(), need_pages, end_pos);
+                return make_error("Qwen4::forward: seq {} has {} KV pages, need {} for end cell {}", s_idx,
+                                  sl.kv_pages.size(), need_pages, end_tok);
             for (int64_t p = 0; p < need_pages; ++p) {
                 if (sl.kv_pages[size_t(p)] < 0 || sl.kv_pages[size_t(p)] >= rt->kv->n_pages())
                     return make_error("Qwen4::forward: seq {} kv_pages[{}] = {} out of range [0, {})", s_idx, p,
@@ -688,20 +725,34 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         scratch.host_staging_pending = false;
     }
 
-    // The metadata (tokens, positions, seq ids, slot ids, page table) in the layout of its shape, with the reserved
-    // page table width so that layout depends on the shape only.
-    int32_t *h_tok = nullptr, *h_pos = nullptr, *h_seq = nullptr, *h_slot = nullptr, *h_pt = nullptr;
+    // The metadata (tokens, cells, positions, seq ids, slot ids, page table) in the layout of its shape, with the
+    // reserved page table width so that layout depends on the shape only. Text writes cell == position everywhere.
+    int32_t *h_tok = nullptr, *h_cells = nullptr, *h_pos = nullptr, *h_pool = nullptr, *h_seq = nullptr,
+            *h_slot = nullptr, *h_pt = nullptr;
     const int64_t pt_stride = scratch.max_pages;
-    layout_meta(meta_host, T, n_seqs, pt_stride, &h_tok, &h_pos, &h_seq, &h_slot, &h_pt);
+    layout_meta(meta_host, T, n_seqs, pt_stride, &h_tok, &h_cells, &h_pos, &h_pool, &h_seq, &h_slot, &h_pt);
     std::memcpy(h_tok, plan.tokens.data(), size_t(T) * sizeof(int32_t));
     std::fill_n(h_pt, size_t(n_seqs * pt_stride), int32_t(0));
     for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
+        const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
         h_slot[s_idx] = sl.state_slot;
+        const std::span<const int32_t> pool = sl.pool_positions.empty() ? sl.positions : sl.pool_positions;
         for (int64_t j = 0; j < n_seq_tokens; ++j) {
             const int64_t t = sl.first_token + j;
-            h_pos[t] = int32_t(sl.start_pos + j);
+            h_cells[t] = int32_t(start_tok + j);
             h_seq[t] = int32_t(s_idx);
+            if (position_table) {
+                for (int sec = 0; sec < 4; ++sec) {
+                    h_pos[sec * T + t] = sl.positions[size_t(4 * j + sec)];
+                    h_pool[sec * T + t] = pool[size_t(4 * j + sec)];
+                }
+            } else {
+                for (int sec = 0; sec < 4; ++sec) {
+                    h_pos[sec * T + t] = int32_t(sl.start_pos + j);
+                    h_pool[sec * T + t] = int32_t(sl.start_pos + j);
+                }
+            }
         }
         if (!sl.kv_pages.empty())
             std::memcpy(h_pt + s_idx * pt_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
@@ -734,19 +785,26 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     }
 
     // Two-chunk prefill: stage each half's metadata into its own staging area. The PLE rows stay one full-chunk
-    // buffer (each half's StepBuffers points at its own offset).
+    // buffer (each half's StepBuffers points at its own offset). A position table is prefill-only and the pipeline is
+    // disabled for it, so these halves are always text (cell == position).
     const int64_t half = scratch.prefill_split_tokens;
-    if (half > 0 && n_seqs == 1 && T == 2 * half) {
+    if (half > 0 && n_seqs == 1 && T == 2 * half && !position_table) {
         const SeqSlice& sl = plan.seqs[0];
         const int64_t split_pt_stride = scratch.max_pages;
+        const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
         for (int i = 0; i < 2; ++i) {
-            int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
-            layout_meta(scratch.prefill_split[size_t(i)].meta_host, half, 1, split_pt_stride, &tok, &pos, &seq,
-                        &slot, &pt);
+            int32_t *tok = nullptr, *cells = nullptr, *pos = nullptr, *pool = nullptr, *seq = nullptr, *slot = nullptr,
+                    *pt = nullptr;
+            layout_meta(scratch.prefill_split[size_t(i)].meta_host, half, 1, split_pt_stride, &tok, &cells, &pos, &pool,
+                        &seq, &slot, &pt);
             std::memcpy(tok, plan.tokens.data() + size_t(i) * size_t(half), size_t(half) * sizeof(int32_t));
             std::fill_n(pt, size_t(split_pt_stride), int32_t(0));
             for (int64_t j = 0; j < half; ++j) {
-                pos[j] = int32_t(sl.start_pos + int64_t(i) * half + j);
+                cells[j] = int32_t(start_tok + int64_t(i) * half + j);
+                for (int sec = 0; sec < 4; ++sec) {
+                    pos[sec * half + j] = int32_t(sl.start_pos + int64_t(i) * half + j);
+                    pool[sec * half + j] = int32_t(sl.start_pos + int64_t(i) * half + j);
+                }
                 seq[j] = 0;
             }
             slot[0] = sl.state_slot;
@@ -769,12 +827,19 @@ StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, 
     meta.all_logits = shape.all_logits;
     meta.snapshot_slot = shape.snapshot_slot;
     meta.snapshot_tokens = shape.snapshot_tokens;
-    int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
+    meta.mrope = shape.position_table;
+    int32_t *tok = nullptr, *cells = nullptr, *pos = nullptr, *pool = nullptr, *seq = nullptr, *slot = nullptr,
+            *pt = nullptr;
     const size_t bytes =
-        layout_meta(b.meta_dev, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &pos, &seq, &slot, &pt);
+        layout_meta(b.meta_dev, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &cells, &pos, &pool, &seq, &slot,
+                    &pt);
     gpu::copy_async(b.meta_dev, b.meta_host, bytes, stream);
     meta.d_tokens = tok;
-    meta.d_positions = pos;
+    meta.d_cells = cells;
+    for (int sec = 0; sec < 4; ++sec) {
+        meta.d_pos[sec] = pos + sec * meta.T;
+        meta.d_pool_pos[sec] = pool + sec * meta.T;
+    }
     meta.d_seq_ids = seq;
     meta.d_slot_ids = slot;
     meta.d_page_table = pt;
@@ -930,40 +995,48 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         mm(qw.index_q.view(), b.x, b.qsa_idx_q, T);
         mm(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T);
 
+        // Staged 4-tuples rotate with IMROPE; text (one position per token) keeps rope_neox's exact path.
+        const auto rope = [&](float* x, int64_t n_heads, int64_t head_dim) {
+            if (meta.mrope)
+                kernels::rope_mrope(x, meta.d_pos[0], x, T, n_heads, head_dim, c.rope_dims, c.rope_sections.data(),
+                                    c.rope_base, stream);
+            else
+                kernels::rope_neox(x, meta.d_pos[0], x, T, n_heads, head_dim, c.rope_dims, c.rope_base, stream);
+        };
+
         // Q norm (strided across interleaved [q | gate] per head) + RoPE
         kernels::RmsNormEpilogue q_ep{};
         q_ep.x_stride = 2 * c.head_dim;
         kernels::rms_norm(b.qsa_qg, qw.q_norm.f32(), b.qsa_q, T * c.n_head, c.head_dim, 1, c.rms_eps, q_ep, stream);
-        kernels::rope_neox(b.qsa_q, meta.d_positions, b.qsa_q, T, c.n_head, c.head_dim, c.rope_dims, c.rope_base,
-                           stream);
+        rope(b.qsa_q, c.n_head, c.head_dim);
 
         // K norm + RoPE
         kernels::rms_norm(b.qsa_k, qw.k_norm.f32(), b.qsa_k, T * c.n_head_kv, c.head_dim, 1, c.rms_eps, stream);
-        kernels::rope_neox(b.qsa_k, meta.d_positions, b.qsa_k, T, c.n_head_kv, c.head_dim, c.rope_dims, c.rope_base,
-                           stream);
+        rope(b.qsa_k, c.n_head_kv, c.head_dim);
 
         // Indexer Q norm + RoPE
         kernels::rms_norm(b.qsa_idx_q, qw.index_q_norm.f32(), b.qsa_idx_q, T * c.index_n_head, c.index_head_dim, 1,
                           c.rms_eps, stream);
-        kernels::rope_neox(b.qsa_idx_q, meta.d_positions, b.qsa_idx_q, T, c.index_n_head, c.index_head_dim, c.rope_dims,
-                           c.rope_base, stream);
+        rope(b.qsa_idx_q, c.index_n_head, c.index_head_dim);
 
         // Append KV + raw indexer keys, pool newly completed blocks, select top-k blocks, attend sparsely
-        kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_positions, seq_ids_arg, meta.d_page_table,
+        kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride(),
                                rt.kv->v_base(qsa_idx), rt.kv->v_page_stride(), rt.kv->idx_raw_base(qsa_idx),
                                rt.kv->idx_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
                                stream);
         if (rt.kv->is_tiered()) {
-            rt.kv->tier_mirror(qsa_idx, meta.d_positions, seq_ids_arg, meta.d_page_table, meta.page_table_stride, T,
+            rt.kv->tier_mirror(qsa_idx, meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride, T,
                                stream);
         }
         kernels::qsa_pool_keys(rt.kv->idx_raw_base(qsa_idx), rt.kv->idx_raw_page_stride(), qw.index_k_norm.f32(),
-                               c.rms_eps, c.rope_dims, c.rope_base, meta.d_positions, seq_ids_arg, meta.d_page_table,
+                               c.rms_eps, c.rope_dims, c.rope_base, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, rt.kv->idx_pool_base(qsa_idx), rt.kv->idx_pool_page_stride(), T,
-                               page_tokens, c.index_head_dim, c.index_compress_ratio, stream);
+                               page_tokens, c.index_head_dim, c.index_compress_ratio,
+                               meta.mrope ? meta.d_pool_pos[0] : nullptr, meta.mrope ? T : 0,
+                               meta.mrope ? c.rope_sections.data() : nullptr, stream);
         kernels::qsa_indexer_select(b.qsa_idx_q, rt.kv->idx_pool_base(qsa_idx), rt.kv->idx_pool_page_stride(),
-                                    meta.d_positions, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
+                                    meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                     b.qsa_sel_pos, b.qsa_sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);
         if (rt.kv->is_tiered() && T <= kKvTierCachedStepMaxTokens) {
@@ -1100,6 +1173,8 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
         return make_error("Qwen4::enqueue_pipelined: step ({} seqs, {} tokens) does not fit the split buffers ({} per "
                           "half)",
                           shape.n_seqs, shape.n_seq_tokens, s.prefill_split_tokens);
+    if (shape.position_table)
+        return make_error("Qwen4::enqueue_pipelined: a position table cannot use the two-chunk prefill pipeline");
     if (rt.stream_b == nullptr || rt.tp == nullptr || rt.tp_b == nullptr)
         return make_error("Qwen4::enqueue_pipelined: TP=2 needs a second stream and communicator");
     const Qwen4Config& c = config;
@@ -1756,8 +1831,9 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
             const size_t split_va =
                 shared_residual + align_up(half_sizes.first, kScratchAlign) + align_up(half_sizes.first, kScratchAlign);
             prefill_va_bytes = std::max(prefill_va_bytes, split_va);
-            int32_t *a, *b2, *c2, *d2, *e2;
-            split_meta_bytes = layout_meta(nullptr, half.max_tokens, half.max_seqs, max_pages, &a, &b2, &c2, &d2, &e2);
+            int32_t *a, *b2, *c2, *d2, *e2, *f2, *g2;
+            split_meta_bytes =
+                layout_meta(nullptr, half.max_tokens, half.max_seqs, max_pages, &a, &b2, &c2, &d2, &e2, &f2, &g2);
         }
     }
 
@@ -1783,9 +1859,9 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     // Re-carve host pointers so meta_host and ple_raw cover the larger of decode and prefill staging.
     {
         const size_t max_meta = std::max(dec_b.meta_bytes, [&]() {
-            int32_t *a, *b2, *c2, *d2, *e2;
-            return layout_meta(nullptr, max_prefill_limits.max_tokens, max_prefill_limits.max_seqs, max_pages, &a, &b2,
-                               &c2, &d2, &e2);
+            int32_t *a, *b2, *c2, *d2, *e2, *f2, *g2;
+            return layout_meta(nullptr, max_prefill_limits.max_tokens, max_prefill_limits.max_seqs, max_pages, &a,
+                               &b2, &c2, &d2, &e2, &f2, &g2);
         }());
         Carver ch(static_cast<std::byte*>(host.host()));
         dec_b.meta_host = static_cast<std::byte*>(ch.take_bytes(max_meta));
@@ -1980,8 +2056,10 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
 
     std::optional<ActivationDumper> dumper;
     if (dump_dir != nullptr) {
-        int32_t *tok = nullptr, *pos = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
-        layout_meta(s.meta_host, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &pos, &seq, &slot, &pt);
+        int32_t *tok = nullptr, *cells = nullptr, *pos = nullptr, *pool = nullptr, *seq = nullptr, *slot = nullptr,
+                *pt = nullptr;
+        layout_meta(s.meta_host, meta.T, meta.n_seqs, meta.page_table_stride, &tok, &cells, &pos, &pool, &seq, &slot,
+                    &pt);
         AM_TRY(ActivationDumper d, ActivationDumper::open(dump_dir, meta.T, std::span(tok, size_t(meta.T))));
         dumper.emplace(std::move(d));
     }

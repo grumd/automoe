@@ -520,7 +520,7 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
     kernels::qsa_pool_keys(pool.idx_raw_base(1), pool.idx_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                            max_pages_per_seq, pool.idx_pool_base(1), pool.idx_pool_page_stride(), T, geom.page_tokens,
-                           geom.idx_dim, geom.compress_ratio, stream.get());
+                           geom.idx_dim, geom.compress_ratio, nullptr, 0, nullptr, stream.get());
     kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.idx_pool_base(1), pool.idx_pool_page_stride(),
                                 as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                                 max_pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, 32,

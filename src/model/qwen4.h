@@ -24,14 +24,23 @@ struct SeqSlice {
     int state_slot = 0;  // StateSlots index
     int first_token = 0; // into StepPlan::tokens
     int n_tokens = 0;
-    int64_t start_pos = 0;                    // position of the first token
-    std::span<const int32_t> kv_pages;        // pages covering [0, start_pos + n_tokens)
-    std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at pos 0)
-    // Prefill only (prefix cache): the GDN and PLE state after the tokens before position snapshot_pos also goes to
-    // snapshot_slot. One sequence per step, with snapshot_pos - start_pos in (0, n_tokens] (ARCHITECTURE.md 4). -1
+    // start_pos is the IMROPE position (temporal section) of the first token; start_tok is its KV cell. Text has
+    // cell == position. An image's N cells share one temporal position, so only the KV cell fixes pages, indexer
+    // pool membership and PLE rank. start_tok < 0 means start_pos, which is what every text-only plan uses.
+    int64_t start_pos = 0;
+    int64_t start_tok = -1;
+    // Optional per-cell 4-tuples (t, y, x, z), AoS: token j's section s is positions[4 * j + s]. Empty means text,
+    // where all four sections are start_pos + j. pool_positions, when set, is the block-first 4-tuple for a token
+    // that completes a compress_ratio indexer block; empty falls back to positions.
+    std::span<const int32_t> positions{};
+    std::span<const int32_t> pool_positions{};
+    std::span<const int32_t> kv_pages;        // pages covering [0, start_tok + n_tokens)
+    std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at cell 0)
+    // Prefill only (prefix cache): the GDN and PLE state after the cells before snapshot_tok also goes to
+    // snapshot_slot. One sequence per step, with snapshot_tok - start_tok in (0, n_tokens] (ARCHITECTURE.md 4). -1
     // when unused.
     int snapshot_slot = -1;
-    int64_t snapshot_pos = -1;
+    int64_t snapshot_tok = -1;
 };
 
 struct StepPlan {
@@ -45,10 +54,14 @@ struct StepPlan {
 struct StepShape {
     int n_seqs = 0;
     int n_seq_tokens = 0;
-    int64_t max_context = 0; // bound for context-sized launches (the indexer): at least every sequence's context
+    int64_t max_context = 0; // bound for context-sized launches (the indexer): at least every sequence's cell context
     bool all_logits = false;
     int snapshot_slot = -1;       // the staged prefill's snapshot slot (SeqSlice), -1 for none and in decode graphs
-    int64_t snapshot_tokens = -1; // the snapshot position, in tokens into the step
+    int64_t snapshot_tokens = -1; // the snapshot cell offset into the step
+    // Trailing so old aggregate initializers keep working. position_table: the step staged per-cell 4-tuples, so QSA
+    // rotates with IMROPE and the pooled indexer key at the block first cell's tuple (prefill only).
+    bool position_table = false;
+    int64_t max_position = 0; // exclusive bound of the staged positions, for int32 validation only
 };
 
 // The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never
@@ -56,7 +69,7 @@ struct StepShape {
 struct StepLimits {
     int max_tokens = 0;      // tokens in one step
     int max_seqs = 0;        // sequences in one step
-    int64_t max_context = 0; // positions of the longest sequence, the step's own tokens included
+    int64_t max_context = 0; // cells of the longest sequence, the step's own tokens included
     int max_logit_rows = 0;  // logits per step: one per sequence, or one per token with all_logits
     int page_tokens = 0;     // the KvPool's page size, which bounds the page table
 };

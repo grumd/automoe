@@ -15,6 +15,7 @@
 #include "matmul_test_util.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -112,7 +113,7 @@ TEST_CASE("QSA kernels T=0 guards") {
     kernels::qsa_append_kv(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 128, nullptr, 128, nullptr,
                            128, 0, 64, 2, 256, 128, stream.get());
     kernels::qsa_pool_keys(nullptr, 128, nullptr, 1e-6f, 64, 1e7f, nullptr, nullptr, nullptr, 1, nullptr, 128, 0, 64,
-                           128, 4, stream.get());
+                           128, 4, nullptr, 0, nullptr, stream.get());
     kernels::qsa_indexer_score(nullptr, nullptr, 128, nullptr, nullptr, nullptr, 1, nullptr, 0, 16, 64, 4, 128, 4,
                                stream.get());
     kernels::qsa_indexer_select(nullptr, nullptr, 128, nullptr, nullptr, nullptr, 1, nullptr, nullptr, 0, 8192, 64, 4,
@@ -154,7 +155,8 @@ TEST_CASE("QSA indexer tail edge cases (pos % 4 == 0, 1, 2, 3), tie-breaking, an
                            slabs.idx_raw_page_stride, ctx, page_tokens, 2, 64, idx_dim, stream.get());
     kernels::qsa_pool_keys(slabs.idx_raw(), slabs.idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
                            as<int32_t>(d_all_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages, slabs.idx_pool(),
-                           slabs.idx_pool_page_stride, ctx, page_tokens, idx_dim, compress_ratio, stream.get());
+                           slabs.idx_pool_page_stride, ctx, page_tokens, idx_dim, compress_ratio, nullptr, 0, nullptr,
+                           stream.get());
 
     // Query positions covering fast-path (pos = 0,1,2,3,18) and sparse-path (pos = 40,41,42,43 -> pos%4 == 0,1,2,3).
     const std::vector<int32_t> q_pos{0, 1, 2, 3, 18, 40, 41, 42, 43};
@@ -219,6 +221,181 @@ TEST_CASE("QSA indexer tail edge cases (pos % 4 == 0, 1, 2, 3), tie-breaking, an
     const auto chunk_cnt = download<int32_t>(d_sel_cnt, size_t(nq), stream);
     CHECK(chunk_sel == full_sel);
     CHECK(chunk_cnt == full_cnt);
+}
+
+TEST_CASE("QSA cells drive pages, visibility, pooling and gathering; rotation uses the block-first position") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t compress_ratio = 4;
+    constexpr int64_t idx_dim = 64;
+    constexpr int64_t n_idx_heads = 4;
+    constexpr int64_t top_k = 8; // 2 blocks + up to 3 tail = 11 cells, so max_context forces the radix path
+    constexpr int64_t n_sel_max = top_k + compress_ratio - 1;
+    constexpr int64_t n_cells = 16;
+    constexpr int64_t ctx = 64; // cells; > n_sel_max and 16 pooled blocks
+
+    auto slabs = PagedSlabs::create(1, page_tokens, 2, 64, idx_dim, compress_ratio);
+    const std::vector<int32_t> page_table{0};
+    auto d_pt = upload(page_table, stream);
+
+    std::vector<int32_t> cells(static_cast<size_t>(n_cells));
+    std::iota(cells.begin(), cells.end(), 0);
+    auto d_cells = upload(cells, stream);
+
+    // Cells 4..7 are one image-like 2x2 block: one temporal position, y/x from the grid.
+    std::vector<int32_t> pos(static_cast<size_t>(4 * n_cells));
+    for (int64_t t = 0; t < n_cells; ++t) {
+        const bool image = t >= 4 && t < 8;
+        const std::array<int32_t, 4> p = image ? std::array<int32_t, 4>{2, int32_t(2 + (t - 4) / 2),
+                                                                        int32_t(2 + (t - 4) % 2), 0}
+                                               : std::array<int32_t, 4>{int32_t(t), int32_t(t), int32_t(t), int32_t(t)};
+        for (int sec = 0; sec < 4; ++sec)
+            pos[size_t(sec * n_cells + t)] = p[size_t(sec)];
+    }
+    auto d_pos = upload(pos, stream);
+
+    const size_t kv_elems = size_t(2 * 64);
+    std::vector<float> k_all(static_cast<size_t>(n_cells) * kv_elems);
+    std::vector<float> v_all(static_cast<size_t>(n_cells) * kv_elems);
+    for (int64_t t = 0; t < n_cells; ++t)
+        for (int64_t d = 0; d < 2 * 64; ++d) {
+            k_all[size_t(t * 2 * 64 + d)] = float(t + 1);
+            v_all[size_t(t * 2 * 64 + d)] = float(100 + t);
+        }
+    auto d_k = upload(k_all, stream);
+    auto d_v = upload(v_all, stream);
+
+    // Page writes are at cells: append only cells 4..7 into a K cache pre-filled with 0xFFFF. Rows 4..7 must be
+    // written and rows 0..3, 8..15 untouched; a position-based append would write the shared t = 2 at rows 2..5.
+    {
+        const std::vector<uint16_t> sentinel(size_t(slabs.k_buf.bytes() / sizeof(uint16_t)), 0xFFFFu);
+        gpu::copy_async(slabs.k_buf.data(), sentinel.data(), sentinel.size() * sizeof(uint16_t), stream);
+        const std::vector<int32_t> image_cells{4, 5, 6, 7};
+        auto d_image_cells = upload(image_cells, stream);
+        kernels::qsa_append_kv(as<float>(d_k.data()) + 4 * 2 * 64, as<float>(d_v.data()) + 4 * 2 * 64, nullptr,
+                               as<int32_t>(d_image_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1, slabs.k(),
+                               slabs.k_page_stride, slabs.v(), slabs.k_page_stride, nullptr, 0, 4, page_tokens, 2, 64,
+                               0, stream.get());
+        const auto k_page = download<uint16_t>(slabs.k_buf, size_t(slabs.k_page_stride), stream);
+        for (int64_t t = 0; t < n_cells; ++t) {
+            const uint16_t first = k_page[size_t(t * kv_elems)];
+            const bool written = first != 0xFFFFu;
+            CHECK(written == (t >= 4 && t < 8));
+            if (written)
+                for (size_t d = 0; d < kv_elems; ++d)
+                    CHECK(k_page[size_t(t * kv_elems + d)] == first); // one constant row per cell
+        }
+        CHECK(k_page[size_t(4 * kv_elems)] != k_page[size_t(5 * kv_elems)]); // rows 4 and 5 are distinct inputs
+    }
+
+    // Append every cell and pool the raw indexer keys. Block 1 is cells 4..7.
+    std::vector<float> idx_raw(static_cast<size_t>(n_cells * idx_dim));
+    for (size_t i = 0; i < idx_raw.size(); ++i)
+        idx_raw[i] = float((i % 23) + 1) * 0.03125f;
+    auto d_idx_raw = upload(idx_raw, stream);
+    kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_idx_raw.data()),
+                           as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1, slabs.k(),
+                           slabs.k_page_stride, slabs.v(), slabs.k_page_stride, slabs.idx_raw(),
+                           slabs.idx_raw_page_stride, n_cells, page_tokens, 2, 64, idx_dim, stream.get());
+
+    int sections[4] = {11, 11, 10, 0};
+    const auto pool = [&](const int32_t* table) {
+        kernels::qsa_pool_keys(slabs.idx_raw(), slabs.idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
+                               as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                               slabs.idx_pool(), slabs.idx_pool_page_stride, n_cells, page_tokens, idx_dim,
+                               compress_ratio, table, table == nullptr ? 0 : n_cells,
+                               table == nullptr ? nullptr : sections, stream.get());
+        const auto key = download<uint16_t>(slabs.idx_pool_buf, size_t(slabs.idx_pool_page_stride), stream);
+        return std::vector<uint16_t>(key.begin() + long(idx_dim), key.begin() + long(2 * idx_dim));
+    };
+    const auto pool_with = [&](const std::vector<int32_t>& table) {
+        auto d_table = upload(table, stream);
+        return pool(as<int32_t>(d_table.data()));
+    };
+    // Block 1's pooled key uses the block-first cell (4)'s tuple, not the completing cell (7) or the shared t (2).
+    const std::vector<uint16_t> text = pool(nullptr);
+    const auto table_of = [&](int32_t t, int32_t y, int32_t x) {
+        std::vector<int32_t> table(static_cast<size_t>(4 * n_cells));
+        for (int64_t tok = 0; tok < n_cells; ++tok) {
+            const int64_t first = (tok / compress_ratio) * compress_ratio;
+            const std::array<int32_t, 4> tuple =
+                first == 4 ? std::array<int32_t, 4>{t, y, x, 0}
+                           : std::array<int32_t, 4>{int32_t(first), int32_t(first), int32_t(first), int32_t(first)};
+            for (int sec = 0; sec < 4; ++sec)
+                table[size_t(sec * n_cells + tok)] = tuple[size_t(sec)];
+        }
+        return table;
+    };
+    CHECK(pool_with(table_of(4, 4, 4)) == text); // the block-first position, not the completing cell 7
+    CHECK(pool_with(table_of(9, 9, 9)) != text);
+    // Section mapping: changing only t, only y or only x changes exactly the p % 3 == 0, 1 or 2 pairs.
+    const std::vector<uint16_t> base_key = pool_with(table_of(7, 11, 13));
+    const std::vector<uint16_t> moved[3] = {pool_with(table_of(9, 11, 13)), pool_with(table_of(7, 17, 13)),
+                                            pool_with(table_of(7, 11, 19))};
+    for (int moved_sec = 0; moved_sec < 3; ++moved_sec) {
+        bool changed = false;
+        for (int p = 0; p < 32; ++p) {
+            const bool pair_changed = base_key[size_t(p)] != moved[moved_sec][size_t(p)] ||
+                                      base_key[size_t(p + 32)] != moved[moved_sec][size_t(p + 32)];
+            if (p % 3 == moved_sec)
+                changed = changed || pair_changed;
+            else
+                CHECK_FALSE(pair_changed);
+        }
+        CHECK(changed);
+    }
+
+    // Visibility and selection are cells: cell 7 sees two complete blocks (0..7), cell 5 one block plus tail (0..5).
+    // A position-based kernel would see (t + 1) / 4 = 0 complete blocks at either cell.
+    const std::vector<int32_t> query_cells{5, 7};
+    auto d_query_cells = upload(query_cells, stream);
+    auto d_iq = upload(random_floats(size_t(2 * n_idx_heads * idx_dim), 31), stream);
+    auto d_sel_pos = must(gpu::DeviceBuffer::create(0, size_t(2 * n_sel_max) * sizeof(int32_t)));
+    auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(2) * sizeof(int32_t)));
+    const size_t idx_ws = kernels::qsa_indexer_workspace_bytes(2, ctx, compress_ratio, top_k);
+    auto d_idx_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(idx_ws, 256)));
+    kernels::qsa_indexer_select(as<float>(d_iq.data()), slabs.idx_pool(), slabs.idx_pool_page_stride,
+                                as<int32_t>(d_query_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                                as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), 2, ctx, page_tokens,
+                                n_idx_heads, idx_dim, compress_ratio, top_k, {d_idx_ws.data(), idx_ws}, stream.get());
+    const auto sel_pos = download<int32_t>(d_sel_pos, size_t(2 * n_sel_max), stream);
+    const auto sel_cnt = download<int32_t>(d_sel_cnt, 2, stream);
+    CHECK(sel_cnt[0] == 6); // block 0 (cells 0..3) + tail cells 4, 5
+    CHECK(sel_cnt[1] == 8); // blocks 0 and 1 (cells 0..7), no tail
+    for (int32_t j = 0; j < 6; ++j)
+        CHECK(sel_pos[size_t(j)] == j);
+    for (int32_t j = 0; j < 8; ++j)
+        CHECK(sel_pos[size_t(n_sel_max + j)] == j);
+
+    // Attention gathers the selected cells, not their positions: rows 4..7 stay the answer after rows 0..3 change.
+    const std::vector<int32_t> gather_cells{4, 5, 6, 7};
+    const std::vector<int32_t> gather_cnt{4};
+    auto d_gather = upload(gather_cells, stream);
+    auto d_gather_cnt = upload(gather_cnt, stream);
+    auto d_q = upload(random_floats(size_t(4 * 64), 33), stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(4 * 64) * sizeof(float)));
+    const auto attend = [&] {
+        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, slabs.k(), slabs.k_page_stride, slabs.v(),
+                                   slabs.k_page_stride, as<int32_t>(d_gather.data()), as<int32_t>(d_gather_cnt.data()),
+                                   nullptr, as<int32_t>(d_pt.data()), 1, as<float>(d_out.data()), 1, 4, page_tokens, 4,
+                                   2, 64, 0.0f, {}, stream.get(), kernels::AttendPath::simt);
+        return download<float>(d_out, size_t(4 * 64), stream);
+    };
+    const auto out_before = attend();
+    std::vector<float> k_other(static_cast<size_t>(4) * kv_elems, -1000.0f);
+    std::vector<float> v_other(static_cast<size_t>(4) * kv_elems, 500.0f);
+    const std::vector<int32_t> other_cells{0, 1, 2, 3};
+    auto d_k_other = upload(k_other, stream);
+    auto d_v_other = upload(v_other, stream);
+    auto d_other_cells = upload(other_cells, stream);
+    kernels::qsa_append_kv(as<float>(d_k_other.data()), as<float>(d_v_other.data()), nullptr,
+                           as<int32_t>(d_other_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1, slabs.k(),
+                           slabs.k_page_stride, slabs.v(), slabs.k_page_stride, nullptr, 0, 4, page_tokens, 2, 64, 0,
+                           stream.get());
+    CHECK(attend() == out_before);
 }
 
 TEST_CASE("QSA strided Q ([q|gate]) and split-K vs single-block consistency") {
@@ -483,7 +660,7 @@ TEST_CASE("QSA decode CUDA graph capture and replay (n_seqs = 1..8)") {
         kernels::qsa_pool_keys(slabs.idx_raw(), slabs.idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
                                as<int32_t>(dp.data()), as<int32_t>(ds.data()), as<int32_t>(d_pt.data()), pages_per_seq,
                                slabs.idx_pool(), slabs.idx_pool_page_stride, 100, page_tokens, idx_dim, compress_ratio,
-                               stream.get());
+                               nullptr, 0, nullptr, stream.get());
     }
     stream.sync();
 
@@ -519,7 +696,7 @@ TEST_CASE("QSA decode CUDA graph capture and replay (n_seqs = 1..8)") {
             kernels::qsa_pool_keys(slabs.idx_raw(), slabs.idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
                                    as<int32_t>(d_pos.data()), as<int32_t>(d_sid.data()), as<int32_t>(d_pt.data()),
                                    pages_per_seq, slabs.idx_pool(), slabs.idx_pool_page_stride, n_seqs, page_tokens,
-                                   idx_dim, compress_ratio, stream.get());
+                                   idx_dim, compress_ratio, nullptr, 0, nullptr, stream.get());
             kernels::qsa_indexer_select(as<float>(d_iq.data()), slabs.idx_pool(), slabs.idx_pool_page_stride,
                                         as<int32_t>(d_pos.data()), as<int32_t>(d_sid.data()), as<int32_t>(d_pt.data()),
                                         pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
