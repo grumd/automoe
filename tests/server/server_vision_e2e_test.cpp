@@ -40,6 +40,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kQuestion = "Describe this image in one sentence.";
+std::string g_one_gpu_avatar_reply; // the 1-GPU square_avatar answer, compared by the TP=2 smoke
 constexpr const char* kImages[] = {"IMG_5210", "square_avatar", "IMG_2986", "Screenshot_20260403_005959",
                                    "Screenshot_20251224_010306"};
 
@@ -434,7 +435,8 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         const Json local = image_body(cases[1].url_path.string(), "What is in this image? Answer in one sentence.");
         const Reply r = post(cli, local);
         REQUIRE(r.status == 200);
-        CHECK_FALSE(answer_text(r.body["choices"][0]["message"]).empty());
+        g_one_gpu_avatar_reply = answer_text(r.body["choices"][0]["message"]);
+        CHECK_FALSE(g_one_gpu_avatar_reply.empty());
 
         const Json file_url =
             image_body("file://" + cases[3].url_path.string(), "What is in this image? Answer in one sentence.");
@@ -621,8 +623,20 @@ TEST_CASE("the vision API answers one image on TP=2") {
 
     const Reply reply = post(cli, body);
     REQUIRE(reply.status == 200);
-    CHECK_FALSE(answer_text(reply.body["choices"][0]["message"]).empty());
+    const std::string tp2_answer = answer_text(reply.body["choices"][0]["message"]);
+    CHECK_FALSE(tp2_answer.empty());
     CHECK(reply.body["usage"]["completion_tokens"].get<int>() > 0);
+    // Same greedy image request as the 1-GPU test above: the two schedules should agree on the answer text.
+    if (!g_one_gpu_avatar_reply.empty()) {
+        const size_t common = size_t(std::mismatch(tp2_answer.begin(), tp2_answer.end(), g_one_gpu_avatar_reply.begin(),
+                                                   g_one_gpu_avatar_reply.end())
+                                         .first -
+                                     tp2_answer.begin());
+        std::printf("[vision_e2e] TP=2 answer common prefix %zu chars (1-GPU %zu, TP=2 %zu)\n", common,
+                    g_one_gpu_avatar_reply.size(), tp2_answer.size());
+        // The two reduction orders drift after a while; the opening must still be the same answer.
+        CHECK(common >= 64);
+    }
     CHECK(reply.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
 
     const am::ChatRequest request = must(am::parse_chat_request(body, am::sampling_defaults(model), 1));

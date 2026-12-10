@@ -1719,7 +1719,7 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
 
 void Engine::Impl::take_token(Sequence& s, int32_t id) {
     s.tokens.push_back(id);
-    if (use_ngram)
+    if (use_ngram && s.cache_this_request)
         s.drafter.append(id);
     ++s.n_generated;
     if (std::ranges::find(s.request.stop_tokens, id) != s.request.stop_tokens.end()) {
@@ -3339,7 +3339,7 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
     }
     if (request.next_pos > std::numeric_limits<int32_t>::max())
         return reject(std::format("next_pos is {}, beyond the int32 positions", request.next_pos));
-    if (request.images.empty() != request.image_spans.empty())
+    if (request.images.size() != request.image_spans.size())
         return reject(std::format("{} images but {} image spans", request.images.size(), request.image_spans.size()));
     if (!request.images.empty()) {
         if (!m.r0().model->has_vision())

@@ -216,6 +216,18 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
         check_error(greedy(prompt_of(257), 4), "prompt longer than the KV budget");
         check_error(greedy({1, 2, am::test::kForwardTinyVocab}, 4), "token outside the vocabulary");
         check_error(greedy(prompt, 0), "max_tokens 0");
+        // The image/span boundary rejects a count mismatch before indexing either vector.
+        const auto image_error = [&](am::Request req, const char* expected) {
+            const Output out = collect(*r.submit(std::move(req)), 1s);
+            CHECK(out.finish.reason == am::FinishReason::Error);
+            CHECK(out.finish.error.find(expected) != std::string::npos);
+        };
+        am::Request missing_span = greedy(prompt, 1);
+        missing_span.images.emplace_back();
+        image_error(std::move(missing_span), "1 images but 0 image spans");
+        am::Request extra_span = greedy(prompt, 1);
+        extra_span.image_spans.push_back({.first_token = 0, .n_tokens = 1});
+        image_error(std::move(extra_span), "0 images but 1 image spans");
         // A prompt of exactly the KV budget is accepted: it samples one token, then the KV is full.
         const Output full = collect(*r.submit(greedy(prompt_of(256), 4)));
         CHECK(full.finish.reason == am::FinishReason::Length);
