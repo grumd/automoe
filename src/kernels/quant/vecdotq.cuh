@@ -21,6 +21,23 @@ static __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) 
     return ((const int*)x)[i32]; // assume at least 4 byte alignment
 }
 
+// Looks 16 four-bit indices up in a 16 byte codebook: q4's even indices go to x, its odd ones to y, as signed bytes.
+// __byte_perm only selects with 3 bit indices, so the low and high halves of the table are permuted and then
+// selected by each index's fourth bit (2 per int, then one more to gather the even/odd bytes).
+static __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
+    const uint32_t* table32 = (const uint32_t*)table;
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
 // VDR = vec dot ratio: how many contiguous ints each thread processes per vec dot call. MMVQ = mul_mat_vec_q, MMQ =
 // mul_mat_q.
 
@@ -413,6 +430,37 @@ vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ b
     }
 
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+}
+
+#define VDR_IQ4_XS_Q8_1_MMVQ 4
+#define VDR_IQ4_XS_Q8_1_MMQ 4
+
+// One 32-value sub-block per call, sub-block iqs / 4: the values are the codebook entries (signed bytes) and the
+// sub-block scale is d * (ls - 32) with the 6-bit scale ls. The product stays within an int (32 * 127 * 127 * 31).
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq,
+                                                            const block_q8_1* __restrict__ bq8_1, const int& kbx,
+                                                            const int& iqs) {
+
+    const block_iq4_xs* bq4 = (const block_iq4_xs*)vbq + kbx;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+
+        const int u0 = get_int_b4(bq8_1[iqs / 4].qs, j + 0);
+        const int u1 = get_int_b4(bq8_1[iqs / 4].qs, j + 4);
+
+        sumi = ggml_cuda_dp4a(v.x, u0, sumi);
+        sumi = ggml_cuda_dp4a(v.y, u1, sumi);
+    }
+
+    const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+    sumi *= ls - 32;
+
+    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
+    return d * sumi;
 }
 
 } // namespace am::kernels

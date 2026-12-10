@@ -80,6 +80,8 @@ constexpr int highest_compiled_arch(int arch) {
 #define QI6_K (QK_K / (4 * QR6_K))
 #define QK4_NL 32
 #define QR4_NL 2
+#define QR4_XS 2
+#define QI4_XS (QK_K / (4 * QR4_XS))
 #define QK5_0 32
 #define QR5_0 2
 #define QK5_1 32
@@ -104,6 +106,16 @@ struct block_iq4_nl {
     uint8_t qs[QK4_NL / 2];
 };
 static_assert(sizeof(block_iq4_nl) == sizeof(half) + QK4_NL / 2);
+
+// Matmul and routed banks: 4-bit indices into kvalues_iq4nl, one 6-bit scale (biased by 32) per 32 values. The low
+// four scale bits of sub-block j are the nibble of scales_l[j / 2], the high two bits 2*j and 2*j + 1 of scales_h.
+struct block_iq4_xs {
+    half d;
+    uint16_t scales_h;
+    uint8_t scales_l[QK_K / 64];
+    uint8_t qs[QK_K / 2];
+};
+static_assert(sizeof(block_iq4_xs) == sizeof(half) + sizeof(uint16_t) + QK_K / 64 + QK_K / 2);
 
 // Gathered only (PLE table): 5-bit quants, the fifth bit in qh.
 struct block_q5_0 {

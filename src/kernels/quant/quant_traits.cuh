@@ -264,6 +264,39 @@ struct QuantTraits<QuantType::Q6_K> {
     }
 };
 
+// Bank and dense matmul: mmvq, the few-row MMQ and MMQ all as upstream (mmq_load_tiles_iq4_xs shares the Q8_0 tile
+// layout and the Q8_0 int8 MMA, with one d * (ls - 32) per 32 values).
+template <>
+struct QuantTraits<QuantType::IQ4_XS> {
+    using block = block_iq4_xs;
+    static constexpr int qk = QK_K;
+    static constexpr int qi = QI4_XS;
+    static constexpr int vdr_mmvq = VDR_IQ4_XS_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_iq4_xs_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_iq4_xs<QuantType::IQ4_XS, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::IQ4_XS, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 6;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq4_xs<ncg>(x, yf, sum);
+    }
+};
+
 // Gather only: no matmul kernels.
 template <>
 struct QuantTraits<QuantType::IQ4_NL> {

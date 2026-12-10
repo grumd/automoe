@@ -284,4 +284,40 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0(const char* const (&
     }
 }
 
+// IQ4_XS: the codebook entries are signed bytes and each 32-value sub-block has its own 6-bit scale d * (ls - 32),
+// so a lane reads the two 4-value groups of each sub-block from one int of qs (low nibbles, high nibbles).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char* const (&x)[2],
+                                                              const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    float d[2];
+    int scales_h[2];
+    int scales_l[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const block_iq4_xs* bx = (const block_iq4_xs*)x[r];
+        d[r] = __half2float(bx->d);
+        scales_h[r] = bx->scales_h;
+        scales_l[r] = get_int_b4(bx->scales_l, 0);
+    }
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float dl[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq4_xs* bx = (const block_iq4_xs*)x[r];
+            const int2 v = get_int_from_table_16(get_int_b4(bx->qs + 16 * s, t), kvalues_iq4nl);
+            lo[r] = v.x;
+            hi[r] = v.y;
+            const int ls = ((scales_l[r] >> (4 * s)) & 0x0F) | (((scales_h[r] >> (2 * s)) & 0x03) << 4);
+            dl[r] = d[r] * float(ls - 32);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, dl, yf, s, sum);
+    }
+}
+
 } // namespace am::kernels
