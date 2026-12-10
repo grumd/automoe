@@ -393,7 +393,14 @@ TEST_CASE("workspace sizes cover every smaller token count") {
 
 namespace {
 
-// Float weights in VRAM, and the values the kernels see (bf16-rounded for BF16).
+std::vector<uint16_t> to_f16(const std::vector<float>& v) {
+    std::vector<uint16_t> r(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        r[i] = std::bit_cast<uint16_t>(__float2half_rn(v[i]));
+    return r;
+}
+
+// Float weights in VRAM, and the values the kernels see (rounded for BF16 and F16).
 struct FloatMatrix {
     gpu::DeviceBuffer device;
     std::vector<float> values;
@@ -405,9 +412,10 @@ struct FloatMatrix {
         if (type == QuantType::F32) {
             gpu::copy_async(device.data(), values.data(), device.bytes(), stream);
         } else {
-            const std::vector<uint16_t> b = test::to_bf16(values);
+            const std::vector<uint16_t> b = type == QuantType::BF16 ? test::to_bf16(values) : to_f16(values);
             for (size_t i = 0; i < b.size(); ++i)
-                values[i] = test::from_bf16(b[i]);
+                values[i] = type == QuantType::BF16 ? test::from_bf16(b[i])
+                                                    : __half2float(std::bit_cast<__half>(b[i]));
             gpu::copy_async(device.data(), b.data(), device.bytes(), stream);
             stream.sync();
         }
@@ -443,9 +451,9 @@ TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
                 num += d * d;
                 den += ref * ref;
             }
-        CHECK(std::sqrt(num / den) <= (type == QuantType::BF16 ? 5e-3 : 2e-6));
+        CHECK(std::sqrt(num / den) <= (type == QuantType::F32 ? 2e-6 : 5e-3));
     };
-    for (const QuantType type : {QuantType::F32, QuantType::BF16})
+    for (const QuantType type : {QuantType::F32, QuantType::BF16, QuantType::F16})
         for (const int64_t n_out : {int64_t(1), int64_t(3), int64_t(33), int64_t(257), int64_t(384)}) {
             const FloatMatrix w(type, n_in, n_out, seed++, stream);
             for (const int64_t n_tokens : {1, 2, 7, 12, 16, 17, 24, 31, 32, 33, 100, 300})
@@ -453,6 +461,8 @@ TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
         }
     for (const auto [type, n_out, n_tokens] : {std::tuple{QuantType::BF16, int64_t(257), int64_t(4097)},
                                                std::tuple{QuantType::BF16, int64_t(1000), int64_t(300)},
+                                               std::tuple{QuantType::F16, int64_t(257), int64_t(4097)},
+                                               std::tuple{QuantType::F16, int64_t(1000), int64_t(300)},
                                                std::tuple{QuantType::F32, int64_t(257), int64_t(1000)}})
         check(FloatMatrix(type, n_in, n_out, seed++, stream), n_tokens);
 }
@@ -462,7 +472,7 @@ TEST_CASE("float matmul and get_rows give the same result when captured in a gra
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
     constexpr int64_t n_in = 1024, n_out = 256;
-    for (const QuantType type : {QuantType::F32, QuantType::BF16}) {
+    for (const QuantType type : {QuantType::F32, QuantType::BF16, QuantType::F16}) {
         const FloatMatrix w(type, n_in, n_out, 7, stream);
         for (const int64_t n_tokens : {1, 4, 12, 64, 1000}) {
             INFO(quant_info(type)->name, ", tokens ", n_tokens);

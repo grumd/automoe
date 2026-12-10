@@ -53,15 +53,15 @@ Status init();
 // Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
-// Whether matmul_ids takes `type`: the quantized types of gpu_supports, not F32 or BF16. Expert banks are checked
-// with this.
+// Whether matmul_ids takes `type`: the quantized types of gpu_supports, not F32, F16 or BF16. Expert banks are
+// checked with this.
 bool gpu_supports_ids(QuantType type);
 
 // Contracts of the matmuls (violations call fatal() where checked):
 // - Quantized types: n_in is a multiple of 256, n_out is at least 4, and rows (and matrices) are whole blocks apart.
 //   The weights may be read in the 16-byte aligned chunks that contain their bytes.
-// - Float types (F32, BF16; matmul only): n_in is a multiple of 64, any n_out, and the weights and every weight row
-//   are 16-byte aligned (checked).
+// - Float types (F32, F16, BF16; matmul only): n_in is a multiple of 16, any n_out, and the weights and every weight
+//   row are 16-byte aligned (checked).
 // - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
 //   up to n_tokens tokens. Float types need none.
@@ -98,8 +98,8 @@ private:
 // layouts a consumer may ask for.
 size_t q8_1_bytes(int64_t n_in, int64_t n_tokens);
 
-// y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens. Float weights accumulate in fp32; BF16 batches past the
-// small-batch kernels round x to bf16, as ggml's cuBLAS path does.
+// y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens. Float weights accumulate in fp32; F16 and BF16 batches past
+// the small-batch kernels round x to the weight's type, as ggml's cuBLAS path does.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens);
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream);
 // The same matmul, taking x's q8_1 from `qx` when qx already holds the layout this consumer's path needs, and

@@ -10,10 +10,11 @@
 namespace am::kernels {
 
 // y[t, o] = sum_i w[o, i] * x[t, i] for t < n_tokens, fp32 accumulation, deterministic.
-// With tensor_cores, BF16 runs on the mma kernel with x rounded to bf16 per tile; otherwise (and always for F32) it
-// runs in fp32 on the SIMT cores. Weights and x 16-byte aligned, n_in a multiple of 32, any n_out and n_tokens.
+// With tensor_cores, F16 and BF16 run on the mma kernel with x rounded to the weight's type per tile and the tail of a
+// K tile past n_in zero-filled; otherwise (and always for F32) they run in fp32 on the SIMT cores. Weights and x
+// 16-byte aligned, n_in a multiple of 16, any n_out and n_tokens.
 struct GemmArgs {
-    QuantType type; // F32 or BF16
+    QuantType type; // F32, F16 or BF16
     const void* w;
     const float* x;
     float* y;
@@ -21,7 +22,7 @@ struct GemmArgs {
     int64_t n_out;
     int64_t n_tokens;
     int64_t stride_row_w; // in elements
-    bool tensor_cores;    // BF16 on the mma kernel (Ampere+ only); else the SIMT kernel
+    bool tensor_cores;    // F16/BF16 on the mma kernel (Ampere+ only); else the SIMT kernel
 };
 
 void gemm(const GemmArgs& args, cudaStream_t stream);

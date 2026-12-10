@@ -1,0 +1,79 @@
+#pragma once
+
+// Qwen4 vision-tower ops (the qwen3vl_merger vision encoder): LayerNorm, tanh GELU, the patch conv, the learned
+// position-embedding resize, vision RoPE and dense (bidirectional) attention. The tower assembles them; the
+// semantics are copied from llama.cpp's mtmd/clip path, not its graph code.
+//
+// Every op takes contiguous fp32 device memory and a stream (kernels.h), allocates nothing and synchronizes nothing.
+
+#include "gguf/quant.h"
+#include "kernels/kernels.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <driver_types.h>
+
+namespace am::kernels {
+
+// out[r, c] = (x[r, c] - mean_r) * rsqrt(var_r + eps) * weight[c] + bias[c] over the contiguous [n_rows, n_cols] x,
+// with mean_r and var_r = E[x^2] - mean_r^2 of row r (ggml's norm_f32, i.e. layer_norm, not RMS norm). weight and bias
+// are [n_cols]; bias may be nullptr. out may alias x.
+void layer_norm(const float* x, const float* weight, const float* bias, float* out, int64_t n_rows, int64_t n_cols,
+                float eps, cudaStream_t stream);
+
+// out[i] = 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))) over n contiguous elements: ggml's ggml_gelu_f32, the
+// tanh approximation of the vision FFN and the merger. out may alias x.
+void gelu_tanh(const float* x, float* out, int64_t n, cudaStream_t stream);
+
+// The two temporal halves of the 3-D patch conv summed once at load (a still image runs both on the same pixels):
+// folded[o, k] = w0[o, k] + w1[o, k] in fp32, for o < n_out and k < patch * patch * 3. The sources are F32, F16 or
+// BF16 in ggml ne order [patch, patch, 3, n_out] (an F16 pair sums exactly in fp32). folded is F32 because the patch
+// conv runs once per image in fp32 rather than on tensor cores.
+void patch_embed_fold(QuantType type, const void* w0, const void* w1, float* folded, int64_t n_out, int64_t patch,
+                      cudaStream_t stream);
+
+// Bytes patch_embed needs: one chunk of gathered patch vectors ([kPatchEmbedChunk, patch*patch*3] f32), reused.
+size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens);
+
+// Patch embed plus the patch bias: out[t, o] = bias[o] + sum_k patch_vec(t)[k] * folded[o, k].
+// - t = y * nx + x enumerates the nx * ny patches in raster order (the order of ggml's im2col over [W, H, 3]).
+// - raw is the planar f32 image of vision_image.cpp: raw[c * (ny*patch) * (nx*patch) + gy * (nx*patch) + gx].
+// - patch_vec(t)[k], k = (ic * patch + kh) * patch + kw, is raw[ic][y*patch + kh][x*patch + kw] -- ggml's im2col
+//   column order for a patch-sized kernel.
+// - folded is patch_embed_fold's [n_out, patch*patch*3] F32 matrix; bias is [n_out].
+// The gather runs in chunks of at most kPatchEmbedChunk tokens (patch_embed_workspace_bytes), and each chunk is one
+// matmul of the kernel module's F32 path; the bias is a streaming epilogue. patch*patch*3 must be a multiple of 16.
+void patch_embed(const float* raw, const float* folded, const float* bias, float* out, int64_t nx, int64_t ny,
+                 int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream);
+
+// Bilinear resize of the learned [grid, grid, n_embd] position grid to [nx, ny, n_embd] with align-corners, matching
+// ggml_interpolate on the CPU (mtmd_graph::resize_position_embeddings): out[x + nx*y][c] samples pos at
+// (x * (grid-1)/(nx-1), y * (grid-1)/(ny-1)), landing exactly on the source when nx == grid (a per-axis size of 1
+// samples position 0). Position (x, y) of pos is at (y * grid + x) * n_embd.
+void position_embed_resize(const float* pos, float* out, int64_t grid, int64_t nx, int64_t ny, int64_t n_embd,
+                           cudaStream_t stream);
+
+// Vision RoPE (GGML_ROPE_TYPE_VISION) of qwen3vl.cpp: the head is rotated as rope_dims NEOX pairs (p, p + rope_dims)
+// over the whole head, so rope_dims must be head_dim / 2 (ggml asserts the same). Pair p's angle is
+// positions_at(pos, t, p) * freq_base^(-2 * (p % rope_dims) / rope_dims), with theta's exponent restarting per
+// section: pairs [0, section_y) take the patch's y position, [section_y, rope_dims) its x (qwen3vl passes
+// sections {head_dim/4, head_dim/4, head_dim/4, head_dim/4}; the last two are ignored, as in ggml).
+// - x is [n_tokens, n_heads, head_dim]; positions is [2, n_tokens]: positions[t] = y, positions[n_tokens + t] = x.
+// - out may alias x.
+void rope_vision(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
+                 int64_t head_dim, int64_t rope_dims, int64_t section_y, float freq_base, cudaStream_t stream);
+
+// Full, non-causal attention within one image: out[t, h, :] = softmax_j(q[t,h,:] . k[j,h,:] * scale) v[j,h,:] over all
+// n_tokens keys, for the contiguous q/k/v/out [n_tokens, n_heads, head_dim]. No mask, no [n_tokens, n_tokens] scores:
+// each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of slack, at most
+// 48 KB: key_tile is 64 for head_dim 72) and every warp runs the online softmax of a few queries in registers,
+// merging each tile's partial (max, sum, weighted V) into the running one. head_dim must be positive and at most 128;
+// scale <= 0 means 1 / sqrt(head_dim). Needs no workspace and makes no host call, so it is CUDA-graph capturable.
+constexpr int64_t kAttentionMaxHeadDim = 128;
+void attention_dense(const float* q, const float* k, const float* v, float* out, int64_t n_tokens, int64_t n_heads,
+                     int64_t head_dim, float scale, cudaStream_t stream);
+
+// Patch tokens gathered per patch_embed chunk: 2048 * 768 f32 (6 MiB) at the tower's 16 x 16 x 3 patch.
+constexpr int64_t kPatchEmbedChunk = 2048;
+
+} // namespace am::kernels

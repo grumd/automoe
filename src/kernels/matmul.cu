@@ -236,14 +236,14 @@ void check_workspace(const Carver& c, const Workspace& ws, const char* what) {
 // and cuBLAS); automoe keeps them in fp32: mmvf, the multi-row mmvf, then the SIMT GEMM.
 
 bool is_float(QuantType type) {
-    return type == QuantType::F32 || type == QuantType::BF16;
+    return type == QuantType::F32 || type == QuantType::F16 || type == QuantType::BF16;
 }
 
 enum class FloatPath { mmvf, mmf, gemm };
 
-// BF16 on tensor cores (mmf and the GEMM's mma kernel); F32, and BF16 before Ampere, stay on the SIMT cores.
-bool bf16_tensor_cores(int cc) {
-    return highest_compiled_arch(cc) >= CC_AMPERE;
+// F16 and BF16 on tensor cores (mmf and the GEMM's mma kernel); F32, and the two before Ampere, stay on the SIMT cores.
+bool float_tensor_cores(QuantType type, int cc) {
+    return (type == QuantType::BF16 || type == QuantType::F16) && highest_compiled_arch(cc) >= CC_AMPERE;
 }
 
 // The crossover to the GEMM (kernels_matmul_bench "float matmul crossover"): it was slower than the
@@ -255,7 +255,7 @@ constexpr int64_t kFloatSmallMaxTokens = MMVF_MAX_BATCH_SIZE;
 
 FloatPath float_path(const WeightView& w, int64_t n_tokens) {
     const int cc = device_cc();
-    const bool tensor_cores = w.type == QuantType::BF16 && bf16_tensor_cores(cc);
+    const bool tensor_cores = float_tensor_cores(w.type, cc);
     if (n_tokens > kFloatSmallMaxTokens)
         return FloatPath::gemm;
     if (tensor_cores && n_tokens > kFloatTcSmallMaxTokens)
@@ -274,9 +274,12 @@ FloatPath float_path(const WeightView& w, int64_t n_tokens) {
     return FloatPath::mmvf;
 }
 
+// n_in is a multiple of 16 (the SIMT GEMM's K tile); mmf, whose K tile is 64, is only taken where mmf_fits says so, and
+// the tensor-core GEMM zero-fills the tail of a K tile that runs past n_in (the vision FFN's down projection has
+// n_in = 4304 = 269 * 16).
 void check_float_call(const WeightView& w, const float* x, const Workspace& ws) {
-    if (w.n_in % 64 != 0)
-        fatal("matmul: n_in {} of a float matrix is not a multiple of 64", w.n_in);
+    if (w.n_in % 16 != 0)
+        fatal("matmul: n_in {} of a float matrix is not a multiple of 16", w.n_in);
     const uint64_t elem = w.type == QuantType::F32 ? 4 : 2;
     if (uintptr_t(w.data) % 16 != 0 || w.row_bytes % 16 != 0 || w.row_bytes % elem != 0 ||
         w.row_bytes < uint64_t(w.n_in) * elem)
@@ -295,11 +298,11 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         mul_mat_vec_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::mmf:
-        mul_mat_f({w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
+        mul_mat_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::gemm:
         gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
-              w.type == QuantType::BF16 && bf16_tensor_cores(device_cc())},
+              float_tensor_cores(w.type, device_cc())},
              stream);
         return;
     }
@@ -320,8 +323,8 @@ Status init() {
     AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
-        log_info("kernels: crossovers (measured): float GEMM {} tokens, BF16 tensor cores {} tokens, QSA attention {} "
-                 "tokens",
+        log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens, QSA attention "
+                 "{} tokens",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, kQsaAttendTcMinTokens);
     });
     return {};
@@ -333,6 +336,7 @@ bool gpu_supports(QuantType type) {
         AM_GPU_QUANT_TYPES(AM_CASE_)
 #undef AM_CASE_
     case QuantType::F32:
+    case QuantType::F16:
     case QuantType::BF16:
         return true;
     default:

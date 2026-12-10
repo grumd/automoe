@@ -235,9 +235,9 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.types["blk.2.ffn_up_exps.weight"] = am::QuantType::BF16;
         check_fails(tiny, {"blk.2.ffn_up_exps.weight", "BF16", "expert matmul"});
     }
-    SUBCASE("a matmul weight of F16 (no float kernel takes it)") {
+    SUBCASE("a matmul weight of F16 (the float matmul takes it)") {
         tiny.types["blk.0.ssm_out.weight"] = am::QuantType::F16;
-        check_fails(tiny, {"blk.0.ssm_out.weight", "F16", "no GPU matmul"});
+        CHECK(load_error(tiny).empty());
     }
     SUBCASE("token embeddings of a type without a GPU gather") {
         tiny.types["token_embd.weight"] = am::QuantType::Q4_0;
