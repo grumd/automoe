@@ -85,3 +85,35 @@ The template's switches (`enable_thinking`, `reasoning_effort`) are set through 
 - `repeat_raw_equal`: whether the second request generated the same text (it did for all eight); `none_message`: its message. `reasoning_format: "none"` still extracts tool calls in this llama.cpp, so the raw text comes from `__verbose`, not from that message's `content`.
 
 `text_parity` parses each `raw` with `parse_qwen_output` and compares reasoning, content, tool names and arguments (as JSON values; ids are random per run, so these files never reproduce byte for byte). `server.log` is the server's log and is not in the manifest.
+
+## Vision fixtures: `vision/`
+
+Reference data for the Qwen4-35B-A3B vision tower from the same pinned llama.cpp, whose mtmd library
+does the preprocessing and the tower. Three projectors (`mmproj-BF16`, `mmproj-F16`, `mmproj-Q8_0`) x five user
+images: 15 directories under `$AUTOMOE_TEST_DATA/vision/<mmproj>/<image>/`. `docs/reference/qwen4-35b-a3b-vision.md`
+has the projector inventory, the image -> target size -> token table, the activation names and the implementation
+notes; `tools/fixtures/vision_manifest.sha256` has the hashes.
+
+Each directory holds `tensors.bin`/`index.txt` (the `llama_dump` format above, f32, `rows` is `all`), `tokens.txt`,
+`positions.txt` (text tokens and image rows with their M-RoPE positions), `prompt.txt` (the chat-templated prompt,
+marker still in place), `manifest.txt` (image hash, source/target size, grid, token counts, mmproj hash, commit) and
+`run.txt` (exact command). The default tensors are `inp_raw`, `patch_bias`, `inp_pos_emb`, `layer_out-0..26`,
+`norm_b-27`, `ffn_up_b`, `ffn_down`, `image_embd` and `result_output`; `--names REGEX` dumps more graph nodes.
+
+### Regenerating
+
+```
+python3 -I tools/fixtures/vision_fixtures.py              # build, run all 15, manifest, doc
+python3 -I tools/fixtures/vision_fixtures.py run mmproj-F16/IMG_5210
+```
+
+- `build` compiles `vision_dump.cpp` into `build/fixtures/` (git-ignored). It links the llama.cpp build's
+  `libmtmd.so`, `libllama-common.so`, `libllama.so` and `libggml*.so`; the pinned build already has them
+  (`cmake --build $AUTOMOE_TEST_LLAMA_CPP/build --target mtmd llama` on a fresh checkout).
+- `run` runs on GPU 0 under `flock /tmp/automoe-gpu.lock` with `GGML_CUDA_DISABLE_FUSION=1`; an argument filters the
+  pairs. It removes each output directory first and checks the image token count against the plan.
+- `manifest` rewrites `vision_manifest.sha256`; check with
+  `cd $AUTOMOE_TEST_DATA && sha256sum -c --ignore-missing <repo>/tools/fixtures/vision_manifest.sha256`.
+- `doc` rewrites the generated part of `docs/reference/qwen4-35b-a3b-vision.md` (`tools/vision_inventory.py`).
+- Environment: `AUTOMOE_TEST_VISION_Q8_MMPROJ` points at the nokeepai Q8_0 projector (see `.env.example`). The five
+  image paths are the user's, fixed in `vision_fixtures.py`; they are never copied into the repository.
