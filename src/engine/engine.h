@@ -117,7 +117,7 @@ struct EngineOptions {
     float spec_mtp_p_min = 0.5f; // --spec-mtp-p-min: drop an MTP draft whose proposal probability is below this
     bool spec_dflash = false;     // --spec dflash: DFlash2 draft model; needs the --draft-model GgufModel
     int spec_dflash_n_max = 7;    // --spec-dflash-n-max: DFlash2 proposals per round (verify width is this + 1)
-    float spec_dflash_p_min = 0.5f; // --spec-dflash-p-min: drop a proposal whose selected probability is below this
+    float spec_dflash_p_min = 0.0f; // --spec-dflash-p-min: drop a proposal whose selected probability is below this (0 = off)
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
 };
 

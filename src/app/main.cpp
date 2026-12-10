@@ -39,7 +39,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
   --draft-model PATH         DFlash2 draft GGUF; required with --spec dflash and rejected otherwise
   --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
-  --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0.5, 0 = off)
+  --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
   --help                     this text
 )";
 
@@ -78,7 +78,7 @@ struct Cli {
     int spec_ngram_n_max = 8;
     int spec_dflash_n_max = 7;
     float spec_mtp_p_min = 0.5f;
-    float spec_dflash_p_min = 0.5f;
+    float spec_dflash_p_min = 0.0f;
     std::string draft_model;
     bool help = false;
 };
