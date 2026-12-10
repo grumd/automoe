@@ -14,6 +14,7 @@
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
 #include "kernels/quant/quantize.cuh"
+#include "kernels/vision.h"
 
 #include <algorithm>
 #include <mutex>
@@ -321,6 +322,7 @@ Status init() {
         mmq_few_init();
     AM_CHECK(gdn_init());
     AM_CHECK(qsa_init());
+    AM_CHECK(vision_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens, QSA attention "

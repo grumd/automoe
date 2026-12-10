@@ -3,7 +3,8 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mma.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to the int8 tiles of the Turing+ MMQ path, the bf16 tiles of the Ampere+ float matmuls, and the f16 tiles of
-// the Ampere+ QSA prompt attention. The loaders index the lane by threadIdx.x, so their blocks are (32, warps).
+// the Ampere+ QSA prompt attention and vision attention. The loaders index the lane by threadIdx.x, so their blocks are
+// (32, warps).
 //
 // Primitives for the tensor core PTX instructions, used like nvcuda::wmma but with a well-defined memory layout
 // (https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-multiply-accumulate-operation-using-mma-instruction).
@@ -13,6 +14,8 @@
 // be 16 byte aligned.
 
 #include "kernels/quant/common.cuh"
+
+#include <type_traits>
 
 namespace am::kernels::mma {
 
@@ -24,10 +27,15 @@ struct tile {
     T x[ne] = {};
 
     static __device__ __forceinline__ int get_i(const int l) {
-        if constexpr (I == 8 && (J == 4 || J == 8)) {
+        if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 8) {
+            // An f16 tile pairs two adjacent columns, so it has its own fragment layout (ggml's half2 tile).
+            return ((l % 2) * 8) + (threadIdx.x / 4);
+        } else if constexpr (I == 8 && (J == 4 || J == 8)) {
             return threadIdx.x / 4;
         } else if constexpr (I == 16 && J == 8) {
             return ((l / 2) * 8) + (threadIdx.x / 4);
+        } else if constexpr (I == 16 && J == 16) {
+            return (((l / 2) % 2) * 8) + (threadIdx.x / 4);
         } else {
             static_assert(I == -1, "unsupported tile shape");
             return -1;
@@ -35,12 +43,16 @@ struct tile {
     }
 
     static __device__ __forceinline__ int get_j(const int l) {
-        if constexpr (I == 8 && J == 4) {
+        if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 8) {
+            return ((l / 2) * 4) + (threadIdx.x % 4);
+        } else if constexpr (I == 8 && J == 4) {
             return threadIdx.x % 4;
         } else if constexpr (I == 8 && J == 8) {
             return (l * 4) + (threadIdx.x % 4);
         } else if constexpr (I == 16 && J == 8) {
             return ((threadIdx.x % 4) * 2) + (l % 2);
+        } else if constexpr (I == 16 && J == 16) {
+            return ((l / 4) * 8) + ((threadIdx.x % 4) * 2) + (l % 2);
         } else {
             static_assert(I == -1, "unsupported tile shape");
             return -1;
@@ -148,6 +160,47 @@ static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16,
 #endif
 }
 
+// f16 inputs with fp32 accumulation, 16x16 C (Ampere+). D is column-major, so its first four elements are
+// C columns 0-7 and the last four columns 8-15.
+static __device__ __forceinline__ void mma(tile<16, 16, float>& D, const tile<16, 8, __half2>& A,
+                                           const tile<16, 8, __half2>& B) {
+#if __CUDA_ARCH__ >= CC_AMPERE
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    int* Dxi = (int*)D.x;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, "
+        "%2, %3};"
+        : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[2]));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, "
+        "%2, %3};"
+        : "+r"(Dxi[4]), "+r"(Dxi[5]), "+r"(Dxi[6]), "+r"(Dxi[7])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[1]), "r"(Bxi[3]));
+#else
+    (void)D, (void)A, (void)B;
+    NO_DEVICE_CODE;
+#endif
+}
+
+// f16 inputs with f16 accumulation, 16x16 C (Ampere+): the attention kernel's half2 VKQ accumulator.
+static __device__ __forceinline__ void mma(tile<16, 8, __half2>& D, const tile<16, 8, __half2>& A,
+                                           const tile<16, 8, __half2>& B) {
+#if __CUDA_ARCH__ >= CC_AMPERE
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    int* Dxi = (int*)D.x;
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+        : "+r"(Dxi[0]), "+r"(Dxi[1])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[2]));
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+        : "+r"(Dxi[2]), "+r"(Dxi[3])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[1]), "r"(Bxi[3]));
+#else
+    (void)D, (void)A, (void)B;
+    NO_DEVICE_CODE;
+#endif
+}
+
 // f16 inputs with fp32 accumulation (Ampere+).
 static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16, 8, __half2>& A,
                                            const tile<8, 8, __half2>& B) {
@@ -163,6 +216,16 @@ static __device__ __forceinline__ void mma(tile<16, 8, float>& D, const tile<16,
     (void)D, (void)A, (void)B;
     NO_DEVICE_CODE;
 #endif
+}
+
+// Packs an fp32 tile into half2 pairs, keeping the f16 C layout: KQ's fp32 accumulator becomes the VKQ B tile.
+template <int I, int J>
+static __device__ __forceinline__ tile<I, J / 2, __half2> get_half2(const tile<I, J, float>& t) {
+    tile<I, J / 2, __half2> ret;
+#pragma unroll
+    for (int l0 = 0; l0 < t.ne; l0 += 2)
+        ret.x[l0 / 2] = make_half2(t.x[l0 + 0], t.x[l0 + 1]);
+    return ret;
 }
 
 } // namespace am::kernels::mma
