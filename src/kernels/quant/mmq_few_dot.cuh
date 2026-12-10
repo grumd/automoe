@@ -320,4 +320,50 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char* const 
     }
 }
 
+// IQ3_S: a lane decodes grid entries t and 4 + t of each 32-value sub-block (the values [4t, 4t+4) and
+// [16 + 4t, 16 + 4t + 4)), signs taken from the low nibbles of signs[4s + t/2] and signs[4s + 2 + t/2], and the
+// sub-block scale 1 + 2*ls.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq3_s*)x[r])->d);
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int ls[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq3_s* bx = (const block_iq3_s*)x[r];
+            const int qh = bx->qh[s];
+            // the values [4k, 4k + 4) of a sub-block come from grid entry k, with the signs in bits 4*(k%2) of byte k/2
+            const int k_lo = t;
+            const int k_hi = 4 + t;
+            const int grid_lo = iq3s_grid[bx->qs[8 * s + k_lo] | (((qh >> k_lo) & 1) << 8)];
+            const int grid_hi = iq3s_grid[bx->qs[8 * s + k_hi] | (((qh >> k_hi) & 1) << 8)];
+            const int sign_lo = (bx->signs[4 * s + k_lo / 2] >> (4 * (k_lo % 2))) & 0x0F;
+            const int sign_hi = (bx->signs[4 * s + k_hi / 2] >> (4 * (k_hi % 2))) & 0x0F;
+            const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
+            const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0x00000000);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            ls[r] = 1 + 2 * ((bx->scales[s / 2] >> (4 * (s % 2))) & 0x0F);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, ls, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
 } // namespace am::kernels

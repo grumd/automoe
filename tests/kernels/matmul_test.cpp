@@ -101,11 +101,13 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
         size_t values, bytes;
         std::vector<size_t> scales; // byte offsets of the fp16 scales in a block
     };
-    const Layout l = type == QuantType::Q8_0     ? Layout{32, 34, {0}}
-                     : type == QuantType::Q4_K   ? Layout{256, 144, {0, 2}}
-                     : type == QuantType::Q5_K   ? Layout{256, 176, {0, 2}}
-                     : type == QuantType::IQ4_XS ? Layout{256, 136, {0}}
-                                                 : Layout{256, 210, {208}};
+    const Layout l = type == QuantType::Q8_0      ? Layout{32, 34, {0}}
+                     : type == QuantType::Q4_K    ? Layout{256, 144, {0, 2}}
+                     : type == QuantType::Q5_K    ? Layout{256, 176, {0, 2}}
+                     : type == QuantType::IQ4_XS  ? Layout{256, 136, {0}}
+                     : type == QuantType::IQ3_XXS ? Layout{256, 98, {0}}
+                     : type == QuantType::IQ3_S   ? Layout{256, 110, {0}}
+                                                  : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
     for (uint8_t& b : data)
@@ -346,8 +348,8 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
     constexpr int n_routes = 2;
     constexpr size_t kTail = 1 << 16;
     std::mt19937 rng(5);
-    for (const QuantType type :
-         {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_XS}) {
+    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_XS,
+                                 QuantType::IQ3_XXS, QuantType::IQ3_S}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
@@ -380,7 +382,8 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
 
 TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
-    for (const QuantType type : {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS}) {
+    for (const QuantType type :
+         {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
