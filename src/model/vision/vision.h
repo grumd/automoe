@@ -13,7 +13,7 @@
 namespace am::vision {
 
 // The loaded vision projector: config plus weights uploaded to one device arena. No forward pass yet.
-// The tower runs on rank 0 only in TP=2; this task loads it on every rank and counts it in the memory plan.
+// The tower runs and loads on rank 0 only in TP=2; its weights are counted in the memory plan.
 class Model {
 public:
     static Result<Model> load(const GgufModel& model, int device);
