@@ -114,6 +114,24 @@ public:
     // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
     Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
     float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
+
+    // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call
+    // it before reserve() (the scratch is part of dflash_bytes(), which the memory plan counts). Each step writes the
+    // fp32 hc-stream mean entering every tapped block for its retained rows, immediately before the block's PLE.
+    Status enable_dflash_taps(std::span<const int32_t> layers, int window);
+    // [window][layers.size()][n_embd] fp32, rank 0 only; null on rank 1. A step of T tokens packs its last
+    // n = min(T, window) rows at rows [0, n): feed them with after_step(pos0 = step_start + T - n, n, first_row = 0).
+    // Rows past n are stale and must never be injected.
+    const float* dflash_taps() const;
+    size_t dflash_bytes() const;      // this rank's tap scratch (0 on rank 1), counted in the dense memory plan
+    // Full token-embedding table (never TP-sharded): out[t] = token_embd[ids_dev[t]], fp32 [n_tokens, n_embd].
+    void embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaStream_t stream) const;
+    // The shared LM head on an arbitrary hidden [n_tokens, n_embd], raw logits before logit_scale or a softcap. Reuses
+    // the fixed decode logits buffers and the TpComm gather, so it needs reserve() and n_tokens <= max_logit_rows.
+    // Rank 0 returns the full [n_tokens, n_vocab]; rank 1 returns its local shard. With TP=2 the calls are ordered:
+    // rank 0's (which peer-copies the hidden rows and records the exchange event) must be enqueued before rank 1's.
+    // Both are stream-ordered; the caller syncs rank 0's stream after driving rank 1, when it needs the rows on host.
+    Result<const float*> project_logits(const float* h, int n_tokens, const ModelRuntime& rt, cudaStream_t stream);
     void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)

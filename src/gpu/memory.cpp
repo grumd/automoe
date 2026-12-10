@@ -64,6 +64,12 @@ void copy_async(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
     AM_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream));
 }
 
+Status copy_2d_async(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t height,
+                     cudaStream_t stream) {
+    AM_CUDA_TRY(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, height, cudaMemcpyDefault, stream));
+    return {};
+}
+
 void memset_async(void* dst, int value, size_t bytes, const Stream& stream) {
     AM_CUDA(cudaMemsetAsync(dst, value, bytes, stream.get()));
 }

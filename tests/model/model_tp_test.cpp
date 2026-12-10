@@ -16,11 +16,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <doctest.h>
 #include <span>
 #include <string>
 #include <vector>
 
+using am::test::as;
 using am::test::must;
 
 namespace {
@@ -130,7 +132,7 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
 
     // --- 2-GPU TP=2 ---
     const std::array<int, 2> devs = {0, 1};
-    am::TpComm comm = must(am::TpComm::create(devs));
+    am::TpComm comm = must(am::TpComm::create(devs, am::TpComm::kStageElems, /*hidden_elems=*/8 * 256));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
     must(q0.reserve(lim));
@@ -158,6 +160,52 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
                                .ple_rows = &ple_ref,
                                .ple_prefetched_raw = q0.ple_raw_ptr(),
                                .tp = &comm};
+
+    // 0084: the shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 over the fixed P2P slot, each rank
+    // computes its vocab shard and rank 0 gathers them; the 1-GPU head is the reference.
+    {
+        constexpr int kHeadRows = 8;
+        const int64_t n_embd = q_ref.config().n_embd;
+        const int64_t head_n_vocab = q_ref.config().n_vocab;
+        std::vector<float> h(size_t(kHeadRows) * size_t(n_embd));
+        for (size_t i = 0; i < h.size(); ++i)
+            h[i] = std::sin(float(i) * 0.017f) * 0.5f;
+        std::vector<int32_t> ids_host(size_t(kHeadRows), 0);
+        for (size_t i = 0; i < ids_host.size(); ++i)
+            ids_host[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
+        auto h_ref = must(am::gpu::DeviceBuffer::create(0, h.size() * sizeof(float)));
+        auto h0 = must(am::gpu::DeviceBuffer::create(0, h.size() * sizeof(float)));
+        const auto ids = must(am::gpu::DeviceBuffer::create(0, ids_host.size() * sizeof(int32_t)));
+        am::gpu::copy_async(h_ref.data(), h.data(), h.size() * sizeof(float), s_ref);
+        am::gpu::copy_async(h0.data(), h.data(), h.size() * sizeof(float), s0);
+        am::gpu::copy_async(ids.data(), ids_host.data(), ids_host.size() * sizeof(int32_t), s0);
+
+        const float* ref_logits = must(q_ref.project_logits(as<const float>(h_ref.data()), kHeadRows, rt_ref,
+                                                            s_ref.get()));
+        const float* tp_logits = must(q0.project_logits(as<const float>(h0.data()), kHeadRows, rt0, s0.get()));
+        must(q1.project_logits(nullptr, kHeadRows, rt1, s1.get()));
+        std::vector<float> ref_host(size_t(kHeadRows) * size_t(head_n_vocab));
+        std::vector<float> tp_host(ref_host.size());
+        am::gpu::copy_async(ref_host.data(), ref_logits, ref_host.size() * sizeof(float), s_ref);
+        am::gpu::copy_async(tp_host.data(), tp_logits, tp_host.size() * sizeof(float), s0);
+        s_ref.sync();
+        s0.sync();
+        s1.sync();
+        MESSAGE("TP=2 shared head: rel-RMS ", rel_rms(tp_host, ref_host), ", max-abs ", max_abs_diff(tp_host, ref_host));
+        CHECK(rel_rms(tp_host, ref_host) <= 1e-5);
+
+        const auto d_emb_ref = must(am::gpu::DeviceBuffer::create(0, h.size() * sizeof(float)));
+        const auto d_emb0 = must(am::gpu::DeviceBuffer::create(0, h.size() * sizeof(float)));
+        q_ref.embed_tokens(as<const int32_t>(ids.data()), as<float>(d_emb_ref.data()), kHeadRows, s_ref.get());
+        q0.embed_tokens(as<const int32_t>(ids.data()), as<float>(d_emb0.data()), kHeadRows, s0.get());
+        std::vector<float> ref_emb(h.size());
+        std::vector<float> tp_emb(h.size());
+        am::gpu::copy_async(ref_emb.data(), d_emb_ref.data(), ref_emb.size() * sizeof(float), s_ref);
+        am::gpu::copy_async(tp_emb.data(), d_emb0.data(), tp_emb.size() * sizeof(float), s0);
+        s_ref.sync();
+        s0.sync();
+        CHECK(std::memcmp(tp_emb.data(), ref_emb.data(), tp_emb.size() * sizeof(float)) == 0);
+    }
 
     std::vector<int32_t> prompt(70);
     for (size_t i = 0; i < prompt.size(); ++i)
@@ -298,6 +346,14 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     am::TpComm comm_b = must(am::TpComm::create(devs));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
+    // 0084 taps: two blocks and a window in (half, 2*half), so the A half keeps only its tail (a nonzero source
+    // offset) and the B half lands at a nonzero scratch row. Only rank 0 owns the scratch.
+    constexpr int kTapWindow = 3 * half / 2;
+    must(q0.enable_dflash_taps(std::array<int32_t, 2>{1, 3}, kTapWindow));
+    must(q1.enable_dflash_taps(std::array<int32_t, 2>{1, 3}, kTapWindow));
+    CHECK(q0.dflash_bytes() == size_t(kTapWindow) * size_t(2) * size_t(q0.config().n_embd) * sizeof(float));
+    CHECK(q1.dflash_bytes() == 0);
+    CHECK(q1.dflash_taps() == nullptr);
     am::gpu::ChunkPool pool0 = must(am::gpu::ChunkPool::create(0, size_t(512) << 20));
     am::gpu::ChunkPool pool1 = must(am::gpu::ChunkPool::create(1, size_t(512) << 20));
     must(q0.reserve_elastic(pool0, dec, pre));
@@ -435,8 +491,32 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
 
     for (const int snap : {-1, half, half + half / 2}) {
         const std::vector<float> one_chunk = run(N, /*split=*/false, {N}, snap);
+        const size_t tap_width = 2 * size_t(q0.config().n_embd);
+        // The first half alone: its 1024 rows sit at scratch row 0 (T < window).
+        (void)run(half, /*split=*/false, {half}, snap);
+        std::vector<float> a_taps(size_t(half) * tap_width);
+        am::gpu::set_device(0);
+        am::gpu::copy_async(a_taps.data(), q0.dflash_taps(), a_taps.size() * sizeof(float), s0);
+        s0.sync();
         const std::vector<float> eager_halves = run(half, /*split=*/false, {half, half}, snap);
+        // After the two eager halves the scratch holds the second half, also at row 0.
+        std::vector<float> b_taps(size_t(half) * tap_width);
+        am::gpu::set_device(0);
+        am::gpu::copy_async(b_taps.data(), q0.dflash_taps(), b_taps.size() * sizeof(float), s0);
+        s0.sync();
         const std::vector<float> pipe = run(N, /*split=*/true, {N}, snap);
+        std::vector<float> pipe_taps(size_t(kTapWindow) * tap_width);
+        am::gpu::set_device(0);
+        am::gpu::copy_async(pipe_taps.data(), q0.dflash_taps(), pipe_taps.size() * sizeof(float), s0);
+        s0.sync();
+        // Whole-step window: keep0 = N - window. A keeps its tail [keep0, half) at row 0; B keeps all of its rows,
+        // starting at row half - keep0. Both must match the eager halves bit for bit.
+        const size_t keep0 = size_t(N - kTapWindow);
+        const size_t n_a = size_t(half) - keep0;
+        CHECK(n_a > 0);
+        CHECK(std::memcmp(pipe_taps.data(), a_taps.data() + keep0 * tap_width, n_a * tap_width * sizeof(float)) == 0);
+        CHECK(std::memcmp(pipe_taps.data() + n_a * tap_width, b_taps.data(),
+                          size_t(half) * tap_width * sizeof(float)) == 0);
         const uint64_t after = q0.pipelined_steps_for_test();
         CHECK(after > pipeline_steps);
         pipeline_steps = after;
