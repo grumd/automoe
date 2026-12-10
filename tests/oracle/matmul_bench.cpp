@@ -212,7 +212,8 @@ TEST_CASE("float matmul crossover") {
                 });
             if (s.type == QuantType::BF16 && ampere && kernels::mmf_fits(s.n_in, s.n_out, n_tokens))
                 f = us([&] {
-                    kernels::mul_mat_f({w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in, s.n_out},
+                    kernels::mul_mat_f({s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in,
+                                        s.n_out},
                                        stream.get());
                 });
             const double gm = us([&] {

@@ -1,11 +1,12 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // files ggml/src/ggml-cuda/mmf.cuh and mmf.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA Ampere+, BF16 weights with fp32 activations, one matrix and no ids. F32 weights are left out:
-// ggml multiplies them on TF32 tensor cores, and automoe keeps them in fp32 (ARCHITECTURE.md section 8).
+// Trimmed to NVIDIA Ampere+, BF16 and F16 weights with fp32 activations, one matrix and no ids. F32 weights are left
+// out: ggml multiplies them on TF32 tensor cores, and automoe keeps them in fp32 (ARCHITECTURE.md section 8).
 
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/float/mmf.cuh"
+#include "kernels/float/packed.cuh"
 #include "kernels/quant/mma.cuh"
 
 #include <algorithm>
@@ -18,14 +19,15 @@ namespace {
 
 constexpr int kPadding = 4; // mmf_get_padding() for NVIDIA
 
-template <int rows_per_block, int cols_per_block, int nwarps>
+template <typename T, int rows_per_block, int cols_per_block, int nwarps>
 __launch_bounds__(WARP_SIZE* nwarps, 1) __global__
-    void mul_mat_f_kernel(const nv_bfloat162* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst,
-                          const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst) {
+    void mul_mat_f_kernel(const typename Packed2<T>::type* __restrict__ x, const float* __restrict__ y,
+                          float* __restrict__ dst, const int ncols, const int stride_row, const int stride_col_y,
+                          const int stride_col_dst) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
-    using T = nv_bfloat162;
-    typedef tile<16, 8, T> tile_A;
-    typedef tile<8, 8, T> tile_B;
+    using T2 = typename Packed2<T>::type;
+    typedef tile<16, 8, T2> tile_A;
+    typedef tile<8, 8, T2> tile_B;
     typedef tile<16, 8, float> tile_C;
 
     constexpr int warp_size = WARP_SIZE;
@@ -43,7 +45,7 @@ __launch_bounds__(WARP_SIZE* nwarps, 1) __global__
 
     tile_C C[ntA][ntB];
 
-    T* tile_xy = (T*)data_mmv + threadIdx.y * (tile_A::I * tile_k_padded);
+    T2* tile_xy = (T2*)data_mmv + threadIdx.y * (tile_A::I * tile_k_padded);
 
     for (int col = threadIdx.y * warp_size + threadIdx.x; col < ncols; col += nwarps * warp_size) {
         tile_A A[ntA][warp_size / tile_A::J];
@@ -67,7 +69,7 @@ __launch_bounds__(WARP_SIZE* nwarps, 1) __global__
                 const int j = j0 + itB * tile_B::I;
 
                 const float2 tmp = j < cols_per_block ? y2[j * stride_col_y + col] : make_float2(0.0f, 0.0f);
-                tile_xy[j0 * tile_k_padded + threadIdx.x] = {tmp.x, tmp.y};
+                tile_xy[j0 * tile_k_padded + threadIdx.x] = Packed2<T>::of(tmp.x, tmp.y);
             }
             ggml_cuda_syncwarp();
 #pragma unroll
@@ -135,7 +137,7 @@ __launch_bounds__(WARP_SIZE* nwarps, 1) __global__
 #endif
 }
 
-template <int cols_per_block>
+template <typename T, int cols_per_block>
 void launch(const MmfArgs& a, cudaStream_t stream) {
     constexpr int rows_per_block = MMF_ROWS_PER_BLOCK;
     constexpr int warp_size = WARP_SIZE;
@@ -161,9 +163,9 @@ void launch(const MmfArgs& a, cudaStream_t stream) {
 
     const dim3 block_nums(unsigned(a.nrows_x / rows_per_block), 1, 1);
     const dim3 block_dims(warp_size, unsigned(nwarps_best), 1);
-    const auto* x = static_cast<const nv_bfloat162*>(a.x);
+    const auto* x = static_cast<const typename Packed2<T>::type*>(a.x);
     const auto go = [&]<int nwarps>() {
-        mul_mat_f_kernel<rows_per_block, cols_per_block, nwarps>
+        mul_mat_f_kernel<T, rows_per_block, cols_per_block, nwarps>
             <<<block_nums, block_dims, nbytes_shared_total, stream>>>(
                 x, a.y, a.dst, int(ncols_x), int(a.stride_row_x / 2), int(a.stride_col_y / 2), int(a.stride_col_dst));
     };
@@ -197,9 +199,9 @@ void launch(const MmfArgs& a, cudaStream_t stream) {
     }
 }
 
-template <int... cols>
+template <typename T, int... cols>
 void switch_cols(const MmfArgs& a, cudaStream_t stream, std::integer_sequence<int, cols...>) {
-    const bool found = ((a.ncols_dst == cols + 1 ? (launch<cols + 1>(a, stream), true) : false) || ...);
+    const bool found = ((a.ncols_dst == cols + 1 ? (launch<T, cols + 1>(a, stream), true) : false) || ...);
     if (!found)
         fatal("mul_mat_f: {} tokens", a.ncols_dst);
 }
@@ -211,7 +213,16 @@ bool mmf_fits(int64_t n_in, int64_t n_out, int64_t n_tokens) {
 }
 
 void mul_mat_f(const MmfArgs& a, cudaStream_t stream) {
-    switch_cols(a, stream, std::make_integer_sequence<int, MMF_MAX_COLS>{});
+    switch (a.type) {
+    case QuantType::BF16:
+        switch_cols<nv_bfloat16>(a, stream, std::make_integer_sequence<int, MMF_MAX_COLS>{});
+        break;
+    case QuantType::F16:
+        switch_cols<__half>(a, stream, std::make_integer_sequence<int, MMF_MAX_COLS>{});
+        break;
+    default:
+        fatal("mul_mat_f: unsupported type");
+    }
     gpu::check_last_error("mul_mat_f");
 }
 

@@ -10,6 +10,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/float/gemm.cuh"
+#include "kernels/float/packed.cuh"
 #include "kernels/quant/mma.cuh"
 
 namespace am::kernels {
@@ -55,11 +56,11 @@ __device__ __forceinline__ bool reduce_groups(float (&acc)[n], float* red, int g
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// BF16 on tensor cores: mma m16n8k16 with fp32 accumulation. x is rounded to bf16 (round to nearest even) when a tile
-// is stored to shared memory, as ggml's cuBLAS path converts all of x first.
+// BF16 and F16 on tensor cores: mma m16n8k16 with fp32 accumulation. x is rounded to the weight's type (round to
+// nearest even) when a tile is stored to shared memory, as ggml's cuBLAS path converts all of x first.
 
 constexpr int TC_BK = 32;
-constexpr int TC_SK = TC_BK + 8; // bf16 per shared memory row: 80 bytes, so ldmatrix rows hit distinct banks
+constexpr int TC_SK = TC_BK + 8; // elements per shared memory row: 80 bytes, so ldmatrix rows hit distinct banks
 
 template <int BM, int BN, int WARPS_M, int WARPS_N, int KSPLIT>
 struct TcConfig {
@@ -72,13 +73,14 @@ struct TcConfig {
     static_assert(smem <= kSmemNoOptIn);
 };
 
-template <class C>
+template <class C, typename T>
 __launch_bounds__(C::threads) __global__
-    void gemm_bf16_tc(const nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
-                      const int n_in, const int n_out, const int n_tokens, const int64_t stride_w, const int n_o_tiles,
-                      const int n_t_tiles) {
+    void gemm_tc(const T* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, const int n_in,
+                 const int n_out, const int n_tokens, const int64_t stride_w, const int n_o_tiles,
+                 const int n_t_tiles) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
     using namespace mma;
+    using T2 = typename Packed2<T>::type;
     constexpr int BM = C::bm, BN = C::bn, GT = C::group_threads, KSPLIT = C::ksplit;
     constexpr int WTM = BM / C::warps_m, WTN = BN / C::warps_n;
     constexpr int FM = WTM / 16, FN = WTN / 8;
@@ -93,33 +95,36 @@ __launch_bounds__(C::threads) __global__
     const int gtid = tid % GT;
     const int warp = gtid / 32;
     const int wm = warp / C::warps_n, wn = warp % C::warps_n;
-    nv_bfloat16* const sbase = reinterpret_cast<nv_bfloat16*>(smem_raw) + group * 2 * C::stage;
+    T* const sbase = reinterpret_cast<T*>(smem_raw) + group * 2 * C::stage;
 
     const int2 blk = tile_of_block(n_o_tiles, n_t_tiles);
     const int o0 = blk.x * BM, t0 = blk.y * BN;
 
     uint4 areg[A_PER];
     float4 breg[B_PER];
+    // The last K tile of a row length that is no multiple of TC_BK (4304 = 269 * 16) is zero-filled past n_in.
     const auto load = [&](int kt) {
         const int k0 = kt * TC_BK;
 #pragma unroll
         for (int i = 0; i < A_PER; ++i) {
             const int c = gtid + i * GT;
             const int r = c / (TC_BK / 8), kc = c % (TC_BK / 8) * 8;
-            areg[i] = o0 + r < n_out ? *reinterpret_cast<const uint4*>(w + (o0 + r) * stride_w + k0 + kc)
-                                     : make_uint4(0, 0, 0, 0);
+            areg[i] = o0 + r < n_out && k0 + kc + 8 <= n_in
+                          ? *reinterpret_cast<const uint4*>(w + (o0 + r) * stride_w + k0 + kc)
+                          : make_uint4(0, 0, 0, 0);
         }
 #pragma unroll
         for (int i = 0; i < B_PER; ++i) {
             const int c = gtid + i * GT;
             const int r = c / (TC_BK / 4), kc = c % (TC_BK / 4) * 4;
-            breg[i] = t0 + r < n_tokens ? *reinterpret_cast<const float4*>(x + int64_t(t0 + r) * n_in + k0 + kc)
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            breg[i] = t0 + r < n_tokens && k0 + kc + 4 <= n_in
+                          ? *reinterpret_cast<const float4*>(x + int64_t(t0 + r) * n_in + k0 + kc)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     };
     const auto store = [&](int buf) {
-        nv_bfloat16* as = sbase + buf * C::stage;
-        nv_bfloat16* bs = as + BM * TC_SK;
+        T* as = sbase + buf * C::stage;
+        T* bs = as + BM * TC_SK;
 #pragma unroll
         for (int i = 0; i < A_PER; ++i) {
             const int c = gtid + i * GT;
@@ -130,8 +135,8 @@ __launch_bounds__(C::threads) __global__
         for (int i = 0; i < B_PER; ++i) {
             const int c = gtid + i * GT;
             const int r = c / (TC_BK / 4), kc = c % (TC_BK / 4) * 4;
-            const nv_bfloat162 lo = __floats2bfloat162_rn(breg[i].x, breg[i].y);
-            const nv_bfloat162 hi = __floats2bfloat162_rn(breg[i].z, breg[i].w);
+            const T2 lo = Packed2<T>::of(breg[i].x, breg[i].y);
+            const T2 hi = Packed2<T>::of(breg[i].z, breg[i].w);
             *reinterpret_cast<uint2*>(bs + r * TC_SK + kc) =
                 make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
         }
@@ -139,20 +144,18 @@ __launch_bounds__(C::threads) __global__
 
     tile<16, 8, float> acc[FM][FN];
     const auto compute = [&](int buf) {
-        const nv_bfloat16* as = sbase + buf * C::stage;
-        const nv_bfloat16* bs = as + BM * TC_SK;
+        const T* as = sbase + buf * C::stage;
+        const T* bs = as + BM * TC_SK;
 #pragma unroll
         for (int kk = 0; kk < TC_BK; kk += 16) {
-            tile<16, 8, nv_bfloat162> a[FM];
-            tile<8, 8, nv_bfloat162> b[FN];
+            tile<16, 8, T2> a[FM];
+            tile<8, 8, T2> b[FN];
 #pragma unroll
             for (int i = 0; i < FM; ++i)
-                load_ldmatrix(a[i], reinterpret_cast<const nv_bfloat162*>(as + (wm * WTM + i * 16) * TC_SK + kk),
-                              TC_SK / 2);
+                load_ldmatrix(a[i], reinterpret_cast<const T2*>(as + (wm * WTM + i * 16) * TC_SK + kk), TC_SK / 2);
 #pragma unroll
             for (int j = 0; j < FN; ++j)
-                load_ldmatrix(b[j], reinterpret_cast<const nv_bfloat162*>(bs + (wn * WTN + j * 8) * TC_SK + kk),
-                              TC_SK / 2);
+                load_ldmatrix(b[j], reinterpret_cast<const T2*>(bs + (wn * WTN + j * 8) * TC_SK + kk), TC_SK / 2);
 #pragma unroll
             for (int i = 0; i < FM; ++i)
 #pragma unroll
@@ -163,7 +166,7 @@ __launch_bounds__(C::threads) __global__
 
     // Every thread runs the same number of iterations, so __syncthreads stays uniform when the groups' K tile
     // counts differ by one.
-    const int n_kt = n_in / TC_BK;
+    const int n_kt = (n_in + TC_BK - 1) / TC_BK;
     const int n_it = (n_kt + KSPLIT - 1) / KSPLIT;
     if (group < n_kt) {
         load(group);
@@ -232,6 +235,13 @@ __device__ __forceinline__ float4 load4(const nv_bfloat16* p) {
     const uint2 u = *reinterpret_cast<const uint2*>(p);
     const float2 lo = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u.x));
     const float2 hi = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&u.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ float4 load4(const __half* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
@@ -407,10 +417,21 @@ void gemm(const GemmArgs& a, cudaStream_t stream) {
         const auto* w = static_cast<const nv_bfloat16*>(a.w);
         if (a.tensor_cores) {
             pick(Configs<TcLarge, TcMedium, TcSmall>{}, a, info.sm_count,
-                 [&]<class C>() { launch<C>(gemm_bf16_tc<C>, w, a, stream); });
+                 [&]<class C>() { launch<C>(gemm_tc<C, nv_bfloat16>, w, a, stream); });
         } else {
             pick(Configs<SimtLarge, SimtSmall>{}, a, info.sm_count,
                  [&]<class C>() { launch<C>(gemm_simt<C, nv_bfloat16>, w, a, stream); });
+        }
+        break;
+    }
+    case QuantType::F16: {
+        const auto* w = static_cast<const __half*>(a.w);
+        if (a.tensor_cores) {
+            pick(Configs<TcLarge, TcMedium, TcSmall>{}, a, info.sm_count,
+                 [&]<class C>() { launch<C>(gemm_tc<C, __half>, w, a, stream); });
+        } else {
+            pick(Configs<SimtLarge, SimtSmall>{}, a, info.sm_count,
+                 [&]<class C>() { launch<C>(gemm_simt<C, __half>, w, a, stream); });
         }
         break;
     }

@@ -14,12 +14,12 @@ namespace am::kernels {
 #define MMVF_ONE_ROW_MAX_BATCH_SIZE 8 // ggml's MMVF_MAX_BATCH_SIZE: up to here a block per row, ggml's kernel
 #define MMVF_MAX_BATCH_SIZE 32        // most tokens per launch
 
-// dst[t, o] = sum_i x[o, i] * y[t, i] for t < ncols_dst, with F32 or BF16 weights and fp32 activations. Any row
+// dst[t, o] = sum_i x[o, i] * y[t, i] for t < ncols_dst, with F32, F16 or BF16 weights and fp32 activations. Any row
 // count; ncols_x must be even. Up to MMVF_ONE_ROW_MAX_BATCH_SIZE tokens this is ggml's kernel. Past that, each block
 // takes several rows and a chunk of the tokens, so that the rows share each load of y; that variant is automoe's own
 // and its sums meet in another order than ggml's.
 struct MmvfArgs {
-    QuantType type; // F32 or BF16
+    QuantType type; // F32, F16 or BF16
     const void* x;
     const float* y;
     float* dst;

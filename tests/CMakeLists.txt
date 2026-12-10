@@ -42,7 +42,7 @@ set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABELS unit)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
     kernels/hc_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
-    kernels/expert_cache_test.cpp
+    kernels/expert_cache_test.cpp kernels/vision_test.cpp
   DEPS kernels LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)
@@ -105,6 +105,7 @@ if(AUTOMOE_BUILD_ORACLE)
   automoe_test(kernels_oracle
     SOURCES kernels/matmul_oracle_test.cpp kernels/ops_oracle_test.cpp kernels/hc_oracle_test.cpp
       kernels/gdn_oracle_test.cpp kernels/qsa_oracle_test.cpp kernels/cpu_quant_oracle_test.cpp
+      kernels/vision_oracle_test.cpp
     DEPS kernels LABELS gpu oracle)
   target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
   set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600

@@ -1,12 +1,12 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvf.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA, F32 and BF16 weights with fp32 activations, one matrix and no ids. Changes: no fusion, no PDL,
-// no F16 or FP8 weights, no BF16 activations; the multi-row variant (rows > 1, past ggml's 8 tokens) is automoe's
-// own.
+// Trimmed to NVIDIA, F32, F16 and BF16 weights with fp32 activations, one matrix and no ids. Changes: no fusion, no
+// PDL, no FP8 weights, no BF16 activations; the multi-row variant (rows > 1, past ggml's 8 tokens) is automoe's own.
 
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/float/mmvf.cuh"
+#include "kernels/float/packed.cuh"
 #include "kernels/quant/common.cuh"
 
 #include <algorithm>
@@ -86,8 +86,7 @@ __device__ __forceinline__ void mul_mat_vec_f_body(const T* __restrict__ x, cons
             if constexpr (std::is_same_v<T, float>) {
                 tmpx[r] = ((const float2*)xr[r])[col2];
             } else {
-                static_assert(std::is_same_v<T, nv_bfloat16>, "unsupported type");
-                const nv_bfloat162 b = ((const nv_bfloat162*)xr[r])[col2];
+                const typename Packed2<T>::type b = ((const typename Packed2<T>::type*)xr[r])[col2];
                 tmpx[r] = make_float2(float(b.x), float(b.y));
             }
         }
@@ -290,6 +289,9 @@ void mul_mat_vec_f(const MmvfArgs& a, cudaStream_t stream) {
     switch (a.type) {
     case QuantType::F32:
         switch_rows<float>(a, stream);
+        break;
+    case QuantType::F16:
+        switch_rows<__half>(a, stream);
         break;
     case QuantType::BF16:
         switch_rows<nv_bfloat16>(a, stream);
