@@ -321,7 +321,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char* const 
 }
 
 // IQ3_S: a lane decodes grid entries t and 4 + t of each 32-value sub-block (the values [4t, 4t+4) and
-// [16 + 4t, 16 + 4t + 4)), signs taken from the low nibbles of signs[4s + t/2] and signs[4s + 2 + t/2], and the
+// [16 + 4t, 16 + 4t + 4)), signs taken from bits 4*(k%2) of signs[4s + k/2] (low nibble for k < 4, high for
+// k >= 4), and the
 // sub-block scale 1 + 2*ls.
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],

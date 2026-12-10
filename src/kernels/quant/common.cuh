@@ -121,7 +121,8 @@ struct block_iq4_xs {
 };
 static_assert(sizeof(block_iq4_xs) == sizeof(half) + sizeof(uint16_t) + QK_K / 64 + QK_K / 2);
 
-// Matmul and routed banks: eight 32-value sub-blocks of eight 3-bit grid indices into iq3xxs_grid. The 32 bytes
+// Matmul and routed banks: eight 32-value sub-blocks of eight 8-bit grid indices into iq3xxs_grid (the
+// values are 3-bit). The 32 bytes
 // after the indices hold, per sub-block, four 7-bit sign masks (the eighth sign is their parity) and a 4-bit ls.
 struct block_iq3_xxs {
     half d;
@@ -129,7 +130,8 @@ struct block_iq3_xxs {
 };
 static_assert(sizeof(block_iq3_xxs) == sizeof(half) + 3 * QK_K / 8);
 
-// Matmul and routed banks: per 32-value sub-block eight 3-bit indices into iq3s_grid (the ninth bit in qh), eight
+// Matmul and routed banks: per 32-value sub-block eight 8-bit indices into iq3s_grid (the ninth bit in qh; the
+// values are 3-bit), eight
 // sign bits in signs and one 4-bit scale ls; d * ls is the scale and the stored quant is 2*L+1.
 struct block_iq3_s {
     half d;
