@@ -253,9 +253,8 @@ TEST_CASE("messages with image parts flatten to llama.cpp's media marker") {
     const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
     const auto render = [&](const char* content) {
-        const nlohmann::ordered_json body =
-            nlohmann::ordered_json::parse(std::string(R"({"messages": [{"role": "user", "content": )") + content +
-                                                    "}]}");
+        const nlohmann::ordered_json body = nlohmann::ordered_json::parse(
+            std::string(R"({"messages": [{"role": "user", "content": )") + content + "}]}");
         return must(tmpl.apply(body, false));
     };
     CHECK(render(R"([{"type": "text", "text": "a"},

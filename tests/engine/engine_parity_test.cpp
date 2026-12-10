@@ -95,8 +95,8 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
         const uint64_t captures_before = am::gpu::Graph::capture_count();
 
         // 16 greedy tokens for this prompt, with no stop tokens.
-        const Output smoke =
-            collect(*engine.submit({.prompt = france, .sampling = {}, .max_tokens = 16, .images = {}, .image_spans = {}, .stop_tokens = {}}));
+        const Output smoke = collect(*engine.submit(
+            {.prompt = france, .sampling = {}, .max_tokens = 16, .images = {}, .image_spans = {}, .stop_tokens = {}}));
         const std::string smoke_text = detokenize(tok, smoke.tokens);
         std::printf("[engine_parity] smoke (16 greedy tokens): \"%s\"\n", smoke_text.c_str());
         CHECK(smoke.finish.reason == am::FinishReason::Length);
@@ -106,8 +106,10 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
         CHECK(smoke_text == "The capital of France is Paris.<|im_end|>\n<|endoftext|># 10xc ");
 
         // Two requests at once with different lengths: batched decode (n=2) transitioning to n=1.
-        auto a = engine.submit({.prompt = france, .sampling = {}, .max_tokens = 64, .images = {}, .image_spans = {}, .stop_tokens = {}});
-        auto b = engine.submit({.prompt = planet, .sampling = {}, .max_tokens = 32, .images = {}, .image_spans = {}, .stop_tokens = {}});
+        auto a = engine.submit(
+            {.prompt = france, .sampling = {}, .max_tokens = 64, .images = {}, .image_spans = {}, .stop_tokens = {}});
+        auto b = engine.submit(
+            {.prompt = planet, .sampling = {}, .max_tokens = 32, .images = {}, .image_spans = {}, .stop_tokens = {}});
         const Output a_out = collect(*a);
         const Output b_out = collect(*b);
         const std::string a_text = detokenize(tok, a_out.tokens);
@@ -142,8 +144,10 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
                                                            .decode_graphs = false,
                                                            .autotune = false}));
         std::thread runner([&] { eager.run(); });
-        auto a = eager.submit({.prompt = france, .sampling = {}, .max_tokens = 64, .images = {}, .image_spans = {}, .stop_tokens = {}});
-        auto b = eager.submit({.prompt = planet, .sampling = {}, .max_tokens = 32, .images = {}, .image_spans = {}, .stop_tokens = {}});
+        auto a = eager.submit(
+            {.prompt = france, .sampling = {}, .max_tokens = 64, .images = {}, .image_spans = {}, .stop_tokens = {}});
+        auto b = eager.submit(
+            {.prompt = planet, .sampling = {}, .max_tokens = 32, .images = {}, .image_spans = {}, .stop_tokens = {}});
         CHECK(collect(*a).tokens == graph_a);
         CHECK(collect(*b).tokens == graph_b);
         eager.stop();
@@ -198,8 +202,12 @@ TEST_CASE("engine on UD-Q4_K_XL: 5-turn agent-like sessions with the prefix cach
         std::thread runner([&] { engine.run(); });
         std::vector<Output> outs;
         for (int turn = 0; turn < kTurns; ++turn)
-            outs.push_back(collect(*engine.submit(
-                {.prompt = prompt_of(turn, outs), .sampling = {}, .max_tokens = kReply, .images = {}, .image_spans = {}, .stop_tokens = stops})));
+            outs.push_back(collect(*engine.submit({.prompt = prompt_of(turn, outs),
+                                                   .sampling = {},
+                                                   .max_tokens = kReply,
+                                                   .images = {},
+                                                   .image_spans = {},
+                                                   .stop_tokens = stops})));
         engine.stop();
         runner.join();
         return outs;

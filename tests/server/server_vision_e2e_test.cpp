@@ -108,10 +108,9 @@ std::string answer_text(const Json& message) {
 }
 
 Json image_body(const std::string& url, const std::string& text) {
-    return {{"messages",
-             Json::array({{{"role", "user"},
-                           {"content", Json::array({{{"type", "image_url"}, {"image_url", {{"url", url}}}},
-                                                    {{"type", "text"}, {"text", text}}})}}})},
+    return {{"messages", Json::array({{{"role", "user"},
+                                       {"content", Json::array({{{"type", "image_url"}, {"image_url", {{"url", url}}}},
+                                                                {{"type", "text"}, {"text", text}}})}}})},
             {"chat_template_kwargs", {{"enable_thinking", true}}},
             {"temperature", 0}};
 }
@@ -276,9 +275,10 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     const fs::path logit_path = fs::temp_directory_path() / "automoe_vision_0069_logits.bin";
-    am::Engine engine = must(am::Engine::create(
-        model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = 2, .logit_dump = logit_path.string(),
-                .autotune = false}));
+    am::Engine engine = must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20,
+                                                        .max_seqs = 2,
+                                                        .logit_dump = logit_path.string(),
+                                                        .autotune = false}));
     REQUIRE(engine.has_vision());
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,
@@ -377,7 +377,12 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
             } else {
                 REQUIRE(text_at < text_tokens.size());
                 CHECK(want.token == text_tokens[text_at++]);
-                CHECK(got[0] == want.t); // text: t is the sequence position; x/y expand equal in llama.cpp
+                // Text: t is the sequence position; llama.cpp expands a token to [p, p, p, 0] and this model's z
+                // section has zero width, so x and y equal t and z is 0.
+                CHECK(got[0] == want.t);
+                CHECK(got[1] == want.t);
+                CHECK(got[2] == want.t);
+                CHECK(got[3] == 0);
             }
         }
         CHECK(text_at == text_tokens.size());
@@ -411,13 +416,15 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         const std::vector<float> want = dump.read_f32("result_output");
         const std::vector<float> got = read_logits(logit_path, want.size());
         const Metrics m = compare(got, want);
-        std::printf("[vision_e2e] %s: %d image tokens, rel-rms %.3e, max-abs %.3e, argmax %d (llama.cpp %d), top-5 %d/5\n",
-                    c.stem, c.tokens, m.rel_rms, m.max_abs, m.argmax, m.want_argmax, m.top5_overlap);
+        std::printf(
+            "[vision_e2e] %s: %d image tokens, rel-rms %.3e, max-abs %.3e, argmax %d (llama.cpp %d), top-5 %d/5\n",
+            c.stem, c.tokens, m.rel_rms, m.max_abs, m.argmax, m.want_argmax, m.top5_overlap);
         if (m.rel_rms > worst_rel) {
             worst_rel = m.rel_rms;
             worst_stem = c.stem;
         }
         CHECK(m.argmax == m.want_argmax);
+        CHECK(m.top5_overlap >= 4); // measured 4/5 or 5/5; 0070's KLD is the quality gate
     }
     std::printf("[vision_e2e] worst first-step logits: %s rel-rms %.3e (diagnostic; quality gate in 0070)\n",
                 worst_stem.c_str(), worst_rel);
@@ -429,27 +436,29 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         REQUIRE(r.status == 200);
         CHECK_FALSE(answer_text(r.body["choices"][0]["message"]).empty());
 
-        const Json file_url = image_body("file://" + cases[3].url_path.string(), "What is in this image? Answer in one sentence.");
+        const Json file_url =
+            image_body("file://" + cases[3].url_path.string(), "What is in this image? Answer in one sentence.");
         CHECK(post(cli, file_url).status == 200);
 
         Json two = image_body(cases[3].url_path.string(), "Are these two images different? Answer yes or no.");
-        two["messages"][0]["content"].insert(two["messages"][0]["content"].begin() + 1,
-                                             Json{{"type", "image_url"}, {"image_url", {{"url", cases[1].url_path.string()}}}});
+        two["messages"][0]["content"].insert(
+            two["messages"][0]["content"].begin() + 1,
+            Json{{"type", "image_url"}, {"image_url", {{"url", cases[1].url_path.string()}}}});
         two["max_tokens"] = 16;
         const Reply both = post(cli, two);
         REQUIRE(both.status == 200);
         CHECK_FALSE(answer_text(both.body["choices"][0]["message"]).empty());
 
         // An image in a later user turn (after an assistant reply).
-        Json later = {{"messages", Json::array({{{"role", "user"}, {"content", "Hello"}},
-                                                {{"role", "assistant"}, {"content", "Hello! How can I help?"}},
-                                                {{"role", "user"},
-                                                 {"content", Json::array({{{"type", "image_url"},
-                                                                           {"image_url", {{"url", cases[1].url_path.string()}}}},
-                                                                          {{"type", "text"},
-                                                                           {"text", "What do you see?"}}})}}})},
-                      {"max_tokens", 32},
-                      {"temperature", 0}};
+        Json later = {
+            {"messages", Json::array({{{"role", "user"}, {"content", "Hello"}},
+                                      {{"role", "assistant"}, {"content", "Hello! How can I help?"}},
+                                      {{"role", "user"},
+                                       {"content", Json::array({{{"type", "image_url"},
+                                                                 {"image_url", {{"url", cases[1].url_path.string()}}}},
+                                                                {{"type", "text"}, {"text", "What do you see?"}}})}}})},
+            {"max_tokens", 32},
+            {"temperature", 0}};
         const Reply turn = post(cli, later);
         REQUIRE(turn.status == 200);
         CHECK_FALSE(answer_text(turn.body["choices"][0]["message"]).empty());
@@ -506,10 +515,11 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(r.status == 400);
         CHECK(r.body["error"]["message"].get<std::string>().find("cannot open") != std::string::npos);
 
-        r = post(cli, image_body("data:image/png;base64," + base64_encode(
-                                    std::vector<std::byte>{std::byte{'n'}, std::byte{'o'}, std::byte{'t'},
-                                                           std::byte{' '}, std::byte{'i'}, std::byte{'m'}, std::byte{'g'}}),
-                                "What is this?"));
+        r = post(cli, image_body("data:image/png;base64," +
+                                     base64_encode(std::vector<std::byte>{
+                                         std::byte{'n'}, std::byte{'o'}, std::byte{'t'}, std::byte{' '}, std::byte{'i'},
+                                         std::byte{'m'}, std::byte{'g'}}),
+                                 "What is this?"));
         CHECK(r.status == 400);
         CHECK(r.body["error"]["message"].get<std::string>().find("decode") != std::string::npos);
 
@@ -518,11 +528,11 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(r.body["error"]["message"].get<std::string>().find("http(s)") != std::string::npos);
 
         const Json marker_clash = {
-            {"messages", Json::array({{{"role", "user"},
-                                       {"content", Json::array({{{"type", "text"},
-                                                                 {"text", "a literal <__media__> in the text"}},
-                                                                {{"type", "image_url"},
-                                                                 {"image_url", {{"url", cases[3].url_path.string()}}}}})}}})},
+            {"messages",
+             Json::array({{{"role", "user"},
+                           {"content", Json::array({{{"type", "text"}, {"text", "a literal <__media__> in the text"}},
+                                                    {{"type", "image_url"},
+                                                     {"image_url", {{"url", cases[3].url_path.string()}}}}})}}})},
             {"temperature", 0}};
         r = post(cli, marker_clash);
         CHECK(r.status == 400);
@@ -540,11 +550,12 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
     }
 
     // Two questions per image, 64 greedy tokens: coherent answers, printed for the task record.
-    for (const char* stem : {"IMG_5210", "square_avatar", "IMG_2986", "Screenshot_20260403_005959",
-                             "Screenshot_20251224_010306"}) {
+    for (const char* stem :
+         {"IMG_5210", "square_avatar", "IMG_2986", "Screenshot_20260403_005959", "Screenshot_20251224_010306"}) {
         const auto it = std::find_if(cases.begin(), cases.end(), [&](const Case& c) { return stem == c.stem; });
         REQUIRE(it != cases.end());
-        for (const char* question : {"Describe this image in one sentence.", "What is the main subject of this image?"}) {
+        for (const char* question :
+             {"Describe this image in one sentence.", "What is the main subject of this image?"}) {
             Json q = image_body(it->url_path.string(), question);
             q["max_tokens"] = 64;
             const Reply r = post(cli, q);
@@ -564,6 +575,62 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(r.body["usage"]["prompt_tokens"] > 0);
         CHECK(r.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
     }
+
+    server->stop();
+    runner.join();
+}
+
+TEST_CASE("the vision API answers one image on TP=2") {
+    const auto devices = am::gpu::list_devices();
+    if (!devices || devices.value().size() < 2) {
+        am::test::skip("two GPUs are not available");
+        return;
+    }
+    const std::optional<std::vector<std::string>> base_paths = am::test::reference_paths();
+    if (!base_paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const auto root = am::test::data_dir("vision/mmproj-BF16");
+    if (!root) {
+        am::test::skip("the vision fixtures are not present");
+        return;
+    }
+    const fs::path model_dir(std::getenv("AUTOMOE_TEST_MODEL_DIR"));
+    const std::string mmproj = (model_dir / "mmproj-BF16.gguf").string();
+    std::vector<std::string> paths = *base_paths;
+    paths.push_back(mmproj);
+    const am::GgufModel model = must(am::GgufModel::open(paths));
+    const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
+    const fs::path dir = *root / "square_avatar";
+    const fs::path source = manifest_of(dir).at("image");
+    REQUIRE_MESSAGE(fs::exists(source), "source image not found: ", source.string());
+    const Json body = image_body(source.string(), "What is in this image? Answer in one sentence.");
+
+    am::Engine engine = must(am::Engine::create(
+        model, {.devices = {0, 1}, .keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = 1, .autotune = false}));
+    REQUIRE(engine.has_vision());
+    std::unique_ptr<am::Server> server = must(am::Server::bind(
+        engine, tok, tmpl,
+        {.host = "127.0.0.1", .port = 0, .model_id = "ref-vision-tp2", .sampling = am::sampling_defaults(model)}));
+    std::thread runner([&] { server->run(); });
+    const ServerJoiner joiner{server.get(), &runner};
+    httplib::Client cli("127.0.0.1", server->port());
+    cli.set_read_timeout(600s);
+
+    const Reply reply = post(cli, body);
+    REQUIRE(reply.status == 200);
+    CHECK_FALSE(answer_text(reply.body["choices"][0]["message"]).empty());
+    CHECK(reply.body["usage"]["completion_tokens"].get<int>() > 0);
+    CHECK(reply.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+
+    const am::ChatRequest request = must(am::parse_chat_request(body, am::sampling_defaults(model), 1));
+    const am::vision::Image decoded = must(am::vision::load(read_bytes(source)));
+    const am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
+    const am::ImagePrompt expected =
+        must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{prepared}));
+    CHECK(reply.body["usage"]["prompt_tokens"] == int(expected.tokens.size()));
 
     server->stop();
     runner.join();

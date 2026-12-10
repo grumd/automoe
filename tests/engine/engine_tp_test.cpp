@@ -63,8 +63,12 @@ TEST_CASE("Engine TP=2: decode graphs, 1-GPU parity, and prefix cache") {
         prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
 
     const am::kernels::SamplingParams greedy{.temperature = 0.0f};
-    auto [tok1, fin1] = run_req(eng1, {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}});
-    auto [tok2, fin2] = run_req(eng2, {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}});
+    auto [tok1, fin1] = run_req(
+        eng1,
+        {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}});
+    auto [tok2, fin2] = run_req(
+        eng2,
+        {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}});
     CHECK(fin1.reason == am::FinishReason::Length);
     CHECK(fin2.reason == am::FinishReason::Length);
     CHECK(tok1 == tok2);
@@ -73,8 +77,12 @@ TEST_CASE("Engine TP=2: decode graphs, 1-GPU parity, and prefix cache") {
     std::vector<int32_t> prompt2 = prompt;
     for (int i = 0; i < 16; ++i)
         prompt2.push_back(int32_t((i * 3 + 2) % am::test::kForwardTinyVocab));
-    auto [tok2_a, fin2_a] = run_req(eng1, {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {}, .stop_tokens = {}});
-    auto [tok2_b, fin2_b] = run_req(eng2, {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {}, .stop_tokens = {}});
+    auto [tok2_a, fin2_a] = run_req(
+        eng1,
+        {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {}, .stop_tokens = {}});
+    auto [tok2_b, fin2_b] = run_req(
+        eng2,
+        {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {}, .stop_tokens = {}});
     CHECK(fin2_b.cached_tokens > 0);
     CHECK(fin2_b.cached_tokens == fin2_a.cached_tokens);
     CHECK(tok2_b == tok2_a);
@@ -121,7 +129,8 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
     const am::kernels::SamplingParams greedy{.temperature = 0.0f};
-    const am::Request req{.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}};
+    const am::Request req{
+        .prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}};
     auto [tok_p2, fin_p2] = run_req(eng_p2, req);
     auto [tok_m1, fin_m1] = run_req(eng_m1, req);
     auto [tok_m2, fin_m2] = run_req(eng_m2, req);
@@ -186,7 +195,8 @@ TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybri
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
     const am::kernels::SamplingParams greedy{.temperature = 0.0f};
-    const am::Request req{.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}};
+    const am::Request req{
+        .prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {}, .stop_tokens = {}};
     auto [tok_h1, fin_h1] = run_req(eng_h1, req);
     auto [tok_h2, fin_h2] = run_req(eng_h2, req);
     auto [tok_p1, fin_p1] = run_req(eng_p1, req);

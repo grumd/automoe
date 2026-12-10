@@ -21,7 +21,9 @@
 #include <doctest.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using am::test::must;
@@ -33,6 +35,27 @@ std::vector<std::byte> read_device(const void* src, size_t bytes, const am::gpu:
     am::gpu::copy_async(out.data(), src, bytes, stream);
     stream.sync();
     return out;
+}
+
+std::vector<std::byte> read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    REQUIRE_MESSAGE(f, "cannot read ", path.string());
+    std::vector<std::byte> bytes;
+    for (std::istreambuf_iterator<char> it(f), end; it != end; ++it)
+        bytes.push_back(std::byte(static_cast<unsigned char>(*it)));
+    return bytes;
+}
+
+std::string manifest_value(const std::filesystem::path& dir, std::string_view key) {
+    std::ifstream in(dir / "manifest.txt");
+    REQUIRE_MESSAGE(in, "cannot read ", (dir / "manifest.txt").string());
+    for (std::string line; std::getline(in, line);) {
+        const size_t space = line.find(' ');
+        if (space != std::string::npos && line.substr(0, space) == key)
+            return line.substr(space + 1);
+    }
+    FAIL("manifest ", (dir / "manifest.txt").string(), " has no ", key);
+    return {};
 }
 
 void check_dense(const am::DenseWeight& w, const am::gpu::Stream& stream) {
@@ -530,4 +553,199 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
             text_bytes += t.bytes;
     }
     CHECK(q.dense_bytes() >= text_bytes + v->vram_bytes()); // the projector's weights and its workspace
+}
+
+TEST_CASE("two large images encode independently through the tower's shared staging buffer") {
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const auto root = am::test::data_dir("vision/mmproj-BF16");
+    if (!root) {
+        am::test::skip("the vision fixtures are not present");
+        return;
+    }
+    const std::filesystem::path model_dir(std::getenv("AUTOMOE_TEST_MODEL_DIR"));
+    std::vector<std::string> with_vision = *paths;
+    with_vision.push_back((model_dir / "mmproj-BF16.gguf").string());
+    const am::GgufModel model = must(am::GgufModel::open(with_vision));
+    am::Qwen4 q = must(am::Qwen4::load(model, 0));
+    const am::vision::Model* v = q.vision();
+    REQUIRE(v != nullptr);
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+
+    // Two different 4,056-token images: the tower's one pinned staging buffer must not carry image 0's pixels into
+    // image 1's encode, and each paired result must equal the image's solo encode bit for bit.
+    const auto preprocess_fixture = [&](const char* stem) {
+        const std::filesystem::path dir = *root / stem;
+        const std::filesystem::path source = manifest_value(dir, "image");
+        REQUIRE_MESSAGE(std::filesystem::exists(source), "source image not found: ", source.string());
+        am::vision::Image decoded = must(am::vision::load(read_file_bytes(source)));
+        am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
+        CHECK(prepared.image_tokens() == 4056);
+        return prepared;
+    };
+    const am::vision::Preprocessed a = preprocess_fixture("IMG_5210");
+    const am::vision::Preprocessed b = preprocess_fixture("IMG_2986");
+    const size_t bytes = size_t(a.image_tokens()) * size_t(q.config().n_embd) * sizeof(float);
+    am::gpu::DeviceBuffer solo_a = must(am::gpu::DeviceBuffer::create(0, bytes));
+    am::gpu::DeviceBuffer solo_b = must(am::gpu::DeviceBuffer::create(0, bytes));
+    am::gpu::DeviceBuffer pair_a = must(am::gpu::DeviceBuffer::create(0, bytes));
+    am::gpu::DeviceBuffer pair_b = must(am::gpu::DeviceBuffer::create(0, bytes));
+    must(q.encode_image_copy(a, static_cast<float*>(solo_a.data()), stream.get()));
+    must(q.encode_image_copy(b, static_cast<float*>(solo_b.data()), stream.get()));
+    must(q.encode_image_copy(a, static_cast<float*>(pair_a.data()), stream.get()));
+    must(q.encode_image_copy(b, static_cast<float*>(pair_b.data()), stream.get()));
+    CHECK(read_device(solo_a.data(), bytes, stream) == read_device(pair_a.data(), bytes, stream));
+    CHECK(read_device(solo_b.data(), bytes, stream) == read_device(pair_b.data(), bytes, stream));
+}
+
+TEST_CASE("a prefill chunk that starts inside an image copies only its subrange") {
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const std::filesystem::path model_dir(std::getenv("AUTOMOE_TEST_MODEL_DIR"));
+    std::vector<std::string> with_vision = *paths;
+    with_vision.push_back((model_dir / "mmproj-BF16.gguf").string());
+    const am::GgufModel model = must(am::GgufModel::open(with_vision));
+    am::Qwen4 q = must(am::Qwen4::load(model, 0));
+    const am::Qwen4Config& c = q.config();
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+
+    // Four text cells, vision_start, a 4x3 image (12 cells), vision_end, seven text cells: 25 cells total.
+    constexpr int kFirstImage = 5;
+    constexpr int kImageTokens = 12;
+    std::vector<int32_t> tokens{248045, 846, 198, 248045, 248053};
+    tokens.resize(tokens.size() + kImageTokens, 248056);
+    tokens.push_back(248054);
+    for (const int32_t id : {198, 248045, 74455, 198, 248068, 13, 198})
+        tokens.push_back(id);
+    const int64_t T = int64_t(tokens.size());
+    REQUIRE(T == 25);
+    std::vector<int32_t> flat_positions(size_t(4 * T));
+    std::vector<std::array<int32_t, 4>> positions(static_cast<size_t>(T));
+    for (int64_t i = 0; i < T; ++i) {
+        std::array<int32_t, 4> p{};
+        if (i >= kFirstImage && i < kFirstImage + kImageTokens) {
+            const int row = int(i - kFirstImage) / 4;
+            const int col = int(i - kFirstImage) % 4;
+            p = {5, 5 + row, 5 + col, 0};
+        } else if (i < kFirstImage) {
+            p = {int32_t(i), int32_t(i), int32_t(i), 0};
+        } else {
+            const int32_t pos = 10 + int32_t(i - (kFirstImage + kImageTokens + 1));
+            p = {pos, pos, pos, 0};
+        }
+        positions[size_t(i)] = p;
+        for (int s = 0; s < 4; ++s)
+            flat_positions[size_t(4 * i + s)] = p[size_t(s)];
+    }
+    std::vector<int32_t> pool_positions(size_t(4 * T));
+    for (int64_t i = 0; i < T; ++i) {
+        const int64_t block = (i / c.index_compress_ratio) * c.index_compress_ratio;
+        for (int s = 0; s < 4; ++s)
+            pool_positions[size_t(4 * i + s)] = positions[size_t(block)][size_t(s)];
+    }
+
+    am::vision::Preprocessed image;
+    image.width = 128;
+    image.height = 96;
+    image.grid = {4, 3};
+    image.data.resize(size_t(image.width) * image.height * 3);
+    for (size_t i = 0; i < image.data.size(); ++i)
+        image.data[i] = float(int(i * 37 % 255)) / 127.5f - 1.0f;
+
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, int(T), am::MoeExecutor::cache_floor_bytes(store)));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 2));
+    am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
+    const am::TensorInfo* ple = q.weights().global.ple_table;
+    am::RowStore ple_rows = must(am::RowStore::open(*ple, model.files()[size_t(ple->file_index)], 1));
+    must(q.reserve({.max_tokens = int(T), .max_seqs = 1, .max_context = 64, .max_logit_rows = 1, .page_tokens = 64}));
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+
+    am::gpu::DeviceBuffer embeddings =
+        must(am::gpu::DeviceBuffer::create(0, size_t(kImageTokens) * size_t(c.n_embd) * sizeof(float)));
+    must(q.encode_image_copy(image, static_cast<float*>(embeddings.data()), stream.get()));
+    const am::ImageSlice slice{.first_token = kFirstImage,
+                               .n_tokens = kImageTokens,
+                               .embeddings = {static_cast<const float*>(embeddings.data()), nullptr}};
+
+    am::test::TempDir dir;
+    const std::filesystem::path full_dir = dir.path / "full";
+    const std::filesystem::path chunk_dir = dir.path / "chunk";
+    std::filesystem::create_directories(full_dir);
+    std::filesystem::create_directories(chunk_dir);
+    const int page_full = kv.allocate();
+    const int page_chunk = kv.allocate();
+    REQUIRE(page_full >= 0);
+    REQUIRE(page_chunk >= 0);
+    const int slot_full = states.allocate();
+    const int slot_chunk = states.allocate();
+    REQUIRE(slot_full >= 0);
+    REQUIRE(slot_chunk >= 0);
+
+    // The reference: the whole prompt in one chunk.
+    am::StepPlan full;
+    full.tokens = tokens;
+    full.seqs = {{.state_slot = slot_full,
+                  .first_token = 0,
+                  .n_tokens = int(T),
+                  .start_pos = 0,
+                  .start_tok = 0,
+                  .positions = flat_positions,
+                  .pool_positions = pool_positions,
+                  .kv_pages = std::span<const int32_t>(&page_full, 1),
+                  .ple_prev_tokens = {},
+                  .snapshot_slot = -1,
+                  .snapshot_tok = -1,
+                  .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(full, rt, stream.get(), full_dir.string().c_str()));
+
+    // Chunks [0, 10) and [10, 25): the second starts at image row 5, so its splice copy has src_row = 5.
+    am::StepPlan first;
+    first.tokens = std::span(tokens).first(10);
+    first.seqs = {{.state_slot = slot_chunk,
+                   .first_token = 0,
+                   .n_tokens = 10,
+                   .start_pos = 0,
+                   .start_tok = 0,
+                   .positions = std::span(flat_positions).first(40),
+                   .pool_positions = std::span(pool_positions).first(40),
+                   .kv_pages = std::span<const int32_t>(&page_chunk, 1),
+                   .ple_prev_tokens = {},
+                   .snapshot_slot = -1,
+                   .snapshot_tok = -1,
+                   .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(first, rt, stream.get()));
+    const int32_t prev[2] = {tokens[8], tokens[9]};
+    am::StepPlan second;
+    second.tokens = std::span(tokens).subspan(10);
+    second.seqs = {{.state_slot = slot_chunk,
+                    .first_token = 0,
+                    .n_tokens = int(T) - 10,
+                    .start_pos = positions[10][0],
+                    .start_tok = 10,
+                    .positions = std::span(flat_positions).subspan(40),
+                    .pool_positions = std::span(pool_positions).subspan(40),
+                    .kv_pages = std::span<const int32_t>(&page_chunk, 1),
+                    .ple_prev_tokens = prev,
+                    .snapshot_slot = -1,
+                    .snapshot_tok = -1,
+                    .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(second, rt, stream.get(), chunk_dir.string().c_str()));
+
+    const am::test::DumpReader full_dump = must(am::test::DumpReader::open(full_dir));
+    const am::test::DumpReader chunk_dump = must(am::test::DumpReader::open(chunk_dir));
+    const std::vector<float> full_embed = full_dump.read_f32("model.input_embed");
+    const std::vector<float> chunk_embed = chunk_dump.read_f32("model.input_embed");
+    REQUIRE(full_embed.size() == size_t(c.n_embd) * size_t(T));
+    REQUIRE(chunk_embed.size() == size_t(c.n_embd) * size_t(T - 10));
+    // Cells 10..16 are image rows 5..11 in both dumps; they must be identical.
+    CHECK(std::memcmp(full_embed.data() + 10 * c.n_embd, chunk_embed.data(), 7 * size_t(c.n_embd) * sizeof(float)) ==
+          0);
 }

@@ -18,12 +18,10 @@
 
 namespace am {
 
-// One image's place in a prompt: N = nx*ny cells starting at `first_token`. `embeddings` is filled by the engine
-// when the request is admitted (rank 0's device [N, n_embd] block); callers leave it null.
+// One image's place in a prompt: N = nx*ny cells starting at `first_token`.
 struct ImageSpan {
     int first_token = 0;
     int n_tokens = 0;
-    const float* embeddings = nullptr;
 };
 
 // One generation request, as tokens: the engine sits below `text`, so the server tokenizes (ARCHITECTURE.md 3).

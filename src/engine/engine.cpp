@@ -175,7 +175,7 @@ struct Sequence {
     // the last prefill chunk is enqueued. Decode steps never see them.
     std::vector<gpu::DeviceBuffer> image_buffers;
     std::vector<ImageSlice> image_slices;
-    size_t image_rows = 0; // rows held in the engine's vision headroom (image_buffers' capacity)
+    size_t image_rows = 0;                        // rows held in the engine's vision headroom (image_buffers' capacity)
     std::optional<gpu::Event> image_encode_start; // GPU encode time, reported after the first prefill chunk
     std::optional<gpu::Event> image_encode_end;
     // Prefix cache (ARCHITECTURE.md 4). The sequence locks the node it resumed from (the cache's pages it
@@ -1745,27 +1745,13 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     out = {};
     if (request.images.empty())
         return {};
-    if (!r0().model->has_vision())
-        return make_error("the model does not support image input");
-    if (request.images.size() != request.image_spans.size())
-        return make_error("{} images but {} image spans", request.images.size(), request.image_spans.size());
-
+    // The span shape and bounds were checked once in submit(); this only sums them and checks the shared headroom.
     const int64_t n_embd = r0().model->config().n_embd;
     size_t rows = 0;
-    for (size_t i = 0; i < request.images.size(); ++i) {
-        const ImageSpan& span = request.image_spans[i];
-        const int tokens = request.images[i].image_tokens();
-        if (span.n_tokens != tokens)
-            return make_error("image {} span has {} rows, the {}x{} grid has {}", i, span.n_tokens,
-                              request.images[i].grid.nx, request.images[i].grid.ny, tokens);
-        if (span.first_token < 0 || size_t(span.first_token) + size_t(span.n_tokens) > request.prompt.size())
-            return make_error("image {} span [{}, {}) is outside the {}-token prompt", i, span.first_token,
-                              span.first_token + span.n_tokens, request.prompt.size());
-        if (i > 0 && request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens > span.first_token)
-            return make_error("image spans {} and {} overlap", i - 1, i);
-        if (tokens <= 0 || size_t(tokens) > std::numeric_limits<size_t>::max() - rows)
-            return make_error("image {} has {} rows", i, tokens);
-        rows += size_t(tokens);
+    for (const ImageSpan& span : request.image_spans) {
+        if (size_t(span.n_tokens) > std::numeric_limits<size_t>::max() - rows)
+            return make_error("image token rows overflow a byte count");
+        rows += size_t(span.n_tokens);
     }
     const size_t capacity = size_t(plan.max_seqs) * size_t(vision::kMaxImageTokens);
     if (rows > capacity || image_rows_in_use > capacity - rows)
@@ -1786,10 +1772,8 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     out.slices.reserve(request.images.size());
     for (size_t i = 0; i < request.images.size(); ++i) {
         const ImageSpan& span = request.image_spans[i];
-        AM_TRY(const float* embeddings,
-               r0().model->encode_image(request.images[i], ranks[0].stream->get()));
-        gpu::copy_async(dst + at, embeddings, size_t(span.n_tokens) * size_t(n_embd) * sizeof(float),
-                        *ranks[0].stream);
+        AM_TRY(const float* copied, r0().model->encode_image_copy(request.images[i], dst + at, ranks[0].stream->get()));
+        (void)copied;
         out.slices.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens, .embeddings = {}});
         out.slices.back().embeddings[0] = dst + at;
         at += size_t(span.n_tokens) * size_t(n_embd);
@@ -1798,8 +1782,7 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     if (ranks.size() > 1) {
         gpu::set_device(ranks[1].device);
         AM_TRY(gpu::DeviceBuffer rank1, gpu::DeviceBuffer::create(ranks[1].device, bytes));
-        gpu::copy_peer_async(rank1.data(), ranks[1].device, out.buffers[0].data(), device, bytes,
-                             *ranks[0].stream);
+        gpu::copy_peer_async(rank1.data(), ranks[1].device, out.buffers[0].data(), device, bytes, *ranks[0].stream);
         AM_TRY(gpu::Event ready, gpu::Event::create(device, /*timing=*/false));
         ready.record(*ranks[0].stream);
         ready.make_wait(*ranks[1].stream);
@@ -1847,8 +1830,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     s.image_encode_start = std::move(images.encode_start);
     s.image_encode_end = std::move(images.encode_end);
     image_rows_in_use += s.image_rows;
-    for (size_t i = 0; i < s.image_slices.size(); ++i)
-        s.request.image_spans[i].embeddings = s.image_slices[i].embeddings[0];
     s.prompt_positions = s.request.prompt_positions;
     s.gen_pos0 = s.request.next_pos;
     s.cache_this_request = s.prompt_positions.empty();
@@ -1889,14 +1870,15 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     s.lock = s.resumed = hit.lock;
     if (cache && s.cache_this_request)
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
-    if (use_ngram)
+    // v1: a position-table (image) request runs as a plain batched decode, so it holds no draft state at all.
+    if (use_ngram && s.cache_this_request)
         s.drafter.append(s.tokens);
-    if (use_mtp)
+    if (use_mtp && s.cache_this_request)
         s.mtp_slot = mtp->acquire(hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     if (!s.image_slices.empty() && (use_mtp || use_ngram))
-        log_info("req {}: image request runs as plain decode, no MTP/n-gram drafts (position table)", s.id);
+        log_info("req {}: MTP and n-gram are off for this image request (position table)", s.id);
     running.push_back(std::move(s));
 }
 
@@ -2670,8 +2652,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             __builtin_add_overflow(total, sampler_bytes(n, m.verify_max_w, m.n_vocab), &total) ||
             __builtin_add_overflow(total, verify_scratch_bytes, &total) ||
             __builtin_add_overflow(total, image_reserve_bytes(n), &total) ||
-            __builtin_add_overflow(total, ms, &total) ||
-            __builtin_add_overflow(total, elastic_min, &total) || total > size_t(std::numeric_limits<int64_t>::max()))
+            __builtin_add_overflow(total, ms, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
+            total > size_t(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
         return int64_t(total);
     };
@@ -3367,14 +3349,17 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
         for (size_t i = 0; i < request.images.size(); ++i) {
             const ImageSpan& span = request.image_spans[i];
             const int tokens = request.images[i].image_tokens();
+            if (tokens <= 0)
+                return reject(std::format("image {} has an empty {}x{} token grid", i, request.images[i].grid.nx,
+                                          request.images[i].grid.ny));
             if (span.n_tokens != tokens)
                 return reject(std::format("image {} span has {} rows, the {}x{} grid has {}", i, span.n_tokens,
                                           request.images[i].grid.nx, request.images[i].grid.ny, tokens));
             if (span.first_token < 0 || size_t(span.first_token) + size_t(span.n_tokens) > request.prompt.size())
-                return reject(std::format("image {} span [{}, {}) is outside the {}-token prompt", i,
-                                          span.first_token, span.first_token + span.n_tokens, request.prompt.size()));
-            if (i > 0 && request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens >
-                             span.first_token)
+                return reject(std::format("image {} span [{}, {}) is outside the {}-token prompt", i, span.first_token,
+                                          span.first_token + span.n_tokens, request.prompt.size()));
+            if (i > 0 &&
+                request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens > span.first_token)
                 return reject(std::format("image spans {} and {} overlap", i - 1, i));
         }
     }

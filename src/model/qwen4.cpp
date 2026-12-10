@@ -1708,6 +1708,18 @@ Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cuda
     return impl_->vision->encode(image, stream);
 }
 
+Result<const float*> Qwen4::encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream) {
+    if (image.image_tokens() <= 0)
+        return make_error("encode_image_copy: image has an empty token grid");
+    AM_TRY(const float* embeddings, encode_image(image, stream));
+    const size_t n = size_t(image.image_tokens()) * size_t(impl_->config.n_embd);
+    gpu::copy_async(dst, embeddings, n * sizeof(float), stream);
+    // The next encode overwrites the tower's single pinned image/position staging buffer; wait until this step's
+    // host-to-device copy has read it.
+    gpu::sync_stream(stream);
+    return dst;
+}
+
 Status Qwen4::enable_dflash_taps(std::span<const int32_t> layers, int window) {
     Impl& m = *impl_;
     if (window <= 0)
@@ -2272,8 +2284,7 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
             if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)
                 return make_error("Qwen4::forward: image copy rows [{}, {}) -> [{}, {}) outside the step", copy.src_row,
                                   copy.src_row + copy.n_rows, copy.dst_row, copy.dst_row + copy.n_rows);
-            gpu::copy_async(s.x + copy.dst_row * c.n_embd,
-                            copy.embeddings + copy.src_row * c.n_embd,
+            gpu::copy_async(s.x + copy.dst_row * c.n_embd, copy.embeddings + copy.src_row * c.n_embd,
                             size_t(copy.n_rows * c.n_embd) * sizeof(float), stream);
         }
     }

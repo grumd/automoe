@@ -58,8 +58,7 @@ struct ImagePrompt {
     int64_t next_pos = 0;
 };
 Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
-                                       const Tokenizer& tokenizer,
-                                       const std::vector<vision::Preprocessed>& images);
+                                       const Tokenizer& tokenizer, const std::vector<vision::Preprocessed>& images);
 
 // Validates the request body against the chat request JSON Schema and maps it to a ChatRequest. On
 // failure, the error message names the failing JSON pointer and rule; when error_param is non-null, it receives

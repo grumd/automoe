@@ -126,6 +126,9 @@ public:
     // Encodes one preprocessed image through the vision tower and returns its device embeddings
     // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
     Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
+    // Encodes one image, copies its [image_tokens, n_embd] block to `dst`, and waits for the copy. The tower has one
+    // pinned staging buffer (vision.h), so consecutive encodes on a stream must go through this call.
+    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream);
     float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
 
     // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call

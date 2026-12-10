@@ -417,8 +417,7 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
 }
 
 Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
-                                       const Tokenizer& tokenizer,
-                                       const std::vector<vision::Preprocessed>& images) {
+                                       const Tokenizer& tokenizer, const std::vector<vision::Preprocessed>& images) {
     if (images.empty())
         return make_error("build_image_prompt: no images");
     if (request.image_urls.size() != images.size())
@@ -457,7 +456,9 @@ Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTem
     };
     for (size_t i = 0; i < text.size(); ++i) {
         // Text keeps the scalar position in t, x and y (llama.cpp expands a token to [p, p, p, 0]); z is unused by
-        // this model's zero-width z section.
+        // this model's zero-width z section. Encoding each segment separately matches mtmd_tokenize's split at the
+        // marker: Qwen's GGUF sets add_bos/add_eos false, so no tokenizer special is inserted at a segment boundary.
+        // A model that adds BOS/EOS would need an encode-without-specials path here.
         for (int32_t id : tokenizer.encode(text[i], true)) {
             AM_CHECK(check_position(position));
             out.tokens.push_back(id);

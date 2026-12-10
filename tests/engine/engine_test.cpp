@@ -105,7 +105,12 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
 }
 
 am::Request greedy(std::vector<int32_t> prompt, int max_tokens, std::vector<int32_t> stops = {}) {
-    return {.prompt = std::move(prompt), .sampling = {}, .max_tokens = max_tokens, .images = {}, .image_spans = {}, .stop_tokens = std::move(stops)};
+    return {.prompt = std::move(prompt),
+            .sampling = {},
+            .max_tokens = max_tokens,
+            .images = {},
+            .image_spans = {},
+            .stop_tokens = std::move(stops)};
 }
 
 } // namespace

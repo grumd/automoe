@@ -318,10 +318,11 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
 
         // An image part without a projector is a 400 before the URL is read.
         Json no_vision = ask("What is in this image?");
-        no_vision["messages"] = Json::array({{{"role", "user"},
-                                              {"content", Json::array({{{"type", "text"}, {"text", "What is this?"}},
-                                                                       {{"type", "image_url"},
-                                                                        {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}}});
+        no_vision["messages"] = Json::array(
+            {{{"role", "user"},
+              {"content",
+               Json::array({{{"type", "text"}, {"text", "What is this?"}},
+                            {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}}});
         const Reply without_mmproj = post(cli, no_vision);
         CHECK(without_mmproj.status == 400);
         CHECK(without_mmproj.body["error"]["message"].get<std::string>().find("does not support image input") !=

@@ -141,11 +141,12 @@ TEST_CASE("image content parts are validated and collected in message order") {
     for (const char* role : {"system", "developer", "assistant"}) {
         CAPTURE(role);
         std::string param;
-        const am::Result<am::ChatRequest> bad = am::parse_chat_request(
-            Json::parse(std::format(R"({{"messages": [{{"role": "{}", "content": [
+        const am::Result<am::ChatRequest> bad =
+            am::parse_chat_request(Json::parse(std::format(R"({{"messages": [{{"role": "{}", "content": [
                 {{"type": "image_url", "image_url": {{"url": "/tmp/x.png"}}}}]}},
-                {{"role": "user", "content": "next"}}]}})", role)),
-            defaults, 42, &param);
+                {{"role": "user", "content": "next"}}]}})",
+                                                           role)),
+                                   defaults, 42, &param);
         CHECK_FALSE(bad.ok());
         CHECK(param == "/messages/0/content/0");
         CHECK(bad.error().message.find("user and tool") != std::string::npos);
