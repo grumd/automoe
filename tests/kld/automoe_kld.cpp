@@ -17,6 +17,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/qwen4.h"
+#include "model/vision/vision_image.h"
 #include "runtime/moe.h"
 #include "runtime/state.h"
 
@@ -35,6 +36,7 @@
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -42,14 +44,30 @@
 
 namespace {
 
+// One image's span in a vision sequence: cells [image_start, image_start + n_image) hold the tower's
+// embeddings; the token ids stored for them are <|image_pad|> (PLE hashes that id).
+struct Media {
+    int64_t image_start = 0;
+    int32_t n_image = 0;
+    int32_t nx = 0;
+    int32_t ny = 0;
+    std::string sha256;
+    std::string path;
+};
+
 struct Sequence {
     std::string label;
     std::vector<int32_t> tokens;
     int64_t first = 0;
     int64_t gen = 0;
     uint64_t offset = 0;
+    std::optional<Media> media;
+    std::vector<int32_t> positions; // 4 per token (t, y, x, z), vision sequences only
 
     int64_t n_records() const { return std::max<int64_t>(0, int64_t(tokens.size()) - 1 - first); }
+    int64_t records_offset() const {
+        return int64_t(offset) + 4 * int64_t(tokens.size()) + (media ? 16 * int64_t(tokens.size()) : 0);
+    }
 };
 
 struct Reference {
@@ -106,6 +124,7 @@ bool read_reference(const std::string& prefix, Reference& ref) {
         return false;
     }
     std::vector<int64_t> lengths;
+    std::map<std::string, Media> media;
     while (std::getline(h, line)) {
         const size_t sp = line.find(' ');
         const std::string key = line.substr(0, sp);
@@ -117,6 +136,15 @@ bool read_reference(const std::string& prefix, Reference& ref) {
             ss >> s.label >> n >> s.first >> s.gen >> s.offset;
             lengths.push_back(n);
             ref.seqs.push_back(std::move(s));
+        } else if (key == "media") {
+            std::istringstream ss(value);
+            Media md;
+            std::string label;
+            ss >> label >> md.image_start >> md.n_image >> md.nx >> md.ny >> md.sha256;
+            std::getline(ss, md.path);
+            if (!md.path.empty() && md.path.front() == ' ')
+                md.path.erase(md.path.begin());
+            media[label] = std::move(md);
         } else if (key != "env") {
             ref.keys[key] = value;
         }
@@ -136,6 +164,14 @@ bool read_reference(const std::string& prefix, Reference& ref) {
         if (!bin.read(reinterpret_cast<char*>(s.tokens.data()), std::streamsize(4 * lengths[i]))) {
             std::fprintf(stderr, "error: %s.bin: cannot read tokens of %s\n", prefix.c_str(), s.label.c_str());
             return false;
+        }
+        if (auto it = media.find(s.label); it != media.end()) {
+            s.media = it->second;
+            s.positions.resize(size_t(4 * lengths[i]));
+            if (!bin.read(reinterpret_cast<char*>(s.positions.data()), std::streamsize(4 * s.positions.size()))) {
+                std::fprintf(stderr, "error: %s.bin: cannot read positions of %s\n", prefix.c_str(), s.label.c_str());
+                return false;
+            }
         }
     }
     return true;
@@ -193,6 +229,16 @@ std::string join_args(int argc, char** argv) {
     return s;
 }
 
+std::vector<std::byte> read_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        return {};
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<std::byte> out(data.size());
+    std::memcpy(out.data(), data.data(), data.size());
+    return out;
+}
+
 std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> out;
     std::istringstream ss(s);
@@ -240,6 +286,7 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string ple_path;
+    std::string mmproj_path;
     std::string ref_prefix;
     std::string out_path;
     std::string data_dir;
@@ -262,6 +309,8 @@ int main(int argc, char** argv) {
             model_path = need("--model");
         } else if (a == "--ple") {
             ple_path = need("--ple");
+        } else if (a == "--mmproj") {
+            mmproj_path = need("--mmproj");
         } else if (a == "--ref") {
             ref_prefix = need("--ref");
         } else if (a == "--out") {
@@ -286,9 +335,10 @@ int main(int argc, char** argv) {
 
     if (model_path.empty() || chunk_size <= 0) {
         std::fprintf(stderr,
-                     "usage: %s --model <gguf> [--ple <engram.gguf>] --ref <prefix> --out <file.json> [--chunk N]\n"
-                     "       %s --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> "
-                     "[--parts p1,p2,...] [--chunk N] [--cache-mib N]\n",
+                     "usage: %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out "
+                     "<file.json> [--chunk N]\n"
+                     "       %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --data-dir <kld_dir> "
+                     "--out-dir <dir> [--parts p1,p2,...] [--chunk N] [--cache-mib N]\n",
                      argv[0], argv[0]);
         return 1;
     }
@@ -316,6 +366,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> model_paths{model_path};
     if (!ple_path.empty())
         model_paths.push_back(ple_path);
+    if (!mmproj_path.empty())
+        model_paths.push_back(mmproj_path);
 
     am::gpu::set_device(device);
     if (auto st = am::kernels::init(); !st) {
@@ -342,6 +394,12 @@ int main(int argc, char** argv) {
         if (job.ref.n_vocab != c.n_vocab) {
             std::fprintf(stderr, "error: ref n_vocab (%d) != model n_vocab (%d)\n", job.ref.n_vocab, c.n_vocab);
             return 1;
+        }
+        for (const Sequence& s : job.ref.seqs) {
+            if (s.media && !q.has_vision()) {
+                std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
+                return 1;
+            }
         }
     }
 
@@ -454,7 +512,7 @@ int main(int argc, char** argv) {
             const auto t_seq_start = std::chrono::steady_clock::now();
 
             recs.resize(size_t(s.n_records()) * ref.rec_bytes);
-            bin.seekg(std::streamoff(s.offset + 4 * s.tokens.size()));
+            bin.seekg(std::streamoff(s.records_offset()));
             if (!bin.read(reinterpret_cast<char*>(recs.data()), std::streamsize(recs.size()))) {
                 std::fprintf(stderr, "error: %s.bin: cannot read records of %s\n", job.ref_prefix.c_str(),
                              s.label.c_str());
@@ -468,21 +526,72 @@ int main(int argc, char** argv) {
             const int64_t n = int64_t(s.tokens.size());
             const int prev_k = c.ple_ngram > 1 ? c.ple_ngram - 1 : 0;
 
+            // Vision: preprocess and encode once, then splice the rows into the prefill chunks by cell.
+            std::optional<am::gpu::DeviceBuffer> image_buf;
+            std::optional<am::ImageSlice> image_slice;
+            if (s.media) {
+                const Media& md = *s.media;
+                const std::vector<std::byte> bytes = read_bytes(md.path);
+                if (bytes.empty()) {
+                    std::fprintf(stderr, "error: cannot read the image %s\n", md.path.c_str());
+                    return 1;
+                }
+                auto img_r = am::vision::load(bytes);
+                if (!img_r) {
+                    std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), img_r.error().message.c_str());
+                    return 1;
+                }
+                auto pre_r = am::vision::preprocess(img_r.value(), am::vision::PreprocessConfig{});
+                if (!pre_r) {
+                    std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), pre_r.error().message.c_str());
+                    return 1;
+                }
+                const am::vision::Preprocessed& pre = pre_r.value();
+                if (pre.grid.nx != md.nx || pre.grid.ny != md.ny || pre.image_tokens() != md.n_image) {
+                    std::fprintf(stderr, "error: %s: preprocessed %dx%d (%d tokens), the reference has %dx%d\n",
+                                 md.path.c_str(), pre.grid.nx, pre.grid.ny, pre.image_tokens(), md.nx, md.ny);
+                    return 1;
+                }
+                auto buf_r =
+                    am::gpu::DeviceBuffer::create(device, size_t(md.n_image) * size_t(c.n_embd) * sizeof(float));
+                if (!buf_r) {
+                    std::fprintf(stderr, "error: image buffer: %s\n", buf_r.error().message.c_str());
+                    return 1;
+                }
+                image_buf.emplace(std::move(buf_r).value());
+                auto emb_r = q.encode_image_copy(pre, static_cast<float*>(image_buf->data()), stream.get());
+                if (!emb_r) {
+                    std::fprintf(stderr, "error: encode_image_copy: %s\n", emb_r.error().message.c_str());
+                    return 1;
+                }
+                image_slice = am::ImageSlice{.first_token = md.image_start,
+                                             .n_tokens = md.n_image,
+                                             .embeddings = {static_cast<const float*>(image_buf->data()), nullptr}};
+            }
+
             for (int64_t b = 0; b < n; b += chunk_size) {
                 const int64_t m = std::min<int64_t>(chunk_size, n - b);
                 const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
                 const int64_t prev_start = std::max<int64_t>(0, b - prev_k);
 
+                const std::span<const int32_t> positions =
+                    s.media ? std::span<const int32_t>(s.positions).subspan(size_t(4 * b), size_t(4 * m))
+                            : std::span<const int32_t>{};
+                const std::span<const am::ImageSlice> images =
+                    image_slice ? std::span<const am::ImageSlice>(&*image_slice, 1) : std::span<const am::ImageSlice>{};
                 am::StepPlan plan;
                 plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
                 plan.seqs = {{
                     .state_slot = slot,
                     .first_token = 0,
                     .n_tokens = int(m),
-                    .start_pos = b,
+                    .start_pos = s.media ? int64_t(s.positions[size_t(4 * b)]) : b,
+                    .start_tok = b,
+                    .positions = positions,
                     .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
                     .ple_prev_tokens = b > 0 ? std::span(s.tokens).subspan(size_t(prev_start), size_t(b - prev_start))
                                              : std::span<const int32_t>{},
+                    .images = images,
                 }};
                 plan.all_logits = true;
 
@@ -583,6 +692,8 @@ int main(int argc, char** argv) {
         j["reference_model"] = ref.keys.count("model") ? ref.keys.at("model") : "";
         j["k"] = kf;
         j["model"] = model_path;
+        if (!mmproj_path.empty())
+            j["mmproj"] = mmproj_path;
         j["command"] = cmd;
         j["engine"] = "automoe";
         j["expert_cache_bytes"] = cache_bytes;
@@ -623,6 +734,34 @@ int main(int argc, char** argv) {
             nlohmann::ordered_json js = compute_stats(v);
             js["label"] = ref.seqs[si].label;
             j["sequences"].push_back(js);
+        }
+        if (part == "vision") {
+            // label = vision.<image>.<kind>; one group per image and per question kind
+            std::map<std::string, std::vector<const Score*>> by_image, by_kind;
+            for (size_t si = 0; si < scores.size(); ++si) {
+                std::vector<std::string> fields;
+                const std::string& label = ref.seqs[si].label;
+                size_t begin = 0;
+                for (;;) {
+                    const size_t dot = label.find('.', begin);
+                    fields.push_back(label.substr(begin, dot == std::string::npos ? std::string::npos : dot - begin));
+                    if (dot == std::string::npos)
+                        break;
+                    begin = dot + 1;
+                }
+                if (fields.size() != 3 || fields[0] != "vision") {
+                    std::fprintf(stderr, "error: %s: a vision label must be vision.<image>.<kind>\n", label.c_str());
+                    return 1;
+                }
+                for (const Score& s : scores[si]) {
+                    by_image[fields[1]].push_back(&s);
+                    by_kind[fields[2]].push_back(&s);
+                }
+            }
+            for (const auto& [name, v] : by_image)
+                j["groups"]["images"][name] = compute_stats(v);
+            for (const auto& [name, v] : by_kind)
+                j["groups"]["kinds"][name] = compute_stats(v);
         }
 
         if (!write_file(job.out_path, j.dump(1) + "\n"))

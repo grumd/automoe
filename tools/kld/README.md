@@ -2,7 +2,8 @@
 
 The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it (K = 2048, chosen by `kcheck`), and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files. Results and command lines: `docs/reference/kld.md`.
 
-- `kld.cpp`, `CMakeLists.txt`: the `kld` program, two modes (`record`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
+- `kld.cpp`, `CMakeLists.txt`: the `kld` program, three modes (`record`, `generate`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`, with `libmtmd`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
+- The vision part: `prompts/vision-*.json` are the 20 image prompts (5 images x 4 questions), each with the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
 - `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. Every step skips what is already done, per part or per transcript, so a stopped run resumes.
 - `sources.json`: every downloaded source with its URL, SHA-256 and licence, and how each corpus part is cut from them.
 - `prompts/*.json`: the 40 chat requests BF16 answers for the `chat` part.
@@ -18,6 +19,8 @@ All of it lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.
 | `corpus/<part>/<label>.txt` | the assembled text each sequence was tokenized from (`wiki`, `code`, `text`, `long`) |
 | `corpus/chat/<prompt>.json` | one BF16 transcript: the rendered prompt, its ids, the sampled ids, the request, the stop reason |
 | `ref/<part>.txt`, `ref/<part>.bin` | the BF16 reference of a part (header and records, format below) |
+| `corpus/vision.json` | the assembled 20 vision prompts, the `record --vision-corpus` input |
+| `ref/vision.txt`, `ref/vision.bin` | the BF16 main + BF16 mmproj reference of the vision part |
 | `scores/<run>/<part>.json` | the result of one `score` run on one part |
 | `*.log` | llama.cpp output and timings of each run, outside the manifest |
 
@@ -28,14 +31,17 @@ python3 -I tools/kld/kld.py build                     # the kld program, into bu
 python3 -I tools/kld/kld.py corpus wiki code text long
 python3 -I tools/kld/kld.py generate                  # the chat transcripts (both GPUs, about an hour)
 python3 -I tools/kld/kld.py corpus chat
-python3 -I tools/kld/kld.py record                    # the BF16 reference, all parts
+python3 -I tools/kld/kld.py vision-generate           # the 20 BF16 image answers (prompts/vision-*.json)
+python3 -I tools/kld/kld.py vision-corpus             # assemble corpus/vision.json
+python3 -I tools/kld/kld.py record                    # the BF16 reference, all parts (vision included)
 python3 -I tools/kld/kld.py manifest
 python3 -I tools/kld/kld.py score q4-fused            # one candidate run; runs are listed in RUNS in kld.py
+python3 -I tools/kld/kld.py score q4-vision-bf16      # one mmproj on the vision part; VISION_RUNS in kld.py
 python3 -I tools/kld/kld.py table q4-fused q4-unfused # Markdown tables of finished runs
 python3 -I tools/kld/kld.py kcheck                    # the K validation (writes, then deletes, 12.7 GB; delete kcheck/ to redo)
 ```
 
-- GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `record` 19 min, `score` 5 min for UD-Q4_K_XL and 17 min for BF16.
+- GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `vision-generate` 8 min, `record` 19 min (vision about 8 min), `score` 5 min for UD-Q4_K_XL, 17 min for BF16 (vision 3-5 min per mmproj).
 - Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR` (the snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
 - Delete an output to redo it (`kcheck`: delete `kcheck/`). `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
 - The transcripts are not reproducible token for token: llama-server batches 16 requests whose logits depend on the batch. They are the corpus, so they are kept and hashed, never regenerated for a comparison.
@@ -61,14 +67,21 @@ llama.cpp b12979-c59af87cb (commit c59af87cb)
 seq <label> <n_tokens> <first> <gen> <offset>     one per sequence, in file order
 ```
 
-- `first`: the first position whose next-token distribution is recorded (0 for the whole corpus; 256 in `kcheck`, which follows llama-perplexity's chunks).
-- `gen`: the index of the first generated token (chat transcripts: the prompt length), `n_tokens` when nothing was generated.
+- \`part\`: text part or \`vision\`.
+- \`mmproj\`, \`mmproj_sha256\`: the projector of a vision reference. Its header is otherwise the same.
+- \`seq\`: the label, token count, first scored position, first generated token, and the byte offset of the sequence.
+  A vision sequence stores its ids with the image-pad id over the image cells, and \`first\` is the \`vision_end\`
+  cell, so no image-pad position is scored. A \`media\` line follows the \`seq\` lines:
+  \`media <label> <image_start> <n_image> <nx> <ny> <image_sha256> <image_path>\`, where the cells
+  [\`image_start\`, \`image_start + n_image\`) hold the image embeddings and \`nx\` by \`ny\` is their merged grid.- `first`: the first position whose next-token distribution is recorded (0 for the whole corpus; 256 in `kcheck`, which follows llama-perplexity's chunks).
+- `gen`: the index of the first generated token (chat transcripts and vision prompts: the prompt length), `n_tokens` when nothing was generated.
 - `offset`: byte offset of the sequence in `<part>.bin`.
 
 Binary, per sequence at `offset`:
 
 ```
 int32 tokens[n_tokens]                       the token ids, prompt and generation, exactly as decoded
+int32 positions[4 * n_tokens]                vision only, AoS (t, y, x, z) per cell
 then n_tokens - 1 - first records, for positions p = first .. n_tokens - 2:
     int32 next                               tokens[p + 1], the actual next token
     int32 ids[k]                             the k most probable next tokens at p, most probable first
@@ -80,6 +93,37 @@ The top k are by logit with ties to the lower id. The log-probabilities come fro
 
 Reading it takes a few lines: parse the `seq` lines, seek to `offset`, read `n_tokens` int32, then fixed-size records.
 
+## Vision
+
+20 prompts: the five images x 4 questions each (describe, count/read text, spatial, short reasoning). The
+corpus lives in \`prompts/vision-*.json\`; the images stay outside the repo and are identified by path and SHA-256.
+Each JSON is the OpenAI request (\`messages\`, \`image_path\`, \`question\`) plus the rendered template \`prompt\`
+(with one \`<__media__>\` marker), \`prompt_ids\` (image pads included), the grid, and a greedy 256-token answer
+from the BF16 main + BF16 mmproj with thinking off. \`vision-generate\` fills the answer in place; \`vision-corpus\`
+assembles \`corpus/vision.json\`.
+
+\`\`\`
+python3 -I tools/kld/kld.py vision-generate
+python3 -I tools/kld/kld.py vision-corpus
+python3 -I tools/kld/kld.py record vision            # BF16 main + BF16 mmproj, unfused
+python3 -I tools/kld/kld.py score q4-vision-bf16     # and q4-vision-f16, q4-vision-q8_0
+\`\`\`
+
+The reference and every candidate run the prompt through mtmd: the text before the image is decoded at cells
+0..p-1, the tower's rows at the M-RoPE positions \`(t=p, y=p+row, x=p+col, z=0)\` for the cell at \`(row, col)\`,
+then \`vision_end\` and the text at \`p + max(nx, ny)\`. Record and score are teacher-forced over the same ids, so
+the only difference between the engines is the forward pass. Positions come from the stored table, not from a
+second implementation of the rule. \`--mmproj FILE\` is a kld option (before \`--\`); scoring a vision reference
+requires it, and the image's SHA-256 and grid are checked before the tower runs.
+
+\`\`\`
+AUTOMOE_TEST_VISION_Q8_MMPROJ=<nokeepai mmproj-Q8_0.gguf> \\
+python3 -I tools/kld/kld.py score q4-vision-q8_0
+\`\`\`
+
+The reference is one file (the token ids do not depend on the projector), so llama.cpp is scored on UD-Q4_K_XL +
+the engram PLE + each mmproj, and automoe on the same three combinations; \`tools/dev/kld_gate.py\` reads the
+\`mmproj\` path from the score JSON to pick the same-quant llama.cpp mean.
 ## Score
 
 `kld score --ref <prefix> --out <file.json> [--k K] -- <llama.cpp args>` decodes every sequence from an empty memory, teacher-forced, in slices of `n_batch` tokens, and compares the candidate's full distribution `q` at each recorded position with the record `p`:
@@ -102,6 +146,7 @@ Per part, per sequence, and for chat transcripts per span (`prompt`: positions p
 | `text` | 25 x 4096 | 102,400 | English prose 2, dialogue 2 (Hamlet, Plato), math as LaTeX 3, science 3, Chinese 3, Japanese 2, Russian 3, Hebrew 2, French 2, German 2, Spanish 1 |
 | `chat` | 40 | 92,707 (4,511 prompt + 88,196 generated) | `prompts/*.json` rendered with the GGUF's chat template, reasoning on, plus BF16's sampled answer |
 | `long` | 2 x 131072 | 262,144 | one prose document, one code repository |
+| `vision` | 20 | 20 x (prompt + BF16 answer) | `prompts/vision-*.json`: 5 images x 4 questions, images by path + SHA-256 |
 
 Each sequence starts at the start of its text and the next sequence continues where it ended. Text from Project Gutenberg is cut between its `*** START OF` and `*** END OF` lines (the licence is not included); the LaTeX book between `\mainmatter` and `\backmatter`. Line ends are LF. Text is tokenized with `llama-tokenize --no-bos --no-parse-special` (BF16's vocabulary; the vocab has no BOS), so special-token text in a source stays plain text.
 

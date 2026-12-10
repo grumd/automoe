@@ -17,8 +17,9 @@ add_executable(kld kld.cpp)
 target_compile_features(kld PRIVATE cxx_std_20)
 target_compile_options(kld PRIVATE -Wall -Wextra)
 target_include_directories(kld SYSTEM PRIVATE
-    "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/common" "${LLAMA_CPP_DIR}/vendor")
+    "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/common"
+    "${LLAMA_CPP_DIR}/tools/mtmd" "${LLAMA_CPP_DIR}/vendor")
 target_link_libraries(kld PRIVATE
-    "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
+    "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so" "${LLAMA_LIB_DIR}/libmtmd.so"
     "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
 set_target_properties(kld PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")
