@@ -413,6 +413,61 @@ static __device__ __forceinline__ void mmq_load_tiles_q6_K(const char* __restric
     }
 }
 
+// IQ4_XS: the codebook entries are signed bytes, so the Q8_0 int8 MMA multiplies them directly; the per-32-value
+// scale d * (ls - 32) sits where Q8_0 keeps its 8 block scales.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq4_xs(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                             const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_XS);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + threadIdx.x / threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs* bxi = mmq_x_row<block_iq4_xs>(x, kbx0, i, stride);
+
+        const int aux_q4 = get_int_b4(bxi->qs, kqsx);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int k0 = 8 * (kqsx / 4) + kqsx % 4;
+
+        x_qs[i * sram_stride + k0 + 0] = v.x;
+        x_qs[i * sram_stride + k0 + 4] = v.y;
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / (MMQ_TILE_NE_K / 4);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs* bxi = mmq_x_row<block_iq4_xs>(x, kbx0, i, stride);
+
+        const float d = __half2float(bxi->d);
+
+        const int ls = ((bxi->scales_l[(threadIdx.x % 8) / 2] >> (4 * (threadIdx.x % 2))) & 0x0F) |
+                       (((bxi->scales_h >> (2 * (threadIdx.x % 8))) & 0x03) << 4);
+
+        x_df[i * sram_stride + threadIdx.x % 8] = d * (ls - 32);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 template <QuantType type, int J, bool fallback>
