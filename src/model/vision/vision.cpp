@@ -108,7 +108,7 @@ constexpr float kRopeFreqBase = 10000.0f;
 struct Work {
     float* raw = nullptr;         // [max_pixels * 3] the preprocessed image, planar RGB
     int32_t* positions = nullptr; // [2 * max_tokens] vision RoPE: the y plane, then the x plane
-    float* folded = nullptr;      // [3*patch*patch, hidden] the two temporal patch kernels summed, F32
+    __half* patch_w[2] = {};      // [hidden, 3*patch*patch] the two temporal patch kernels, packed to F16 at load
     float* patch = nullptr;       // [max_tokens, hidden] patch embed, then the normed activation
     float* pos = nullptr;         // [max_tokens, hidden] resized positions, then the post-attention scratch
     float* x = nullptr;           // [max_tokens, hidden] the residual stream
@@ -168,19 +168,17 @@ size_t layout_work(std::byte* base, const Config& c, const Weights& w, Work& out
 
     out.raw = take_f32(max_pixels_of(c) * 3);
     out.positions = static_cast<int32_t*>(take(size_t(2 * tokens) * sizeof(int32_t)));
-    out.folded = take_f32(int64_t(3) * c.patch * c.patch * hidden);
+    for (__half*& wv : out.patch_w)
+        wv = static_cast<__half*>(take(size_t(hidden) * size_t(3 * c.patch * c.patch) * sizeof(__half)));
     out.patch = take_f32(tokens * hidden);
     out.pos = take_f32(tokens * hidden);
     out.x = take_f32(tokens * hidden);
     out.qkv = take_f32(3 * tokens * hidden);
-    // The device the workspace will live on is the current one: load's caller sets it before Model::load, which is the
-    // same contract matmul_workspace_bytes (a per-device size) already relies on.
-    if (kernels::attention_tc_supported())
-        out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
+    out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
     out.attn = take_f32(tokens * hidden);
     out.up = take_f32(tokens * c.ffn);
     out.result = take_f32(int64_t(kMaxImageTokens) * c.projection_dim);
-    out.patch_ws_bytes = kernels::patch_embed_workspace_bytes(c.patch, tokens);
+    out.patch_ws_bytes = kernels::patch_embed_workspace_bytes(c.patch, tokens, hidden);
     out.patch_ws = take(out.patch_ws_bytes);
     out.mm_ws_bytes = mm_workspace(c, w);
     out.mm_ws = take(out.mm_ws_bytes);
@@ -233,6 +231,12 @@ Result<Model> Model::load(const GgufModel& model, int device) {
     if (file < 0)
         return make_error("{}: no mmproj companion was opened", model.files().front());
     const std::string path = model.files()[size_t(file)];
+    // The patch conv is the reference's F16 GEMM (mma f16, Ampere+) and the attention is the tensor-core kernel, so the
+    // tower has no path below SM 8.0: fail here, with the file named, rather than trap on the first image.
+    if (!kernels::vision_tc_supported())
+        return make_error("{}: the vision tower needs a device at SM 8.0 or newer (the patch conv and the attention "
+                          "run on f16 tensor cores)",
+                          path);
 
     AM_TRY(Config config, Config::from_mmproj(model));
     Weights weights;
@@ -240,12 +244,6 @@ Result<Model> Model::load(const GgufModel& model, int device) {
     if (!bound)
         return make_error("{}: {}", path, bound.error().message);
     std::vector<Weight*>& order = bound.value();
-
-    // patch_embed_fold sums the two temporal halves in one pass, so they share one storage type.
-    const QuantType patch_type = weights.patch_embd[0].tensor->type;
-    if (weights.patch_embd[1].tensor->type != patch_type)
-        return make_error("{}: the temporal patch kernels are {} and {}; one type is required", path,
-                          quant_info(patch_type)->name, quant_info(weights.patch_embd[1].tensor->type)->name);
 
     // A quantized weight whose rows are not a whole MMQ K tile is uploaded dequantized (see dequantize_q8_0_to_f16);
     // dequantize_q8_0_to_f16 only knows Q8_0, so anything else must fail here rather than be misread.
@@ -306,9 +304,14 @@ Result<Model> Model::load(const GgufModel& model, int device) {
                                        std::move(arena), std::move(workspace), std::move(raw_host),
                                        std::move(pos_host));
 
-    // The patch conv runs once per image in F32, so folding the two temporal halves is a load-time constant.
-    kernels::patch_embed_fold(patch_type, impl->weights.patch_embd[0].data, impl->weights.patch_embd[1].data,
-                              impl->work.folded, impl->config.hidden, impl->config.patch, stream.get());
+    // The reference's patch conv runs in F16 (ggml_conv_2d im2cols to F16, which is the operand whose type sets
+    // cuBLAS's CUBLAS_COMPUTE_16F), so both temporal kernels are packed to F16 once here and the per-image conv is
+    // that one F16 path, whatever the file stores.
+    const int64_t patch_values = impl->config.hidden * 3 * impl->config.patch * impl->config.patch;
+    for (size_t i = 0; i < impl->weights.patch_embd.size(); ++i) {
+        const Weight& w = impl->weights.patch_embd[i];
+        kernels::patch_embed_pack(w.tensor->type, w.data, impl->work.patch_w[i], patch_values, stream.get());
+    }
     stream.sync();
     const Config& c = impl->config;
     log_info("vision: {}, {} blocks, hidden {}, ffn {}, {} heads x {}, patch {}, {}x{} position grid, max {} image "
@@ -365,8 +368,8 @@ Result<const float*> Model::encode(const Preprocessed& image, cudaStream_t strea
 
     // Patch embed in raster order (2nx x 2ny patches), then the learned positions resized to the patch grid and
     // added, then one reorder of both into the merge order the blocks, the RoPE and the merger run on.
-    kernels::patch_embed(w.raw, w.folded, f32_of(impl_->weights.patch_bias), w.patch, 2 * nx, 2 * ny, c.patch,
-                         c.hidden, {w.patch_ws, w.patch_ws_bytes}, stream);
+    kernels::patch_embed(w.raw, w.patch_w[0], w.patch_w[1], f32_of(impl_->weights.patch_bias), w.patch, 2 * nx,
+                         2 * ny, c.patch, c.hidden, {w.patch_ws, w.patch_ws_bytes}, stream);
     kernels::position_embed_resize(f32_of(impl_->weights.position_embd), w.pos, c.position_grid, 2 * nx, 2 * ny,
                                    c.hidden, stream);
     kernels::add_inplace(w.pos, w.patch, n_patch * hidden, stream);
@@ -404,17 +407,13 @@ Result<const float*> Model::encode(const Preprocessed& image, cudaStream_t strea
                              kRopeFreqBase, stream);
         kernels::rope_vision(k, w.positions, k, n_patch, c.n_head, c.head_dim, c.head_dim / 2, c.head_dim / 4,
                              kRopeFreqBase, stream);
-        if (w.qkv16 != nullptr) {
-            // The tensor-core attention takes F16 q/k/v (one cast per buffer; the reference casts k/v in the graph and
-            // scales q in f16 inside the kernel). SM 7.5 has no F16 staging and runs the fp32 kernel.
-            kernels::f32_to_f16(q, w.qkv16, n_patch * hidden, stream);
-            kernels::f32_to_f16(k, w.qkv16 + n_patch * hidden, n_patch * hidden, stream);
-            kernels::f32_to_f16(v, w.qkv16 + 2 * n_patch * hidden, n_patch * hidden, stream);
-            kernels::attention_dense_tc(w.qkv16, w.qkv16 + n_patch * hidden, w.qkv16 + 2 * n_patch * hidden, w.attn,
-                                        n_patch, c.n_head, c.head_dim, 0.0f, stream);
-        } else {
-            kernels::attention_dense(q, k, v, w.attn, n_patch, c.n_head, c.head_dim, 0.0f, stream);
-        }
+        // The tensor-core attention takes F16 q/k/v (one cast per buffer; the reference casts k/v in the graph and
+        // scales q in f16 inside the kernel). Model::load refuses a device without SM 8.0, so the staging exists.
+        kernels::f32_to_f16(q, w.qkv16, n_patch * hidden, stream);
+        kernels::f32_to_f16(k, w.qkv16 + n_patch * hidden, n_patch * hidden, stream);
+        kernels::f32_to_f16(v, w.qkv16 + 2 * n_patch * hidden, n_patch * hidden, stream);
+        kernels::attention_dense_tc(w.qkv16, w.qkv16 + n_patch * hidden, w.qkv16 + 2 * n_patch * hidden, w.attn,
+                                    n_patch, c.n_head, c.head_dim, 0.0f, stream);
 
         // The attention output's projection into the second stream, its bias, then the residual add.
         kernels::matmul(bv.attn_out, w.attn, other, n_patch, mm_ws, stream);

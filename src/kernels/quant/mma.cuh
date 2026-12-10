@@ -3,8 +3,8 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mma.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to the int8 tiles of the Turing+ MMQ path, the bf16 tiles of the Ampere+ float matmuls, and the f16 tiles of
-// the Ampere+ QSA prompt attention and vision attention. The loaders index the lane by threadIdx.x, so their blocks are
-// (32, warps).
+// the Ampere+ QSA prompt attention and vision attention. The loaders index the lane by threadIdx.x, so their blocks
+// are (32, warps).
 //
 // Primitives for the tensor core PTX instructions, used like nvcuda::wmma but with a well-defined memory layout
 // (https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-multiply-accumulate-operation-using-mma-instruction).
@@ -182,7 +182,8 @@ static __device__ __forceinline__ void mma(tile<16, 16, float>& D, const tile<16
 #endif
 }
 
-// f16 inputs with f16 accumulation, 16x16 C (Ampere+): the attention kernel's half2 VKQ accumulator.
+// f16 inputs with f16 accumulation, 16x16 C (Ampere+): the vision attention's half2 VKQ accumulator and the vision
+// patch conv's f16-accumulate GEMM (one HMMA per 16-wide K step, two per 32-wide tile).
 static __device__ __forceinline__ void mma(tile<16, 8, __half2>& D, const tile<16, 8, __half2>& A,
                                            const tile<16, 8, __half2>& B) {
 #if __CUDA_ARCH__ >= CC_AMPERE
