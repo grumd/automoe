@@ -20,7 +20,7 @@ target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_f
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/moe_executor.cpp
     runtime/p2p.cpp runtime/ple_hash.cpp runtime/row_store.cpp runtime/state.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
-automoe_module(model SOURCES model/dflash_config.cpp model/dflash_weights.cpp model/mtp_draft.cpp model/qwen4.cpp
+automoe_module(model SOURCES model/dflash_config.cpp model/dflash_draft.cpp model/dflash_weights.cpp model/mtp_draft.cpp model/qwen4.cpp
     model/qwen4_config.cpp model/qwen4_weights.cpp
     model/vision/vision.cpp model/vision/vision_config.cpp model/vision/vision_image.cpp model/vision/vision_weights.cpp
   DEPS base gguf gpu kernels runtime)

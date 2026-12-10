@@ -1,6 +1,7 @@
 // DFlash2 draft kernels: dflash_tap_mean, dflash_conv, dflash_attn, dflash_ring_write, dflash_top_k and
 // dflash_selector_score. The formulas are copied from llama.cpp at commit c59af87cb (src/models/dflash.cpp and
-// src/models/dflash2.cpp); the ring/GQA attention is ours (the reference goes through the generic KV cache).
+// src/models/dflash2.cpp); the ring/GQA attention is ours (the reference goes through the generic KV cache and its
+// flash-attention kernel, whose F16 K/V and Q/K rounding this code reproduces).
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -11,7 +12,7 @@
 
 #include <climits>
 #include <cmath>
-#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace am::kernels {
 
@@ -74,9 +75,13 @@ __global__ void k_dflash_conv(const float* __restrict__ hidden, const float* __r
 // ---------------------------------------------------------------------------------------------------------------------
 // attention
 
-// BF16 is the high half of the f32 bits (exact for every value).
-__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
-    return __uint_as_float(uint32_t(bits) << 16);
+__device__ __forceinline__ float ring_to_f32(uint16_t bits) {
+    return __half2float(__ushort_as_half(bits));
+}
+
+// llama.cpp casts the block's F32 Q/K/V to F16 before flash attention; the draft cache is F16.
+__device__ __forceinline__ float cache_round(float x) {
+    return __half2float(__float2half_rn(x));
 }
 
 // Online softmax step for one key: scale the running accumulator by c, then add w * v.
@@ -119,7 +124,7 @@ __global__ void k_dflash_attn(const float* __restrict__ q, const float* __restri
     float qv[8];
     const int64_t q_row = (t * n_head + h) * head_dim;
     for (int j = 0; j < n_lane; ++j)
-        qv[j] = q[q_row + lane + WARP_SIZE * j];
+        qv[j] = cache_round(q[q_row + lane + WARP_SIZE * j]);
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float m = -INFINITY;
@@ -131,11 +136,11 @@ __global__ void k_dflash_attn(const float* __restrict__ q, const float* __restri
         const int64_t base = seq * ring_seq_stride + slot * kv_row + kvh * head_dim;
         float dot = 0.0f;
         for (int j = 0; j < n_lane; ++j)
-            dot = fmaf(qv[j], bf16_to_f32(ring_k[base + lane + WARP_SIZE * j]), dot);
+            dot = fmaf(qv[j], ring_to_f32(ring_k[base + lane + WARP_SIZE * j]), dot);
         const float s = warp_reduce_sum(dot) * scale;
         float vv[8];
         for (int j = 0; j < n_lane; ++j)
-            vv[j] = bf16_to_f32(ring_v[base + lane + WARP_SIZE * j]);
+            vv[j] = ring_to_f32(ring_v[base + lane + WARP_SIZE * j]);
         softmax_step(s, m, l, acc, n_lane, vv);
     }
 
@@ -147,11 +152,11 @@ __global__ void k_dflash_attn(const float* __restrict__ q, const float* __restri
         const int64_t row_beg = (block_beg + jj) * kv_row + kvh * head_dim;
         float dot = 0.0f;
         for (int j = 0; j < n_lane; ++j)
-            dot = fmaf(qv[j], k[row_beg + lane + WARP_SIZE * j], dot);
+            dot = fmaf(qv[j], cache_round(k[row_beg + lane + WARP_SIZE * j]), dot);
         const float s = warp_reduce_sum(dot) * scale;
         float vv[8];
         for (int j = 0; j < n_lane; ++j)
-            vv[j] = v[row_beg + lane + WARP_SIZE * j];
+            vv[j] = cache_round(v[row_beg + lane + WARP_SIZE * j]);
         softmax_step(s, m, l, acc, n_lane, vv);
     }
 
@@ -173,8 +178,8 @@ __global__ void k_dflash_ring_write(const float* __restrict__ k, const float* __
         const int64_t slot = int64_t(positions[t]) % ring_tokens;
         const int64_t seq = seq_ids != nullptr ? seq_ids[t] : 0;
         const int64_t dst = seq * ring_seq_stride + slot * width + c;
-        ring_k[dst] = __bfloat16_as_ushort(__float2bfloat16_rn(k[idx]));
-        ring_v[dst] = __bfloat16_as_ushort(__float2bfloat16_rn(v[idx]));
+        ring_k[dst] = __half_as_ushort(__float2half_rn(k[idx]));
+        ring_v[dst] = __half_as_ushort(__float2half_rn(v[idx]));
     }
 }
 

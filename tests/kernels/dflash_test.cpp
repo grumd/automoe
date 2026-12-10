@@ -16,7 +16,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <bit>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <doctest.h>
 #include <limits>
 #include <vector>
@@ -82,6 +84,15 @@ float bf16_value(float f) {
     float r;
     std::memcpy(&r, &u, sizeof(r));
     return r;
+}
+
+// fp32 -> f16 round to nearest even: the draft KV cache and the attention's block values are F16.
+uint16_t f16_bits(float f) {
+    return std::bit_cast<uint16_t>(__float2half_rn(f));
+}
+
+float f16_value(float f) {
+    return __half2float(__float2half_rn(f));
 }
 
 std::vector<float> tap_mean_ref(const std::vector<float>& x, int64_t n_tokens, int64_t n_keep, int64_t n_streams,
@@ -320,7 +331,7 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
         auto d_ring_v = must(gpu::DeviceBuffer::create(0, size_t(c.n_seqs * ring_seq_stride) * sizeof(uint16_t)));
         if (c.poison_ring) {
             // NaN in every slot: a read outside [valid_from, n_committed) must show up in the output.
-            std::vector<uint16_t> poison(size_t(c.n_seqs * ring_seq_stride), 0x7fc0);
+            std::vector<uint16_t> poison(size_t(c.n_seqs * ring_seq_stride), 0x7e00); // F16 NaN
             gpu::copy_async(d_ring_k.data(), poison.data(), poison.size() * sizeof(uint16_t), stream);
             gpu::copy_async(d_ring_v.data(), poison.data(), poison.size() * sizeof(uint16_t), stream);
         }
@@ -379,7 +390,7 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
         const float* qp_ptr = qk_host.data();
         const float* kp_ptr = qp_ptr + n_tokens * kHead * kHeadDim;
 
-        // Position -> bf16 ring row (the kernel reads the ring as BF16).
+        // Position -> F16 ring row (the kernel reads the ring as F16).
         // [seq][slot] -> the row last written to that ring slot (slot = pos % ring_tokens).
         std::vector<int32_t> slot_row(size_t(c.n_seqs * c.ring_tokens), -1);
         for (size_t r = 0; r < n_ring; ++r) {
@@ -402,7 +413,7 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
                 auto attend = [&](const double* krow, const double* vrow) {
                     double dot = 0.0;
                     for (int64_t d = 0; d < kHeadDim; ++d)
-                        dot += double(qp_ptr[(t * kHead + h) * kHeadDim + d]) * krow[d];
+                        dot += double(f16_value(qp_ptr[(t * kHead + h) * kHeadDim + d])) * krow[d];
                     const double sc = dot * scale;
                     const double m2 = std::max(m, sc);
                     const double c0 = std::exp(m - m2);
@@ -417,8 +428,8 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
                     REQUIRE(row >= 0);
                     std::vector<double> kr(size_t(kHeadDim), 0.0), vr(size_t(kHeadDim), 0.0);
                     for (int64_t d = 0; d < kHeadDim; ++d) {
-                        kr[size_t(d)] = double(bf16_value(ring_k[size_t(row) * kKvWidth + kvh * kHeadDim + d]));
-                        vr[size_t(d)] = double(bf16_value(ring_v[size_t(row) * kKvWidth + kvh * kHeadDim + d]));
+                        kr[size_t(d)] = double(f16_value(ring_k[size_t(row) * kKvWidth + kvh * kHeadDim + d]));
+                        vr[size_t(d)] = double(f16_value(ring_v[size_t(row) * kKvWidth + kvh * kHeadDim + d]));
                     }
                     attend(kr.data(), vr.data());
                 }
@@ -429,8 +440,8 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
                         continue;
                     std::vector<double> kr(size_t(kHeadDim), 0.0), vr(size_t(kHeadDim), 0.0);
                     for (int64_t d = 0; d < kHeadDim; ++d) {
-                        kr[size_t(d)] = double(kp_ptr[(tj * kHeadKv + kvh) * kHeadDim + d]);
-                        vr[size_t(d)] = double(v[size_t(tj * kKvWidth + kvh * kHeadDim + d)]);
+                        kr[size_t(d)] = double(f16_value(kp_ptr[(tj * kHeadKv + kvh) * kHeadDim + d]));
+                        vr[size_t(d)] = double(f16_value(v[size_t(tj * kKvWidth + kvh * kHeadDim + d)]));
                     }
                     attend(kr.data(), vr.data());
                 }
@@ -446,7 +457,7 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
     std::printf("[dflash] attn worst rel_rms=%.3e max_abs=%.3e\n", worst.rel_rms, worst.max_abs);
 }
 
-TEST_CASE("dflash_ring_write rounds to bf16 and wraps by absolute position") {
+TEST_CASE("dflash_ring_write rounds to f16 and wraps by absolute position") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -477,8 +488,8 @@ TEST_CASE("dflash_ring_write rounds to bf16 and wraps by absolute position") {
     for (int64_t t = 0; t < kTokens; ++t)
         for (int64_t c = 0; c < kWidth; ++c) {
             const int64_t slot = seq_ids[size_t(t)] * kRing * kWidth + (positions[size_t(t)] % kRing) * kWidth + c;
-            want_k[size_t(slot)] = bf16_bits(k[size_t(t * kWidth + c)]);
-            want_v[size_t(slot)] = bf16_bits(v[size_t(t * kWidth + c)]);
+            want_k[size_t(slot)] = f16_bits(k[size_t(t * kWidth + c)]);
+            want_v[size_t(slot)] = f16_bits(v[size_t(t * kWidth + c)]);
         }
     CHECK(got == want_k);
     CHECK(got_v == want_v);

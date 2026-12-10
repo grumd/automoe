@@ -9,9 +9,11 @@
 // n_committed .. n_committed + tokens_per_seq - 1. Block rows are laid out sequence-major,
 // t = seq * tokens_per_seq + i, the layout of llama.cpp's [.., tokens_per_block, n_blocks] reshapes.
 //
-// Ring KV: each draft layer keeps the injected prefix in BF16 rows indexed by absolute position,
-// slot = pos % ring_tokens, one ring per sequence. Attention reads only positions [valid_from, n_committed) and
-// those inside the sliding window, so a cold prefix (a prefix-cache hit) never reads an unwritten slot.
+// Ring KV: each draft layer keeps the injected prefix in F16 rows indexed by absolute position,
+// slot = pos % ring_tokens, one ring per sequence. F16 is llama.cpp's cache type, and flash attention casts the
+// block's F32 K/V to it, so the block and the ring meet in the same precision. Attention reads only positions
+// [valid_from, n_committed) and those inside the sliding window, so a cold prefix (a prefix-cache hit) never reads
+// an unwritten slot.
 
 #include "kernels/kernels.h"
 
@@ -60,12 +62,16 @@ void dflash_conv(const float* hidden, const float* coeffs, const float* base, fl
 // ---------------------------------------------------------------------------------------------------------------------
 // attention
 
-// Workspace bytes for dflash_attn: the per-head normed and rotated Q and block K (fp32).
+// Workspace bytes for dflash_attn: the per-head normed and rotated Q and block K (fp32), laid out
+// [n_tokens, n_head * head_dim] then [n_tokens, n_kv_heads * head_dim]. The attention reads them from there, so they
+// stay readable after the call (the parity dumps).
 size_t dflash_attn_workspace_bytes(int64_t n_tokens, int64_t n_head, int64_t n_kv_heads, int64_t head_dim);
 
 // Causal GQA over the ring plus the current block, with the draft's Q/K transforms (llama.cpp build_layers):
 // 1. Q' = RoPE(RMSNorm(Q, q_norm, eps)) per head, K' likewise with k_norm (NEOX pairs over the whole head_dim,
-//    which is ggml's MROPE with sections {head_dim/2, 0, 0, 0} and equal temporal positions).
+//    which is ggml's MROPE with sections {head_dim/2, 0, 0, 0} and equal temporal positions). The KQ dot and the
+//    PV sum round Q/K/V to F16, as llama.cpp's flash attention does for a F16 cache (its block F32 K/V are cast).
+//    The softmax and the accumulators stay fp32.
 // 2. A query at absolute position p attends ring positions
 //      max(valid_from[seq], p - window + 1) <= pos < min(n_committed[seq], p + 1)
 //    and block positions q of the same sequence with p - window < positions[q] <= p.
@@ -76,7 +82,7 @@ size_t dflash_attn_workspace_bytes(int64_t n_tokens, int64_t n_head, int64_t n_k
 // - q [n_tokens, n_head * head_dim], k, v [n_tokens, n_kv_heads * head_dim], out [n_tokens, n_head * head_dim],
 //   all fp32 and contiguous; block rows are sequence-major (n_tokens % tokens_per_seq == 0).
 // - q_norm, k_norm: [head_dim] fp32 gamma.
-// - ring_k, ring_v: [n_seqs, ring_tokens, n_kv_heads * head_dim] BF16, slot = pos % ring_tokens;
+// - ring_k, ring_v: [n_seqs, ring_tokens, n_kv_heads * head_dim] F16, slot = pos % ring_tokens;
 //   ring_seq_stride is the element stride between sequence rings (>= ring_tokens * n_kv_heads * head_dim).
 // - positions: [n_tokens] int32 absolute positions. valid_from, n_committed: [n_seqs] int32 device arrays.
 // - Q head h reads KV head h / (n_head / n_kv_heads) (ggml's contiguous GQA broadcast); head_dim is a multiple of
@@ -88,9 +94,9 @@ void dflash_attn(const float* q, const float* k, const float* v, const float* q_
                  int64_t tokens_per_seq, int64_t ring_tokens, int64_t n_head, int64_t n_kv_heads, int64_t head_dim,
                  int64_t window, float eps, float rope_base, float scale, Workspace ws, cudaStream_t stream);
 
-// Appends rows to the ring: for token t, ring[seq_ids[t], positions[t] % ring_tokens, :] = bf16(k[t, :]) and the
+// Appends rows to the ring: for token t, ring[seq_ids[t], positions[t] % ring_tokens, :] = f16(k[t, :]) and the
 // same for v. k, v are [n_tokens, width] fp32 (width = n_kv_heads * head_dim); seq_ids is [n_tokens] (nullptr
-// means sequence 0). The cast rounds to nearest even, like ggml's fp32 -> fp16/bf16 casts.
+// means sequence 0). The cast rounds to nearest even, like ggml's fp32 -> fp16 cast.
 void dflash_ring_write(const float* k, const float* v, uint16_t* ring_k, uint16_t* ring_v, int64_t ring_seq_stride,
                        const int32_t* positions, const int32_t* seq_ids, int64_t n_tokens, int64_t width,
                        int64_t ring_tokens, cudaStream_t stream);

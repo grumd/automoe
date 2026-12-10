@@ -37,8 +37,8 @@ struct DflashWeights {
 // or wrongly shaped/typed tensor, and on token_embd/output/d2t (the draft uses the target's).
 Result<DflashWeights> bind_dflash_weights(const GgufModel& model, const DflashConfig& config);
 
-// The loaded DFlash2 draft. Load-only for now: the config and weights are validated and bound, but nothing is
-// uploaded and there is no forward yet. `model` must outlive the draft.
+// The loaded DFlash2 draft: the config and weights are validated and bound but not uploaded (DflashModel in
+// model/dflash_draft.h owns the device copy and the forward). `model` must outlive the draft.
 class DflashDraft {
 public:
     static Result<DflashDraft> load(const GgufModel& model);
