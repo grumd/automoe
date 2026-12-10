@@ -414,6 +414,10 @@ int main(int argc, char** argv) {
     common_params spec_params = common_base_params_to_speculative(params);
     auto mparams_dft = common_model_params_to_llama(spec_params);
     auto cparams_dft = common_context_params_to_llama(spec_params);
+    // Measurement only: keep the target on its -fa setting and change only the draft's attention path.
+    if (std::getenv("DFLASH_DRAFT_FA_OFF") != nullptr) {
+        cparams_dft.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
     cparams_dft.n_ctx = llama_n_ctx(ctx_tgt);
     cparams_dft.ctx_other = ctx_tgt;
     cparams_dft.cb_eval = draft_cb;
