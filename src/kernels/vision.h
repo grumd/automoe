@@ -42,26 +42,31 @@ void gelu_tanh(const float* x, float* out, int64_t n, cudaStream_t stream);
 // qkv, attention-out, FFN and merger biases). The bias is [n_cols].
 void add_bias(float* out, const float* bias, int64_t n_rows, int64_t n_cols, cudaStream_t stream);
 
-// The two temporal halves of the 3-D patch conv summed once at load (a still image runs both on the same pixels):
-// folded[o, k] = w0[o, k] + w1[o, k] in fp32, for o < n_out and k < patch * patch * 3. The sources are F32, F16 or
-// BF16 in ggml ne order [patch, patch, 3, n_out] (an F16 pair sums exactly in fp32). folded is F32 because the patch
-// conv runs once per image in fp32 rather than on tensor cores.
-void patch_embed_fold(QuantType type, const void* w0, const void* w1, float* folded, int64_t n_out, int64_t patch,
-                      cudaStream_t stream);
+// One temporal half of the 3-D patch conv, packed to F16 at load for the reference's F16 GEMM: dst[i] = f16(src[i])
+// over n_out * patch * patch * 3 values. The source is F32, F16 or BF16 in ggml ne order [patch, patch, 3, n_out].
+// llama.cpp's ggml_conv_2d im2cols to F16 (the kernels are F32 in the BF16 and Q8_0 projectors) and that F16 im2col
+// is the cuBLAS operand whose type sets the compute type, CUBLAS_COMPUTE_16F, which converts the F32 kernels to F16
+// too. Both temporal halves go through this one path, whatever the file stores.
+void patch_embed_pack(QuantType type, const void* src, __half* dst, int64_t n, cudaStream_t stream);
 
-// Bytes patch_embed needs: one chunk of gathered patch vectors ([kPatchEmbedChunk, patch*patch*3] f32), reused.
-size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens);
+// Bytes patch_embed needs: one chunk of gathered patch vectors ([kPatchEmbedChunk, patch*patch*3] F16) plus the two
+// F16 conv outputs of that chunk, reused.
+size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens, int64_t n_out);
 
-// Patch embed plus the patch bias: out[t, o] = bias[o] + sum_k patch_vec(t)[k] * folded[o, k].
+// Patch embed plus the patch bias, the reference's patch conv path:
+//   out[t, o] = bias[o] + f32(conv1[t, o]) + f32(conv0[t, o])
+// where convX[t, o] = f16(sum_k patch_vec(t)[k] * wX[o, k]) is one F16 GEMM over f16 im2col columns with f16
+// accumulation (CUBLAS_COMPUTE_16F), the two temporal convolutions of a still image summed in f32 like the
+// reference's two ggml_conv_2d nodes and their ggml_add.
 // - t = y * nx + x enumerates the nx * ny patches in raster order (the order of ggml's im2col over [W, H, 3]).
 // - raw is the planar f32 image of vision_image.cpp: raw[c * (ny*patch) * (nx*patch) + gy * (nx*patch) + gx].
 // - patch_vec(t)[k], k = (ic * patch + kh) * patch + kw, is raw[ic][y*patch + kh][x*patch + kw] -- ggml's im2col
 //   column order for a patch-sized kernel.
-// - folded is patch_embed_fold's [n_out, patch*patch*3] F32 matrix; bias is [n_out].
-// The gather runs in chunks of at most kPatchEmbedChunk tokens (patch_embed_workspace_bytes), and each chunk is one
-// matmul of the kernel module's F32 path; the bias is a streaming epilogue. patch*patch*3 must be a multiple of 16.
-void patch_embed(const float* raw, const float* folded, const float* bias, float* out, int64_t nx, int64_t ny,
-                 int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream);
+// - w0 and w1 are the two patch_embed_pack'd [n_out, patch*patch*3] F16 kernels; bias is [n_out] f32.
+// The gather runs in chunks of at most kPatchEmbedChunk tokens (patch_embed_workspace_bytes).
+// patch*patch*3 must be a multiple of 16.
+void patch_embed(const float* raw, const __half* w0, const __half* w1, const float* bias, float* out, int64_t nx,
+                 int64_t ny, int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream);
 
 // The tower's 2x2 spatial-merge reorder (qwen3vl's spatial-merge permute, which 0066 left to the tower), a pure row
 // permutation: dst[4*i + 2*dy + dx][:] = src[(2*ty + dy) * 2*nx + 2*tx + dx][:] for image token i = ty*nx + tx, so the
@@ -104,7 +109,8 @@ void attention_dense(const float* q, const float* k, const float* v, float* out,
 void attention_dense_tc(const __half* q, const __half* k, const __half* v, float* out, int64_t n_tokens,
                         int64_t n_heads, int64_t head_dim, float scale, cudaStream_t stream);
 
-// Patch tokens gathered per patch_embed chunk: 2048 * 768 f32 (6 MiB) at the tower's 16 x 16 x 3 patch.
+// Patch tokens gathered per patch_embed chunk: 2048 * (768 im2col + 2 * 1152 conv output) f16 (12 MiB) at the
+// tower's 16 x 16 x 3 patch.
 constexpr int64_t kPatchEmbedChunk = 2048;
 
 } // namespace am::kernels

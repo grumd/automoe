@@ -116,12 +116,12 @@ TEST_CASE("vision kernels handle zero tokens cleanly") {
     const gpu::Stream stream = must(gpu::Stream::create(0));
     kernels::layer_norm(nullptr, nullptr, nullptr, nullptr, 0, 1152, 1e-6f, stream.get());
     kernels::gelu_tanh(nullptr, nullptr, 0, stream.get());
-    kernels::patch_embed_fold(QuantType::F32, nullptr, nullptr, nullptr, 0, 16, stream.get());
-    kernels::patch_embed(nullptr, nullptr, nullptr, nullptr, 0, 0, 16, 1152, {}, stream.get());
+    kernels::patch_embed_pack(QuantType::F32, nullptr, nullptr, 0, stream.get());
+    kernels::patch_embed(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 16, 1152, {}, stream.get());
     kernels::position_embed_resize(nullptr, nullptr, 48, 0, 0, 1152, stream.get());
     kernels::rope_vision(nullptr, nullptr, nullptr, 0, 16, 72, 36, 18, 10000.0f, stream.get());
     kernels::attention_dense(nullptr, nullptr, nullptr, nullptr, 0, 16, 72, 0.0f, stream.get());
-    CHECK(kernels::patch_embed_workspace_bytes(16, 0) == 0);
+    CHECK(kernels::patch_embed_workspace_bytes(16, 0, 1152) == 0);
 }
 
 TEST_CASE("vision layer_norm and GELU cover the edge shapes and run in place") {
@@ -202,22 +202,35 @@ TEST_CASE("vision patch embed covers one token, short patches and chunk boundari
         INFO("patch ", c.patch, " grid ", c.nx, "x", c.ny, " out ", c.n_out);
         const int64_t n_in = 3 * c.patch * c.patch;
         const int64_t n_tokens = c.nx * c.ny;
-        const std::vector<float> w0 = random_floats(size_t(n_in * c.n_out), uint64_t(c.nx));
-        const std::vector<float> w1 = random_floats(size_t(n_in * c.n_out), uint64_t(c.nx) + 1);
-        const std::vector<float> bias = random_floats(size_t(c.n_out), uint64_t(c.nx) + 2);
-        const std::vector<float> raw = random_floats(size_t(3 * c.nx * c.patch * c.ny * c.patch), uint64_t(c.ny));
+        // Small integers: every partial sum stays an integer below 2048, so the F16 accumulation is exact and the fp64
+        // reference below is bit-exact. That pins the gather order, the two-conv epilogue and the chunk boundaries.
+        const auto ints = [&](size_t n, int range, uint64_t seed) {
+            std::vector<float> v(n);
+            std::mt19937 rng{uint32_t(seed)};
+            std::uniform_int_distribution<int> dist(-range, range);
+            for (float& x : v)
+                x = float(dist(rng));
+            return v;
+        };
+        const std::vector<float> w0 = ints(size_t(n_in * c.n_out), 1, uint64_t(c.nx));
+        const std::vector<float> w1 = ints(size_t(n_in * c.n_out), 1, uint64_t(c.nx) + 1);
+        const std::vector<float> bias = ints(size_t(c.n_out), 3, uint64_t(c.nx) + 2);
+        const std::vector<float> raw = ints(size_t(3 * c.nx * c.patch * c.ny * c.patch), 2, uint64_t(c.ny));
         auto d_w0 = upload(w0, stream);
         auto d_w1 = upload(w1, stream);
-        auto d_fold = must(gpu::DeviceBuffer::create(0, size_t(n_in * c.n_out) * sizeof(float)));
-        kernels::patch_embed_fold(QuantType::F32, d_w0.data(), d_w1.data(), as<float>(d_fold.data()), c.n_out, c.patch,
+        auto p_w0 = must(gpu::DeviceBuffer::create(0, size_t(n_in * c.n_out) * sizeof(__half)));
+        auto p_w1 = must(gpu::DeviceBuffer::create(0, size_t(n_in * c.n_out) * sizeof(__half)));
+        kernels::patch_embed_pack(QuantType::F32, d_w0.data(), as<__half>(p_w0.data()), n_in * c.n_out,
+                                  stream.get());
+        kernels::patch_embed_pack(QuantType::F32, d_w1.data(), as<__half>(p_w1.data()), n_in * c.n_out,
                                   stream.get());
         auto d_raw = upload(raw, stream);
         auto d_bias = upload(bias, stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * c.n_out) * sizeof(float)));
-        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(c.patch, n_tokens)));
-        kernels::patch_embed(as<float>(d_raw.data()), as<float>(d_fold.data()), as<float>(d_bias.data()),
-                             as<float>(d_out.data()), c.nx, c.ny, c.patch, c.n_out, {ws.data(), ws.bytes()},
-                             stream.get());
+        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(c.patch, n_tokens, c.n_out)));
+        kernels::patch_embed(as<float>(d_raw.data()), as<__half>(p_w0.data()), as<__half>(p_w1.data()),
+                             as<float>(d_bias.data()), as<float>(d_out.data()), c.nx, c.ny, c.patch, c.n_out,
+                             {ws.data(), ws.bytes()}, stream.get());
         const std::vector<float> got = download<float>(d_out, size_t(n_tokens * c.n_out), stream);
 
         // fp64 reference over the last token (behind the chunk boundary for the 2049-token case) and the first one.
@@ -232,18 +245,20 @@ TEST_CASE("vision patch embed covers one token, short patches and chunk boundari
                             double(raw[size_t((ic * h + y * c.patch + kh) * w + x * c.patch + kw)]);
             std::vector<float> want(size_t(c.n_out));
             for (int64_t o = 0; o < c.n_out; ++o) {
-                double acc = double(bias[size_t(o)]);
-                for (int64_t k = 0; k < n_in; ++k)
-                    acc += (double(w0[size_t(o * n_in + k)]) + double(w1[size_t(o * n_in + k)])) * vec[size_t(k)];
-                want[size_t(o)] = float(acc);
+                double acc0 = 0.0, acc1 = 0.0;
+                for (int64_t k = 0; k < n_in; ++k) {
+                    acc0 += double(w0[size_t(o * n_in + k)]) * vec[size_t(k)];
+                    acc1 += double(w1[size_t(o * n_in + k)]) * vec[size_t(k)];
+                }
+                want[size_t(o)] = float(double(bias[size_t(o)]) + acc0 + acc1);
             }
-            const Err e = compare(std::vector<float>(got.begin() + std::ptrdiff_t(t * c.n_out),
-                                                     got.begin() + std::ptrdiff_t((t + 1) * c.n_out)),
-                                  want);
-            CHECK(e.rel_rms <= 1e-6);
+            const std::vector<float> row(got.begin() + std::ptrdiff_t(t * c.n_out),
+                                         got.begin() + std::ptrdiff_t((t + 1) * c.n_out));
+            CHECK(std::memcmp(row.data(), want.data(), row.size() * sizeof(float)) == 0);
         }
-        CHECK(kernels::patch_embed_workspace_bytes(c.patch, n_tokens) <=
-              size_t(kernels::kPatchEmbedChunk) * size_t(n_in) * sizeof(float));
+        CHECK(kernels::patch_embed_workspace_bytes(c.patch, n_tokens, c.n_out) <=
+              size_t(kernels::kPatchEmbedChunk) * (size_t(n_in) + 2 * size_t(c.n_out)) * sizeof(__half) +
+                  2 * 128 * sizeof(__half));
     }
 }
 

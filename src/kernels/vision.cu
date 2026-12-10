@@ -1,8 +1,9 @@
 // kernels::vision: the ops of the Qwen4 vision tower (layer norm, tanh GELU, patch embed, learned position resize,
 // vision RoPE, dense attention). The math is copied from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit
 // c59af87cb91392d754ec61674829e3cd2644682c: ggml/src/ggml-cuda/norm.cu (norm_f32), unary.cuh
-// (ggml_cuda_op_gelu_single), rope.cu (rope_vision), ggml/src/ggml-cpu/ops.cpp (interpolate), tools/mtmd/models/
-// qwen3vl.cpp and tools/mtmd/mtmd-graph.cpp. MIT license, Copyright (c) 2023-2026 The ggml authors.
+// (ggml_cuda_op_gelu_single), rope.cu (rope_vision), ggml/src/ggml-cpu/ops.cpp (interpolate), ggml-cuda.cu
+// (ggml_cuda_mul_mat_cublas_impl, the F16 CUBLAS_COMPUTE_16F patch GEMM), tools/mtmd/models/qwen3vl.cpp and
+// tools/mtmd/mtmd-graph.cpp. MIT license, Copyright (c) 2023-2026 The ggml authors.
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -106,7 +107,7 @@ __global__ void k_gelu_scalar(const float* __restrict__ x, float* __restrict__ o
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// patch embed: fold the two temporal conv halves, gather patches, matmul, add the bias
+// patch embed: the reference's F16 conv (ggml_conv_2d: im2col F16 columns, F16 kernels, CUBLAS_COMPUTE_16F)
 
 __device__ __forceinline__ float load_any(QuantType type, const void* p, int64_t i) {
     switch (type) {
@@ -121,14 +122,15 @@ __device__ __forceinline__ float load_any(QuantType type, const void* p, int64_t
     }
 }
 
-__global__ void k_patch_fold(QuantType type, const void* w0, const void* w1, float* folded, int64_t n) {
+__global__ void k_patch_pack(QuantType type, const void* src, __half* dst, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n)
-        folded[i] = load_any(type, w0, i) + load_any(type, w1, i);
+        dst[i] = __float2half_rn(load_any(type, src, i));
 }
 
-// One thread per (token, patch row): copies `patch` pixels of one (ic, kh) row of the patch vector.
-__global__ void k_patch_gather(const float* __restrict__ raw, float* __restrict__ patch_vec, int64_t nx, int64_t ny,
+// One thread per (token, patch row): copies `patch` pixels of one (ic, kh) row of the patch vector, rounded to F16 as
+// ggml's im2col writes its F16 columns.
+__global__ void k_patch_gather(const float* __restrict__ raw, __half* __restrict__ patch_vec, int64_t nx, int64_t ny,
                                int patch, int64_t t0, int64_t n_tokens) {
     const int64_t rows = 3 * patch; // (ic, kh) rows of one patch vector
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -138,9 +140,148 @@ __global__ void k_patch_gather(const float* __restrict__ raw, float* __restrict_
     const int ic = int(r) / patch, kh = int(r) % patch;
     const int64_t y = (t0 + t) / nx, x = (t0 + t) - y * nx;
     const float* src = raw + (int64_t(ic) * (ny * patch) + y * patch + kh) * (nx * patch) + x * patch;
-    float* dst = patch_vec + t * rows * patch + r * patch;
+    __half* dst = patch_vec + t * rows * patch + r * patch;
     for (int i = 0; i < patch; ++i)
-        dst[i] = src[i];
+        dst[i] = __float2half_rn(src[i]);
+}
+
+// The patch GEMM of one temporal conv: y[t, o] = f16(sum_k w[o, k] * x[t, k]) over F16 w and im2col columns x, with
+// f16 accumulation, the CUBLAS_COMPUTE_16F arithmetic of the reference (ggml_cuda_mul_mat's F16 cuBLAS path on
+// Ampere+, which rounds the running sum to f16 once per 16-wide K step). One accumulator per output element with K
+// ascending matches the single GEMM cuBLAS runs for this shape; a K split or a second accumulator would sum the same
+// products in another order, which is why this kernel has neither.
+//
+// A block computes a 64 x 64 tile of (o, t) with 4 warps in a 2 x 2 arrangement (32 o x 32 t each, 4 m16n8k16
+// half2 accumulators), staging 32-wide K tiles of both operands in shared memory, double buffered.
+constexpr int kPatchBm = 64;           // output rows (n_out) per block
+constexpr int kPatchBn = 64;           // token columns per block
+constexpr int kPatchBk = 32;           // K values per stage: two mma steps
+constexpr int kPatchSk = kPatchBk + 8; // halves per shared row: 80 bytes, so ldmatrix rows hit distinct banks
+constexpr int kPatchThreads = 128;
+
+__global__ __launch_bounds__(kPatchThreads) void k_patch_conv16(const __half* __restrict__ w,
+                                                                const __half* __restrict__ x, __half* __restrict__ y,
+                                                                int n_in, int n_out, int n_tokens) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
+    using namespace mma;
+    constexpr int BM = kPatchBm, BN = kPatchBn, BK = kPatchBk, SK = kPatchSk, GT = kPatchThreads;
+    constexpr int WTM = BM / 2, WTN = BN / 2; // o and token columns per warp
+    constexpr int FM = WTM / 16, FN = WTN / 16;
+    constexpr int A_PER = BM * BK / 8 / GT; // 16-byte chunks (8 halves) of w per thread
+    constexpr int B_PER = BN * BK / 8 / GT; // the same of x
+
+    extern __shared__ __align__(16) char smem_raw[];
+    const int tid = int(threadIdx.y) * WARP_SIZE + int(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int wm = warp / 2, wn = warp % 2;
+    const int2 blk = make_int2(int(blockIdx.x), int(blockIdx.y));
+    const int o0 = blk.x * BM, t0 = blk.y * BN;
+    __half* const sbase = reinterpret_cast<__half*>(smem_raw);
+
+    uint4 areg[A_PER], breg[B_PER];
+    // Rows past n_out / n_tokens and K values past n_in read as zero, which leaves the f16 accumulation unchanged.
+    const auto load = [&](int kt) {
+        const int k0 = kt * BK;
+#pragma unroll
+        for (int i = 0; i < A_PER; ++i) {
+            const int c = tid + i * GT;
+            const int r = c / (BK / 8), kc = c % (BK / 8) * 8;
+            areg[i] = o0 + r < n_out && k0 + kc + 8 <= n_in
+                          ? *reinterpret_cast<const uint4*>(w + int64_t(o0 + r) * n_in + k0 + kc)
+                          : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < B_PER; ++i) {
+            const int c = tid + i * GT;
+            const int r = c / (BK / 8), kc = c % (BK / 8) * 8;
+            breg[i] = t0 + r < n_tokens && k0 + kc + 8 <= n_in
+                          ? *reinterpret_cast<const uint4*>(x + int64_t(t0 + r) * n_in + k0 + kc)
+                          : make_uint4(0, 0, 0, 0);
+        }
+    };
+    const auto store = [&](int buf) {
+        __half* as = sbase + buf * (BM + BN) * SK;
+        __half* bs = as + BM * SK;
+#pragma unroll
+        for (int i = 0; i < A_PER; ++i) {
+            const int c = tid + i * GT;
+            *reinterpret_cast<uint4*>(as + (c / (BK / 8)) * SK + c % (BK / 8) * 8) = areg[i];
+        }
+#pragma unroll
+        for (int i = 0; i < B_PER; ++i) {
+            const int c = tid + i * GT;
+            *reinterpret_cast<uint4*>(bs + (c / (BK / 8)) * SK + c % (BK / 8) * 8) = breg[i];
+        }
+    };
+
+    tile<16, 8, __half2> acc[FM][FN];
+    const auto compute = [&](int buf) {
+        const __half* as = sbase + buf * (BM + BN) * SK;
+        const __half* bs = as + BM * SK;
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            tile<16, 8, __half2> a[FM], b[FN];
+#pragma unroll
+            for (int i = 0; i < FM; ++i)
+                load_ldmatrix(a[i], reinterpret_cast<const __half2*>(as + (wm * WTM + i * 16) * SK + kk), SK / 2);
+#pragma unroll
+            for (int j = 0; j < FN; ++j)
+                load_ldmatrix(b[j], reinterpret_cast<const __half2*>(bs + (wn * WTN + j * 16) * SK + kk), SK / 2);
+#pragma unroll
+            for (int i = 0; i < FM; ++i)
+#pragma unroll
+                for (int j = 0; j < FN; ++j)
+                    mma::mma(acc[i][j], a[i], b[j]);
+        }
+    };
+
+    const int n_kt = (n_in + BK - 1) / BK;
+    if (n_kt > 0) {
+        load(0);
+        store(0);
+    }
+    __syncthreads();
+    for (int kt = 0; kt < n_kt; ++kt) {
+        const bool next = kt + 1 < n_kt;
+        if (next)
+            load(kt + 1);
+        compute(kt & 1);
+        if (next)
+            store((kt + 1) & 1);
+        __syncthreads();
+    }
+
+    // A tile element pairs two adjacent token columns of one o row, so the output [n_tokens, n_out] takes its halves
+    // separately.
+#pragma unroll
+    for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int j = 0; j < FN; ++j)
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int o = o0 + wm * WTM + i * 16 + tile<16, 8, __half2>::get_i(l);
+                const int t = t0 + wn * WTN + j * 16 + 2 * tile<16, 8, __half2>::get_j(l);
+                if (o >= n_out)
+                    continue;
+                if (t < n_tokens)
+                    y[int64_t(t) * n_out + o] = acc[i][j].x[l].x;
+                if (t + 1 < n_tokens)
+                    y[int64_t(t + 1) * n_out + o] = acc[i][j].x[l].y;
+            }
+#else
+    (void)w, (void)x, (void)y, (void)n_in, (void)n_out, (void)n_tokens;
+    NO_DEVICE_CODE;
+#endif
+}
+
+// out[t, o] = f32(a[t, o]) + f32(b[t, o]) + bias[o]: the reference's ggml_add of the two temporal conv results (each an
+// F16 result read back as f32) and its bias add.
+__global__ void k_patch_combine(const __half* __restrict__ a, const __half* __restrict__ b,
+                                const float* __restrict__ bias, float* __restrict__ out, int64_t n_cols) {
+    const int64_t o = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
+    const int64_t t = blockIdx.x;
+    if (o < n_cols)
+        out[t * n_cols + o] = __half2float(a[t * n_cols + o]) + __half2float(b[t * n_cols + o]) + bias[o];
 }
 
 __global__ void k_add_bias(float* __restrict__ out, const float* __restrict__ bias, int64_t n_cols) {
@@ -440,50 +581,69 @@ void patch_merge_reorder(const float* src, float* dst, int64_t nx, int64_t ny, i
     gpu::check_last_error("patch_merge_reorder");
 }
 
-void patch_embed_fold(QuantType type, const void* w0, const void* w1, float* folded, int64_t n_out, int64_t patch,
-                      cudaStream_t stream) {
-    if (n_out <= 0)
+void patch_embed_pack(QuantType type, const void* src, __half* dst, int64_t n, cudaStream_t stream) {
+    if (n <= 0)
         return;
     if (type != QuantType::F32 && type != QuantType::F16 && type != QuantType::BF16)
-        fatal("patch_embed_fold: unsupported type {}", quant_info(type)->name);
-    const int64_t n = n_out * patch * patch * 3;
+        fatal("patch_embed_pack: unsupported type {}", quant_info(type)->name);
     const int64_t blocks = (n + kBlockSize - 1) / kBlockSize;
-    k_patch_fold<<<unsigned(blocks), kBlockSize, 0, stream>>>(type, w0, w1, folded, n);
-    gpu::check_last_error("patch_embed_fold");
+    k_patch_pack<<<unsigned(blocks), kBlockSize, 0, stream>>>(type, src, dst, n);
+    gpu::check_last_error("patch_embed_pack");
 }
 
-size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens) {
-    if (n_tokens <= 0)
+namespace {
+// The chunk's piece of patch_embed's workspace: F16 im2col columns, then its two F16 conv outputs. Each piece starts
+// on a 256-byte boundary (an element count, so patch_embed_workspace_bytes and patch_embed agree without a carve).
+size_t aligned_values(size_t n) {
+    return (n + 127) / 128 * 128;
+}
+} // namespace
+
+size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens, int64_t n_out) {
+    if (n_tokens <= 0 || n_out <= 0)
         return 0;
     if (patch <= 0)
         fatal("patch_embed: invalid patch {}", patch);
-    return size_t(std::min(n_tokens, kPatchEmbedChunk)) * size_t(3 * patch * patch) * sizeof(float);
+    const size_t chunk = size_t(std::min(n_tokens, kPatchEmbedChunk));
+    return (aligned_values(chunk * size_t(3 * patch * patch)) + 2 * aligned_values(chunk * size_t(n_out))) *
+           sizeof(__half);
 }
 
-void patch_embed(const float* raw, const float* folded, const float* bias, float* out, int64_t nx, int64_t ny,
-                 int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream) {
+void patch_embed(const float* raw, const __half* w0, const __half* w1, const float* bias, float* out, int64_t nx,
+                 int64_t ny, int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream) {
     const int64_t n_tokens = nx * ny;
     if (n_tokens <= 0 || n_out <= 0)
         return;
     const int64_t n_in = 3 * patch * patch;
     if (n_in % 16 != 0)
         fatal("patch_embed: patch {} gives a row of {} values, not a multiple of 16", patch, n_in);
+    if (n_in > INT32_MAX || n_out > INT32_MAX)
+        fatal("patch_embed: {} x {} is too large for the patch GEMM", n_in, n_out);
     const int64_t chunk = std::min(n_tokens, kPatchEmbedChunk);
-    const size_t need = patch_embed_workspace_bytes(patch, n_tokens);
+    const size_t need = patch_embed_workspace_bytes(patch, n_tokens, n_out);
     if (ws.data == nullptr || ws.bytes < need)
         fatal("patch_embed: workspace of {} bytes, needs {}", ws.bytes, need);
-    const WeightView w{folded, QuantType::F32, n_in, n_out, uint64_t(n_in) * sizeof(float)};
 
-    auto* patch_vec = static_cast<float*>(ws.data);
+    auto* base = static_cast<__half*>(ws.data);
+    __half* const patch_vec = base;
+    __half* const conv0 = patch_vec + aligned_values(size_t(chunk) * size_t(n_in));
+    __half* const conv1 = conv0 + aligned_values(size_t(chunk) * size_t(n_out));
+
+    constexpr int kThreads = kPatchThreads;
+    constexpr size_t kSmem = size_t(2 * (kPatchBm + kPatchBn) * kPatchSk) * sizeof(__half);
     for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         const int64_t n = std::min(chunk, n_tokens - t0);
         const int64_t rows = n * 3 * patch;
         k_patch_gather<<<unsigned((rows + kBlockSize - 1) / kBlockSize), kBlockSize, 0, stream>>>(
             raw, patch_vec, nx, ny, int(patch), t0, n);
-        matmul(w, patch_vec, out + t0 * n_out, n, Workspace{}, stream);
+        const dim3 conv_grid(unsigned((n_out + kPatchBm - 1) / kPatchBm), unsigned((n + kPatchBn - 1) / kPatchBn), 1);
+        // The mma fragment loaders index lanes by threadIdx.x, so the block is (32, warps).
+        const dim3 conv_block(WARP_SIZE, unsigned(kThreads / WARP_SIZE), 1);
+        k_patch_conv16<<<conv_grid, conv_block, kSmem, stream>>>(w0, patch_vec, conv0, int(n_in), int(n_out), int(n));
+        k_patch_conv16<<<conv_grid, conv_block, kSmem, stream>>>(w1, patch_vec, conv1, int(n_in), int(n_out), int(n));
+        const dim3 add_grid(unsigned(n), unsigned((n_out + kBlockSize - 1) / kBlockSize), 1);
+        k_patch_combine<<<add_grid, kBlockSize, 0, stream>>>(conv0, conv1, bias, out + t0 * n_out, n_out);
     }
-    const dim3 grid(unsigned(n_tokens), unsigned((n_out + kBlockSize - 1) / kBlockSize), 1);
-    k_add_bias<<<grid, kBlockSize, 0, stream>>>(out, bias, n_out);
     gpu::check_last_error("patch_embed");
 }
 

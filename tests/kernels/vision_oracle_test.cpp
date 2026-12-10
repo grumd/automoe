@@ -1,7 +1,9 @@
 // The vision-tower kernels against ggml at c59af87cb on its CUDA backend where ggml has the op (layer_norm,
-// tanh GELU, vision RoPE, flash attention, F16 matmul, the two-conv patch embed) and against an fp64 CPU reference
-// where it does not (the learned position resize) or where the op is fp32 in this engine by design (patch embed,
-// attention).
+// tanh GELU, vision RoPE, flash attention, F16 matmul, the two-conv patch embed on the reference's
+// F16 path) and against an fp64 CPU reference where it does not (the learned position resize) or where the op is fp32
+// in this engine by design (attention). The patch conv's f16 accumulation cannot reproduce cuBLAS's order, so its
+// exact-integer case pins the gather order, the tiling and the epilogue, and the ggml cases pin the arithmetic class.
+
 
 #include "../gpu/gpu_test.h"
 #include "../support/bf16.h"
@@ -118,7 +120,7 @@ constexpr float kVisionEps = 1e-6f;
 // ---------------------------------------------------------------------------------------------------------------------
 // fp64 CPU references
 
-// The fold is exact in fp32 for F32 and F16 weights, so the reference takes the folded matrix as fp64.
+// The patch vector of token t, rounded to F16 as ggml's im2col writes its columns and as our gather does.
 std::vector<double> gather_patch(const std::vector<float>& raw, int64_t nx, int64_t ny, int patch, int64_t t) {
     const int64_t w = nx * patch, h = ny * patch;
     const int64_t y = t / nx, x = t % nx;
@@ -126,26 +128,46 @@ std::vector<double> gather_patch(const std::vector<float>& raw, int64_t nx, int6
     for (int ic = 0; ic < 3; ++ic)
         for (int kh = 0; kh < patch; ++kh)
             for (int kw = 0; kw < patch; ++kw)
-                v[size_t((ic * patch + kh) * patch + kw)] =
-                    double(raw[size_t((ic * h + y * patch + kh) * w + x * patch + kw)]);
+                v[size_t((ic * patch + kh) * patch + kw)] = double(__half2float(
+                    __float2half_rn(raw[size_t((ic * h + y * patch + kh) * w + x * patch + kw)])));
     return v;
 }
 
-std::vector<float> patch_embed_ref(const std::vector<float>& raw, const std::vector<double>& folded,
-                                   const std::vector<float>& bias, int64_t nx, int64_t ny, int patch, int64_t n_out,
-                                   std::span<const int64_t> tokens) {
+double f16_value(uint16_t bits) {
+    return double(__half2float(std::bit_cast<__half>(bits)));
+}
+
+// The reference path in fp64 over the F16 kernels and columns: each temporal conv is one dot product rounded to f16
+// (the reference's CUBLAS_COMPUTE_16F output), the two are summed and the bias added in f32. When every value is a
+// small integer this is exact and pins the gather order, the tiling and the epilogue bit for bit.
+std::vector<float> patch_embed_ref(const std::vector<float>& raw, const std::vector<uint16_t>& w0,
+                                   const std::vector<uint16_t>& w1, const std::vector<float>& bias, int64_t nx,
+                                   int64_t ny, int patch, int64_t n_out, std::span<const int64_t> tokens) {
     const int64_t n_in = 3 * patch * patch;
     std::vector<float> out(tokens.size() * size_t(n_out));
     for (size_t i = 0; i < tokens.size(); ++i) {
         const std::vector<double> v = gather_patch(raw, nx, ny, patch, tokens[i]);
         for (int64_t o = 0; o < n_out; ++o) {
-            double acc = double(bias[size_t(o)]);
-            for (int64_t k = 0; k < n_in; ++k)
-                acc += folded[size_t(o * n_in + k)] * v[size_t(k)];
-            out[i * size_t(n_out) + size_t(o)] = float(acc);
+            double acc0 = 0.0, acc1 = 0.0;
+            for (int64_t k = 0; k < n_in; ++k) {
+                acc0 += f16_value(w0[size_t(o * n_in + k)]) * v[size_t(k)];
+                acc1 += f16_value(w1[size_t(o * n_in + k)]) * v[size_t(k)];
+            }
+            out[i * size_t(n_out) + size_t(o)] =
+                float(double(bias[size_t(o)]) + double(float(acc0)) + double(float(acc1)));
         }
     }
     return out;
+}
+
+// Small integers in [-range, range] that F16 represents exactly, so the f16 accumulation in patch_embed is exact.
+std::vector<float> random_ints(size_t n, uint64_t seed, int range) {
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<int> dist(-range, range);
+    std::vector<float> v(n);
+    for (float& x : v)
+        x = float(dist(rng));
+    return v;
 }
 
 std::vector<float> pos_resize_ref(const std::vector<float>& pos, int64_t grid, int64_t nx, int64_t ny, int64_t n_embd) {
@@ -331,63 +353,69 @@ TEST_CASE("vision patch embed matches an fp64 reference and ggml's two convs") {
     Device& dev = device();
     Summary summary;
 
-    SUBCASE("fp32 weights, odd grid") {
+    const auto all_tokens = [](int64_t n) {
+        std::vector<int64_t> t(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i)
+            t[size_t(i)] = i;
+        return t;
+    };
+    // The production path: pack the two kernels from the file's type to F16, gather F16 columns, run the two F16 GEMMs,
+    // sum and add the bias.
+    const auto run = [&](const std::vector<float>& raw, const std::vector<float>& w0, const std::vector<float>& w1,
+                         const std::vector<float>& bias, QuantType kernel_type, int64_t nx, int64_t ny,
+                         int64_t patch, int64_t n_out) {
+        const int64_t n_in = 3 * patch * patch, n_tokens = nx * ny;
+        const auto kernel = [&](const std::vector<float>& w) {
+            auto buf = kernel_type == QuantType::F16 ? upload(to_f16(w), dev.stream) : upload(w, dev.stream);
+            return buf;
+        };
+        const auto d_w0 = kernel(w0), d_w1 = kernel(w1);
+        auto p_w0 = must(gpu::DeviceBuffer::create(0, size_t(n_in * n_out) * sizeof(__half)));
+        auto p_w1 = must(gpu::DeviceBuffer::create(0, size_t(n_in * n_out) * sizeof(__half)));
+        kernels::patch_embed_pack(kernel_type, d_w0.data(), test::as<__half>(p_w0.data()), n_in * n_out,
+                                  dev.stream.get());
+        kernels::patch_embed_pack(kernel_type, d_w1.data(), test::as<__half>(p_w1.data()), n_in * n_out,
+                                  dev.stream.get());
+        auto d_raw = upload(raw, dev.stream);
+        auto d_bias = upload(bias, dev.stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
+        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(patch, n_tokens, n_out)));
+        kernels::patch_embed(test::as<float>(d_raw.data()), test::as<__half>(p_w0.data()),
+                             test::as<__half>(p_w1.data()), test::as<float>(d_bias.data()),
+                             test::as<float>(d_out.data()), nx, ny, patch, n_out, {ws.data(), ws.bytes()},
+                             dev.stream.get());
+        return download<float>(d_out, size_t(n_tokens * n_out), dev.stream);
+    };
+
+    SUBCASE("small integers are bit-exact (gather order, tiling, the two-conv epilogue)") {
         constexpr int64_t kPatch = 16, kNx = 9, kNy = 7, kNOut = 1152;
         const int64_t n_in = 3 * kPatch * kPatch, n_tokens = kNx * kNy;
-        const std::vector<float> w0 = test::random_floats(size_t(n_in * kNOut), 31);
-        const std::vector<float> w1 = test::random_floats(size_t(n_in * kNOut), 32);
-        const std::vector<float> bias = test::random_floats(size_t(kNOut), 33);
-        const std::vector<float> raw =
-            test::random_floats(size_t(3 * kNx * kPatch * kNy * kPatch), 34); // planar [3][H][W]
-        auto d_w0 = upload(w0, dev.stream);
-        auto d_w1 = upload(w1, dev.stream);
-        auto d_fold = must(gpu::DeviceBuffer::create(0, size_t(n_in * kNOut) * sizeof(float)));
-        kernels::patch_embed_fold(QuantType::F32, d_w0.data(), d_w1.data(), test::as<float>(d_fold.data()), kNOut,
-                                  kPatch, dev.stream.get());
-        auto d_raw = upload(raw, dev.stream);
-        auto d_bias = upload(bias, dev.stream);
-        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * kNOut) * sizeof(float)));
-        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(kPatch, n_tokens)));
-        kernels::patch_embed(test::as<float>(d_raw.data()), test::as<float>(d_fold.data()),
-                             test::as<float>(d_bias.data()), test::as<float>(d_out.data()), kNx, kNy, kPatch, kNOut,
-                             {ws.data(), ws.bytes()}, dev.stream.get());
-        const std::vector<float> got = download<float>(d_out, size_t(n_tokens * kNOut), dev.stream);
-        const std::vector<float> fold = download<float>(d_fold, size_t(n_in * kNOut), dev.stream);
-
-        std::vector<double> folded(fold.begin(), fold.end());
-        std::vector<int64_t> tokens(static_cast<size_t>(n_tokens));
-        for (int64_t t = 0; t < n_tokens; ++t)
-            tokens[size_t(t)] = t;
-        const Err e = compare(got, patch_embed_ref(raw, folded, bias, kNx, kNy, int(kPatch), kNOut, tokens));
-        summary.add("patch_embed fp64", e);
-        CHECK(e.rel_rms <= 1e-6);
+        // |product| <= 2 and 768 terms: every partial sum is an integer below 2048, exact in f16.
+        const std::vector<float> w0 = random_ints(size_t(n_in * kNOut), 31, 1);
+        const std::vector<float> w1 = random_ints(size_t(n_in * kNOut), 32, 1);
+        const std::vector<float> bias = random_ints(size_t(kNOut), 33, 3);
+        const std::vector<float> raw = random_ints(size_t(3 * kNx * kPatch * kNy * kPatch), 34, 2);
+        const std::vector<uint16_t> w0h = to_f16(w0), w1h = to_f16(w1);
+        const std::vector<float> got = run(raw, w0, w1, bias, QuantType::F32, kNx, kNy, kPatch, kNOut);
+        const Err e = compare(got, patch_embed_ref(raw, w0h, w1h, bias, kNx, kNy, int(kPatch), kNOut,
+                                                   all_tokens(n_tokens)));
+        summary.add("patch_embed exact", e);
+        CHECK(e.rel_rms == 0.0);
+        CHECK(e.bit_diffs == 0);
     }
 
-    SUBCASE("fp16 weights, ggml conv_2d + conv_2d + bias") {
+    SUBCASE("f32 kernels, ggml conv_2d + conv_2d + bias (the BF16 and Q8_0 projectors)") {
         constexpr int64_t kPatch = 16, kNx = 6, kNy = 4, kNOut = 1152;
         const int64_t n_in = 3 * kPatch * kPatch, n_tokens = kNx * kNy;
-        const std::vector<float> w0f = test::random_floats(size_t(n_in * kNOut), 41);
-        const std::vector<float> w1f = test::random_floats(size_t(n_in * kNOut), 42);
-        const std::vector<uint16_t> w0 = to_f16(w0f), w1 = to_f16(w1f);
+        const std::vector<float> w0 = test::random_floats(size_t(n_in * kNOut), 41);
+        const std::vector<float> w1 = test::random_floats(size_t(n_in * kNOut), 42);
         const std::vector<float> bias = test::random_floats(size_t(kNOut), 43);
         const std::vector<float> raw = test::random_floats(size_t(3 * kNx * kPatch * kNy * kPatch), 44);
-        auto d_w0 = upload(w0, dev.stream);
-        auto d_w1 = upload(w1, dev.stream);
-        auto d_fold = must(gpu::DeviceBuffer::create(0, size_t(n_in * kNOut) * sizeof(float)));
-        kernels::patch_embed_fold(QuantType::F16, d_w0.data(), d_w1.data(), test::as<float>(d_fold.data()), kNOut,
-                                  kPatch, dev.stream.get());
-        auto d_raw = upload(raw, dev.stream);
-        auto d_bias = upload(bias, dev.stream);
-        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * kNOut) * sizeof(float)));
-        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(kPatch, n_tokens)));
-        kernels::patch_embed(test::as<float>(d_raw.data()), test::as<float>(d_fold.data()),
-                             test::as<float>(d_bias.data()), test::as<float>(d_out.data()), kNx, kNy, kPatch, kNOut,
-                             {ws.data(), ws.bytes()}, dev.stream.get());
-        const std::vector<float> got = download<float>(d_out, size_t(n_tokens * kNOut), dev.stream);
+        const std::vector<float> got = run(raw, w0, w1, bias, QuantType::F32, kNx, kNy, kPatch, kNOut);
 
         // ggml: conv_2d (im2col into f16 + mul_mat) of both temporal halves on the same image, summed, plus the bias.
-        const oracle::Input in[] = {{GGML_TYPE_F16, {kPatch, kPatch, 3, kNOut}, w0.data()},
-                                    {GGML_TYPE_F16, {kPatch, kPatch, 3, kNOut}, w1.data()},
+        const oracle::Input in[] = {{GGML_TYPE_F32, {kPatch, kPatch, 3, kNOut}, w0.data()},
+                                    {GGML_TYPE_F32, {kPatch, kPatch, 3, kNOut}, w1.data()},
                                     {GGML_TYPE_F32, {kNx * kPatch, kNy * kPatch, 3, 1}, raw.data()},
                                     {GGML_TYPE_F32, {1, 1, kNOut, 1}, bias.data()}};
         const std::vector<float> conv = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
@@ -401,6 +429,34 @@ TEST_CASE("vision patch embed matches an fp64 reference and ggml's two convs") {
             for (int64_t t = 0; t < n_tokens; ++t)
                 want[size_t(t * kNOut + o)] = conv[size_t(o * n_tokens + t)];
         const Err e = compare(got, want);
+        summary.add("patch_embed ggml f32", e);
+        CHECK(e.rel_rms <= 2e-3);
+    }
+
+    SUBCASE("f16 kernels, ggml conv_2d + conv_2d + bias (the F16 projector)") {
+        constexpr int64_t kPatch = 16, kNx = 6, kNy = 4, kNOut = 1152;
+        const int64_t n_in = 3 * kPatch * kPatch, n_tokens = kNx * kNy;
+        const std::vector<float> w0 = test::random_floats(size_t(n_in * kNOut), 41);
+        const std::vector<float> w1 = test::random_floats(size_t(n_in * kNOut), 42);
+        const std::vector<float> bias = test::random_floats(size_t(kNOut), 43);
+        const std::vector<float> raw = test::random_floats(size_t(3 * kNx * kPatch * kNy * kPatch), 44);
+        const std::vector<float> got = run(raw, w0, w1, bias, QuantType::F16, kNx, kNy, kPatch, kNOut);
+
+        const std::vector<uint16_t> w0h = to_f16(w0), w1h = to_f16(w1);
+        const oracle::Input in[] = {{GGML_TYPE_F16, {kPatch, kPatch, 3, kNOut}, w0h.data()},
+                                    {GGML_TYPE_F16, {kPatch, kPatch, 3, kNOut}, w1h.data()},
+                                    {GGML_TYPE_F32, {kNx * kPatch, kNy * kPatch, 3, 1}, raw.data()},
+                                    {GGML_TYPE_F32, {1, 1, kNOut, 1}, bias.data()}};
+        const std::vector<float> conv = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+            ggml_tensor* c = ggml_add(ctx, ggml_conv_2d(ctx, t[0], t[2], kPatch, kPatch, 0, 0, 1, 1),
+                                      ggml_conv_2d(ctx, t[1], t[2], kPatch, kPatch, 0, 0, 1, 1));
+            return ggml_add(ctx, c, t[3]);
+        });
+        std::vector<float> want(got.size());
+        for (int64_t o = 0; o < kNOut; ++o)
+            for (int64_t t = 0; t < n_tokens; ++t)
+                want[size_t(t * kNOut + o)] = conv[size_t(o * n_tokens + t)];
+        const Err e = compare(got, want);
         summary.add("patch_embed ggml f16", e);
         CHECK(e.rel_rms <= 2e-3);
     }
@@ -408,30 +464,17 @@ TEST_CASE("vision patch embed matches an fp64 reference and ggml's two convs") {
     SUBCASE("one token and a short patch (kernel genericity)") {
         constexpr int64_t kPatch = 8, kNOut = 96;
         const int64_t n_in = 3 * kPatch * kPatch;
-        const std::vector<float> w0 = test::random_floats(size_t(n_in * kNOut), 51);
-        const std::vector<float> w1 = test::random_floats(size_t(n_in * kNOut), 52);
-        const std::vector<float> bias = test::random_floats(size_t(kNOut), 53);
-        const std::vector<float> raw = test::random_floats(size_t(3 * 1 * kPatch * 3 * kPatch), 54);
-        auto d_w0 = upload(w0, dev.stream);
-        auto d_w1 = upload(w1, dev.stream);
-        auto d_fold = must(gpu::DeviceBuffer::create(0, size_t(n_in * kNOut) * sizeof(float)));
-        kernels::patch_embed_fold(QuantType::F32, d_w0.data(), d_w1.data(), test::as<float>(d_fold.data()), kNOut,
-                                  kPatch, dev.stream.get());
-        auto d_raw = upload(raw, dev.stream);
-        auto d_bias = upload(bias, dev.stream);
-        const int64_t n_tokens = 3;
-        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * kNOut) * sizeof(float)));
-        auto ws = must(gpu::DeviceBuffer::create(0, kernels::patch_embed_workspace_bytes(kPatch, n_tokens)));
-        kernels::patch_embed(test::as<float>(d_raw.data()), test::as<float>(d_fold.data()),
-                             test::as<float>(d_bias.data()), test::as<float>(d_out.data()), 1, 3, kPatch, kNOut,
-                             {ws.data(), ws.bytes()}, dev.stream.get());
-        const std::vector<float> got = download<float>(d_out, size_t(n_tokens * kNOut), dev.stream);
-        const std::vector<float> fold = download<float>(d_fold, size_t(n_in * kNOut), dev.stream);
-        std::vector<double> folded(fold.begin(), fold.end());
+        const std::vector<float> w0 = random_ints(size_t(n_in * kNOut), 51, 1);
+        const std::vector<float> w1 = random_ints(size_t(n_in * kNOut), 52, 1);
+        const std::vector<float> bias = random_ints(size_t(kNOut), 53, 2);
+        const std::vector<float> raw = random_ints(size_t(3 * 1 * kPatch * 3 * kPatch), 54, 2);
+        const std::vector<uint16_t> w0h = to_f16(w0), w1h = to_f16(w1);
+        const std::vector<float> got = run(raw, w0, w1, bias, QuantType::F32, 1, 3, kPatch, kNOut);
         const std::vector<int64_t> tokens{0, 1, 2};
-        const Err e = compare(got, patch_embed_ref(raw, folded, bias, 1, 3, int(kPatch), kNOut, tokens));
+        const Err e = compare(got, patch_embed_ref(raw, w0h, w1h, bias, 1, 3, int(kPatch), kNOut, tokens));
         summary.add("patch_embed patch 8", e);
-        CHECK(e.rel_rms <= 1e-6);
+        CHECK(e.rel_rms == 0.0);
+        CHECK(e.bit_diffs == 0);
     }
     summary.print();
 }
