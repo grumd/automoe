@@ -472,8 +472,19 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         }
     }
 
+    // Companion kinds: a PLE-only file (the engram table) and an MTP pack (a standalone draft file, recognized by
+    // its .nextn. tensors). The pack's blk tensors replace the main set's; its own token_embd/output replicas are
+    // dropped.
+    std::vector<char> ple_only(parsed.size(), 0);
+    std::vector<char> pack(parsed.size(), 0);
+    for (size_t i = n_main; i < parsed.size(); ++i) {
+        ple_only[i] = parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
+        for (const TensorInfo& t : parsed[i].tensors)
+            if (t.name.find(".nextn.") != std::string::npos)
+                pack[i] = 1;
+    }
+
     for (size_t i = 0; i < parsed.size(); ++i) {
-        const bool ple_only = i >= n_main && parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
         for (TensorInfo& t : parsed[i].tensors) {
             const auto [it, inserted] = impl->index.try_emplace(t.name, impl->tensors.size());
             if (inserted) {
@@ -481,11 +492,17 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
                 continue;
             }
             TensorInfo& old = impl->tensors[it->second];
-            if (!ple_only || size_t(old.file_index) >= n_main)
+            const bool from_main = size_t(old.file_index) < n_main;
+            if (from_main && (ple_only[i] || (pack[i] && t.name.starts_with("blk.")))) {
+                log_info("gguf: {} replaces {} of {}", impl->paths[i], t.name, impl->paths[size_t(old.file_index)]);
+                old = std::move(t);
+            } else if (from_main && pack[i]) {
+                log_info("gguf: {} keeps {} of {} (mtp pack copy dropped)", impl->paths[i], t.name,
+                         impl->paths[size_t(old.file_index)]);
+            } else {
                 return make_error("tensor '{}' is in both {} and {}", t.name, impl->paths[size_t(old.file_index)],
                                   impl->paths[i]);
-            log_info("gguf: {} replaces {} of {}", impl->paths[i], t.name, impl->paths[size_t(old.file_index)]);
-            old = std::move(t);
+            }
         }
     }
 
@@ -501,8 +518,12 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     for (size_t i = 0; i < parsed.size(); ++i) {
         if (!find(parsed[i].meta, "general.architecture"))
             continue;
-        if (arch_file < parsed.size())
+        if (arch_file < parsed.size()) {
+            // A PLE-only companion or an MTP pack may restate the main arch; its metadata is ignored.
+            if (i >= n_main && (ple_only[i] || pack[i]))
+                continue;
             return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
+        }
         arch_file = i;
     }
     if (arch_file == parsed.size())

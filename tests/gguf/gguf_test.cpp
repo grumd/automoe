@@ -310,6 +310,43 @@ TEST_CASE("companions") {
         REQUIRE_MESSAGE(r.ok(), r.error().message);
         CHECK(r.value().tensor("mtp.weight")->file_index == 1);
     }
+    SUBCASE("an MTP pack replaces its block and keeps the trunk embeddings") {
+        GgufWriter trunk = minimal();
+        trunk.tensor("token_embd.weight", QuantType::F32, {8, 4});
+        trunk.tensor("blk.40.attn_q.weight", QuantType::F32, {8});
+        trunk.tensor("blk.40.nextn.eh_proj.weight", QuantType::F32, {8});
+        trunk.write(dir.file("trunk.gguf"));
+
+        GgufWriter pk = minimal(); // restates general.architecture, like the standalone draft files
+        pk.tensor("token_embd.weight", QuantType::Q8_0, {32, 4});
+        pk.tensor("output.weight", QuantType::Q8_0, {32, 4});
+        pk.tensor("blk.40.attn_q.weight", QuantType::Q8_0, {32, 4});
+        pk.tensor("blk.40.nextn.eh_proj.weight", QuantType::Q8_0, {32, 4});
+        pk.write(dir.file("mtp_pack.gguf"));
+
+        auto r = open_files({dir.file("trunk.gguf"), dir.file("mtp_pack.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        const GgufModel& m = r.value();
+        CHECK(m.arch() == "test");
+        CHECK(m.tensor("blk.40.attn_q.weight")->file_index == 1);
+        CHECK(m.tensor("blk.40.attn_q.weight")->type == QuantType::Q8_0);
+        CHECK(m.tensor("blk.40.nextn.eh_proj.weight")->file_index == 1);
+        CHECK(m.tensor("token_embd.weight")->file_index == 0); // the pack's replica is dropped
+        CHECK(m.tensor("token_embd.weight")->type == QuantType::F32);
+        CHECK(m.tensor("output.weight")->file_index == 1); // not in the trunk, so it is kept
+    }
+    SUBCASE("an MTP pack adds the block when the trunk has none, and a second pack fails") {
+        GgufWriter pk = minimal();
+        pk.tensor("blk.40.nextn.eh_proj.weight", QuantType::Q8_0, {32, 4});
+        pk.write(dir.file("pack_a.gguf"));
+        auto r = open_files({dir.file("main.gguf"), dir.file("pack_a.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().tensor("blk.40.nextn.eh_proj.weight")->file_index == 1);
+
+        pk.write(dir.file("pack_b.gguf"));
+        check_fails(open_files({dir.file("main.gguf"), dir.file("pack_a.gguf"), dir.file("pack_b.gguf")}),
+                    {"blk.40.nextn.eh_proj.weight"});
+    }
     SUBCASE("a non-PLE companion with a duplicate name fails") {
         GgufWriter other;
         other.tensor("per_layer_token_embd.weight", QuantType::Q8_0, {32, 4});
