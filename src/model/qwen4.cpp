@@ -1610,6 +1610,12 @@ const vision::Model* Qwen4::vision() const {
     return impl_->vision ? &*impl_->vision : nullptr;
 }
 
+Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cudaStream_t stream) {
+    if (!impl_->vision)
+        return make_error("encode_image: no vision projector is loaded on this rank");
+    return impl_->vision->encode(image, stream);
+}
+
 float* Qwen4::logits_ptr() const {
     return impl_->scratch.b.logits;
 }

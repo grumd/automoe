@@ -472,7 +472,7 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
     const am::GgufModel model = must(am::GgufModel::open(with_vision));
     CHECK(model.has_mmproj());
 
-    const am::Qwen4 q = must(am::Qwen4::load(model, 0));
+    am::Qwen4 q = must(am::Qwen4::load(model, 0));
     REQUIRE(q.has_vision());
     const am::vision::Model* v = q.vision();
     REQUIRE(v != nullptr);
@@ -480,8 +480,8 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
     CHECK(v->config().block_count == 27);
     CHECK(v->config().hidden == 1152);
     CHECK(v->weight_bytes() == 902802368);
-    CHECK(v->vram_bytes() == 902807552); // 256-byte aligned starts
-    CHECK(v->vram_bytes() < v->weight_bytes() + 256 * 334);
+    CHECK(v->vram_bytes() - v->workspace_bytes() == 902807552); // 256-byte aligned starts
+    CHECK(v->workspace_bytes() >= (size_t(850) << 20));          // the fixed tower workspace, sized for 16,384 vision tokens
     CHECK(v->type_summary().find("BF16 x110") != std::string::npos);
 
     // A few uploaded tensors equal their mapped bytes.
@@ -499,6 +499,26 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
     check_weight(v->weights().blocks[26].ffn_down_weight);
     check_weight(v->weights().mm2_weight);
 
+    // The Qwen4::encode_image wrapper runs the same tower and rejects an image whose grid does not match its pixels.
+    am::vision::Preprocessed image;
+    image.width = 128;
+    image.height = 96;
+    image.grid = {4, 3};
+    image.data.resize(size_t(128 * 96 * 3));
+    for (size_t i = 0; i < image.data.size(); ++i)
+        image.data[i] = float(int(i * 37 % 255)) / 127.5f - 1.0f;
+    const size_t embd_bytes = size_t(12 * v->config().projection_dim) * 4;
+    const std::vector<std::byte> first = read_device(must(q.encode_image(image, stream.get())), embd_bytes, stream);
+    const std::vector<std::byte> second = read_device(must(q.encode_image(image, stream.get())), embd_bytes, stream);
+    CHECK(std::memcmp(first.data(), second.data(), embd_bytes) == 0);
+    size_t finite = 0;
+    for (size_t i = 0; i < embd_bytes / 4; ++i)
+        finite += std::isfinite(reinterpret_cast<const float*>(first.data())[i]);
+    CHECK(finite == embd_bytes / 4);
+    am::vision::Preprocessed wrong = image;
+    wrong.grid.nx = 3;
+    CHECK_FALSE(q.encode_image(wrong, stream.get()).ok());
+
     // The dense plan covers the text tensors and the projector.
     uint64_t text_bytes = 0;
     for (const am::TensorInfo& t : model.tensors()) {
@@ -509,5 +529,5 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
         if (!mtp && !expert && !ple && !mm)
             text_bytes += t.bytes;
     }
-    CHECK(q.dense_bytes() >= text_bytes + v->weight_bytes());
+    CHECK(q.dense_bytes() >= text_bytes + v->vram_bytes()); // the projector's weights and its workspace
 }

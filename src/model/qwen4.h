@@ -16,6 +16,7 @@ namespace am {
 
 namespace vision {
 class Model;
+struct Preprocessed;
 }
 
 // One sequence's part of a step. Decode steps have n_tokens = 1 (or W when verifying a draft);
@@ -109,6 +110,9 @@ public:
     size_t dense_bytes() const;       // this rank's text arena plus vision projector, padding included
     bool has_vision() const;          // the mmproj is loaded on this rank (rank 0 only in TP=2)
     const vision::Model* vision() const; // nullptr without an mmproj
+    // Encodes one preprocessed image through the vision tower and returns its device embeddings
+    // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
+    Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
     float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
     void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue

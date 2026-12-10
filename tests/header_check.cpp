@@ -31,6 +31,7 @@
 #include "model/qwen4.h"
 #include "model/qwen4_config.h"
 #include "model/qwen4_weights.h"
+#include "model/vision/vision.h"
 #include "model/vision/vision_image.h"
 #include "runtime/cpu_moe.h"
 #include "runtime/moe.h"

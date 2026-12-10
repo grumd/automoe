@@ -247,6 +247,53 @@ TEST_CASE("vision patch embed covers one token, short patches and chunk boundari
     }
 }
 
+
+TEST_CASE("vision add_bias and the patch merge reorder are exact") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    SUBCASE("add_bias adds the row to every token") {
+        constexpr int64_t kRows = 7, kCols = 96;
+        const std::vector<float> x = random_floats(size_t(kRows * kCols), 7);
+        const std::vector<float> bias = random_floats(size_t(kCols), 8);
+        auto d_x = upload(x, stream);
+        const auto d_bias = upload(bias, stream);
+        kernels::add_bias(as<float>(d_x.data()), as<const float>(d_bias.data()), kRows, kCols, stream.get());
+        const std::vector<float> got = download<float>(d_x, x.size(), stream);
+        std::vector<float> want(x.size());
+        for (int64_t r = 0; r < kRows; ++r)
+            for (int64_t c = 0; c < kCols; ++c)
+                want[size_t(r * kCols + c)] = x[size_t(r * kCols + c)] + bias[size_t(c)];
+        CHECK(compare(got, want).bit_diffs == 0);
+    }
+    SUBCASE("the merge reorder is qwen3vl's 2x2 permute") {
+        constexpr int64_t kNx = 3, kNy = 2, kEmbd = 5; // a 6x4 patch grid
+        const int64_t n_raster = 4 * kNx * kNy;
+        std::vector<float> src(size_t(n_raster * kEmbd));
+        for (int64_t t = 0; t < n_raster; ++t)
+            for (int64_t c = 0; c < kEmbd; ++c)
+                src[size_t(t * kEmbd + c)] = float(t * 100 + c);
+        auto d_src = upload(src, stream);
+        auto d_dst = must(gpu::DeviceBuffer::create(0, src.size() * sizeof(float)));
+        kernels::patch_merge_reorder(as<const float>(d_src.data()), as<float>(d_dst.data()), kNx, kNy, kEmbd,
+                                     stream.get());
+        const std::vector<float> got = download<float>(d_dst, src.size(), stream);
+        std::vector<float> want(src.size());
+        for (int64_t i = 0; i < kNx * kNy; ++i) {
+            const int64_t tx = i % kNx, ty = i / kNx;
+            for (int64_t dy = 0; dy < 2; ++dy)
+                for (int64_t dx = 0; dx < 2; ++dx) {
+                    const int64_t dst_row = 4 * i + 2 * dy + dx;
+                    const int64_t src_row = (2 * ty + dy) * (2 * kNx) + 2 * tx + dx;
+                    for (int64_t c = 0; c < kEmbd; ++c)
+                        want[size_t(dst_row * kEmbd + c)] = src[size_t(src_row * kEmbd + c)];
+                }
+        }
+        CHECK(compare(got, want).bit_diffs == 0);
+        CHECK(got[0] == src[0]); // image token 0 takes the top-left patch first
+    }
+}
+
 TEST_CASE("vision position resize covers 1x1, odd grids and the identity") {
     gpu::set_device(0);
     must(kernels::init());
