@@ -21,8 +21,11 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
     runtime/p2p.cpp runtime/ple_hash.cpp runtime/row_store.cpp runtime/state.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/mtp_draft.cpp model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
-    model/vision/vision.cpp model/vision/vision_config.cpp model/vision/vision_weights.cpp
+    model/vision/vision.cpp model/vision/vision_config.cpp model/vision/vision_image.cpp model/vision/vision_weights.cpp
   DEPS base gguf gpu kernels runtime)
+# stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
+# own warnings don't fail the build.
+target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp engine/spec.cpp DEPS base gguf gpu kernels runtime model)
 automoe_module(text
   SOURCES text/chat_template.cpp text/qwen_output.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
