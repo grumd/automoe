@@ -6,8 +6,9 @@ Usage: python3 -I tools/fixtures/vision_block_ref.py DUMP_DIR MMPROJ [--grid=NxM
 DUMP_DIR is a vision_dump output that includes the block-0 intermediates: run vision_dump with
   --names '^(Qcur_rope-0|Kcur_rope-0|Vcur-0|kqv_out-0|attn_out-0|layer_out-0|inp_pos_emb|patch_bias)$'
 in addition to the default names. --grid defaults to the "grid NxM" line of DUMP_DIR/manifest.txt.
-MMPROJ is the projector those tensors came from; its F32/BF16/F16 tensors are read with gguf-py from
-$AUTOMOE_TEST_LLAMA_CPP/gguf-py.
+MMPROJ must be the BF16 projector: the reference's matmul inputs are rounded to bf16 as ggml's cuBLAS path does, which
+matches the BF16 file only (the F16 and Q8_0 files compute differently, see the reference doc). The tool reads the
+projector's F32/BF16/F16 tensors with gguf-py from $AUTOMOE_TEST_LLAMA_CPP/gguf-py.
 
 Reads nothing from automoe and shares no code with it. It answers two questions the parity test cannot:
 
@@ -50,11 +51,23 @@ def load_dump(path):
     return read, index
 
 
+_readers = {}
+
+
+def _reader(path):
+    if path not in _readers:
+        sys.path.insert(0, str(Path(os.environ['AUTOMOE_TEST_LLAMA_CPP']) / 'gguf-py'))
+        import gguf
+        _readers[path] = gguf.GGUFReader(str(path))
+    return _readers[path]
+
+
+def _reader_tensors(path):
+    return _reader(path).tensors
+
+
 def read_gguf(path):
-    sys.path.insert(0, str(Path(os.environ['AUTOMOE_TEST_LLAMA_CPP']) / 'gguf-py'))
-    import gguf
-    reader = gguf.GGUFReader(str(path))
-    by_name = {t.name: t for t in reader.tensors}
+    by_name = {t.name: t for t in _reader_tensors(path)}
 
     def tensor(name):
         t = by_name[name]
@@ -125,6 +138,10 @@ def main():
 
     dump, index = load_dump(dump_dir)
     tensor = read_gguf(mmproj)
+    qkv_type = next(t.tensor_type for t in _reader_tensors(mmproj) if t.name == 'v.blk.0.attn_qkv.weight')
+    if qkv_type != 30:  # GGML_TYPE_BF16
+        print(f'note: {mmproj.name} is not BF16 (attn_qkv type {qkv_type}); the bf16-rounded reference matches the '
+              'BF16 file only')
     x = dump('inp_pos_emb')
     heads, head_dim = 16, 72
     hidden = heads * head_dim

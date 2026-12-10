@@ -57,10 +57,11 @@ constexpr std::array<Projector, 3> kProjectors{{
 // (llama.cpp's MMQ takes Q8_0 at any K), which quantizes its activations to q8_1 where our tower keeps them F16 and
 // re-rounds the weights to F16. An fp32 tower cannot be closer to these dumps than the reference's own noise.
 //
-// Our patch stage is one F32 matmul over the F32-folded kernels, but the reference's conv is not: ggml_conv_2d hands
-// ggml_im2col F16 columns for these weight types and its F32 cuBLAS matmuls run with TF32 math, so even the patch
-// stage carries the reference's rounding (0066 measured 1.056e-3 for that oracle row with F16 kernels). It is still
-// within the task's 1e-3/2e-3/3e-3 bounds, so patch_bias and inp_pos_emb keep them. Every stage downstream of block
+// Our patch stage is one F32 matmul over the F32-folded kernels, but the reference's conv is not: ggml_conv_2d
+// im2cols to F16 for these patch kernels, and that im2col is the cuBLAS operand whose type sets the compute type, so
+// the reference's patch conv is F16 (CUBLAS_COMPUTE_16F, the F32 weights converted). Even the patch stage therefore
+// carries that F16 im2col + F16-compute rounding (0066 measured 1.056e-3 for that oracle row with F16 kernels). It is
+// still within the task's 1e-3/2e-3/3e-3 bounds, so patch_bias and inp_pos_emb keep them. Every stage downstream of block
 // 0's attention is compared with a measured envelope instead: the worst of the 31 stages and 5 images for that
 // projector, plus 30%, from the Outcome's tables (the final image_embd has its own, measured separately).
 // kernels_oracle is where the ops themselves are checked to 1e-6 against ggml.
