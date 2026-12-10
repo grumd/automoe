@@ -59,6 +59,12 @@ public:
     // After a plain W=1 decode step, move the residual history forward.
     void after_decode(int slot, std::span<const ModelRuntime> rts);
 
+    // After a plain W=1 decode step at position `p` (the token the trunk just consumed), move the residual history
+    // forward and run the MTP block over that token, so the chain stays at n_done. An n-gram round cannot rebuild
+    // a chain that is more than one position behind, so with n-gram drafts on, plain steps must not let it drift.
+    Status after_plain(int slot, int64_t p, std::span<const int32_t> tokens, std::span<const int32_t> pages,
+                       int state_slot, std::span<const ModelRuntime> rts);
+
     // After a verify step that committed `L` tokens from position `C`, move the residual history forward, clamp the
     // MTP KV, and fill the MTP KV for the tokens an n-gram round committed.
     Status after_verify(int slot, int L, int64_t C, std::span<const int32_t> tokens, std::span<const int32_t> drafts,
