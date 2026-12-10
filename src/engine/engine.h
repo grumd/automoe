@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
+#include "model/vision/vision_image.h"
 
 #include <array>
 #include <atomic>
@@ -17,6 +18,14 @@
 
 namespace am {
 
+// One image's place in a prompt: N = nx*ny cells starting at `first_token`. `embeddings` is filled by the engine
+// when the request is admitted (rank 0's device [N, n_embd] block); callers leave it null.
+struct ImageSpan {
+    int first_token = 0;
+    int n_tokens = 0;
+    const float* embeddings = nullptr;
+};
+
 // One generation request, as tokens: the engine sits below `text`, so the server tokenizes (ARCHITECTURE.md 3).
 struct Request {
     std::vector<int32_t> prompt;
@@ -28,6 +37,11 @@ struct Request {
     int64_t next_pos = -1;
     kernels::SamplingParams sampling; // the engine sets `step` to the position of each sampled token
     int max_tokens = 0;               // at least 1
+    // A request with images carries the preprocessed pixels and one span per image (in prompt order). The engine
+    // encodes them on rank 0 at admission and splices the embeddings into the prompt before the first text layer.
+    // Such a request has a prompt_positions table and skips the prefix cache.
+    std::vector<vision::Preprocessed> images;
+    std::vector<ImageSpan> image_spans;
     std::vector<int32_t> stop_tokens; // empty: run to max_tokens (ignore_eos)
 };
 
@@ -121,6 +135,7 @@ struct MemoryPlan {
     uint64_t states = 0;       // initial mapped state slot bytes inside elastic_pool
     uint64_t workspace = 0;    // step buffers, expert tables and scratch, sampler buffers
     uint64_t graphs = 0;       // the decode graphs (measured: free VRAM before and after their first capture)
+    uint64_t vision = 0;       // free VRAM headroom for image embedding buffers (allocated per request)
     uint64_t cache = 0;        // initial logical expert cache bytes inside elastic_pool
     uint64_t cache_mapped = 0; // initial mapped expert cache bytes inside elastic_pool
     uint64_t cache_floor = 0;
@@ -178,6 +193,8 @@ public:
     void stop();
 
     const MemoryPlan& memory_plan() const;
+    // Whether rank 0 loaded a vision projector (an image request without one is rejected by the server).
+    bool has_vision() const;
     ElasticSnapshot elastic_snapshot() const;
     // Thread-safe: switches between plain GPU-only decode (`nullopt`) and CPU-split decode (`share` in [0, 1]) on the
     // next decode step without re-capturing CUDA graphs.

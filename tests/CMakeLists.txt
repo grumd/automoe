@@ -75,6 +75,9 @@ automoe_test(server_e2e SOURCES server/server_e2e_test.cpp DEPS server LABELS gp
 target_compile_definitions(server_e2e PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # The test talks to the server with cpp-httplib's client.
 target_include_directories(server_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+automoe_test(server_vision_e2e SOURCES server/server_vision_e2e_test.cpp DEPS server LABELS gpu e2e)
+target_compile_definitions(server_vision_e2e PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_include_directories(server_vision_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 
 # End-to-end KLD evaluation runner: standalone binary, never adds flags to automoe.
 add_executable(automoe_kld kld/automoe_kld.cpp)

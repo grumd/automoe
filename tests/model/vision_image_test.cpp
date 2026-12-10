@@ -176,6 +176,13 @@ TEST_CASE("smart_resize clamps and half-even rounding") {
     }
 }
 
+TEST_CASE("a degenerate aspect ratio is rejected before the resize") {
+    // max_pixels bounds the area, not one side: this would target ~916,000 x 32 pixels.
+    auto pre = am::vision::preprocess(synthetic_image(200000, 1), PreprocessConfig{});
+    REQUIRE_FALSE(pre.ok());
+    CHECK(pre.error().message.find("per-side limit") != std::string::npos);
+}
+
 TEST_CASE("a solid 1x1 pixel stays constant through the upscale and is normalized per plane") {
     Image image;
     image.width = 1;

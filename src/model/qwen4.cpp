@@ -263,6 +263,14 @@ struct StepScratch {
     std::vector<gpu::Event> layer_events; // per-rank: A's layer l done, B's layer l waits
     std::optional<gpu::Event> pipeline_done; // B's stream, joined into the step stream
     std::vector<int64_t> ple_row_ids;
+    // Image rows to copy into the step's token embeddings after get_rows: prompt row dst_row <- image row src_row.
+    struct ImageCopy {
+        int64_t dst_row = 0;
+        int64_t src_row = 0;
+        int64_t n_rows = 0;
+        const float* embeddings = nullptr; // this rank's [n_tokens, n_embd] block
+    };
+    std::vector<ImageCopy> image_copies;
     uint64_t pipelined_steps = 0; // steps served by enqueue_pipelined (tests assert the schedule engaged)
 
     // Fence protecting pinned host buffers (meta_host, ple_raw) across back-to-back async calls
@@ -625,6 +633,7 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         return make_error("Qwen4::forward: plan.tokens is empty");
     if (plan.seqs.empty())
         return make_error("Qwen4::forward: plan.seqs is empty");
+    scratch.image_copies.clear();
 
     const int64_t T = int64_t(plan.tokens.size());
     const int64_t n_seqs = int64_t(plan.seqs.size());
@@ -670,6 +679,28 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             if (!sl.pool_positions.empty())
                 return make_error("Qwen4::forward: seq {} has pool positions without a position table", s_idx);
             max_position = std::max(max_position, sl.start_pos + sl.n_tokens);
+        }
+        if (!sl.images.empty()) {
+            if (sl.positions.empty())
+                return make_error("Qwen4::forward: seq {} has image embeddings without a position table", s_idx);
+            const int64_t image_start = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
+            const int64_t image_end = image_start + sl.n_tokens;
+            for (size_t k = 0; k < sl.images.size(); ++k) {
+                const ImageSlice& image = sl.images[k];
+                if (image.n_tokens <= 0 || image.first_token < 0 || image.embeddings[size_t(tp_rank)] == nullptr)
+                    return make_error("Qwen4::forward: seq {} image {} has {} rows at cell {} on rank {} (null "
+                                      "embeddings)",
+                                      s_idx, k, image.n_tokens, image.first_token, tp_rank);
+                if (k > 0 && sl.images[k - 1].first_token + sl.images[k - 1].n_tokens > image.first_token)
+                    return make_error("Qwen4::forward: seq {} images {} and {} overlap", s_idx, k - 1, k);
+                const int64_t begin = std::max(image.first_token, image_start);
+                const int64_t stop = std::min(image.first_token + image.n_tokens, image_end);
+                if (begin < stop)
+                    scratch.image_copies.push_back({.dst_row = sl.first_token + (begin - image_start),
+                                                    .src_row = begin - image.first_token,
+                                                    .n_rows = stop - begin,
+                                                    .embeddings = image.embeddings[size_t(tp_rank)]});
+            }
         }
         max_context = std::max(max_context, start_tok + sl.n_tokens);
         page_table_stride = std::max(page_table_stride, int64_t(sl.kv_pages.size()));
@@ -2232,6 +2263,20 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
     const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
     kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, meta.d_tokens,
                       meta.T, s.x, stream);
+    if (!impl_->scratch.image_copies.empty()) {
+        // Image tokens take the tower's embeddings instead of the token-embedding table rows, which were just
+        // gathered for every cell (the image_pad ids only feed PLE hashing). Each copy stays on the device.
+        if (dump_ptr != nullptr)
+            dump_ptr->write_f32("model.input_embed_tokens", s.x, {c.n_embd, meta.T, 1, 1}, stream);
+        for (const auto& copy : impl_->scratch.image_copies) {
+            if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)
+                return make_error("Qwen4::forward: image copy rows [{}, {}) -> [{}, {}) outside the step", copy.src_row,
+                                  copy.src_row + copy.n_rows, copy.dst_row, copy.dst_row + copy.n_rows);
+            gpu::copy_async(s.x + copy.dst_row * c.n_embd,
+                            copy.embeddings + copy.src_row * c.n_embd,
+                            size_t(copy.n_rows * c.n_embd) * sizeof(float), stream);
+        }
+    }
     if (dump_ptr != nullptr)
         dump_ptr->write_f32("model.input_embed", s.x, {c.n_embd, meta.T, 1, 1}, stream);
 

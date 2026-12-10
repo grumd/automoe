@@ -4,6 +4,7 @@
 // Copyright (c) 2023-2026 The ggml authors. Rewritten to build the template context directly.
 #include "text/chat_template.h"
 
+#include <algorithm>
 #include <exception>
 #include <minja/minja.hpp>
 
@@ -26,6 +27,25 @@ Json normalize_messages(const Json& messages) {
             if (it->is_string()) {
                 if (!it->get_ref<const std::string&>().empty())
                     content = *it;
+            } else if (std::ranges::any_of(*it, [](const Json& p) { return p.at("type") == "image_url"; })) {
+                // A message with media is flattened to one string with llama.cpp's marker, joined like
+                // common_chat_msg::to_json_oaicompat: a newline before a text part unless the previous part was a
+                // marker, and no newline around markers. The Qwen4 template renders a typed image part as a single
+                // <|image_pad|>; the server expands markers after rendering instead.
+                std::string text;
+                bool last_was_media = false;
+                for (const Json& p : *it) {
+                    if (p.at("type") == "image_url") {
+                        text += kMediaMarker;
+                        last_was_media = true;
+                        continue;
+                    }
+                    if (!last_was_media && !text.empty())
+                        text += '\n';
+                    text += p.at("text").get_ref<const std::string&>();
+                    last_was_media = false;
+                }
+                content = std::move(text);
             } else {
                 Json parts = Json::array();
                 for (const Json& p : *it)

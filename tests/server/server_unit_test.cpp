@@ -3,8 +3,12 @@
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
 #include "server/api.h"
+#include "text/chat_template.h"
+#include "text/tokenizer.h"
+#include "text/unicode.h"
 
 #include <doctest.h>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -118,6 +122,93 @@ TEST_CASE("request fields map to the template, the sampler and the reply") {
         CAPTURE(valid);
         CHECK(am::parse_chat_request(Json::parse(valid), defaults, 42).ok());
     }
+}
+
+TEST_CASE("image content parts are validated and collected in message order") {
+    const am::ChatRequest r = parse(R"({"messages": [
+        {"role": "user", "content": [
+          {"type": "text", "text": "first"},
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
+          {"type": "text", "text": "second"},
+          {"type": "image_url", "image_url": {"url": "/tmp/x.png"}}]},
+        {"role": "assistant", "content": "ok"},
+        {"role": "tool", "tool_call_id": "c", "content": [
+          {"type": "image_url", "image_url": {"url": "file:///tmp/y.jpg"}}]}]})");
+    CHECK(r.image_urls == std::vector<std::string>{"data:image/png;base64,AAAA", "/tmp/x.png", "file:///tmp/y.jpg"});
+    // The template body keeps the typed parts; the chat template flattens them at render time.
+    CHECK(r.template_body["messages"][0]["content"][1]["type"] == "image_url");
+
+    for (const char* role : {"system", "developer", "assistant"}) {
+        CAPTURE(role);
+        std::string param;
+        const am::Result<am::ChatRequest> bad = am::parse_chat_request(
+            Json::parse(std::format(R"({{"messages": [{{"role": "{}", "content": [
+                {{"type": "image_url", "image_url": {{"url": "/tmp/x.png"}}}}]}},
+                {{"role": "user", "content": "next"}}]}})", role)),
+            defaults, 42, &param);
+        CHECK_FALSE(bad.ok());
+        CHECK(param == "/messages/0/content/0");
+        CHECK(bad.error().message.find("user and tool") != std::string::npos);
+    }
+    for (const char* body : {R"({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]})",
+                             R"({"messages": [{"role": "user", "content": [{"type": "image_url",
+                                 "image_url": {"detail": "low"}}]}]})",
+                             R"({"messages": [{"role": "user", "content": [{"type": "image_url",
+                                 "image_url": {"url": ""}}]}]})"}) {
+        CAPTURE(body);
+        CHECK_FALSE(am::parse_chat_request(Json::parse(body), defaults, 42).ok());
+    }
+}
+
+TEST_CASE("an image marker expands to vision markers with IMROPE positions") {
+    am::test::TempDir dir;
+    enum : int32_t { VISION_START = 256, IMAGE_PAD, VISION_END, N_TOKENS };
+    std::vector<std::string> tokens;
+    for (int b = 0; b < 256; ++b)
+        tokens.emplace_back(am::unicode::byte_to_char(uint8_t(b)));
+    tokens.insert(tokens.end(), {"<|vision_start|>", "<|image_pad|>", "<|vision_end|>"});
+    std::vector<int32_t> types(N_TOKENS, 1);
+    for (int32_t id : {VISION_START, IMAGE_PAD, VISION_END})
+        types[size_t(id)] = 3;
+    am::test::GgufWriter w;
+    w.str("general.architecture", "test");
+    w.str("tokenizer.ggml.model", "gpt2");
+    w.str("tokenizer.ggml.pre", "qwen4");
+    w.str_array("tokenizer.ggml.tokens", tokens);
+    w.array("tokenizer.ggml.token_type", am::GgufType::I32, types);
+    w.str_array("tokenizer.ggml.merges", {});
+    w.u32("tokenizer.ggml.eos_token_id", VISION_END);
+    w.u32("tokenizer.ggml.bos_token_id", VISION_START);
+    w.str("tokenizer.chat_template", "{{ messages[0].content }}");
+    const std::string path = dir.file("vocab.gguf");
+    w.write(path);
+    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
+    const am::Tokenizer tokenizer = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tokenizer));
+
+    const am::ChatRequest request = parse(R"({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "/tmp/x.png"}}, {"type": "text", "text": "hi"}]}]})");
+    am::vision::Preprocessed image;
+    image.width = 64;
+    image.height = 96;
+    image.grid = {2, 3};
+    const std::vector<am::vision::Preprocessed> images{image};
+    const am::ImagePrompt prompt = must(am::build_image_prompt(request, tmpl, tokenizer, images));
+    CHECK(prompt.text == "<__media__>hi");
+    CHECK(prompt.tokens == std::vector<int32_t>{VISION_START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD,
+                                                IMAGE_PAD, VISION_END, 'h', 'i'});
+    REQUIRE(prompt.positions.size() == prompt.tokens.size());
+    CHECK(prompt.positions[0] == std::array<int32_t, 4>{0, 0, 0, 0});
+    // Rows are y, columns x, in the (t, y, x, z) tuple the engine stages.
+    CHECK(prompt.positions[1] == std::array<int32_t, 4>{1, 1, 1, 0});
+    CHECK(prompt.positions[2] == std::array<int32_t, 4>{1, 1, 2, 0});
+    CHECK(prompt.positions[3] == std::array<int32_t, 4>{1, 2, 1, 0});
+    CHECK(prompt.positions[7] == std::array<int32_t, 4>{4, 4, 4, 0}); // vision_end at p + 1 + max(nx, ny)
+    CHECK(prompt.positions[8] == std::array<int32_t, 4>{5, 5, 5, 0});
+    CHECK(prompt.next_pos == 7);
+    REQUIRE(prompt.image_spans.size() == 1);
+    CHECK(prompt.image_spans[0].first_token == 1);
+    CHECK(prompt.image_spans[0].n_tokens == 6);
 }
 
 TEST_CASE("tools and reasoning effort map as llama-server maps them") {

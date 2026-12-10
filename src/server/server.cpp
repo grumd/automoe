@@ -6,12 +6,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <format>
+#include <fstream>
 #include <httplib.h>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string_view>
 #include <thread>
 
 namespace am {
@@ -30,6 +34,97 @@ void send_error(httplib::Response& res, int status, std::string_view message, st
     res.set_content(error_json(message, status == 400 ? "invalid_request_error" : "server_error", param)
                         .dump(-1, ' ', false, Json::error_handler_t::replace),
                     "application/json");
+}
+
+int base64_value(char c) {
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A';
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+        return c - '0' + 52;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    return -1;
+}
+
+// Strict base64 for data: URLs. Padding is optional, but stray '=', whitespace or any other character is an error,
+// so a truncated or mangled data URL fails before an image decoder sees it.
+Result<std::vector<std::byte>> base64_decode(std::string_view text) {
+    size_t end = text.size();
+    size_t padding = 0;
+    while (end > 0 && text[end - 1] == '=' && padding < 3) {
+        --end;
+        ++padding;
+    }
+    for (size_t i = 0; i < end; ++i)
+        if (text[i] == '=')
+            return make_error("invalid base64 image data: '=' before the end");
+    if (padding > 2 || (padding > 0 && (end + padding) % 4 != 0))
+        return make_error("invalid base64 image data: bad padding");
+    if (end % 4 == 1)
+        return make_error("invalid base64 image data: truncated input");
+    std::vector<std::byte> out;
+    out.reserve(end / 4 * 3 + 2);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < end; ++i) {
+        const int v = base64_value(text[i]);
+        if (v < 0)
+            return make_error("invalid base64 image data: character '{}' at offset {}", text[i], i);
+        acc = (acc << 6) | uint32_t(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(std::byte((acc >> bits) & 0xff));
+        }
+    }
+    if (bits > 0 && (acc & ((1u << bits) - 1)) != 0)
+        return make_error("invalid base64 image data: non-zero padding bits");
+    return out;
+}
+
+// v1 image sources: data:image/<fmt>;base64,..., an absolute local path, or file:// with an absolute path.
+// HTTP(S) needs an SSRF/allowlist policy and is rejected with a clear error.
+Result<std::vector<std::byte>> read_image_url(std::string_view url) {
+    if (url.starts_with("http://") || url.starts_with("https://"))
+        return make_error("http(s) image URLs are not supported; use a data: URL, an absolute path or file://");
+    if (url.starts_with("data:")) {
+        const size_t comma = url.find(',');
+        if (comma == std::string_view::npos)
+            return make_error("invalid data: image URL: no ',' before the base64 payload");
+        const std::string_view header = url.substr(5, comma - 5);
+        if (!header.starts_with("image/") || !header.ends_with(";base64"))
+            return make_error("invalid data: image URL: expected data:image/<fmt>;base64, got 'data:{}'", header);
+        return base64_decode(url.substr(comma + 1));
+    }
+    std::string path;
+    if (url.starts_with("file://")) {
+        path = std::string(url.substr(7));
+        if (path.empty() || path.front() != '/')
+            return make_error("invalid file:// image URL: expected file:///<absolute path>");
+    } else if (!url.empty() && url.front() == '/') {
+        path = std::string(url);
+    } else {
+        return make_error("unsupported image URL '{}': use a data: URL, an absolute path or file://", url);
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return make_error("cannot open image file '{}'", path);
+    const std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad())
+        return make_error("cannot read image file '{}'", path);
+    std::vector<std::byte> bytes(data.size());
+    std::memcpy(bytes.data(), data.data(), data.size());
+    return bytes;
+}
+
+Result<vision::Preprocessed> preprocess_image(std::string_view url) {
+    AM_TRY(const std::vector<std::byte> bytes, read_image_url(url));
+    AM_TRY(const vision::Image image, vision::load(bytes));
+    return vision::preprocess(image, vision::PreprocessConfig{});
 }
 
 // One reply as it streams from the engine: the token channel, detokenization and the reply parser. HTTP thread.
@@ -144,21 +239,58 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
     if (!parsed)
         return send_error(res, 400, parsed.error().message, error_param);
     const ChatRequest& cr = parsed.value();
-    const Result<std::string> prompt = chat_template.apply(cr.template_body, true);
-    if (!prompt)
-        return send_error(res, 400, prompt.error().message);
-    std::vector<int32_t> ids = tokenizer.encode(prompt.value(), true);
+    if (!cr.image_urls.empty() && !engine.has_vision())
+        return send_error(res, 400, "model does not support image input");
+    std::vector<vision::Preprocessed> images;
+    std::string prompt_text;
+    std::vector<int32_t> ids;
+    std::vector<std::array<int32_t, 4>> positions;
+    std::vector<ImagePromptSpan> image_spans;
+    int64_t next_pos = -1;
+    if (cr.image_urls.empty()) {
+        const Result<std::string> prompt = chat_template.apply(cr.template_body, true);
+        if (!prompt)
+            return send_error(res, 400, prompt.error().message);
+        prompt_text = prompt.value();
+        ids = tokenizer.encode(prompt_text, true);
+    } else {
+        images.reserve(cr.image_urls.size());
+        for (size_t i = 0; i < cr.image_urls.size(); ++i) {
+            Result<vision::Preprocessed> image = preprocess_image(cr.image_urls[i]);
+            if (!image)
+                return send_error(res, 400, std::format("image {}: {}", i, image.error().message));
+            images.push_back(std::move(image).value());
+        }
+        Result<ImagePrompt> built = build_image_prompt(cr, chat_template, tokenizer, images);
+        if (!built)
+            return send_error(res, 400, built.error().message);
+        next_pos = built.value().next_pos;
+        prompt_text = std::move(built.value().text);
+        ids = std::move(built.value().tokens);
+        positions = std::move(built.value().positions);
+        image_spans = std::move(built.value().image_spans);
+    }
     const int context = engine.memory_plan().max_context;
     if (ids.size() > size_t(context))
         return send_error(res, 400,
                           std::format("the prompt has {} tokens, more than the {}-token context", ids.size(), context));
     const int prompt_tokens = int(ids.size());
     Request request{.prompt = std::move(ids),
+                    .prompt_positions = std::move(positions),
+                    .next_pos = next_pos,
                     .sampling = cr.sampling,
                     .max_tokens = cr.max_tokens.value_or(std::max(1, context - prompt_tokens)),
+                    .images = {},
+                    .image_spans = {},
                     .stop_tokens = cr.ignore_eos ? std::vector<int32_t>{} : tokenizer.end_of_generation()};
+    if (!images.empty()) {
+        request.images = std::move(images);
+        request.image_spans.reserve(image_spans.size());
+        for (const ImagePromptSpan& span : image_spans)
+            request.image_spans.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens});
+    }
     // The Qwen4 generation prompt ends inside <think> when thinking is on.
-    const bool reasoning_open = prompt.value().ends_with("<think>");
+    const bool reasoning_open = prompt_text.ends_with("<think>");
     auto reply = std::make_shared<Reply>(engine.submit(std::move(request)), tokenizer,
                                          ReplyStream(cr.stop, reasoning_open, cr.tools, id_seed));
     reply->id = std::move(id);

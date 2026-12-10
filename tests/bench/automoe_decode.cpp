@@ -62,7 +62,7 @@ int run_engine(const am::GgufModel& gguf, int device, const std::vector<int32_t>
     const am::MemoryPlan plan = engine.memory_plan();
     std::thread runner([&] { engine.run(); });
     const int64_t t_start = am::now_ns();
-    auto ch = engine.submit({.prompt = prompt, .sampling = {}, .max_tokens = n_gen, .stop_tokens = {}});
+    auto ch = engine.submit({.prompt = prompt, .sampling = {}, .max_tokens = n_gen, .images = {}, .image_spans = {}, .stop_tokens = {}});
     std::vector<int64_t> t_tok; // when each generated token reached this thread
     std::optional<am::Finish> finish;
     while (!finish) {

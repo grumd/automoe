@@ -316,6 +316,17 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
         CHECK(too_long.status == 400);
         CHECK(too_long.body["error"]["message"].get<std::string>().find("context") != std::string::npos);
 
+        // An image part without a projector is a 400 before the URL is read.
+        Json no_vision = ask("What is in this image?");
+        no_vision["messages"] = Json::array({{{"role", "user"},
+                                              {"content", Json::array({{{"type", "text"}, {"text", "What is this?"}},
+                                                                       {{"type", "image_url"},
+                                                                        {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}}});
+        const Reply without_mmproj = post(cli, no_vision);
+        CHECK(without_mmproj.status == 400);
+        CHECK(without_mmproj.body["error"]["message"].get<std::string>().find("does not support image input") !=
+              std::string::npos);
+
         // Malformed bodies that once threw past the validator: each is a 400 with an OpenAI error body.
         for (const char* body :
              {R"({"messages": [{"role": 5, "content": "x"}]})", R"({"messages": [{"role": null, "content": "x"}]})",

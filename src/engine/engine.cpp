@@ -13,6 +13,7 @@
 #include "kernels/kernels.h"
 #include "model/mtp_draft.h"
 #include "model/qwen4.h"
+#include "model/vision/vision.h"
 #include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
@@ -143,6 +144,16 @@ struct Pending {
     std::shared_ptr<Channel> channel;
 };
 
+// A request's images after the tower ran on rank 0: the persistent per-rank embedding blocks and the prompt spans
+// that point into them.
+struct EncodedImages {
+    std::vector<gpu::DeviceBuffer> buffers; // rank r's [total_rows, n_embd] block
+    std::vector<ImageSlice> slices;         // per-rank pointers into buffers
+    size_t rows = 0;
+    std::optional<gpu::Event> encode_start; // timing events on rank 0's stream, read after the first chunk
+    std::optional<gpu::Event> encode_end;
+};
+
 struct Sequence {
     uint64_t id = 0;
     std::shared_ptr<Channel> channel;
@@ -160,6 +171,13 @@ struct Sequence {
     int slot = -1;
     std::vector<int32_t> pages; // the page table: [0, cached_tokens) the cache's, then the sequence's own
     bool done = false;
+    // Image requests: the tower's embeddings, one [N, n_embd] block per rank, alive from admission until
+    // the last prefill chunk is enqueued. Decode steps never see them.
+    std::vector<gpu::DeviceBuffer> image_buffers;
+    std::vector<ImageSlice> image_slices;
+    size_t image_rows = 0; // rows held in the engine's vision headroom (image_buffers' capacity)
+    std::optional<gpu::Event> image_encode_start; // GPU encode time, reported after the first prefill chunk
+    std::optional<gpu::Event> image_encode_end;
     // Prefix cache (ARCHITECTURE.md 4). The sequence locks the node it resumed from (the cache's pages it
     // reads); at finish its tip goes to the cache and the node it resumed from retires.
     PrefixCache::Node* lock = nullptr;
@@ -302,6 +320,7 @@ struct Engine::Impl {
     int kv_step_pages = 0;
     int initial_kv_pages = 0;
     size_t cache_cap_bytes = 0; // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
+    size_t image_rows_in_use = 0; // rows of the per-GPU vision headroom held by admitted image requests
     std::string dump_dir;       // --debug dump: served steps only, not the warm-up
     // ple_ready and ple_ahead_buf outlive ple_rows so ~RowStore() joins I/O workers before freeing them.
     std::optional<gpu::Doorbell> ple_ready;
@@ -585,7 +604,9 @@ struct Engine::Impl {
     void finish(Sequence& s, FinishReason reason, std::string error = {});
     void take_token(Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const Sequence& s) const;
-    void admit(Pending p, PrefixCache::Match hit);
+    Status encode_images(const Request& request, EncodedImages& out);
+    void release_images(Sequence& s);
+    void admit(Pending p, PrefixCache::Match hit, EncodedImages images);
     void prefill_step(Sequence& s);
     void decode_step();
     void step();
@@ -1692,6 +1713,7 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         mtp->release(s.mtp_slot);
         s.mtp_slot = -1;
     }
+    release_images(s);
     s.done = true;
 }
 
@@ -1716,16 +1738,117 @@ kernels::SamplingParams Engine::Impl::sampling_of(const Sequence& s) const {
     return p;
 }
 
+// Encodes every image of a request once on rank 0, copies the blocks into one persistent per-rank buffer, and
+// records the prompt spans. Nothing here runs per decode step; the buffers stay alive until the last prefill chunk
+// is enqueued. Called on the engine thread between steps.
+Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
+    out = {};
+    if (request.images.empty())
+        return {};
+    if (!r0().model->has_vision())
+        return make_error("the model does not support image input");
+    if (request.images.size() != request.image_spans.size())
+        return make_error("{} images but {} image spans", request.images.size(), request.image_spans.size());
+
+    const int64_t n_embd = r0().model->config().n_embd;
+    size_t rows = 0;
+    for (size_t i = 0; i < request.images.size(); ++i) {
+        const ImageSpan& span = request.image_spans[i];
+        const int tokens = request.images[i].image_tokens();
+        if (span.n_tokens != tokens)
+            return make_error("image {} span has {} rows, the {}x{} grid has {}", i, span.n_tokens,
+                              request.images[i].grid.nx, request.images[i].grid.ny, tokens);
+        if (span.first_token < 0 || size_t(span.first_token) + size_t(span.n_tokens) > request.prompt.size())
+            return make_error("image {} span [{}, {}) is outside the {}-token prompt", i, span.first_token,
+                              span.first_token + span.n_tokens, request.prompt.size());
+        if (i > 0 && request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens > span.first_token)
+            return make_error("image spans {} and {} overlap", i - 1, i);
+        if (tokens <= 0 || size_t(tokens) > std::numeric_limits<size_t>::max() - rows)
+            return make_error("image {} has {} rows", i, tokens);
+        rows += size_t(tokens);
+    }
+    const size_t capacity = size_t(plan.max_seqs) * size_t(vision::kMaxImageTokens);
+    if (rows > capacity || image_rows_in_use > capacity - rows)
+        return make_error("image request needs {} embedding rows, {} of the {}-row vision headroom are free", rows,
+                          capacity - std::min(capacity, image_rows_in_use), capacity);
+    const size_t floats = rows * size_t(n_embd);
+    if (size_t(n_embd) <= 0 || (floats / size_t(n_embd) != rows) ||
+        floats > std::numeric_limits<size_t>::max() / sizeof(float))
+        return make_error("image embeddings of {} rows x {} columns overflow a byte count", rows, n_embd);
+    const size_t bytes = floats * sizeof(float);
+
+    gpu::set_device(device);
+    AM_TRY(gpu::Event encode_start, gpu::Event::create(device, /*timing=*/true));
+    encode_start.record(*ranks[0].stream);
+    AM_TRY(gpu::DeviceBuffer rank0, gpu::DeviceBuffer::create(device, bytes));
+    auto* dst = static_cast<float*>(rank0.data());
+    size_t at = 0;
+    out.slices.reserve(request.images.size());
+    for (size_t i = 0; i < request.images.size(); ++i) {
+        const ImageSpan& span = request.image_spans[i];
+        AM_TRY(const float* embeddings,
+               r0().model->encode_image(request.images[i], ranks[0].stream->get()));
+        gpu::copy_async(dst + at, embeddings, size_t(span.n_tokens) * size_t(n_embd) * sizeof(float),
+                        *ranks[0].stream);
+        out.slices.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens, .embeddings = {}});
+        out.slices.back().embeddings[0] = dst + at;
+        at += size_t(span.n_tokens) * size_t(n_embd);
+    }
+    out.buffers.push_back(std::move(rank0));
+    if (ranks.size() > 1) {
+        gpu::set_device(ranks[1].device);
+        AM_TRY(gpu::DeviceBuffer rank1, gpu::DeviceBuffer::create(ranks[1].device, bytes));
+        gpu::copy_peer_async(rank1.data(), ranks[1].device, out.buffers[0].data(), device, bytes,
+                             *ranks[0].stream);
+        AM_TRY(gpu::Event ready, gpu::Event::create(device, /*timing=*/false));
+        ready.record(*ranks[0].stream);
+        ready.make_wait(*ranks[1].stream);
+        for (ImageSlice& slice : out.slices)
+            slice.embeddings[1] = static_cast<const float*>(rank1.data()) +
+                                  (slice.embeddings[0] - static_cast<const float*>(out.buffers[0].data()));
+        out.buffers.push_back(std::move(rank1));
+        gpu::set_device(device);
+    }
+    AM_TRY(gpu::Event encode_end, gpu::Event::create(device, /*timing=*/true));
+    encode_end.record(*ranks[0].stream);
+    out.encode_start = std::move(encode_start);
+    out.encode_end = std::move(encode_end);
+    out.rows = rows;
+    log_info("vision: enqueued {} image(s), {} tokens, {:.1f} MiB per rank", out.slices.size(), rows,
+             double(bytes) / (1 << 20));
+    return {};
+}
+
+// Returns a sequence's image embedding rows to the vision headroom. Idempotent: the last prefill chunk releases
+// them, and finish() covers a request that is cancelled or fails before that.
+void Engine::Impl::release_images(Sequence& s) {
+    if (s.image_rows > 0) {
+        image_rows_in_use -= s.image_rows;
+        s.image_rows = 0;
+    }
+    s.image_slices.clear();
+    s.image_buffers.clear();
+    s.request.images.clear();
+}
+
 // A hit restores the cached snapshot into the live slot with a copy and starts the page table with the cached pages,
 // so prefill starts at P (ARCHITECTURE.md 4). Pages and a snapshot in RAM are copied back first (make_room made room
 // for the pages).
-void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
+void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images) {
     Sequence s;
     s.id = ++next_seq_id;
     s.channel = std::move(p.channel);
     s.tokens = std::move(p.request.prompt);
     s.n_prompt = int(s.tokens.size());
     s.request = std::move(p.request);
+    s.image_buffers = std::move(images.buffers);
+    s.image_slices = std::move(images.slices);
+    s.image_rows = images.rows;
+    s.image_encode_start = std::move(images.encode_start);
+    s.image_encode_end = std::move(images.encode_end);
+    image_rows_in_use += s.image_rows;
+    for (size_t i = 0; i < s.image_slices.size(); ++i)
+        s.request.image_spans[i].embeddings = s.image_slices[i].embeddings[0];
     s.prompt_positions = s.request.prompt_positions;
     s.gen_pos0 = s.request.next_pos;
     s.cache_this_request = s.prompt_positions.empty();
@@ -1772,6 +1895,8 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
         s.mtp_slot = mtp->acquire(hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
+    if (!s.image_slices.empty() && (use_mtp || use_ngram))
+        log_info("req {}: image request runs as plain decode, no MTP/n-gram drafts (position table)", s.id);
     running.push_back(std::move(s));
 }
 
@@ -1868,7 +1993,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .kv_pages = s.pages,
                        .ple_prev_tokens = predecessors(s, start, step_prev.data()),
                        .snapshot_slot = hook ? s.tip_slot : -1,
-                       .snapshot_tok = hook ? s.tip : -1}};
+                       .snapshot_tok = hook ? s.tip : -1,
+                       .images = s.image_slices}};
     const bool last = end_pos == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
     auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, prefetched_raw,
@@ -1888,6 +2014,16 @@ void Engine::Impl::prefill_step(Sequence& s) {
             log_warn("engine: could not write the logit dump to {}", logit_dump);
     }
     s.n_done += n;
+    if (s.image_encode_end && s.image_encode_start) {
+        log_info("req {}: vision encode {:.0f} ms for {} image tokens", s.id,
+                 s.image_encode_end->elapsed_ms_since(*s.image_encode_start), s.image_rows);
+        s.image_encode_start.reset();
+        s.image_encode_end.reset();
+    }
+    if (s.n_done == s.n_prompt && !s.image_buffers.empty()) {
+        // The last chunk's image copies are enqueued and the step is fenced: decode never carries image spans.
+        release_images(s);
+    }
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
     if (use_mtp && s.mtp_slot >= 0) {
         std::vector<ModelRuntime> rts = mtp_runtimes();
@@ -2517,6 +2653,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             ? align_up(size_t(m.prefill_max_tokens) * size_t(c.ple_n_heads()) * sizeof(int32_t))
             : 0;
     const size_t verify_scratch_bytes = m.verify_max_w > 1 ? size_t(m.verify_max_w) * state_bytes : 0;
+    // Free VRAM kept for the per-request image embedding buffers: each admitted sequence may hold the largest image's
+    // rows. They are allocated outside the elastic pool, so the plan must not map this headroom.
+    const bool has_vision = m.r0().model->has_vision();
+    const auto image_reserve_bytes = [&](int n) {
+        return has_vision ? size_t(n) * size_t(vision::kMaxImageTokens) * size_t(c.n_embd) * sizeof(float) : 0;
+    };
     const auto min_needed_for_seqs = [&](int n) -> int64_t {
         const int dec_tok = std::max(n, m.verify_max_w);
         const size_t steps = m.r0().model->step_bytes(m.decode_limits(n, est_max_context));
@@ -2526,7 +2668,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         size_t total = 0;
         if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, ple_iota_extra, &total) ||
             __builtin_add_overflow(total, sampler_bytes(n, m.verify_max_w, m.n_vocab), &total) ||
-            __builtin_add_overflow(total, verify_scratch_bytes, &total) || __builtin_add_overflow(total, ms, &total) ||
+            __builtin_add_overflow(total, verify_scratch_bytes, &total) ||
+            __builtin_add_overflow(total, image_reserve_bytes(n), &total) ||
+            __builtin_add_overflow(total, ms, &total) ||
             __builtin_add_overflow(total, elastic_min, &total) || total > size_t(std::numeric_limits<int64_t>::max()))
             return std::numeric_limits<int64_t>::max();
         return int64_t(total);
@@ -2763,7 +2907,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     // 6. Create the single elastic ChunkPool per GPU covering all remaining VRAM in the symmetric budget.
     // Tiered KV adds 20 graph nodes per decode/verify graph beyond the non-tiered warm-up graphs.
     const size_t tier_graph_pad = use_kv_tier ? (64ull << 20) : 0;
-    const size_t fixed_reserve = ceil_div(moe_scratch + ple_iota_extra + tier_vram_est + tier_graph_pad, unit) * unit;
+    const size_t image_reserve = image_reserve_bytes(cap);
+    plan.vision = image_reserve;
+    const size_t fixed_reserve =
+        ceil_div(moe_scratch + ple_iota_extra + tier_vram_est + tier_graph_pad + image_reserve, unit) * unit;
     const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
     const int64_t avail_for_pool =
         std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));
@@ -3105,6 +3252,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, workspace {:.0f} MiB, graphs {:.0f} MiB",
              gib(int64_t(plan.context)), gib(int64_t(plan.dense)), mib(int64_t(plan.workspace)),
              mib(int64_t(plan.graphs)));
+    if (plan.vision > 0)
+        log_info("memory plan: vision headroom {:.0f} MiB for image embedding buffers", mib(int64_t(plan.vision)));
     log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} x {} MiB, sized after {:.0f} ms warm-up): KV {:.2f} GiB "
              "mapped ({}/{} tokens), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
              "mapped ({}, floor {:.2f} GiB), {} chunks free",
@@ -3157,6 +3306,10 @@ const MemoryPlan& Engine::memory_plan() const {
     return impl_->plan;
 }
 
+bool Engine::has_vision() const {
+    return impl_->r0().model && impl_->r0().model->has_vision();
+}
+
 ElasticSnapshot Engine::elastic_snapshot() const {
     std::lock_guard lock(impl_->mu);
     return impl_->snapshot;
@@ -3204,6 +3357,27 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
     }
     if (request.next_pos > std::numeric_limits<int32_t>::max())
         return reject(std::format("next_pos is {}, beyond the int32 positions", request.next_pos));
+    if (request.images.empty() != request.image_spans.empty())
+        return reject(std::format("{} images but {} image spans", request.images.size(), request.image_spans.size()));
+    if (!request.images.empty()) {
+        if (!m.r0().model->has_vision())
+            return reject("the model does not support image input");
+        if (request.prompt_positions.empty())
+            return reject("an image request needs a prompt position table");
+        for (size_t i = 0; i < request.images.size(); ++i) {
+            const ImageSpan& span = request.image_spans[i];
+            const int tokens = request.images[i].image_tokens();
+            if (span.n_tokens != tokens)
+                return reject(std::format("image {} span has {} rows, the {}x{} grid has {}", i, span.n_tokens,
+                                          request.images[i].grid.nx, request.images[i].grid.ny, tokens));
+            if (span.first_token < 0 || size_t(span.first_token) + size_t(span.n_tokens) > request.prompt.size())
+                return reject(std::format("image {} span [{}, {}) is outside the {}-token prompt", i,
+                                          span.first_token, span.first_token + span.n_tokens, request.prompt.size()));
+            if (i > 0 && request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens >
+                             span.first_token)
+                return reject(std::format("image spans {} and {} overlap", i - 1, i));
+        }
+    }
     if (request.max_tokens < 1)
         return reject(std::format("max_tokens is {}, must be at least 1", request.max_tokens));
     {
@@ -3295,7 +3469,17 @@ void Engine::run() {
                 m.queue.push_front(std::move(cand));
                 break;
             }
-            m.admit(std::move(cand), std::move(hit));
+            EncodedImages images;
+            if (Status st = m.encode_images(cand.request, images); !st) {
+                if (m.cache)
+                    m.cache->release(hit.lock);
+                cand.channel->finish({.reason = FinishReason::Error,
+                                      .error = st.error().message,
+                                      .prompt_tokens = int(cand.request.prompt.size()),
+                                      .completion_tokens = 0});
+                continue;
+            }
+            m.admit(std::move(cand), std::move(hit), std::move(images));
         }
 
         for (Sequence& s : m.running)

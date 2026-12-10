@@ -1,8 +1,12 @@
 #include "server/api.h"
 
+#include "text/chat_template.h"
+#include "text/tokenizer.h"
+
 #include <algorithm>
 #include <climits>
 #include <format>
+#include <limits>
 #include <nlohmann/json-schema.hpp>
 
 namespace am {
@@ -35,12 +39,31 @@ constexpr std::string_view kChatRequestSchema = R"json({
               {
                 "type": "array",
                 "items": {
-                  "type": "object",
-                  "required": ["type", "text"],
-                  "properties": {
-                    "type": {"const": "text"},
-                    "text": {"type": "string"}
-                  }
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": ["type", "text"],
+                      "properties": {
+                        "type": {"const": "text"},
+                        "text": {"type": "string"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["type", "image_url"],
+                      "properties": {
+                        "type": {"const": "image_url"},
+                        "image_url": {
+                          "type": "object",
+                          "required": ["url"],
+                          "properties": {
+                            "url": {"type": "string"},
+                            "detail": {"type": ["string", "null"]}
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             ]
@@ -294,9 +317,39 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
         return make_error("{}: a final assistant message (continuing a reply) is not supported", ptr);
     }
 
+    // Images are inputs of user and tool turns only, collected in message order: the template renders one
+    // <__media__> marker per image and the server preprocesses each url.
+    std::vector<std::string> image_urls;
+    for (size_t mi = 0; mi < messages.size(); ++mi) {
+        const Json& message = messages[mi];
+        const auto content = message.find("content");
+        if (content == message.end() || !content->is_array())
+            continue;
+        const std::string role = message.at("role").get<std::string>();
+        for (size_t pi = 0; pi < content->size(); ++pi) {
+            const Json& part = (*content)[pi];
+            if (part.at("type") != "image_url")
+                continue;
+            const std::string ptr = std::format("/messages/{}/content/{}", mi, pi);
+            if (role != "user" && role != "tool") {
+                if (error_param)
+                    *error_param = ptr;
+                return make_error("{}: images are allowed only in user and tool messages", ptr);
+            }
+            std::string url = part.at("image_url").at("url").get<std::string>();
+            if (url.empty()) {
+                if (error_param)
+                    *error_param = ptr + "/image_url/url";
+                return make_error("{}/image_url/url: the image url is empty", ptr);
+            }
+            image_urls.push_back(std::move(url));
+        }
+    }
+
     ChatRequest r;
     r.sampling = defaults;
     r.sampling.seed = random_seed;
+    r.image_urls = std::move(image_urls);
 
     const std::string tool_choice =
         field(body, "tool_choice") ? body.at("tool_choice").get<std::string>() : std::string("auto");
@@ -361,6 +414,81 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
         }
     }
     return r;
+}
+
+Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
+                                       const Tokenizer& tokenizer,
+                                       const std::vector<vision::Preprocessed>& images) {
+    if (images.empty())
+        return make_error("build_image_prompt: no images");
+    if (request.image_urls.size() != images.size())
+        return make_error("build_image_prompt: {} image urls for {} images", request.image_urls.size(), images.size());
+    AM_TRY(const std::string rendered, chat_template.apply(request.template_body, true));
+    const std::optional<int32_t> vision_start = tokenizer.id_of("<|vision_start|>");
+    const std::optional<int32_t> image_pad = tokenizer.id_of("<|image_pad|>");
+    const std::optional<int32_t> vision_end = tokenizer.id_of("<|vision_end|>");
+    if (!vision_start || !image_pad || !vision_end)
+        return make_error("the tokenizer has no vision marker tokens");
+
+    // Split the rendered prompt at the media markers, as mtmd_tokenize does. A marker in the user's own text makes
+    // the count disagree with the images: reject rather than guessing which marker is real.
+    static constexpr std::string_view kMarker = "<__media__>";
+    std::vector<std::string_view> text;
+    for (size_t begin = 0;;) {
+        const size_t at = rendered.find(kMarker, begin);
+        if (at == std::string::npos) {
+            text.push_back(std::string_view(rendered).substr(begin));
+            break;
+        }
+        text.push_back(std::string_view(rendered).substr(begin, at - begin));
+        begin = at + kMarker.size();
+    }
+    if (text.size() - 1 != images.size())
+        return make_error("the rendered prompt has {} image markers for {} images", text.size() - 1, images.size());
+
+    ImagePrompt out;
+    out.text = rendered;
+    out.tokens.reserve(rendered.size());
+    int64_t position = 0;
+    const auto check_position = [&](int64_t p) -> Status {
+        if (p > std::numeric_limits<int32_t>::max())
+            return make_error("image prompt position {} overflows int32", p);
+        return {};
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        // Text keeps the scalar position in t, x and y (llama.cpp expands a token to [p, p, p, 0]); z is unused by
+        // this model's zero-width z section.
+        for (int32_t id : tokenizer.encode(text[i], true)) {
+            AM_CHECK(check_position(position));
+            out.tokens.push_back(id);
+            out.positions.push_back({int32_t(position), int32_t(position), int32_t(position), 0});
+            ++position;
+        }
+        if (i == images.size())
+            break;
+        const vision::Preprocessed& image = images[i];
+        const int nx = image.grid.nx;
+        const int ny = image.grid.ny;
+        if (nx <= 0 || ny <= 0)
+            return make_error("image {} has an empty {}x{} token grid", i, nx, ny);
+        AM_CHECK(check_position(position + std::max(nx, ny) + 1));
+        const int32_t p = int32_t(position);
+        out.image_spans.push_back({int(out.tokens.size()) + 1, nx * ny});
+        out.tokens.push_back(*vision_start);
+        out.positions.push_back({p, p, p, 0});
+        for (int row = 0; row < ny; ++row) {
+            for (int col = 0; col < nx; ++col) {
+                out.tokens.push_back(*image_pad);
+                out.positions.push_back({p + 1, p + 1 + row, p + 1 + col, 0});
+            }
+        }
+        const int32_t end = p + 1 + std::max(nx, ny);
+        out.tokens.push_back(*vision_end);
+        out.positions.push_back({end, end, end, 0});
+        position = int64_t(end) + 1;
+    }
+    out.next_pos = position;
+    return out;
 }
 
 ReplyStream::ReplyStream(std::vector<std::string> stop, bool reasoning_open, nlohmann::ordered_json tools,

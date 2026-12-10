@@ -36,6 +36,11 @@ struct Grid {
     int ny = 0;
 };
 
+// The largest resized width or height preprocess() accepts. max_pixels bounds the area but not a single side: a
+// 1-pixel-tall image can target millions of pixels wide, whose resize weights and tensor would be enormous, so a
+// degenerate aspect ratio is rejected before any allocation.
+constexpr int kMaxTargetSide = 65536;
+
 struct Preprocessed {
     int width = 0;  // the resized width, a multiple of patch * spatial_merge
     int height = 0; // the resized height

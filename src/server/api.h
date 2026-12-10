@@ -5,8 +5,10 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
+#include "model/vision/vision_image.h"
 #include "text/qwen_output.h"
 
+#include <array>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -25,6 +27,7 @@ kernels::SamplingParams sampling_defaults(const GgufModel& model);
 struct ChatRequest {
     nlohmann::ordered_json template_body; // for ChatTemplate::apply: messages, tools, chat_template_kwargs
     nlohmann::ordered_json tools;         // for the output parser; null when tool_choice is "none"
+    std::vector<std::string> image_urls;  // image content parts in message order (data:, absolute path or file://)
     std::string model;                    // echoed back; empty: the served model's id
     bool stream = false;
     bool include_usage = false;       // stream_options.include_usage
@@ -36,6 +39,27 @@ struct ChatRequest {
 
 // Compiles the chat request JSON Schema once at server start.
 void init_chat_request_schema();
+
+class ChatTemplate;
+class Tokenizer;
+
+// The prompt of a request whose messages contain images: the rendered chat text with one <__media__> marker per
+// image, the token ids with each marker expanded to <|vision_start|> + nx*ny <|image_pad|> + <|vision_end|>, their
+// IMROPE 4-tuples (t, y, x, z), and the position of the first generated token. `images` must be in marker order.
+struct ImagePromptSpan {
+    int first_token = 0; // prompt cell of the first <|image_pad|>
+    int n_tokens = 0;    // nx*ny
+};
+struct ImagePrompt {
+    std::string text;
+    std::vector<int32_t> tokens;
+    std::vector<std::array<int32_t, 4>> positions;
+    std::vector<ImagePromptSpan> image_spans;
+    int64_t next_pos = 0;
+};
+Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
+                                       const Tokenizer& tokenizer,
+                                       const std::vector<vision::Preprocessed>& images);
 
 // Validates the request body against the chat request JSON Schema and maps it to a ChatRequest. On
 // failure, the error message names the failing JSON pointer and rule; when error_param is non-null, it receives

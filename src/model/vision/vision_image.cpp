@@ -244,6 +244,9 @@ Result<Preprocessed> preprocess(const Image& image, const PreprocessConfig& conf
             return make_error("image std[{}] is zero", c);
 
     const TargetSize target = target_size(image.width, image.height, config);
+    if (target.width > kMaxTargetSide || target.height > kMaxTargetSide)
+        return make_error("image {}x{} would resize to {}x{}, over the {} pixel per-side limit", image.width,
+                          image.height, target.width, target.height, kMaxTargetSide);
     const std::vector<uint8_t> resized =
         resize_bicubic(image.rgb8, image.width, image.height, target.width, target.height);
 

@@ -8,6 +8,7 @@
 #include "runtime/p2p.h"
 #include "runtime/state.h"
 
+#include <array>
 #include <memory>
 #include <span>
 #include <vector>
@@ -18,6 +19,15 @@ namespace vision {
 class Model;
 struct Preprocessed;
 }
+
+// One image's embeddings in a prompt: prompt cells [first_token, first_token + n_tokens) receive rows
+// [0, n_tokens) of embeddings[rank], row-major [n_tokens, n_embd]. A prefill chunk that splits the image copies only
+// the rows it contains. The engine encodes on rank 0 and peer-copies the block to rank 1 in TP=2.
+struct ImageSlice {
+    int64_t first_token = 0;
+    int n_tokens = 0;
+    std::array<const float*, 2> embeddings{};
+};
 
 // One sequence's part of a step. Decode steps have n_tokens = 1 (or W when verifying a draft);
 // a prefill chunk is one sequence with many tokens (ARCHITECTURE.md section 5).
@@ -42,6 +52,9 @@ struct SeqSlice {
     // when unused.
     int snapshot_slot = -1;
     int64_t snapshot_tok = -1;
+    // Image embeddings to splice over this slice's token embeddings after the token-embedding gather (prefill only,
+    // and only with a position table). Empty for text.
+    std::span<const ImageSlice> images{};
 };
 
 struct StepPlan {

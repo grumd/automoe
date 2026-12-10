@@ -247,6 +247,27 @@ TEST_CASE("the chat template renders a normalized request") {
     CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(R"({"messages": []})"), false)) == "<s><0>1,2,3;;True");
 }
 
+TEST_CASE("messages with image parts flatten to llama.cpp's media marker") {
+    am::test::TempDir dir;
+    const am::GgufModel model = vocab_model(dir, with_template("{{ messages[0].content }}"));
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+    const auto render = [&](const char* content) {
+        const nlohmann::ordered_json body =
+            nlohmann::ordered_json::parse(std::string(R"({"messages": [{"role": "user", "content": )") + content +
+                                                    "}]}");
+        return must(tmpl.apply(body, false));
+    };
+    CHECK(render(R"([{"type": "text", "text": "a"},
+                     {"type": "image_url", "image_url": {"url": "/tmp/x.png"}},
+                     {"type": "text", "text": "b"}])") == "a<__media__>b");
+    CHECK(render(R"([{"type": "image_url", "image_url": {"url": "/tmp/x.png"}},
+                     {"type": "text", "text": "b"}])") == "<__media__>b");
+    CHECK(render(R"([{"type": "text", "text": "a"},
+                     {"type": "image_url", "image_url": {"url": "/tmp/x.png"}}])") == "a<__media__>");
+    CHECK(render(R"([{"type": "image_url", "image_url": {"url": "/tmp/x.png"}}])") == "<__media__>");
+}
+
 TEST_CASE("chat template errors come back as errors") {
     am::test::TempDir dir;
     const am::GgufModel model = vocab_model(dir, with_template("{{ raise_exception('no ' ~ messages[0].role) }}"));

@@ -10,6 +10,10 @@
 
 namespace am {
 
+// llama.cpp mtmd's media marker: an image content part becomes this text, which the server replaces with the vision
+// marker tokens after rendering.
+inline constexpr std::string_view kMediaMarker = "<__media__>";
+
 // The Jinja chat template stored in the GGUF (tokenizer.chat_template), compiled once with minja.
 class ChatTemplate {
 public:
