@@ -65,10 +65,10 @@ void rope_vision(const float* x, const int32_t* positions, float* out, int64_t n
 
 // Full, non-causal attention within one image: out[t, h, :] = softmax_j(q[t,h,:] . k[j,h,:] * scale) v[j,h,:] over all
 // n_tokens keys, for the contiguous q/k/v/out [n_tokens, n_heads, head_dim]. No mask, no [n_tokens, n_tokens] scores:
-// each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats, at most 48 KB: key_tile is 64
-// for head_dim 72) and every warp runs the online softmax of a few queries in registers, merging each tile's partial
-// (max, sum, weighted V) into the running one. head_dim must be positive and at most 128; scale <= 0 means
-// 1 / sqrt(head_dim). Needs no workspace and makes no host call, so it is CUDA-graph capturable.
+// each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of slack, at most
+// 48 KB: key_tile is 64 for head_dim 72) and every warp runs the online softmax of a few queries in registers,
+// merging each tile's partial (max, sum, weighted V) into the running one. head_dim must be positive and at most 128;
+// scale <= 0 means 1 / sqrt(head_dim). Needs no workspace and makes no host call, so it is CUDA-graph capturable.
 constexpr int64_t kAttentionMaxHeadDim = 128;
 void attention_dense(const float* q, const float* k, const float* v, float* out, int64_t n_tokens, int64_t n_heads,
                      int64_t head_dim, float scale, cudaStream_t stream);

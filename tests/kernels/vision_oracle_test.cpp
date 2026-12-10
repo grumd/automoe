@@ -278,6 +278,7 @@ TEST_CASE("vision layer_norm and tanh GELU match ggml") {
             const Err e = compare(download<float>(d_out, x.size(), dev.stream), want);
             summary.add("gelu_tanh", e);
             CHECK(e.rel_rms <= 1e-6);
+            CHECK(e.bit_diffs == 0); // the same formula, libdevice tanhf and fast-math flags as ggml's kernel
         }
     }
     summary.print();
@@ -441,15 +442,15 @@ TEST_CASE("vision position-embedding resize matches an fp64 reference") {
     struct Case {
         int64_t grid, nx, ny, n_embd;
     };
-    for (const Case c : {Case{48, 36, 36, 1152}, {48, 7, 13, 1152}, {48, 1, 1, 1152}, {48, 3, 1, 64},
-                         {48, 48, 48, 64}}) {
+    for (const Case c :
+         {Case{48, 36, 36, 1152}, {48, 7, 13, 1152}, {48, 1, 1, 1152}, {48, 3, 1, 64}, {48, 48, 48, 64}}) {
         CAPTURE(c.nx);
         CAPTURE(c.ny);
         const std::vector<float> pos = test::random_floats(size_t(c.grid * c.grid * c.n_embd), uint64_t(c.n_embd));
         auto d_pos = upload(pos, dev.stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(c.nx * c.ny * c.n_embd) * sizeof(float)));
-        kernels::position_embed_resize(test::as<float>(d_pos.data()), test::as<float>(d_out.data()), c.grid, c.nx,
-                                       c.ny, c.n_embd, dev.stream.get());
+        kernels::position_embed_resize(test::as<float>(d_pos.data()), test::as<float>(d_out.data()), c.grid, c.nx, c.ny,
+                                       c.n_embd, dev.stream.get());
         const std::vector<float> got = download<float>(d_out, size_t(c.nx * c.ny * c.n_embd), dev.stream);
         const Err e = compare(got, pos_resize_ref(pos, c.grid, c.nx, c.ny, c.n_embd));
         summary.add("pos_resize fp64", e);
@@ -483,16 +484,15 @@ TEST_CASE("vision dense attention matches an fp64 reference") {
             auto d_v = upload(v, dev.stream);
             auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
             kernels::attention_dense(test::as<float>(d_q.data()), test::as<float>(d_k.data()),
-                                     test::as<float>(d_v.data()), test::as<float>(d_out.data()), c.n_tokens,
-                                     c.n_heads, c.head_dim, scale, dev.stream.get());
+                                     test::as<float>(d_v.data()), test::as<float>(d_out.data()), c.n_tokens, c.n_heads,
+                                     c.head_dim, scale, dev.stream.get());
             const std::vector<float> got = download<float>(d_out, q.size(), dev.stream);
             std::vector<float> want(q.size());
             for (int64_t t = 0; t < c.n_tokens; ++t)
                 for (int64_t h = 0; h < c.n_heads; ++h) {
-                    const std::vector<float> row = attention_row_ref(q, k, v, c.n_heads, c.head_dim, t, h,
-                                                                     scale, c.n_tokens);
-                    std::copy(row.begin(), row.end(),
-                              want.begin() + std::ptrdiff_t((t * c.n_heads + h) * c.head_dim));
+                    const std::vector<float> row =
+                        attention_row_ref(q, k, v, c.n_heads, c.head_dim, t, h, scale, c.n_tokens);
+                    std::copy(row.begin(), row.end(), want.begin() + std::ptrdiff_t((t * c.n_heads + h) * c.head_dim));
                 }
             const Err e = compare(got, want);
             summary.add("attention fp64", e);
@@ -511,9 +511,9 @@ TEST_CASE("vision dense attention matches an fp64 reference") {
         auto d_k = upload(k, dev.stream);
         auto d_v = upload(v, dev.stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
-        kernels::attention_dense(test::as<float>(d_q.data()), test::as<float>(d_k.data()),
-                                 test::as<float>(d_v.data()), test::as<float>(d_out.data()), c.n_tokens, c.n_heads,
-                                 c.head_dim, scale, dev.stream.get());
+        kernels::attention_dense(test::as<float>(d_q.data()), test::as<float>(d_k.data()), test::as<float>(d_v.data()),
+                                 test::as<float>(d_out.data()), c.n_tokens, c.n_heads, c.head_dim, scale,
+                                 dev.stream.get());
         const std::vector<float> got = download<float>(d_out, q.size(), dev.stream);
         std::vector<float> want(q.size());
         for (int64_t t = 0; t < c.n_tokens; ++t)
@@ -538,9 +538,9 @@ TEST_CASE("vision dense attention matches an fp64 reference") {
         auto d_v = upload(v, dev.stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
         const auto t0 = std::chrono::steady_clock::now();
-        kernels::attention_dense(test::as<float>(d_q.data()), test::as<float>(d_k.data()),
-                                 test::as<float>(d_v.data()), test::as<float>(d_out.data()), c.n_tokens, c.n_heads,
-                                 c.head_dim, scale, dev.stream.get());
+        kernels::attention_dense(test::as<float>(d_q.data()), test::as<float>(d_k.data()), test::as<float>(d_v.data()),
+                                 test::as<float>(d_out.data()), c.n_tokens, c.n_heads, c.head_dim, scale,
+                                 dev.stream.get());
         const std::vector<float> got = download<float>(d_out, q.size(), dev.stream);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("[oracle] attention 16224 x 16 x 72: %.1f ms, no workspace, no host sync\n", seconds * 1e3);
@@ -609,10 +609,8 @@ TEST_CASE("F16 float matmul matches ggml mul_mat") {
             const Err e = compare(got, want);
             summary.add("f16 matmul fp32 acc", e);
             CHECK(e.rel_rms <= 2e-3);
-            const std::vector<float> want_acc16 =
-                oracle::run(in, [](ggml_context* ctx, std::span<ggml_tensor* const> t) {
-                    return ggml_mul_mat(ctx, t[0], t[1]);
-                });
+            const std::vector<float> want_acc16 = oracle::run(
+                in, [](ggml_context* ctx, std::span<ggml_tensor* const> t) { return ggml_mul_mat(ctx, t[0], t[1]); });
             summary.add("f16 matmul ggml f16 acc", compare(got, want_acc16));
         }
     }

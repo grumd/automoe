@@ -48,7 +48,7 @@ int block_of(std::string_view name) {
 
 enum class Role {
     F32,    // F32 only: vectors (norm gammas, biases), and the router, which shares a matmul with a vector
-    Matrix, // a matmul weight: a type with GPU matmul kernels (quantized, F32 or BF16)
+    Matrix, // a matmul weight: a type with GPU matmul kernels (quantized, F32, F16 or BF16)
     Conv,   // a depthwise conv weight (ssm_conv1d, ple_conv1d): F32, F16 or BF16; F16 has no matmul
     Rows,   // gathered by row (token embeddings): a type get_rows handles
 };

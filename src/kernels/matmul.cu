@@ -323,8 +323,8 @@ Status init() {
     AM_CHECK(qsa_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
-        log_info("kernels: crossovers (measured): float GEMM {} tokens, BF16 tensor cores {} tokens, QSA attention {} "
-                 "tokens",
+        log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens, QSA attention "
+                 "{} tokens",
                  kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, kQsaAttendTcMinTokens);
     });
     return {};

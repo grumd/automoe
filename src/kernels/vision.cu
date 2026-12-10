@@ -156,8 +156,7 @@ __global__ void k_add_bias(float* __restrict__ out, const float* __restrict__ bi
 // Both divisions are IEEE even under -use_fast_math: the compiler's fast reciprocal would make an identity resize
 // (out == in) land a few ulp off the source instead of exactly on it.
 __device__ __forceinline__ void resize_axis(int i, int out, int in, int& i0, int& i1, float& f) {
-    const float sf = out > 1 && in > 1 ? __fdiv_rn(float(out - 1), float(in - 1))
-                                       : __fdiv_rn(float(out), float(in));
+    const float sf = out > 1 && in > 1 ? __fdiv_rn(float(out - 1), float(in - 1)) : __fdiv_rn(float(out), float(in));
     const float v = __fdiv_rn(float(i), sf);
     int64_t v0 = int64_t(floorf(v));
     int64_t v1 = v0 + 1;
@@ -252,8 +251,14 @@ __global__ void k_attention_dense(const float* __restrict__ q, const float* __re
     extern __shared__ float smem[];
     float* const sk = smem;                                // [key_tile][head_dim]
     float* const sv = smem + int64_t(key_tile) * head_dim; // [key_tile][head_dim]
-    for (int i = tid; i < kAttnSlack; i += WARP_SIZE * kAttnWarps)
-        sv[int64_t(key_tile) * head_dim + i] = 0.0f;
+    // Zero the staging buffer once per block. A lane of the last slot reads up to 31 floats past its row, i.e. into
+    // the next row, and every tile but the last stages all of its rows -- but a first tile that is already partial
+    // (fewer tokens than key_tile, e.g. a 96x96 image's 36 patches) would read a row no launch here wrote, which may
+    // hold -inf or NaN left by the previous kernel on this SM. Wiping those bytes keeps the read finite; the lanes
+    // carry a zero q, so it adds nothing to the score.
+    for (int i = tid; i < 2 * key_tile * head_dim + kAttnSlack; i += WARP_SIZE * kAttnWarps)
+        smem[i] = 0.0f;
+    __syncthreads();
 
     float qv[QW][NSLOTS];
     float m[QW], l[QW], acc[QW][NSLOTS];
@@ -483,20 +488,20 @@ void attention_dense(const float* q, const float* k, const float* v, float* out,
     const int slots = int((head_dim + WARP_SIZE - 1) / WARP_SIZE);
     switch (slots) {
     case 1:
-        k_attention_dense<1><<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim),
-                                                            kt, scale);
+        k_attention_dense<1>
+            <<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim), kt, scale);
         break;
     case 2:
-        k_attention_dense<2><<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim),
-                                                            kt, scale);
+        k_attention_dense<2>
+            <<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim), kt, scale);
         break;
     case 3:
-        k_attention_dense<3><<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim),
-                                                            kt, scale);
+        k_attention_dense<3>
+            <<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim), kt, scale);
         break;
     case 4:
-        k_attention_dense<4><<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim),
-                                                            kt, scale);
+        k_attention_dense<4>
+            <<<grid, block, smem, stream>>>(q, k, v, out, int(n_tokens), int(n_heads), int(head_dim), kt, scale);
         break;
     default:
         fatal("attention_dense: head_dim {} needs more slots than compiled", head_dim);

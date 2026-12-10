@@ -80,8 +80,7 @@ float from_f16(uint16_t b) {
 
 // Row (t, h) of full attention in fp64 over n_keys keys (columns of q/k/v are [n_tokens][n_heads][head_dim]).
 std::vector<float> attention_row(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
-                                 int64_t n_heads, int64_t head_dim, int64_t t, int64_t h, float scale,
-                                 int64_t n_keys) {
+                                 int64_t n_heads, int64_t head_dim, int64_t t, int64_t h, float scale, int64_t n_keys) {
     std::vector<double> scores(static_cast<size_t>(n_keys));
     double mx = -1e300;
     for (int64_t j = 0; j < n_keys; ++j) {
@@ -107,6 +106,9 @@ std::vector<float> attention_row(const std::vector<float>& q, const std::vector<
 }
 
 } // namespace
+
+// vision_test.cu: fills the dynamic shared memory of every SM with -inf/NaN.
+void poison_vision_shared(int blocks, cudaStream_t stream);
 
 TEST_CASE("vision kernels handle zero tokens cleanly") {
     gpu::set_device(0);
@@ -163,8 +165,8 @@ TEST_CASE("vision layer_norm and GELU cover the edge shapes and run in place") {
             std::transform(want.begin(), want.end(), ref.begin(), [](double v) { return float(v); });
             auto d_x2 = upload(x, stream);
             auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
-            kernels::layer_norm(as<float>(d_x2.data()), as<float>(d_w.data()), nullptr, as<float>(d_out.data()),
-                                n_rows, n_cols, 1e-6f, stream.get());
+            kernels::layer_norm(as<float>(d_x2.data()), as<float>(d_w.data()), nullptr, as<float>(d_out.data()), n_rows,
+                                n_cols, 1e-6f, stream.get());
             CHECK(compare(download<float>(d_out, x.size(), stream), ref).rel_rms <= 1e-6);
         }
     }
@@ -207,8 +209,8 @@ TEST_CASE("vision patch embed covers one token, short patches and chunk boundari
         auto d_w0 = upload(w0, stream);
         auto d_w1 = upload(w1, stream);
         auto d_fold = must(gpu::DeviceBuffer::create(0, size_t(n_in * c.n_out) * sizeof(float)));
-        kernels::patch_embed_fold(QuantType::F32, d_w0.data(), d_w1.data(), as<float>(d_fold.data()), c.n_out,
-                                  c.patch, stream.get());
+        kernels::patch_embed_fold(QuantType::F32, d_w0.data(), d_w1.data(), as<float>(d_fold.data()), c.n_out, c.patch,
+                                  stream.get());
         auto d_raw = upload(raw, stream);
         auto d_bias = upload(bias, stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * c.n_out) * sizeof(float)));
@@ -304,8 +306,8 @@ TEST_CASE("vision RoPE covers one token, one head and in place") {
         }
         auto d_x = upload(x, stream);
         auto d_pos = upload(pos, stream);
-        kernels::rope_vision(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_x.data()), n_tokens,
-                             n_heads, head_dim, rope_dims, section_y, 10000.0f, stream.get()); // in place
+        kernels::rope_vision(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_x.data()), n_tokens, n_heads,
+                             head_dim, rope_dims, section_y, 10000.0f, stream.get()); // in place
         const std::vector<float> got = download<float>(d_x, x.size(), stream);
 
         const auto theta_scale = std::pow(10000.0f, -2.0f / float(rope_dims));
@@ -314,9 +316,8 @@ TEST_CASE("vision RoPE covers one token, one head and in place") {
                 for (int64_t p = 0; p < rope_dims; ++p) {
                     const int sector = int(p % rope_dims);
                     const int exponent = sector < int(section_y) ? sector : sector - int(section_y);
-                    const float theta =
-                        float(sector < int(section_y) ? pos[size_t(t)] : pos[size_t(n_tokens + t)]) *
-                        std::pow(theta_scale, float(exponent));
+                    const float theta = float(sector < int(section_y) ? pos[size_t(t)] : pos[size_t(n_tokens + t)]) *
+                                        std::pow(theta_scale, float(exponent));
                     const double c = std::cos(double(theta)), s = std::sin(double(theta));
                     const size_t i = size_t((t * n_heads + h) * head_dim + p);
                     const size_t j = i + size_t(rope_dims);
@@ -349,8 +350,7 @@ TEST_CASE("vision attention covers one token, one head, odd token counts and 128
         std::vector<float> want(q.size());
         for (int64_t t = 0; t < c.n_tokens; ++t)
             for (int64_t h = 0; h < c.n_heads; ++h) {
-                const std::vector<float> row =
-                    attention_row(q, k, v, c.n_heads, c.head_dim, t, h, scale, c.n_tokens);
+                const std::vector<float> row = attention_row(q, k, v, c.n_heads, c.head_dim, t, h, scale, c.n_tokens);
                 std::copy(row.begin(), row.end(), want.begin() + std::ptrdiff_t((t * c.n_heads + h) * c.head_dim));
             }
         const Err e = compare(got, want);
@@ -358,6 +358,50 @@ TEST_CASE("vision attention covers one token, one head, odd token counts and 128
         if (c.n_tokens == 1) {
             // One key: the softmax weight is 1, so a one-token image's attention output is exactly V.
             CHECK(compare(got, v).bit_diffs == 0);
+        }
+    }
+}
+
+TEST_CASE("vision attention ignores stale shared memory on a partial first tile") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    // The staging writes only the rows of the current tile. 36 tokens are one partial 64-row tile (the smallest
+    // 96x96 image is 6x6 patches), so the rows behind the last staged one are whatever the previous launch left in
+    // shared memory; poison it with -inf/NaN first and the result must not change.
+    const int blocks = 4 * gpu::current_device_info().sm_count;
+    for (const auto [n_tokens, n_heads] : {std::pair<int64_t, int64_t>{36, 16}, {36, 1}, {100, 2}, {64, 2}}) {
+        for (const int64_t head_dim : {int64_t(72), int64_t(64)}) {
+            INFO("tokens ", n_tokens, " heads ", n_heads, " dim ", head_dim);
+            const float scale = 1.0f / std::sqrt(float(head_dim));
+            const std::vector<float> q = random_floats(size_t(n_tokens * n_heads * head_dim), 71);
+            const std::vector<float> k = random_floats(size_t(n_tokens * n_heads * head_dim), 72);
+            const std::vector<float> v = random_floats(size_t(n_tokens * n_heads * head_dim), 73);
+            auto d_q = upload(q, stream);
+            auto d_k = upload(k, stream);
+            auto d_v = upload(v, stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
+            const auto run = [&] {
+                kernels::attention_dense(as<float>(d_q.data()), as<float>(d_k.data()), as<float>(d_v.data()),
+                                         as<float>(d_out.data()), n_tokens, n_heads, head_dim, scale, stream.get());
+                return download<float>(d_out, q.size(), stream);
+            };
+            const std::vector<float> clean = run();
+            poison_vision_shared(blocks, stream.get());
+            const std::vector<float> poisoned = run();
+            poison_vision_shared(blocks, stream.get());
+
+            CHECK(std::all_of(clean.begin(), clean.end(), [](float x) { return std::isfinite(x); }));
+            CHECK(std::all_of(poisoned.begin(), poisoned.end(), [](float x) { return std::isfinite(x); }));
+            CHECK(poisoned == clean);
+            for (int64_t t = 0; t < n_tokens; t += std::max<int64_t>(1, n_tokens / 5))
+                for (int64_t h = 0; h < n_heads; ++h) {
+                    const std::vector<float> row = attention_row(q, k, v, n_heads, head_dim, t, h, scale, n_tokens);
+                    const std::vector<float> slice(poisoned.begin() + std::ptrdiff_t((t * n_heads + h) * head_dim),
+                                                   poisoned.begin() + std::ptrdiff_t((t * n_heads + h + 1) * head_dim));
+                    INFO("token ", t, " head ", h);
+                    CHECK(compare(slice, row).rel_rms <= 1e-6);
+                }
         }
     }
 }
@@ -382,8 +426,7 @@ TEST_CASE("vision attention at the largest image's shape stays workspace-free an
     kernels::attention_dense(as<float>(d_q.data()), as<float>(d_k.data()), as<float>(d_v.data()),
                              as<float>(d_out.data()), kTokens, kHeads, kDim, scale, stream.get());
     const std::vector<float> got = download<float>(d_out, q.size(), stream);
-    const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[attention] %lld tokens x %lld head x %lld: %.1f ms, no workspace\n", (long long)kTokens,
                 (long long)kHeads, (long long)kDim, ms);
     CHECK(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }));

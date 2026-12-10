@@ -53,8 +53,8 @@ Status init();
 // Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
-// Whether matmul_ids takes `type`: the quantized types of gpu_supports, not F32 or BF16. Expert banks are checked
-// with this.
+// Whether matmul_ids takes `type`: the quantized types of gpu_supports, not F32, F16 or BF16. Expert banks are
+// checked with this.
 bool gpu_supports_ids(QuantType type);
 
 // Contracts of the matmuls (violations call fatal() where checked):
