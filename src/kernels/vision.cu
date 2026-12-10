@@ -149,6 +149,18 @@ __global__ void k_add_bias(float* __restrict__ out, const float* __restrict__ bi
         out[t * n_cols + o] += bias[o];
 }
 
+__global__ void k_patch_merge_reorder(const float* __restrict__ src, float* __restrict__ dst, int64_t nx,
+                                     int64_t n_embd) {
+    const int64_t t = blockIdx.x; // destination row: image token t/4, sub-patch (dx, dy) = (t&1, (t>>1)&1)
+    const int64_t i = t >> 2;
+    const int64_t tx = i % nx, ty = i / nx;
+    const int64_t r = (2 * ty + ((t >> 1) & 1)) * (2 * nx) + 2 * tx + (t & 1);
+    const float* s = src + r * n_embd;
+    float* d = dst + t * n_embd;
+    for (int64_t c = threadIdx.x; c < n_embd; c += blockDim.x)
+        d[c] = s[c];
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // learned position-embedding resize (bilinear, align corners)
 
@@ -389,6 +401,25 @@ void gelu_tanh(const float* x, float* out, int64_t n, cudaStream_t stream) {
         k_gelu_scalar<<<unsigned(blocks), kBlockSize, 0, stream>>>(x, out, n);
     }
     gpu::check_last_error("gelu_tanh");
+}
+
+void add_bias(float* out, const float* bias, int64_t n_rows, int64_t n_cols, cudaStream_t stream) {
+    if (n_rows <= 0 || n_cols <= 0)
+        return;
+    if (n_cols > INT32_MAX)
+        fatal("add_bias: invalid n_cols {}", n_cols);
+    const dim3 grid(unsigned(n_rows), unsigned((n_cols + kBlockSize - 1) / kBlockSize), 1);
+    k_add_bias<<<grid, kBlockSize, 0, stream>>>(out, bias, n_cols);
+    gpu::check_last_error("add_bias");
+}
+
+void patch_merge_reorder(const float* src, float* dst, int64_t nx, int64_t ny, int64_t n_embd, cudaStream_t stream) {
+    if (nx <= 0 || ny <= 0 || n_embd <= 0)
+        return;
+    if (n_embd > INT32_MAX)
+        fatal("patch_merge_reorder: invalid n_embd {}", n_embd);
+    k_patch_merge_reorder<<<unsigned(4 * nx * ny), kBlockSize, 0, stream>>>(src, dst, nx, n_embd);
+    gpu::check_last_error("patch_merge_reorder");
 }
 
 void patch_embed_fold(QuantType type, const void* w0, const void* w1, float* folded, int64_t n_out, int64_t patch,

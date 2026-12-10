@@ -14,6 +14,9 @@ namespace am::vision {
 struct Weight {
     const TensorInfo* tensor = nullptr;
     const void* data = nullptr;
+    // The uploaded copy's type: tensor->type, or F16 when the loader had to dequantize a quantized weight whose rows
+    // are not a whole 256-value matmul K tile (kernels.h's quantized contract). The matmul views use this.
+    QuantType storage = QuantType::F32;
 };
 
 // The qwen3vl_merger tensor groups. ln1/ln2 are LayerNorm, the FFN is up -> bias -> GELU -> down -> bias.

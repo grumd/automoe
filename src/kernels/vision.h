@@ -25,6 +25,10 @@ void layer_norm(const float* x, const float* weight, const float* bias, float* o
 // tanh approximation of the vision FFN and the merger. out may alias x.
 void gelu_tanh(const float* x, float* out, int64_t n, cudaStream_t stream);
 
+// out[r, c] += bias[c] over the contiguous [n_rows, n_cols] out: ggml_add of a matmul result and its bias row (the
+// qkv, attention-out, FFN and merger biases). The bias is [n_cols].
+void add_bias(float* out, const float* bias, int64_t n_rows, int64_t n_cols, cudaStream_t stream);
+
 // The two temporal halves of the 3-D patch conv summed once at load (a still image runs both on the same pixels):
 // folded[o, k] = w0[o, k] + w1[o, k] in fp32, for o < n_out and k < patch * patch * 3. The sources are F32, F16 or
 // BF16 in ggml ne order [patch, patch, 3, n_out] (an F16 pair sums exactly in fp32). folded is F32 because the patch
@@ -45,6 +49,13 @@ size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens);
 // matmul of the kernel module's F32 path; the bias is a streaming epilogue. patch*patch*3 must be a multiple of 16.
 void patch_embed(const float* raw, const float* folded, const float* bias, float* out, int64_t nx, int64_t ny,
                  int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream);
+
+// The tower's 2x2 spatial-merge reorder (qwen3vl's spatial-merge permute, which 0066 left to the tower), a pure row
+// permutation: dst[4*i + 2*dy + dx][:] = src[(2*ty + dy) * 2*nx + 2*tx + dx][:] for image token i = ty*nx + tx, so the
+// four rows of every merged token are the 2x2 patch block in (dy, dx) order (0,0), (0,1), (1,0), (1,1) of its token.
+// src is the [4*nx*ny, n_embd] patch grid the patch conv produces in raster order (x fastest), dst the merge order
+// the blocks, the RoPE positions and the merger's [4*n_embd] rows run on.
+void patch_merge_reorder(const float* src, float* dst, int64_t nx, int64_t ny, int64_t n_embd, cudaStream_t stream);
 
 // Bilinear resize of the learned [grid, grid, n_embd] position grid to [nx, ny, n_embd] with align-corners, matching
 // ggml_interpolate on the CPU (mtmd_graph::resize_position_embeddings): out[x + nx*y][c] samples pos at
