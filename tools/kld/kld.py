@@ -80,6 +80,24 @@ RUNS = {
     'q4-fused-repeat': (Q4_ARGS, {}),  # run-to-run spread
 }
 
+# Vision part: the 20 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
+VISION_PROMPTS = HERE / 'prompts'
+# -fitt 3000: default -fit's 1 GiB margin is smaller than the tower's graph for a 4056-row image, which then fails
+# to allocate on GPU 0; -ub 1024 keeps that graph and the text ubatch buffers small.
+VISION_RUN_FLAGS = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
+VISION_ARGS = [*BF16_ARGS, *VISION_RUN_FLAGS]
+VISION_MMPROJS = {
+    'bf16': AUTOMOE_TEST_MODEL_DIR / 'mmproj-BF16.gguf',
+    'f16': AUTOMOE_TEST_MODEL_DIR / 'mmproj-F16.gguf',
+    'q8_0': Path(os.environ.get('AUTOMOE_TEST_VISION_Q8_MMPROJ', '/nonexistent')),
+}
+VISION_RUNS = {
+    'bf16-vision-bf16': (*REFERENCE, 'bf16'),  # the noise floor of the reference on the same positions
+    'q4-vision-bf16': (Q4_ARGS, {}, 'bf16'),
+    'q4-vision-f16': (Q4_ARGS, {}, 'f16'),
+    'q4-vision-q8_0': (Q4_ARGS, {}, 'q8_0'),
+}
+
 
 def log(msg):
     print(f'[kld] {msg}', flush=True)
@@ -341,6 +359,28 @@ def tool(mode, opts, args, env, logfile):
     log(f'{mode} {" ".join(map(str, opts))}: {time.time() - t0:.0f} s')
 
 
+# ------------------------------------------------------------------------------------------------- vision
+
+def step_vision_generate():
+    """The BF16 answers of the 20 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
+    mmproj = VISION_MMPROJS['bf16']
+    if not mmproj.is_file():
+        sys.exit(f'{mmproj} is missing')
+    tool('generate', ['--vision-corpus', VISION_PROMPTS, '--mmproj', mmproj, '--max-tokens', '256'],
+         VISION_ARGS, {}, OUT / 'vision-generate.log')
+
+
+def step_vision_corpus():
+    """corpus/vision.json: the assembled prompt files, the record input and the manifest entry."""
+    files = sorted(VISION_PROMPTS.glob('vision-*.json'))
+    entries = [json.loads(f.read_text(encoding='utf-8')) for f in files]
+    missing = [e.get('label', f.name) for e, f in zip(entries, files) if not e.get('answer_ids')]
+    if missing:
+        sys.exit(f'no answer for {missing}: run vision-generate first')
+    CORPUS.mkdir(parents=True, exist_ok=True)
+    write_atomic(CORPUS / 'vision.json', (json.dumps(entries, ensure_ascii=False, indent=1) + '\n').encode())
+    n = sum(len(e['prompt_ids']) + len(e['answer_ids']) for e in entries)
+    log(f'corpus vision: {len(entries)} prompts, {n} tokens')
 def step_record(*parts):
     ref = OUT / 'ref'
     ref.mkdir(parents=True, exist_ok=True)
@@ -349,15 +389,32 @@ def step_record(*parts):
         if (ref / f'{part}.txt').exists():
             log(f'record {part}: done')
             continue
+        if part == 'vision':
+            corpus = CORPUS / 'vision.json'
+            if not corpus.exists():
+                sys.exit(f'{corpus} is missing: run the vision-corpus step first')
+            tool('record', ['--vision-corpus', corpus, '--out', ref / part, '--k', K,
+                            '--mmproj', VISION_MMPROJS['bf16']], VISION_ARGS, env, ref / f'{part}.log')
+            continue
         ids = CORPUS / f'{part}.ids'
         tool('record', ['--corpus', ids, '--out', ref / part, '--k', K], [*args, *BATCH, '-c', context(ids)], env,
              ref / f'{part}.log')
 
 
 def step_score(name, *parts):
-    args, env = RUNS[name]
     out = OUT / 'scores' / name
     out.mkdir(parents=True, exist_ok=True)
+    if name in VISION_RUNS:
+        args, env, mmproj = VISION_RUNS[name]
+        if (out / 'vision.json').exists():
+            log(f'score {name} vision: done')
+            return
+        if not VISION_MMPROJS[mmproj].is_file():
+            sys.exit(f'{VISION_MMPROJS[mmproj]} is missing')
+        tool('score', ['--ref', OUT / 'ref' / 'vision', '--out', out / 'vision.json',
+                       '--mmproj', VISION_MMPROJS[mmproj]], [*args, *VISION_RUN_FLAGS], env, out / 'vision.log')
+        return
+    args, env = RUNS[name]
     for part in parts or PARTS:
         if (out / f'{part}.json').exists():
             log(f'score {name} {part}: done')
@@ -464,6 +521,16 @@ def step_table(*names):
             print('\n| long, depth ' + head.replace('\n', '\n|---'))
             for b, s in depth.items():
                 print(f'| {b} ' + fmt_stats(s))
+        vf = OUT / 'scores' / name / 'vision.json'
+        if vf.exists():
+            j = json.loads(vf.read_text())
+            print('| vision ' + fmt_stats(j['all']))
+            print('\n| vision image ' + head.replace('\n', '\n|---'))
+            for image, s in j.get('groups', {}).get('images', {}).items():
+                print(f'| {image} ' + fmt_stats(s))
+            print('\n| vision kind ' + head.replace('\n', '\n|---'))
+            for kind, s in j.get('groups', {}).get('kinds', {}).items():
+                print(f'| {kind} ' + fmt_stats(s))
 
 
 def step_manifest():
@@ -476,13 +543,14 @@ def step_manifest():
 
 # ------------------------------------------------------------------------------------------------------------ main
 
-STEPS = ['build', 'corpus', 'generate', 'kcheck', 'record', 'score', 'table', 'manifest']
+STEPS = ['build', 'corpus', 'generate', 'vision-generate', 'vision-corpus', 'kcheck', 'record', 'score', 'table',
+         'manifest']
 
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in STEPS:
         sys.exit(__doc__)
-    globals()[f'step_{sys.argv[1]}'](*sys.argv[2:])
+    globals()[f'step_{sys.argv[1].replace("-", "_")}'](*sys.argv[2:])
 
 
 if __name__ == '__main__':
