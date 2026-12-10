@@ -535,3 +535,181 @@ TEST_CASE("F16 float matmul takes every dispatch path and the 4304-wide K tail")
         }
     }
 }
+
+// The tensor-core attention against an fp64 reference over the same F16 q/k/v with an fp32 softmax. The
+// kernel's arithmetic is the reference's (Q scaled in f16, P rounded to f16, half2 VKQ accumulation rescaled per K
+// tile), so the gap is exactly that rounding class; the T=1 case also pins the tile layout, its output being V to
+// one f16 rounding.
+namespace {
+
+// The tensor-core kernel's f16 rounding (Q after scaling, P, the half2 VKQ accumulation) is this far from an fp64
+// reference over the same F16 inputs: measured 4.7e-4 at 64 keys and 6.5e-3 at 16,224 (the accumulator's error grows
+// with the number of keys), then rounded up.
+constexpr double kTcAttentionRelRms = 1e-2;
+
+std::vector<float> attention_row_f16(const std::vector<uint16_t>& q, const std::vector<uint16_t>& k,
+                                     const std::vector<uint16_t>& v, int64_t n_heads, int64_t head_dim, int64_t t,
+                                     int64_t h, float scale, int64_t n_keys) {
+    std::vector<double> scores(static_cast<size_t>(n_keys));
+    double mx = -1e300;
+    for (int64_t j = 0; j < n_keys; ++j) {
+        double acc = 0;
+        for (int64_t d = 0; d < head_dim; ++d)
+            acc += double(from_f16(q[size_t((t * n_heads + h) * head_dim + d)])) *
+                   double(from_f16(k[size_t((j * n_heads + h) * head_dim + d)]));
+        scores[size_t(j)] = acc * double(scale);
+        mx = std::max(mx, scores[size_t(j)]);
+    }
+    double l = 0;
+    std::vector<double> sums(static_cast<size_t>(head_dim), 0.0);
+    for (int64_t j = 0; j < n_keys; ++j) {
+        const double p = std::exp(scores[size_t(j)] - mx);
+        l += p;
+        for (int64_t d = 0; d < head_dim; ++d)
+            sums[size_t(d)] += p * double(from_f16(v[size_t((j * n_heads + h) * head_dim + d)]));
+    }
+    std::vector<float> out(static_cast<size_t>(head_dim));
+    for (int64_t d = 0; d < head_dim; ++d)
+        out[size_t(d)] = float(sums[size_t(d)] / l);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("vision tensor-core attention matches an fp64 reference over F16 q/k/v") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    if (!kernels::attention_tc_supported()) {
+        MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
+        return;
+    }
+    struct Case {
+        int64_t n_tokens, n_heads;
+    };
+    // The task's T set (one token, a short image, tile edges and the largest image) x one and all 16 heads.
+    for (const Case c : {Case{1, 16}, {36, 1}, {36, 16}, {64, 16}, {100, 1}, {16224, 1}, {16224, 16}}) {
+        INFO("tokens ", c.n_tokens, " heads ", c.n_heads);
+        constexpr int64_t kDim = 72;
+        const float scale = 1.0f / std::sqrt(float(kDim));
+        const std::vector<uint16_t> q = to_f16(random_floats(size_t(c.n_tokens * c.n_heads * kDim), 81));
+        const std::vector<uint16_t> k = to_f16(random_floats(size_t(c.n_tokens * c.n_heads * kDim), 82));
+        const std::vector<uint16_t> v = to_f16(random_floats(size_t(c.n_tokens * c.n_heads * kDim), 83));
+        auto d_q = upload(q, stream);
+        auto d_k = upload(k, stream);
+        auto d_v = upload(v, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
+        const auto run = [&] {
+            kernels::attention_dense_tc(as<__half>(d_q.data()), as<__half>(d_k.data()), as<__half>(d_v.data()),
+                                        as<float>(d_out.data()), c.n_tokens, c.n_heads, kDim, scale, stream.get());
+            return download<float>(d_out, q.size(), stream);
+        };
+        const std::vector<float> clean = run();
+        poison_vision_shared(4 * gpu::current_device_info().sm_count, stream.get());
+        const std::vector<float> poisoned = run();
+        poison_vision_shared(4 * gpu::current_device_info().sm_count, stream.get()); // leave no NaN for later tests
+
+        CHECK(std::all_of(clean.begin(), clean.end(), [](float x) { return std::isfinite(x); }));
+        CHECK(std::all_of(poisoned.begin(), poisoned.end(), [](float x) { return std::isfinite(x); }));
+        CHECK(poisoned == clean);
+
+        std::vector<float> got, want, v_rows;
+        const int64_t n_rows = c.n_tokens > 100 ? 3 : c.n_tokens;
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const int64_t t = c.n_tokens > 100 ? (r == 0 ? 0 : (r == 1 ? c.n_tokens / 2 : c.n_tokens - 1)) : r;
+            for (int64_t h = 0; h < c.n_heads; h += std::max<int64_t>(1, c.n_heads - 1)) {
+                const std::vector<float> row = attention_row_f16(q, k, v, c.n_heads, kDim, t, h, scale, c.n_tokens);
+                want.insert(want.end(), row.begin(), row.end());
+                got.insert(got.end(), poisoned.begin() + std::ptrdiff_t((t * c.n_heads + h) * kDim),
+                           poisoned.begin() + std::ptrdiff_t((t * c.n_heads + h + 1) * kDim));
+                for (int64_t d = 0; d < kDim; ++d)
+                    v_rows.push_back(from_f16(v[size_t((t * c.n_heads + h) * kDim + d)]));
+            }
+        }
+        const Err e = compare(got, want);
+        std::printf("[attention tc] %lld tokens x %lld heads: rel-rms %.3e max-abs %.3e, finite under poison\n",
+                    (long long)c.n_tokens, (long long)c.n_heads, e.rel_rms, e.max_abs);
+        if (c.n_tokens == 1) {
+            // One key: the only softmax weight is 1, so the output is V up to the half2 accumulator's rounding of
+            // P*V (the fp32 kernel reproduces V bit for bit here; this one rounds it to f16 once).
+            CHECK(compare(got, v_rows).rel_rms <= 5e-4);
+        }
+        CHECK(e.rel_rms <= kTcAttentionRelRms);
+    }
+}
+
+TEST_CASE("vision tensor-core attention is CUDA-graph capturable") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    if (!kernels::attention_tc_supported()) {
+        MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
+        return;
+    }
+    constexpr int64_t kTokens = 100, kHeads = 16, kDim = 72;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const std::vector<uint16_t> q = to_f16(random_floats(size_t(kTokens * kHeads * kDim), 91));
+    const std::vector<uint16_t> k = to_f16(random_floats(size_t(kTokens * kHeads * kDim), 92));
+    const std::vector<uint16_t> v = to_f16(random_floats(size_t(kTokens * kHeads * kDim), 93));
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k, stream);
+    auto d_v = upload(v, stream);
+    auto run = [&](gpu::DeviceBuffer& d_out) {
+        kernels::attention_dense_tc(as<__half>(d_q.data()), as<__half>(d_k.data()), as<__half>(d_v.data()),
+                                    as<float>(d_out.data()), kTokens, kHeads, kDim, scale, stream.get());
+    };
+    auto d_eager = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
+    run(d_eager);
+    const auto eager = download<float>(d_eager, q.size(), stream);
+
+    auto d_graph = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
+    gpu::Graph::begin_capture(stream);
+    run(d_graph);
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+    graph.launch(stream, 1);
+    CHECK(download<float>(d_graph, q.size(), stream) == eager);
+}
+
+TEST_CASE("vision attention: the tensor-core kernel against the fp32 kernel at the largest image's shape") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    if (!kernels::attention_tc_supported()) {
+        MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
+        return;
+    }
+    // The task's timing shape: 16,224 keys x 16 heads of 72, the per-layer cost of the 4,056-image-token encode.
+    constexpr int64_t kTokens = 16224, kHeads = 16, kDim = 72;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const std::vector<float> q = random_floats(size_t(kTokens * kHeads * kDim), 51);
+    const std::vector<float> k = random_floats(size_t(kTokens * kHeads * kDim), 52);
+    const std::vector<float> v = random_floats(size_t(kTokens * kHeads * kDim), 53);
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k, stream);
+    auto d_v = upload(v, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, q.size() * sizeof(float)));
+    auto d_q16 = upload(to_f16(q), stream);
+    auto d_k16 = upload(to_f16(k), stream);
+    auto d_v16 = upload(to_f16(v), stream);
+
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    stream.sync();
+    const auto t0 = now();
+    kernels::attention_dense(as<float>(d_q.data()), as<float>(d_k.data()), as<float>(d_v.data()),
+                             as<float>(d_out.data()), kTokens, kHeads, kDim, scale, stream.get());
+    stream.sync();
+    const auto t1 = now();
+    kernels::attention_dense_tc(as<__half>(d_q16.data()), as<__half>(d_k16.data()), as<__half>(d_v16.data()),
+                                as<float>(d_out.data()), kTokens, kHeads, kDim, scale, stream.get());
+    stream.sync(); // warm
+    const auto t2 = now();
+    kernels::attention_dense_tc(as<__half>(d_q16.data()), as<__half>(d_k16.data()), as<__half>(d_v16.data()),
+                                as<float>(d_out.data()), kTokens, kHeads, kDim, scale, stream.get());
+    stream.sync();
+    const auto t3 = now();
+    const double fp32_ms = ms(t0, t1), tc_ms = ms(t2, t3);
+    std::printf("[attention] %lld tokens x %lld heads x 72: fp32 %.1f ms, tensor cores %.2f ms (%.0fx)\n",
+                (long long)kTokens, (long long)kHeads, fp32_ms, tc_ms, fp32_ms / tc_ms);
+    CHECK(tc_ms < fp32_ms);
+}

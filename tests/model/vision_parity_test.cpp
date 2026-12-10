@@ -49,22 +49,21 @@ constexpr std::array<Projector, 3> kProjectors{{
     {"Q8_0", "mmproj-Q8_0", "AUTOMOE_TEST_VISION_Q8_MMPROJ", 3e-3},
 }};
 
-// The dumps are llama.cpp's CUDA path with flash attention, which is not an fp32 oracle: fattn-mma-f16 accumulates
-// the weighted V in f16 (half2 VKQ tiles, rescaled in f16 per K tile) and the graph casts K/V to f16 first, so the
-// reference's attention drifts from exact fp32 attention by 1.3e-3 (640 vision tokens) to 3.3e-2 (16,224) in rel-RMS,
-// with the direction preserved and the norm shrinking; that systematic drift compounds through the 27 blocks. The F16
-// projector's matmuls also accumulate in f16 (cuBLAS CUBLAS_COMPUTE_16F), and the Q8_0 projector runs int8 MMQ
-// (llama.cpp's MMQ takes Q8_0 at any K), which quantizes its activations to q8_1 where our tower keeps them F16 and
-// re-rounds the weights to F16. An fp32 tower cannot be closer to these dumps than the reference's own noise.
-//
-// Our patch stage is one F32 matmul over the F32-folded kernels, but the reference's conv is not: ggml_conv_2d
-// im2cols to F16 for these patch kernels, and that im2col is the cuBLAS operand whose type sets the compute type, so
-// the reference's patch conv is F16 (CUBLAS_COMPUTE_16F, the F32 weights converted). Even the patch stage therefore
-// carries that F16 im2col + F16-compute rounding (0066 measured 1.056e-3 for that oracle row with F16 kernels). It is
-// still within the task's 1e-3/2e-3/3e-3 bounds, so patch_bias and inp_pos_emb keep them. Every stage downstream of block
-// 0's attention is compared with a measured envelope instead: the worst of the 31 stages and 5 images for that
-// projector, plus 30%, from the Outcome's tables (the final image_embd has its own, measured separately).
-// kernels_oracle is where the ops themselves are checked to 1e-6 against ggml.
+// Replaced the tower's fp32 attention with llama.cpp's own fattn-mma-f16 path; on the dumped block-0
+// q/k/v the tower's attention is now bit-identical to the reference's kqv_out (640 and 16,224 tokens, rel-RMS 0.0),
+// where exact fp32 attention is 1.24e-3 and 3.9e-2 away from it. What remains in this envelope is therefore not the
+// attention:
+// - The reference's patch conv is F16 (ggml_conv_2d im2cols to F16 for these kernels and that im2col sets
+//   CUBLAS_COMPUTE_16F), while ours is one F32 matmul over the F32-folded kernels: a 9.3e-4 seed at patch_bias /
+//   inp_pos_emb that the 27 blocks amplify to 1.7e-2..9.7e-2 at the worst layer.
+// - The F16 projector's matmuls accumulate in f16 (cuBLAS CUBLAS_COMPUTE_16F, 3.5e-3 per matmul per 0066's oracle);
+//   ours accumulate in fp32. The Q8_0 projector's 1152-wide matmuls are int8 MMQ in the reference, which quantizes
+//   its activations to q8_1, while our loader runs those weights as F16. BF16 matches ours (bf16 inputs, f32
+//   accumulate), so its rows are the patch seed alone.
+// The patch stage keeps the task's original 1e-3/2e-3/3e-3 bounds (measured 9.33e-4). The block, post-LN and merger
+// stages and the final embeddings use the worst measured value per image and projector plus 30%, from 's
+// Outcome tables; they still catch structural errors by 10-100x. kernels_oracle is where the ops themselves are
+// checked against ggml.
 struct ImageBound {
     const char* stem;
     std::array<double, 3> downstream; // blocks, post-LN and merger; BF16, F16, Q8_0
@@ -72,11 +71,11 @@ struct ImageBound {
 };
 
 constexpr std::array<ImageBound, 5> kImages{{
-    {"IMG_5210", {3.2e-1, 3.3e-1, 3.0e-1}, {7.8e-2, 8.4e-2, 9.3e-2}},
-    {"square_avatar", {3.1e-2, 2.6e-2, 7.2e-2}, {2.2e-2, 2.2e-2, 4.6e-2}},
-    {"IMG_2986", {2.7e-1, 2.7e-1, 2.7e-1}, {8.6e-2, 8.8e-2, 9.8e-2}},
-    {"Screenshot_20260403_005959", {1.9e-2, 2.0e-2, 6.2e-2}, {1.8e-2, 1.8e-2, 5.9e-2}},
-    {"Screenshot_20251224_010306", {7.7e-2, 9.0e-2, 1.2e-1}, {5.5e-2, 6.3e-2, 7.4e-2}},
+    {"IMG_5210", {4.9e-2, 8.2e-2, 1.3e-1}, {4.1e-2, 5.7e-2, 6.8e-2}},
+    {"square_avatar", {2.3e-2, 2.4e-2, 6.4e-2}, {1.7e-2, 2.1e-2, 4.6e-2}},
+    {"IMG_2986", {5.0e-2, 6.2e-2, 8.6e-2}, {3.7e-2, 4.6e-2, 6.3e-2}},
+    {"Screenshot_20260403_005959", {2.4e-2, 2.4e-2, 6.5e-2}, {2.2e-2, 1.9e-2, 6.0e-2}},
+    {"Screenshot_20251224_010306", {3.0e-2, 4.3e-2, 7.8e-2}, {3.0e-2, 4.3e-2, 6.1e-2}},
 }};
 
 struct Metrics {
@@ -348,4 +347,3 @@ TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmproj
         CHECK(worst_patch <= projector.layer_bound);
     }
 }
-

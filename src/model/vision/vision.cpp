@@ -113,6 +113,7 @@ struct Work {
     float* pos = nullptr;         // [max_tokens, hidden] resized positions, then the post-attention scratch
     float* x = nullptr;           // [max_tokens, hidden] the residual stream
     float* qkv = nullptr;         // [3 * max_tokens, hidden] q, k, v; later the merger's [T, 4*hidden] input
+    __half* qkv16 = nullptr;      // the same three buffers in F16, the tensor-core attention's input
     float* attn = nullptr;        // [max_tokens, hidden] the attention output
     float* up = nullptr;          // [max_tokens, ffn] the FFN up projection and its activation
     float* result = nullptr;      // [max_image_tokens, projection] the image embeddings
@@ -172,6 +173,8 @@ size_t layout_work(std::byte* base, const Config& c, const Weights& w, Work& out
     out.pos = take_f32(tokens * hidden);
     out.x = take_f32(tokens * hidden);
     out.qkv = take_f32(3 * tokens * hidden);
+    if (kernels::attention_tc_supported())
+        out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
     out.attn = take_f32(tokens * hidden);
     out.up = take_f32(tokens * c.ffn);
     out.result = take_f32(int64_t(kMaxImageTokens) * c.projection_dim);
@@ -399,7 +402,17 @@ Result<const float*> Model::encode(const Preprocessed& image, cudaStream_t strea
                              kRopeFreqBase, stream);
         kernels::rope_vision(k, w.positions, k, n_patch, c.n_head, c.head_dim, c.head_dim / 2, c.head_dim / 4,
                              kRopeFreqBase, stream);
-        kernels::attention_dense(q, k, v, w.attn, n_patch, c.n_head, c.head_dim, 0.0f, stream);
+        if (w.qkv16 != nullptr) {
+            // The tensor-core attention takes F16 q/k/v (one cast per buffer; the reference casts k/v in the graph and
+            // scales q in f16 inside the kernel). SM 7.5 has no F16 staging and runs the fp32 kernel.
+            kernels::f32_to_f16(q, w.qkv16, n_patch * hidden, stream);
+            kernels::f32_to_f16(k, w.qkv16 + n_patch * hidden, n_patch * hidden, stream);
+            kernels::f32_to_f16(v, w.qkv16 + 2 * n_patch * hidden, n_patch * hidden, stream);
+            kernels::attention_dense_tc(w.qkv16, w.qkv16 + n_patch * hidden, w.qkv16 + 2 * n_patch * hidden, w.attn,
+                                        n_patch, c.n_head, c.head_dim, 0.0f, stream);
+        } else {
+            kernels::attention_dense(q, k, v, w.attn, n_patch, c.n_head, c.head_dim, 0.0f, stream);
+        }
 
         // The attention output's projection into the second stream, its bias, then the residual add.
         kernels::matmul(bv.attn_out, w.attn, other, n_patch, mm_ws, stream);

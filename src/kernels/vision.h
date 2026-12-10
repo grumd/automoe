@@ -4,16 +4,29 @@
 // position-embedding resize, vision RoPE and dense (bidirectional) attention. The tower assembles them; the
 // semantics are copied from llama.cpp's mtmd/clip path, not its graph code.
 //
-// Every op takes contiguous fp32 device memory and a stream (kernels.h), allocates nothing and synchronizes nothing.
+// Every op takes contiguous device memory and a stream (kernels.h), allocates nothing and synchronizes nothing.
 
 #include "gguf/quant.h"
 #include "kernels/kernels.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <driver_types.h>
 
 namespace am::kernels {
+
+// Logs once per process, from the first kernels::init() call: which attention path the current device gets, the
+// tensor-core kernel on SM 8.0+ or the fp32 one on SM 7.5. The launch itself reads attention_tc_supported().
+Status vision_init();
+
+// True when this build and device run the tensor-core attention (Ampere or newer compiled in); false means the tower
+// uses the fp32 attention_dense (SM 7.5). The tower reads this once at load, so its workspace holds F16 q/k/v only
+// where they are used.
+bool attention_tc_supported();
+
+// F32 to F16, round to nearest even: the tower's one cast into the attention's F16 q/k/v.
+void f32_to_f16(const float* x, __half* out, int64_t n, cudaStream_t stream);
 
 // out[r, c] = (x[r, c] - mean_r) * rsqrt(var_r + eps) * weight[c] + bias[c] over the contiguous [n_rows, n_cols] x,
 // with mean_r and var_r = E[x^2] - mean_r^2 of row r (ggml's norm_f32, i.e. layer_norm, not RMS norm). weight and bias
@@ -75,14 +88,21 @@ void rope_vision(const float* x, const int32_t* positions, float* out, int64_t n
                  int64_t head_dim, int64_t rope_dims, int64_t section_y, float freq_base, cudaStream_t stream);
 
 // Full, non-causal attention within one image: out[t, h, :] = softmax_j(q[t,h,:] . k[j,h,:] * scale) v[j,h,:] over all
-// n_tokens keys, for the contiguous q/k/v/out [n_tokens, n_heads, head_dim]. No mask, no [n_tokens, n_tokens] scores:
-// each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of slack, at most
-// 48 KB: key_tile is 64 for head_dim 72) and every warp runs the online softmax of a few queries in registers,
-// merging each tile's partial (max, sum, weighted V) into the running one. head_dim must be positive and at most 128;
-// scale <= 0 means 1 / sqrt(head_dim). Needs no workspace and makes no host call, so it is CUDA-graph capturable.
+// n_tokens keys, for the contiguous q/k/v/out [n_tokens, n_heads, head_dim]. No mask, no [n_tokens, n_tokens] scores.
+//
+// attention_dense_tc is the production path (SM 8.0+): llama.cpp's fattn-mma-f16 tensor-core online softmax over F16
+// q/k/v with a half2 VKQ accumulator, scale folded into Q in f16 and per-K-tile rescaling (see vision_attn.cuh).
+// head_dim must be 72; scale <= 0 means 1 / sqrt(head_dim). It needs no workspace and makes no host call, so it is
+// CUDA-graph capturable. attention_dense is the fp32 path the tower runs only on SM 7.5, which the tensor-core kernel
+// does not cover: each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of
+// slack, at most 48 KB) and every warp runs the online softmax of a few queries in registers, merging each tile's
+// partial (max, sum, weighted V) into the running one. head_dim is positive and at most 128; scale <= 0 means
+// 1 / sqrt(head_dim).
 constexpr int64_t kAttentionMaxHeadDim = 128;
 void attention_dense(const float* q, const float* k, const float* v, float* out, int64_t n_tokens, int64_t n_heads,
                      int64_t head_dim, float scale, cudaStream_t stream);
+void attention_dense_tc(const __half* q, const __half* k, const __half* v, float* out, int64_t n_tokens,
+                        int64_t n_heads, int64_t head_dim, float scale, cudaStream_t stream);
 
 // Patch tokens gathered per patch_embed chunk: 2048 * 768 f32 (6 MiB) at the tower's 16 x 16 x 3 patch.
 constexpr int64_t kPatchEmbedChunk = 2048;

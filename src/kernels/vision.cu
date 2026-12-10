@@ -8,9 +8,11 @@
 #include "gpu/device.h"
 #include "kernels/quant/common.cuh"
 #include "kernels/vision.h"
+#include "kernels/vision_attn.cuh"
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 namespace am::kernels {
 
@@ -228,7 +230,7 @@ __global__ void k_rope_vision(const float* __restrict__ x, const int32_t* __rest
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// dense attention
+// dense attention: the fp32 SM 7.5 path (attention_dense) and the vision attention dispatch
 
 constexpr int kAttnWarps = 8;          // warps per block
 constexpr int kAttnQueriesPerWarp = 8; // queries the online softmax of one warp carries
@@ -250,6 +252,7 @@ int attn_key_tile(int64_t head_dim) {
 // running value, so the fp32 accumulation error stays at eps * sqrt(tiles) rather than the eps * sqrt(tokens) of a
 // per-key online update. All lanes of a warp hold the same score after the reduction, so the branch below does not
 // diverge.
+// SM 7.5 only: attention_dense_tc (SM 8.0+) needs Ampere's m16n8k16 f16 MMA and its half2 accumulator.
 template <int NSLOTS>
 __global__ void k_attention_dense(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                   float* __restrict__ out, int n_tokens, int n_heads, int head_dim, int key_tile,
@@ -372,6 +375,21 @@ __global__ void k_attention_dense(const float* __restrict__ q, const float* __re
                 dr[d] = acc[w][j] * inv_l;
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// F32 -> F16
+
+__global__ void k_f32_to_f16(const float2* __restrict__ x, __half2* __restrict__ out, int64_t n2) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n2)
+        out[i] = __float22half2_rn(x[i]);
+}
+
+__global__ void k_f32_to_f16_scalar(const float* __restrict__ x, __half* __restrict__ out, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n)
+        out[i] = __float2half_rn(x[i]);
 }
 
 } // namespace
@@ -538,6 +556,57 @@ void attention_dense(const float* q, const float* k, const float* v, float* out,
         fatal("attention_dense: head_dim {} needs more slots than compiled", head_dim);
     }
     gpu::check_last_error("attention_dense");
+}
+
+Status vision_init() {
+    static std::once_flag logged;
+    std::call_once(logged, [] {
+        log_info("vision: attention on {}", attention_tc_supported()
+                                                ? "tensor cores (f16 q/k/v, 64 queries x 64 keys per block)"
+                                                : "fp32 (SM 7.5: the tensor-core kernel needs SM 8.0)");
+    });
+    return {};
+}
+
+bool attention_tc_supported() {
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    return highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10) >= CC_AMPERE;
+}
+
+void f32_to_f16(const float* x, __half* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0)
+        return;
+    if (n % 2 == 0 && aligned16(x) && aligned16(out)) {
+        const int64_t n2 = n / 2;
+        const int64_t blocks = (n2 + kBlockSize - 1) / kBlockSize;
+        k_f32_to_f16<<<unsigned(blocks), kBlockSize, 0, stream>>>(reinterpret_cast<const float2*>(x),
+                                                                  reinterpret_cast<__half2*>(out), n2);
+    } else {
+        const int64_t blocks = (n + kBlockSize - 1) / kBlockSize;
+        k_f32_to_f16_scalar<<<unsigned(blocks), kBlockSize, 0, stream>>>(x, out, n);
+    }
+    gpu::check_last_error("f32_to_f16");
+}
+
+void attention_dense_tc(const __half* q, const __half* k, const __half* v, float* out, int64_t n_tokens,
+                        int64_t n_heads, int64_t head_dim, float scale, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_heads <= 0)
+        return;
+    if (head_dim != kAttentionTcHeadDim)
+        fatal("attention_dense_tc: head_dim {} is not the vision tower's {}", head_dim, kAttentionTcHeadDim);
+    if (n_tokens > INT32_MAX || n_heads > INT32_MAX)
+        fatal("attention_dense_tc: n_tokens {} or n_heads {} exceeds int", n_tokens, n_heads);
+    if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) % 16 != 0)
+        fatal("attention_dense_tc: q/k/v must be 16-byte aligned for the staged K/V copies");
+    if (!attention_tc_supported())
+        fatal("attention_dense_tc: no tensor-core attention compiled for this device (it needs SM 8.0+)");
+    if (scale <= 0.0f)
+        scale = 1.0f / std::sqrt(float(head_dim));
+
+    const dim3 grid(unsigned((n_tokens + attn_tc::kQueries - 1) / attn_tc::kQueries), unsigned(n_heads), 1);
+    const dim3 block(WARP_SIZE, attn_tc::kWarps, 1);
+    attn_tc::k_attention<<<grid, block, attn_tc::kSmemBytes, stream>>>(q, k, v, out, n_tokens, int(n_heads), scale);
+    gpu::check_last_error("attention_dense_tc");
 }
 
 } // namespace am::kernels
