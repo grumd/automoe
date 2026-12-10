@@ -53,8 +53,8 @@ Status init();
 // Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);
-// Whether matmul_ids takes `type`: the quantized types of gpu_supports, not F32, F16 or BF16. Expert banks are
-// checked with this.
+// Whether matmul_ids takes `type`: every type of gpu_supports. Quantized banks take the routed mmvq/MMQ paths;
+// F32, F16 and BF16 banks take the routed float matmul (no workspace). Expert banks are checked with this.
 bool gpu_supports_ids(QuantType type);
 
 // Contracts of the matmuls (violations call fatal() where checked):
@@ -64,7 +64,7 @@ bool gpu_supports_ids(QuantType type);
 //   row are 16-byte aligned (checked).
 // - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
-//   up to n_tokens tokens. Float types need none.
+//   up to n_tokens tokens. Float types (dense and banks) need none.
 
 // The q8_1 copy of one activation buffer, shared by several of its q8_1 consumers. The model makes one per producer
 // (the contents of x must not change while it lives) and hands it to every consumer: the first one quantizes the

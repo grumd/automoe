@@ -204,12 +204,22 @@ TEST_CASE("float matmul crossover") {
             float* yd = as<float>(b.y.data());
             const auto us = [&](auto enqueue) { return time_ours(stream, enqueue) * 1e6; };
             double vf = 0, f = 0;
-            if (n_tokens <= MMVF_MAX_BATCH_SIZE)
+            if (n_tokens <= MMVF_MAX_BATCH_SIZE) {
                 vf = us([&] {
-                    kernels::mul_mat_vec_f(
-                        {s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in, s.n_out},
-                        stream.get());
+                    kernels::MmvfArgs a{};
+                    a.type = s.type;
+                    a.x = w.view.data;
+                    a.y = xd;
+                    a.dst = yd;
+                    a.ncols_x = s.n_in;
+                    a.nrows_x = s.n_out;
+                    a.ncols_dst = int(n_tokens);
+                    a.stride_row_x = s.n_in;
+                    a.stride_col_y = s.n_in;
+                    a.stride_col_dst = s.n_out;
+                    kernels::mul_mat_vec_f(a, stream.get());
                 });
+            }
             if (s.type == QuantType::BF16 && ampere && kernels::mmf_fits(s.n_in, s.n_out, n_tokens))
                 f = us([&] {
                     kernels::mul_mat_f({s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in,

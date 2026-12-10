@@ -18,6 +18,7 @@
 #include "runtime/tuner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +43,18 @@ std::vector<std::byte> make_random_quant_bank(QuantType type, int64_t n_in, int6
     const size_t total_blocks = size_t(n_matrices * n_out) * size_t(n_in / q->block_elems);
     std::vector<std::byte> data(total_blocks * q->block_bytes);
     std::mt19937_64 rng(seed);
+    if (type == QuantType::BF16) {
+        // Random bytes would mostly be NaN/Inf; store rounded finite values instead.
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        for (size_t i = 0; i < data.size() / 2; ++i) {
+            const float v = dist(rng);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            const uint16_t h = uint16_t(bits >> 16);
+            std::memcpy(data.data() + 2 * i, &h, sizeof(h));
+        }
+        return data;
+    }
     for (size_t i = 0; i < data.size(); i += 8) {
         const uint64_t r = rng();
         std::memcpy(data.data() + i, &r, std::min<size_t>(8, data.size() - i));
@@ -304,6 +317,35 @@ TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to
             for (const auto& l : s.layers)
                 pool2_misses += l.pool == 2 ? l.misses : 0;
             CHECK(pool2_misses > uint64_t(s.pools[2].slots)); // it evicted
+        }
+    }
+}
+
+TEST_CASE("MoeExecutor runs a BF16 expert bank (the MTP block's type) through the float routed matmul") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 8, top_k = 2;
+    constexpr int64_t max_tokens = 32;
+    Banks banks(3);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::BF16, QuantType::BF16, 950);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CHECK(store.host_banks(0).down.matrix_bytes == uint64_t(2 * n_ff * n_embd));
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    MoeExecutor exec = must(MoeExecutor::create(store, 0, int(max_tokens), MoeExecutor::cache_floor_bytes(store)));
+    std::mt19937 rng(77);
+    uint64_t seed = 9000;
+    // Decode to warm-up width: the MTP block runs 1-token drafts and up to 32 tokens while warming up.
+    for (const int64_t T : {1, 2, 8, 16, 32}) {
+        CAPTURE(T);
+        for (const bool shared : {false, true}) {
+            std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            ids[1] = -1; // an inactive route
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            const auto got = run(exec, 0, in, T, shared, n_embd, stream);
+            CHECK(std::isfinite(got[0]));
+            CHECK(same_bits(got, oracle(store.host_banks(0), in, T, shared, stream)));
         }
     }
 }

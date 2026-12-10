@@ -325,7 +325,8 @@ struct QuantTraits<QuantType::Q5_1> {
 };
 
 // Gather only: the full precision tables (engram/PLE grafts, and token_embd in some files). There is no block header,
-// so a "block" is the pair of values the gather kernel reads per call.
+// so a "block" is the pair of values the gather kernel reads per call. As a matmul and bank type, BF16 takes the
+// float path (matmul/matmul_ids in matmul.cu), not a quantized one.
 template <>
 struct QuantTraits<QuantType::BF16> {
     static constexpr int qk = 2;

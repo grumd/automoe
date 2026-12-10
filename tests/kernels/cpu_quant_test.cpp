@@ -48,7 +48,19 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
     std::vector<uint8_t> buf(size_t(n_rows) * size_t(rb));
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_real_distribution<float> value_dist(-1.0f, 1.0f);
     std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    if (type == QuantType::BF16) {
+        // Random bytes would mostly be NaN/Inf; store rounded finite fp32 values instead.
+        for (size_t i = 0; i < buf.size() / 2; ++i) {
+            uint32_t bits = 0;
+            const float v = value_dist(rng);
+            std::memcpy(&bits, &v, sizeof(bits));
+            store_u16(buf.data() + 2 * i, uint16_t(bits >> 16));
+        }
+        return buf;
+    }
 
     for (uint8_t& b : buf)
         b = uint8_t(byte_dist(rng));
@@ -108,7 +120,6 @@ TEST_CASE("cpu_supports covers AM_CPU_QUANT_TYPES only") {
     for (QuantType t : kCpuTypes)
         CHECK(kernels::cpu_supports(t));
     CHECK_FALSE(kernels::cpu_supports(QuantType::F32));
-    CHECK_FALSE(kernels::cpu_supports(QuantType::BF16));
     CHECK_FALSE(kernels::cpu_supports(QuantType::F16));
     CHECK_FALSE(kernels::cpu_supports(QuantType::IQ4_NL));
 }

@@ -1,7 +1,8 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvf.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA, F32, F16 and BF16 weights with fp32 activations, one matrix and no ids. Changes: no fusion, no
-// PDL, no FP8 weights, no BF16 activations; the multi-row variant (rows > 1, past ggml's 8 tokens) is automoe's own.
+// Trimmed to NVIDIA, F32, F16 and BF16 weights with fp32 activations; routed (ids) columns for expert banks are
+// automoe's own. Changes: no fusion, no PDL, no FP8 weights, no BF16 activations; the multi-row variant (rows > 1,
+// past ggml's 8 tokens) is automoe's own.
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -177,20 +178,25 @@ __launch_bounds__(block_size, 1) __global__
                                                        nrows, ncols_total);
 }
 
-template <typename T, int ncols_dst, int rows>
-void launch(const MmvfArgs& a, int n_chunks, cudaStream_t stream) {
-    // The block size with the fewest iterations over a row, smallest first (ggml's choice for NVIDIA).
+// The block size with the fewest iterations over a row, smallest first (ggml's choice for NVIDIA).
+int64_t mmvf_block_size(int64_t ncols) {
     constexpr int warp_size = WARP_SIZE;
     int64_t block_size_best = warp_size;
-    int64_t niter_best = (a.ncols_x + 2 * warp_size - 1) / (2 * warp_size);
+    int64_t niter_best = (ncols + 2 * warp_size - 1) / (2 * warp_size);
     for (int64_t block_size = 2 * warp_size; block_size <= 256; block_size += warp_size) {
-        const int64_t niter = (a.ncols_x + 2 * block_size - 1) / (2 * block_size);
+        const int64_t niter = (ncols + 2 * block_size - 1) / (2 * block_size);
         if (niter < niter_best) {
             niter_best = niter;
             block_size_best = block_size;
         }
     }
+    return block_size_best;
+}
 
+template <typename T, int ncols_dst, int rows>
+void launch(const MmvfArgs& a, int n_chunks, cudaStream_t stream) {
+    constexpr int warp_size = WARP_SIZE;
+    const int64_t block_size_best = mmvf_block_size(a.ncols_x);
     const int nbytes_shared = int(std::max<int64_t>(warp_size, block_size_best / warp_size * rows * ncols_dst)) * 4;
     const dim3 block_nums(unsigned((a.nrows_x + rows - 1) / rows), unsigned(n_chunks), 1);
     const dim3 block_dims(unsigned(block_size_best), 1, 1);
@@ -264,6 +270,75 @@ constexpr int min_multi_cols() {
 }
 constexpr int kMultiMinCols = min_multi_cols();
 
+// Routed launch: one block per (row group, token x route column) of the bank. A column is one matrix against one
+// token's activations, so the block runs the multi-row body with one token. The grid's y dimension holds the columns,
+// chunked to its limit; the pointer offsets a column reads are all computed here.
+template <typename T, int block_size>
+__launch_bounds__(block_size, 1) __global__
+    void mul_mat_vec_f_ids_kernel(const T* __restrict__ x, const float* __restrict__ y, const int32_t* __restrict__ ids,
+                                  float* __restrict__ dst, const int ncols2, const int64_t stride_row,
+                                  const int64_t stride_channel_x, const int nrows, const int n_routes,
+                                  const int64_t col0) {
+    const int col = int(col0) + int(blockIdx.y);
+    const int e = ids[col];
+    if (e < 0)
+        return;
+    const int token = col / n_routes;
+    // ncols_total = blockIdx.y + 1 keeps the body's chunk arithmetic at this one column (it advances y and dst by
+    // blockIdx.y * stride_col_y2 / stride_col_dst, both passed as 0).
+    mul_mat_vec_f_body<T, 1, block_size, kMultiRows>(x + int64_t(e) * stride_channel_x, y + int64_t(token) * 2 * ncols2,
+                                                     dst + int64_t(col) * nrows, ncols2, stride_row, 0, 0, nrows,
+                                                     int(blockIdx.y) + 1);
+}
+
+template <typename T>
+void launch_ids(const MmvfArgs& a, cudaStream_t stream) {
+    constexpr int warp_size = WARP_SIZE;
+    const int64_t block_size_best = mmvf_block_size(a.ncols_x);
+    const int nbytes_shared = int(std::max<int64_t>(warp_size, block_size_best / warp_size * kMultiRows)) * 4;
+    const int64_t n_cols = int64_t(a.ncols_dst) * a.ids_stride;
+    // grid.y holds at most 65535 columns; later chunks start at their column offset.
+    constexpr int64_t kMaxCols = 65535;
+    const T* x = static_cast<const T*>(a.x);
+    const auto go = [&]<int block_size>() {
+        for (int64_t c0 = 0; c0 < n_cols; c0 += kMaxCols) {
+            const int cols = int(std::min(kMaxCols, n_cols - c0));
+            const dim3 block_nums(unsigned((a.nrows_x + kMultiRows - 1) / kMultiRows), unsigned(cols), 1);
+            mul_mat_vec_f_ids_kernel<T, block_size><<<block_nums, unsigned(block_size_best), nbytes_shared, stream>>>(
+                x, a.y, a.ids, a.dst, int(a.ncols_x / 2), a.stride_row_x, a.stride_channel_x, int(a.nrows_x),
+                int(a.ids_stride), c0);
+        }
+    };
+    switch (block_size_best) {
+    case 32:
+        go.template operator()<32>();
+        break;
+    case 64:
+        go.template operator()<64>();
+        break;
+    case 96:
+        go.template operator()<96>();
+        break;
+    case 128:
+        go.template operator()<128>();
+        break;
+    case 160:
+        go.template operator()<160>();
+        break;
+    case 192:
+        go.template operator()<192>();
+        break;
+    case 224:
+        go.template operator()<224>();
+        break;
+    case 256:
+        go.template operator()<256>();
+        break;
+    default:
+        fatal("mul_mat_vec_f: bad block size {}", block_size_best);
+    }
+}
+
 template <typename T>
 void switch_rows(const MmvfArgs& a, cudaStream_t stream) {
     if (a.ncols_dst <= MMVF_ONE_ROW_MAX_BATCH_SIZE) {
@@ -284,17 +359,25 @@ int64_t mul_mat_vec_f_blocks(int64_t nrows_x, int ncols_dst) {
 }
 
 void mul_mat_vec_f(const MmvfArgs& a, cudaStream_t stream) {
-    if (a.ncols_dst < 1 || a.ncols_dst > MMVF_MAX_BATCH_SIZE)
+    if (a.ncols_dst < 1 || (a.ids == nullptr && a.ncols_dst > MMVF_MAX_BATCH_SIZE))
         fatal("mul_mat_vec_f: {} tokens", a.ncols_dst);
+    if (a.ids != nullptr && a.ids_stride < 1)
+        fatal("mul_mat_vec_f: {} routes", a.ids_stride);
+    const auto dispatch = [&]<typename T>() {
+        if (a.ids != nullptr)
+            launch_ids<T>(a, stream);
+        else
+            switch_rows<T>(a, stream);
+    };
     switch (a.type) {
     case QuantType::F32:
-        switch_rows<float>(a, stream);
+        dispatch.template operator()<float>();
         break;
     case QuantType::F16:
-        switch_rows<__half>(a, stream);
+        dispatch.template operator()<__half>();
         break;
     case QuantType::BF16:
-        switch_rows<nv_bfloat16>(a, stream);
+        dispatch.template operator()<nv_bfloat16>();
         break;
     default:
         fatal("mul_mat_vec_f: unsupported type");
