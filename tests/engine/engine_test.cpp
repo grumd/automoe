@@ -228,6 +228,17 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
         am::Request extra_span = greedy(prompt, 1);
         extra_span.image_spans.push_back({.first_token = 0, .n_tokens = 1});
         image_error(std::move(extra_span), "0 images but 1 image spans");
+        // Both non-empty: these are the cases the old empty()!=empty() check let through.
+        am::Request two_images_one_span = greedy(prompt, 1);
+        two_images_one_span.images.emplace_back();
+        two_images_one_span.images.emplace_back();
+        two_images_one_span.image_spans.push_back({.first_token = 0, .n_tokens = 1});
+        image_error(std::move(two_images_one_span), "2 images but 1 image spans");
+        am::Request one_image_two_spans = greedy(prompt, 1);
+        one_image_two_spans.images.emplace_back();
+        one_image_two_spans.image_spans.push_back({.first_token = 0, .n_tokens = 1});
+        one_image_two_spans.image_spans.push_back({.first_token = 1, .n_tokens = 1});
+        image_error(std::move(one_image_two_spans), "1 images but 2 image spans");
         // A prompt of exactly the KV budget is accepted: it samples one token, then the KV is full.
         const Output full = collect(*r.submit(greedy(prompt_of(256), 4)));
         CHECK(full.finish.reason == am::FinishReason::Length);
