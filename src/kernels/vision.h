@@ -16,14 +16,14 @@
 
 namespace am::kernels {
 
-// Logs once per process, from the first kernels::init() call: which attention path the current device gets, the
-// tensor-core kernel on SM 8.0+ or the fp32 one on SM 7.5. The launch itself reads attention_tc_supported().
+// Logs once per process, from the first kernels::init() call: whether the current device has the vision tower's
+// tensor cores. The launches read vision_tc_supported().
 Status vision_init();
 
-// True when this build and device run the tensor-core attention (Ampere or newer compiled in); false means the tower
-// uses the fp32 attention_dense (SM 7.5). The tower reads this once at load, so its workspace holds F16 q/k/v only
-// where they are used.
-bool attention_tc_supported();
+// The vision tower's floor: true when this build has Ampere-or-newer code and the device is SM 8.0+, which the patch
+// conv's f16 mma and the tensor-core attention both need. Model::load refuses the tower below it (there is no fp32
+// patch conv any more), so a rank without it fails at load rather than on its first image.
+bool vision_tc_supported();
 
 // F32 to F16, round to nearest even: the tower's one cast into the attention's F16 q/k/v.
 void f32_to_f16(const float* x, __half* out, int64_t n, cudaStream_t stream);
@@ -98,11 +98,11 @@ void rope_vision(const float* x, const int32_t* positions, float* out, int64_t n
 // attention_dense_tc is the production path (SM 8.0+): llama.cpp's fattn-mma-f16 tensor-core online softmax over F16
 // q/k/v with a half2 VKQ accumulator, scale folded into Q in f16 and per-K-tile rescaling (see vision_attn.cuh).
 // head_dim must be 72; scale <= 0 means 1 / sqrt(head_dim). It needs no workspace and makes no host call, so it is
-// CUDA-graph capturable. attention_dense is the fp32 path the tower runs only on SM 7.5, which the tensor-core kernel
-// does not cover: each block stages a tile of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of
-// slack, at most 48 KB) and every warp runs the online softmax of a few queries in registers, merging each tile's
-// partial (max, sum, weighted V) into the running one. head_dim is positive and at most 128; scale <= 0 means
-// 1 / sqrt(head_dim).
+// CUDA-graph capturable. attention_dense is the fp32 reference kernel, which the kernel tests check the tensor-core
+// kernel against; the tower itself only runs attention_dense_tc (its load fails on SM 7.5). Each block stages a tile
+// of K and V in shared memory (2 * key_tile * head_dim floats plus 32 of slack, at most 48 KB) and every warp runs the
+// online softmax of a few queries in registers, merging each tile's partial (max, sum, weighted V) into the running
+// one. head_dim is positive and at most 128; scale <= 0 means 1 / sqrt(head_dim).
 constexpr int64_t kAttentionMaxHeadDim = 128;
 void attention_dense(const float* q, const float* k, const float* v, float* out, int64_t n_tokens, int64_t n_heads,
                      int64_t head_dim, float scale, cudaStream_t stream);

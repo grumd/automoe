@@ -595,7 +595,7 @@ TEST_CASE("vision tensor-core attention matches an fp64 reference over F16 q/k/v
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
-    if (!kernels::attention_tc_supported()) {
+    if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
         return;
     }
@@ -657,7 +657,7 @@ TEST_CASE("vision tensor-core attention is CUDA-graph capturable") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
-    if (!kernels::attention_tc_supported()) {
+    if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
         return;
     }
@@ -689,7 +689,7 @@ TEST_CASE("vision attention: the tensor-core kernel against the fp32 kernel at t
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
-    if (!kernels::attention_tc_supported()) {
+    if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
         return;
     }

@@ -174,10 +174,7 @@ size_t layout_work(std::byte* base, const Config& c, const Weights& w, Work& out
     out.pos = take_f32(tokens * hidden);
     out.x = take_f32(tokens * hidden);
     out.qkv = take_f32(3 * tokens * hidden);
-    // The device the workspace will live on is the current one: load's caller sets it before Model::load, which is the
-    // same contract matmul_workspace_bytes (a per-device size) already relies on.
-    if (kernels::attention_tc_supported())
-        out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
+    out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
     out.attn = take_f32(tokens * hidden);
     out.up = take_f32(tokens * c.ffn);
     out.result = take_f32(int64_t(kMaxImageTokens) * c.projection_dim);
@@ -234,6 +231,12 @@ Result<Model> Model::load(const GgufModel& model, int device) {
     if (file < 0)
         return make_error("{}: no mmproj companion was opened", model.files().front());
     const std::string path = model.files()[size_t(file)];
+    // The patch conv is the reference's F16 GEMM (mma f16, Ampere+) and the attention is the tensor-core kernel, so the
+    // tower has no path below SM 8.0: fail here, with the file named, rather than trap on the first image.
+    if (!kernels::vision_tc_supported())
+        return make_error("{}: the vision tower needs a device at SM 8.0 or newer (the patch conv and the attention "
+                          "run on f16 tensor cores)",
+                          path);
 
     AM_TRY(Config config, Config::from_mmproj(model));
     Weights weights;
@@ -404,17 +407,13 @@ Result<const float*> Model::encode(const Preprocessed& image, cudaStream_t strea
                              kRopeFreqBase, stream);
         kernels::rope_vision(k, w.positions, k, n_patch, c.n_head, c.head_dim, c.head_dim / 2, c.head_dim / 4,
                              kRopeFreqBase, stream);
-        if (w.qkv16 != nullptr) {
-            // The tensor-core attention takes F16 q/k/v (one cast per buffer; the reference casts k/v in the graph and
-            // scales q in f16 inside the kernel). SM 7.5 has no F16 staging and runs the fp32 kernel.
-            kernels::f32_to_f16(q, w.qkv16, n_patch * hidden, stream);
-            kernels::f32_to_f16(k, w.qkv16 + n_patch * hidden, n_patch * hidden, stream);
-            kernels::f32_to_f16(v, w.qkv16 + 2 * n_patch * hidden, n_patch * hidden, stream);
-            kernels::attention_dense_tc(w.qkv16, w.qkv16 + n_patch * hidden, w.qkv16 + 2 * n_patch * hidden, w.attn,
-                                        n_patch, c.n_head, c.head_dim, 0.0f, stream);
-        } else {
-            kernels::attention_dense(q, k, v, w.attn, n_patch, c.n_head, c.head_dim, 0.0f, stream);
-        }
+        // The tensor-core attention takes F16 q/k/v (one cast per buffer; the reference casts k/v in the graph and
+        // scales q in f16 inside the kernel). Model::load refuses a device without SM 8.0, so the staging exists.
+        kernels::f32_to_f16(q, w.qkv16, n_patch * hidden, stream);
+        kernels::f32_to_f16(k, w.qkv16 + n_patch * hidden, n_patch * hidden, stream);
+        kernels::f32_to_f16(v, w.qkv16 + 2 * n_patch * hidden, n_patch * hidden, stream);
+        kernels::attention_dense_tc(w.qkv16, w.qkv16 + n_patch * hidden, w.qkv16 + 2 * n_patch * hidden, w.attn,
+                                    n_patch, c.n_head, c.head_dim, 0.0f, stream);
 
         // The attention output's projection into the second stream, its bias, then the residual add.
         kernels::matmul(bv.attn_out, w.attn, other, n_patch, mm_ws, stream);

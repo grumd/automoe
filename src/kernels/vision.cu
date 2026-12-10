@@ -146,10 +146,11 @@ __global__ void k_patch_gather(const float* __restrict__ raw, __half* __restrict
 }
 
 // The patch GEMM of one temporal conv: y[t, o] = f16(sum_k w[o, k] * x[t, k]) over F16 w and im2col columns x, with
-// f16 accumulation, the CUBLAS_COMPUTE_16F arithmetic of the reference (ggml_cuda_mul_mat's F16 cuBLAS path on
-// Ampere+, which rounds the running sum to f16 once per 16-wide K step). One accumulator per output element with K
-// ascending matches the single GEMM cuBLAS runs for this shape; a K split or a second accumulator would sum the same
-// products in another order, which is why this kernel has neither.
+// f16 accumulation: the reference's operand rounding (F16 im2col and kernels, CUBLAS_COMPUTE_16F) and an f16
+// accumulator chain. cuBLAS's chain itself is not reproducible -- on synthetic data it is 1.04e-3 from an f32
+// accumulation over the same operands while this kernel is 1.39e-3 from it -- so this is that arithmetic class, not a
+// bit match. One accumulator per output element with K ascending is the natural single-GEMM chain; a K split would
+// only add a second summation order, so this kernel has none.
 //
 // A block computes a 64 x 64 tile of (o, t) with 4 warps in a 2 x 2 arrangement (32 o x 32 t each, 4 m16n8k16
 // half2 accumulators), staging 32-wide K tiles of both operands in shared memory, double buffered.
@@ -721,14 +722,15 @@ void attention_dense(const float* q, const float* k, const float* v, float* out,
 Status vision_init() {
     static std::once_flag logged;
     std::call_once(logged, [] {
-        log_info("vision: attention on {}", attention_tc_supported()
-                                                ? "tensor cores (f16 q/k/v, 64 queries x 64 keys per block)"
-                                                : "fp32 (SM 7.5: the tensor-core kernel needs SM 8.0)");
+        log_info("vision: {}", vision_tc_supported() ? "tensor cores (f16 patch conv, f16 q/k/v attention, 64 queries x "
+                                                       "64 keys per block)"
+                                                     : "none (SM 7.5: the patch conv and the tensor-core attention need "
+                                                       "SM 8.0, so the tower refuses to load)");
     });
     return {};
 }
 
-bool attention_tc_supported() {
+bool vision_tc_supported() {
     const gpu::DeviceInfo& info = gpu::current_device_info();
     return highest_compiled_arch(info.cc_major * 100 + info.cc_minor * 10) >= CC_AMPERE;
 }
@@ -758,7 +760,7 @@ void attention_dense_tc(const __half* q, const __half* k, const __half* v, float
         fatal("attention_dense_tc: n_tokens {} or n_heads {} exceeds int", n_tokens, n_heads);
     if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) % 8 != 0)
         fatal("attention_dense_tc: q/k/v must be 8-byte aligned for the staged K/V copies");
-    if (!attention_tc_supported())
+    if (!vision_tc_supported())
         fatal("attention_dense_tc: no tensor-core attention compiled for this device (it needs SM 8.0+)");
     if (scale <= 0.0f)
         scale = 1.0f / std::sqrt(float(head_dim));
