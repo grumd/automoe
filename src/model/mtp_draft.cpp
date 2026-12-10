@@ -142,8 +142,12 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
     } else {
         st0 = launch(0);
     }
-    for (RankState& rk : ranks_)
-        rk.rank.stream->sync();
+    // Only a sampled token is read back on the host. The no-logits steps (prefill population, catch-ups, the
+    // n-gram resync replay) leave their output for the next launch on the same stream, so syncing them only
+    // drains the pipeline and keeps the host idle.
+    if (need_logits && out_token != nullptr)
+        for (RankState& rk : ranks_)
+            rk.rank.stream->sync();
     AM_CHECK(st0);
     if (need_logits && out_token != nullptr)
         *out_token = *static_cast<const int32_t*>(draft_id_->host());

@@ -171,6 +171,9 @@ struct Sequence {
     uint64_t spec_ngram = 0;
     uint64_t spec_drafted = 0;
     uint64_t spec_accepted = 0;
+    uint64_t spec_mtp_rounds = 0;   // rounds whose drafts came from the MTP chain
+    // Rounds accepting draft position i (prefix-inclusive): the MTP chain's acceptance per position, for the logs.
+    std::array<uint64_t, kMaxNgramDraft> spec_acc_pos{};
     uint64_t spec_mtp_ready_miss = 0; // n-gram had no window and the MTP chain was not ready
     uint64_t spec_mtp_fail = 0;       // n-gram had no window, the MTP draft call failed
     uint64_t spec_mtp_gated = 0;      // n-gram had no window, every MTP draft was below p_min
@@ -187,6 +190,23 @@ void log_prefill(const Sequence& s) {
              s.n_done - s.cached_tokens, s.n_prompt - s.cached_tokens, s.cached_tokens, s.prefill_speed.ms / 1000.0);
 }
 
+// The MTP chain's acceptance per draft position, "68%/31%/12%" down to its deepest accepted one. Empty when the
+// request never drafted with MTP, so the n-gram-only and spec-off runs are unchanged.
+std::string spec_accept_text(const Sequence& s) {
+    if (s.spec_mtp_rounds == 0)
+        return {};
+    std::string out = "mtp accept ";
+    for (size_t i = 0; i < s.spec_acc_pos.size(); ++i) {
+        if (i > 0) {
+            if (s.spec_acc_pos[i] == 0)
+                break;
+            out += '/';
+        }
+        out += std::format("{}%", 100 * s.spec_acc_pos[i] / s.spec_mtp_rounds);
+    }
+    return out;
+}
+
 // Adds one decode step or speculative round and reports every 5 s of decode time.
 void note_decode(Sequence& s, int tokens, double elapsed_ms) {
     s.decode_speed.observe(tokens, elapsed_ms);
@@ -198,15 +218,19 @@ void note_decode(Sequence& s, int tokens, double elapsed_ms) {
     if (now - s.decode_report_ns < kDecodeReportNs)
         return;
     s.decode_report_ns = now;
-    log_info("req {}: decode {} ({} tokens)", s.id, speed_text(s.decode_speed), s.decode_speed.tokens);
+    const std::string accept = spec_accept_text(s);
+    log_info("req {}: decode {} ({} tokens){}", s.id, speed_text(s.decode_speed), s.decode_speed.tokens,
+             accept.empty() ? "" : ", " + accept);
 }
 
 void log_decode_final(const Sequence& s, const char* state) {
+    const std::string accept = spec_accept_text(s);
+    const std::string extra = accept.empty() ? "" : ", " + accept;
     if (s.decode_speed.samples == 0)
-        log_info("req {}: decode {}, n/a (0 tokens)", s.id, state);
+        log_info("req {}: decode {}, n/a (0 tokens){}", s.id, state, extra);
     else
-        log_info("req {}: decode {}, {} ({} tokens, {:.1f} s)", s.id, state, speed_text(s.decode_speed),
-                 s.decode_speed.tokens, s.decode_speed.ms / 1000.0);
+        log_info("req {}: decode {}, {} ({} tokens, {:.1f} s){}", s.id, state, speed_text(s.decode_speed),
+                 s.decode_speed.tokens, s.decode_speed.ms / 1000.0, extra);
 }
 
 struct PleReadAhead {
@@ -2067,6 +2091,11 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     ++s.spec_rounds;
     s.spec_drafted += uint64_t(W - 1);
     s.spec_accepted += uint64_t(L - 1);
+    if (!from_ngram) {
+        ++s.spec_mtp_rounds;
+        for (int i = 0; i < L - 1 && i < int(s.spec_acc_pos.size()); ++i)
+            ++s.spec_acc_pos[size_t(i)];
+    }
     if (from_ngram)
         ++s.spec_ngram;
     const double round_ms = round_sw.elapsed_ms();

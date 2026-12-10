@@ -44,7 +44,9 @@ public:
     // Opens the given files. A path to the first part of a split ("-00001-of-0000N.gguf") pulls in its
     // siblings; the other paths are companions. Metadata comes from the one file that defines
     // general.architecture. Tensor names must be unique across files, except that a companion holding only
-    // per_layer_token_embd.weight replaces that tensor of the main file or split set.
+    // per_layer_token_embd.weight replaces that tensor of the main file or split set, and an MTP pack companion
+    // (its tensors carry .nextn.) replaces the main set's blk tensors with its own, dropping its token_embd and
+    // output replicas.
     static Result<GgufModel> open(std::span<const std::string> paths);
 
     GgufModel(GgufModel&&) noexcept;
