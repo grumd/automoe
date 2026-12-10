@@ -3,7 +3,8 @@
 #
 # A smaller quant moves fewer bytes per token, so it must not decode slower than the next larger one. This script
 # runs the bench client at one or more depths, records the medians, and checks the ladder in label order (largest
-# first). It also smokes MTP on a model, because a new quant must keep the draft path working.
+# first). It also smokes MTP on a model, because a new quant must keep the draft path working: the main quant's
+# built-in MTP layer by default, or a standalone pack with --mtp.
 #
 # Usage:
 #   tools/dev/quant_speed.sh --model PATH [--ple PATH] [--label NAME] [--tokens N] [--repeat N]
@@ -13,7 +14,7 @@
 #
 #   --model PATH    the GGUF to measure (part 1 of a split set); required
 #   --ple PATH      the PLE (engram) table, passed as a second --model; default: the cached BF16 table
-#   --mtp PATH      the MTP pack for --smoke-mtp (Unsloth's MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf); looked up if omitted
+#   --mtp PATH      opt-in standalone MTP pack for --smoke-mtp; default: the main quant's inline MTP layer
 #   --label NAME    record label; derived from the model path by default
 #   --tokens N      generated tokens per timed run (default 256)
 #   --repeat N      timed runs per depth (default 3)
@@ -22,7 +23,7 @@
 #   --port N        server port (default 18095)
 #   --out FILE      JSONL the bench records and summaries go to
 #                   (default $AUTOMOE_TEST_DATA/bench/quant-speed.jsonl)
-#   --smoke-mtp     MTP smoke mode: 128 tokens at depth 0, with the MTP pack as a companion
+#   --smoke-mtp     MTP smoke mode: 128 tokens at depth 0; inline MTP unless --mtp is given
 #   --check-ladder  read the summary records for the labels, in largest-to-smallest order, and verify every depth
 #
 # Environment: BIN (server binary, default build/release/bin/automoe), GPUS (default 0,1),
@@ -41,7 +42,6 @@ OUT=$DATA/bench/quant-speed.jsonl
 LOG_DIR=$DATA/bench/quant-speed
 LOCK=/tmp/automoe-gpu.lock
 PLE_NAME=Qwen4-35B-A3B-engram-BF16.gguf_file
-MTP_NAME=mtp-Qwen4-35B-A3B-Q8_0.gguf
 
 MODE=bench
 MODEL= PLE= MTP= LABEL=
@@ -51,7 +51,7 @@ LABELS=()
 die() { echo "quant_speed: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -130,26 +130,9 @@ else
     fi
     [[ -n $PLE ]] || die "no cached BF16 PLE table; pass --ple PATH (looked for $PLE_NAME)"
   fi
-  if [[ $MODE == smoke && -z $MTP ]]; then
-    for c in \
-      "$DATA/mtp-update/$MTP_NAME" \
-      "$(dirname "$MODEL")/$MTP_NAME" \
-      "$(dirname "$(dirname "$MODEL")")/MTP/$MTP_NAME"; do
-      if [[ -f $c ]]; then MTP=$c; break; fi
-    done
-    if [[ -z $MTP ]]; then
-      case $MODEL in
-        */snapshots/*) repo=${MODEL%%/snapshots/*} ;;
-        *) repo= ;;
-      esac
-      if [[ -n $repo ]]; then
-        for c in "$repo"/snapshots/*/MTP/"$MTP_NAME"; do
-          if [[ -f $c ]]; then MTP=$c; break; fi
-        done
-      fi
-    fi
-    [[ -n $MTP ]] || die "no MTP pack found; pass --mtp PATH (Unsloth's MTP/$MTP_NAME)"
-    [[ -f $MTP ]] || die "no MTP pack at $MTP"
+  # Inline MTP is the default; a pack is opt-in, so never guess one from the model's folder.
+  if [[ -n $MTP && ! -f $MTP ]]; then
+    die "no MTP pack at $MTP"
   fi
 fi
 
@@ -246,17 +229,24 @@ start_server() {
   local spec=$1 logtag=${2:-$1}
   SERVER=("$BIN" --model "$MODEL" --model "$PLE")
   if [[ $spec == mtp ]]; then
-    SERVER+=(--model "$MTP" --spec mtp --spec-mtp-n-max 2)
+    if [[ -n $MTP ]]; then
+      SERVER+=(--model "$MTP" --spec mtp --spec-mtp-n-max 2)
+      RUN_MODE="MTP pack"
+    else
+      SERVER+=(--spec mtp --spec-mtp-n-max 2)
+      RUN_MODE="MTP inline (no pack)"
+    fi
   else
     SERVER+=(--spec off)
+    RUN_MODE="spec off"
   fi
   SERVER+=(--gpus "$GPUS" --host 127.0.0.1 --port "$PORT")
   CMD=$(printf '%q ' "${SERVER[@]}")
   CMD=${CMD% }
   LOG=$LOG_DIR/$LABEL-$logtag.log
-  : > "$LOG"
-  echo "starting $CMD"
-  "${SERVER[@]}" >"$LOG" 2>&1 &
+  printf '# quant_speed: %s\n# server: %s\n' "$RUN_MODE" "$CMD" > "$LOG"
+  echo "starting ($RUN_MODE): $CMD"
+  "${SERVER[@]}" >>"$LOG" 2>&1 &
   SPID=$!
 }
 
@@ -289,6 +279,8 @@ if curl -sf "$URL/health" >/dev/null 2>&1; then
 fi
 
 if [[ $MODE == smoke ]]; then
+  mtp_mode=inline
+  [[ -n $MTP ]] && mtp_mode=pack
   start_server mtp smoke-mtp
   wait_health || exit 1
   SMOKE_OUT=$LOG_DIR/$LABEL-smoke-mtp.jsonl
@@ -328,8 +320,8 @@ PY
     tail -40 "$LOG" >&2
     exit 1
   fi
-  printf '%s mtp smoke: %s tok/s, %s tokens (%s prompt), %s\n' \
-    "$LABEL" "$TPS" "$NTOK" "$PTOK" "${accept:-no mtp accept line, $spec_rounds speculate request(s)}"
+  printf '%s mtp smoke (%s): %s tok/s, %s tokens (%s prompt), %s\n' \
+    "$LABEL" "$mtp_mode" "$TPS" "$NTOK" "$PTOK" "${accept:-no mtp accept line, $spec_rounds speculate request(s)}"
   exit 0
 fi
 
