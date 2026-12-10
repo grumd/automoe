@@ -887,7 +887,9 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         rk.moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
 
     Status enqueued;
-    if (decode && use_graphs) {
+    // A decode step with a position table cannot replay a captured graph: the graph was captured with pool_pos null
+    // (text) and would rotate the completed indexer block at a cell. Such steps run eagerly on the prepared shape.
+    if (decode && use_graphs && !shape.position_table) {
         const size_t bucket = graph_bucket_for(shape);
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -895,7 +897,8 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
             return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
         });
     } else {
-        const StepShape launch_shape = decode ? decode_shape(shape.n_seqs, max_context) : shape;
+        const StepShape launch_shape =
+            decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
         enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
             return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
         });
@@ -1798,7 +1801,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
         streamed = false;
     // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
     // prefill workspace borrows from the expert cache).
-    const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
+    const bool tip_here = cache && s.cache_this_request && !s.tip_written && s.tip > start && s.tip <= start + n;
     if (tip_here && s.tip_slot < 0)
         s.tip_slot = take_slot();
     const bool hook = tip_here && s.tip_slot >= 0;
@@ -1905,6 +1908,22 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     step_tokens.clear();
     step_tokens.push_back(s.tokens[size_t(s.n_done)]);
     step_tokens.insert(step_tokens.end(), drafts.begin(), drafts.end());
+    // A table request stages every verify cell's position and the block-first tuple for its indexer block. Text
+    // (empty prompt_positions) keeps the old path: no table, rope_neox, null pool positions.
+    std::vector<int32_t> positions;
+    std::vector<int32_t> pool_positions;
+    if (!s.prompt_positions.empty()) {
+        const int ratio = r0().model->config().index_compress_ratio;
+        positions.resize(size_t(4 * W));
+        pool_positions.resize(size_t(4 * W));
+        for (int j = 0; j < W; ++j) {
+            const int64_t cell = s.n_done + j;
+            const auto p4 = s.pos4_of_cell(cell);
+            const auto b4 = s.pos4_of_cell((cell / ratio) * ratio);
+            std::copy(p4.begin(), p4.end(), positions.begin() + 4 * j);
+            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * j);
+        }
+    }
     step_prev.resize(size_t(n_prev));
     step_plan.tokens = step_tokens;
     step_plan.all_logits = true;
@@ -1913,6 +1932,8 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                        .n_tokens = W,
                        .start_pos = s.next_pos,
                        .start_tok = s.n_done,
+                       .positions = positions,
+                       .pool_positions = pool_positions,
                        .kv_pages = s.pages,
                        .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
 
@@ -1975,7 +1996,9 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         rk.moe->begin_decode_step(seq, use_cpu);
 
     Status enqueued;
-    const bool graphed = use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty();
+    // A table verify step runs eagerly: the captured graph has pool_pos null and would rotate at a cell.
+    const bool graphed =
+        use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty() && !shape.position_table;
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -1984,7 +2007,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                                                                 : rk.verify_graphs[size_t(W - 2)][bucket];
         });
     } else {
-        const StepShape launch_shape = verify_shape(W, plan.max_context);
+        const StepShape launch_shape = shape.position_table ? shape : verify_shape(W, plan.max_context);
         enqueued = launch_eager_ranks(launch_shape, use_cpu,
                                       [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
     }
@@ -2173,9 +2196,28 @@ void Engine::Impl::decode_step() {
     }
     if (batch.empty())
         return;
-    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty()) {
+    // A table request runs as a plain batched decode in v1: the MTP/n-gram draft and verify plans would need the
+    // same per-cell pool table before they can be exact (0069 wires image requests end to end).
+    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->prompt_positions.empty()) {
         spec_decode_single(*batch[0]);
         return;
+    }
+    // If any sequence in this step carries a position table, every sequence stages one: a table can complete an
+    // indexer block whose first cell is in an earlier step, which stage() cannot derive from the step alone. Text
+    // slices get equal positions and their block-first cell's position, so IMROPE is bit-identical to rope_neox.
+    const bool table = std::ranges::any_of(batch, [](const Sequence* s) { return !s->prompt_positions.empty(); });
+    std::vector<int32_t> positions;
+    std::vector<int32_t> pool_positions;
+    if (table) {
+        const int ratio = r0().model->config().index_compress_ratio;
+        positions.resize(4 * batch.size());
+        pool_positions.resize(4 * batch.size());
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto p4 = batch[i]->pos4_of_cell(batch[i]->n_done);
+            const auto b4 = batch[i]->pos4_of_cell((batch[i]->n_done / ratio) * ratio);
+            std::copy(p4.begin(), p4.end(), positions.begin() + 4 * std::ptrdiff_t(i));
+            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * std::ptrdiff_t(i));
+        }
     }
     step_tokens.clear();
     step_prev.resize(batch.size() * size_t(n_prev));
@@ -2186,13 +2228,17 @@ void Engine::Impl::decode_step() {
         const Sequence& s = *batch[i];
         step_tokens.push_back(s.tokens[size_t(s.n_done)]);
         step_params.push_back(sampling_of(s));
-        step_plan.seqs.push_back({.state_slot = s.slot,
-                                  .first_token = int(i),
-                                  .n_tokens = 1,
-                                  .start_pos = s.next_pos,
-                                  .start_tok = s.n_done,
-                                  .kv_pages = s.pages,
-                                  .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
+        step_plan.seqs.push_back(
+            {.state_slot = s.slot,
+             .first_token = int(i),
+             .n_tokens = 1,
+             .start_pos = s.next_pos,
+             .start_tok = s.n_done,
+             .positions = table ? std::span<const int32_t>(positions).subspan(4 * i, 4) : std::span<const int32_t>{},
+             .pool_positions =
+                 table ? std::span<const int32_t>(pool_positions).subspan(4 * i, 4) : std::span<const int32_t>{},
+             .kv_pages = s.pages,
+             .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
     }
     step_plan.tokens = step_tokens;
     const Stopwatch step_sw;

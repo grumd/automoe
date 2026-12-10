@@ -22,6 +22,7 @@
 #include <doctest.h>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -83,10 +84,10 @@ struct TinyFixture {
     am::test::TempDir dir;
     std::string path;
     std::optional<am::GgufModel> model;
-    explicit TinyFixture(bool with_mtp = false) {
+    explicit TinyFixture(bool with_mtp = false, int index_top_k = 64) {
         am::gpu::set_device(0);
         must(am::kernels::init());
-        path = am::test::write_forward_tiny_gguf(dir, 1, with_mtp);
+        path = am::test::write_forward_tiny_gguf(dir, 1, with_mtp, index_top_k);
         const std::vector<std::string> paths{path};
         model.emplace(must(am::GgufModel::open(paths)));
     }
@@ -1260,5 +1261,143 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
         const Output image_out = collect(*r.submit(std::move(image)));
         CHECK(image_out.finish.prompt_tokens == 80);
         CHECK(image_out.finish.cached_tokens == 0);
+    }
+}
+
+TEST_CASE("engine: a decode step after a position table rotates the completed indexer block at the block-first tuple") {
+    // index_top_k = 4 selects one 4-cell block, so the pooled key of the block that completes during decode decides
+    // which cells attention reads. With the old cell fallback the block is rotated at 4 instead of its first cell's
+    // (1, 2, 2, 0), and the activations differ.
+    TinyFixture fx(/*with_mtp=*/false, /*index_top_k=*/4);
+    constexpr int kChunk = 64, kPage = 64, kContext = 256;
+    // 6-cell prompt: vision_start at t=0, a 2x2 image at t=1 (y/x 1..2), vision_end at t=3; first generated t=4.
+    // Cells 4..7 are indexer block 1: cell 4 is the image's bottom-right cell, and the block completes at generated
+    // cell 7.
+    const std::vector<int32_t> prompt_pos4{0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 2, 0, 1, 2, 1, 0, 1, 2, 2, 0, 3, 3, 3, 3};
+    std::vector<int32_t> prompt_pool(24);
+    for (int32_t cell = 0; cell < 6; ++cell) {
+        const int32_t first = (cell / 4) * 4;
+        std::copy_n(prompt_pos4.begin() + 4 * first, 4, prompt_pool.begin() + 4 * cell);
+    }
+    const std::vector<std::array<int32_t, 4>> request_positions{{0, 0, 0, 0}, {1, 1, 1, 0}, {1, 1, 2, 0},
+                                                                {1, 2, 1, 0}, {1, 2, 2, 0}, {3, 3, 3, 3}};
+
+    // Direct reference model. A correct sequence and a sequence whose cell 7 step falls back to a cell must disagree
+    // for at least one prompt, or the comparison cannot prove anything; search a few prompts for one.
+    am::Qwen4 q = must(am::Qwen4::load(*fx.model, 0));
+    const am::Qwen4Config& c = q.config();
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 2));
+    am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
+    am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
+    must(q.reserve(
+        {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+    const int n_prev = c.ple_ngram - 1;
+    const int slot0 = states.allocate(), slot1 = states.allocate();
+    const int page0 = kv.allocate(), page1 = kv.allocate();
+    REQUIRE(slot0 >= 0);
+    REQUIRE(slot1 >= 0);
+    REQUIRE(page0 >= 0);
+    REQUIRE(page1 >= 0);
+
+    const auto sample_last = [&](const float* logits) {
+        std::vector<float> row(size_t(c.n_vocab));
+        am::gpu::copy_async(row.data(), logits, row.size() * sizeof(float), stream);
+        stream.sync();
+        return int32_t(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+    // Runs prefill cells 0..5, then cells 6 and 7, sampling greedily. table_at_seven = false is the old cell fallback:
+    // the Q/K rotation still uses the true position, but the pooled indexer key rotates at cell 4 instead of (1,2,2,0).
+    const auto run_direct = [&](uint64_t salt, int slot, int page, bool table_at_seven, const std::string& dump,
+                                std::vector<int32_t>* tokens) {
+        const std::vector<int32_t> prompt = prompt_of(6, int(salt));
+        std::vector<int32_t> history = prompt;
+        states.reset(slot, stream);
+        const int32_t pages[1] = {int32_t(page)};
+        const auto step = [&](int64_t cell, int32_t token, bool table, const char* dump_dir) {
+            std::vector<int32_t> positions;
+            std::vector<int32_t> pool;
+            const int64_t first = (cell / 4) * 4;
+            if (table) {
+                const int64_t t = cell < 6 ? int64_t(prompt_pos4[size_t(4 * cell)]) : 4 + (cell - 6);
+                positions = {int32_t(t), int32_t(t), int32_t(t), int32_t(t)};
+                pool.assign(prompt_pos4.begin() + 4 * first, prompt_pos4.begin() + 4 * first + 4);
+            }
+            am::StepPlan p;
+            p.tokens = std::span(&token, 1);
+            p.seqs = {{.state_slot = slot,
+                       .first_token = 0,
+                       .n_tokens = 1,
+                       .start_pos = table ? positions[0] : int32_t(4 + (cell - 6)),
+                       .start_tok = cell,
+                       .positions = positions,
+                       .pool_positions = pool,
+                       .kv_pages = pages,
+                       .ple_prev_tokens = std::span(history).subspan(size_t(cell - n_prev), size_t(n_prev))}};
+            return q.forward(p, rt, stream.get(), dump_dir);
+        };
+        {
+            am::StepPlan p;
+            p.tokens = prompt;
+            p.seqs = {{.state_slot = slot,
+                       .first_token = 0,
+                       .n_tokens = 6,
+                       .start_pos = 0,
+                       .start_tok = 0,
+                       .positions = prompt_pos4,
+                       .pool_positions = prompt_pool,
+                       .kv_pages = pages,
+                       .ple_prev_tokens = {}}};
+            tokens->push_back(sample_last(must(q.forward(p, rt, stream.get()))));
+            history.push_back(tokens->back());
+            tokens->push_back(sample_last(must(step(6, tokens->at(0), true, nullptr))));
+            history.push_back(tokens->back());
+            tokens->push_back(sample_last(must(step(7, tokens->at(1), table_at_seven, dump.c_str()))));
+        }
+    };
+    const std::string direct_dump = fx.dir.file("decode_table_direct");
+    const std::string wrong_dump = fx.dir.file("decode_table_cell_fallback");
+    const auto slurp = [](const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    std::vector<int32_t> direct_tokens;
+    uint64_t salt = 0;
+    bool distinguishable = false;
+    for (; salt < 8 && !distinguishable; ++salt) {
+        direct_tokens.clear();
+        run_direct(salt, slot0, page0, /*table_at_seven=*/true, direct_dump, &direct_tokens);
+        std::vector<int32_t> ignored;
+        run_direct(salt, slot1, page1, /*table_at_seven=*/false, wrong_dump, &ignored);
+        distinguishable = slurp(direct_dump + "/tensors.bin") != slurp(wrong_dump + "/tensors.bin");
+    }
+    REQUIRE_MESSAGE(distinguishable, "no prompt made the pooled-key rotation change the cell 7 activations");
+    --salt; // the loop's increment ran past the found prompt
+
+    // The engine request with that prompt. Its last served step is the cell 7 decode.
+    const std::string engine_dump = fx.dir.file("decode_table_engine");
+    Running r(fx.create({.max_seqs = 1,
+                         .max_context = kContext,
+                         .max_chunk = kChunk,
+                         .dump_dir = engine_dump,
+                         .autotune = false}));
+    am::Request req = greedy(prompt_of(6, int(salt)), 3);
+    req.prompt_positions = request_positions;
+    req.next_pos = 4;
+    const Output out = collect(*r.submit(std::move(req)));
+    REQUIRE(out.finish.reason == am::FinishReason::Length);
+    REQUIRE(out.tokens.size() == 3);
+    CHECK(out.finish.prompt_tokens == 6);
+    const bool same_tokens = std::equal(out.tokens.begin(), out.tokens.end(), direct_tokens.begin());
+    CHECK(same_tokens);
+    for (const char* file : {"tensors.bin", "index.txt", "tokens.txt"}) {
+        CAPTURE(file);
+        CHECK(slurp(engine_dump + "/" + file) == slurp(direct_dump + "/" + file));
     }
 }

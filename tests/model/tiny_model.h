@@ -197,7 +197,8 @@ constexpr int kForwardTinyVocab = 32;
 // Writes a small but matmul-valid synthetic qwen4exp GGUF (n_in multiples of 256, finite weights) for forward tests.
 // Pass `tp_scale = 2` to double sharded head/FFN dimensions so TP=2 local n_in stays a multiple of 256.
 // Pass `with_mtp = true` to append the inline MTP block (blk.<n_layer> QSA + MoE) and its nextn.* head.
-inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1, bool with_mtp = false) {
+inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1, bool with_mtp = false,
+                                            int index_top_k = 64) {
     constexpr int n_embd = 256, hc = 2, hc_dim = hc * n_embd, hc_rank = 256;
     const int n_head = 4 * tp_scale, n_head_kv = 2 * tp_scale;
     constexpr int head_dim = 64, index_heads = 2, index_dim = 64, ratio = 4;
@@ -251,7 +252,7 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1,
     w.u32(q("hyper_connection.low_rank"), hc_rank);
     w.u32(q("attention.indexer.head_count"), index_heads);
     w.u32(q("attention.indexer.key_length"), index_dim);
-    w.u32(q("attention.indexer.top_k"), 64);
+    w.u32(q("attention.indexer.top_k"), uint32_t(index_top_k));
     w.array<int32_t>(q("attention.compress_ratios"), am::GgufType::I32, ratios);
     w.array<int32_t>(q("ple.layers"), am::GgufType::I32, {1});
     w.u32(q("ple.ngram_size"), ple_ngram);

@@ -618,9 +618,9 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
         if (start_tok < 0)
             return make_error("Qwen4::forward: seq {} has negative start_tok {}", s_idx, start_tok);
+        // Per-slice: a step may mix image-like sequences (a table) with text ones (cell == position). Any table
+        // makes the step rotate with IMROPE; text slices then stage equal sections and stay bit-identical.
         if (!sl.positions.empty()) {
-            if (n_seqs != 1)
-                return make_error("Qwen4::forward: a position table needs one sequence, got {}", n_seqs);
             if (sl.positions.size() != size_t(4 * n_seq_tokens) ||
                 (!sl.pool_positions.empty() && sl.pool_positions.size() != sl.positions.size()))
                 return make_error("Qwen4::forward: seq {} positions need 4 values per token and pool positions "
@@ -742,7 +742,7 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             const int64_t t = sl.first_token + j;
             h_cells[t] = int32_t(start_tok + j);
             h_seq[t] = int32_t(s_idx);
-            if (position_table) {
+            if (!sl.positions.empty()) {
                 for (int sec = 0; sec < 4; ++sec) {
                     h_pos[sec * T + t] = sl.positions[size_t(4 * j + sec)];
                     h_pool[sec * T + t] = pool[size_t(4 * j + sec)];
