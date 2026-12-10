@@ -593,7 +593,10 @@ __global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* posi
 
 int choose_num_splits(int64_t n_tokens, int64_t n_kv_heads, int64_t n_sel_max) {
     const int sm_count = std::max(1, gpu::current_device_info().sm_count);
-    const int64_t base_blocks = n_tokens * n_kv_heads;
+    // Decode and verify widths pin the split count to the T=1 value: a query's fp32 partial sums are then grouped
+    // the same way whether it runs as a draft (T=1) or inside a verify batch, which removes one source of the two
+    // disagreeing on a near tie. More splits, not fewer (a smaller block count raises the split count).
+    const int64_t base_blocks = n_tokens <= 16 ? n_kv_heads : n_tokens * n_kv_heads;
     const int64_t target_blocks = int64_t(sm_count) * 2;
     const int64_t max_useful = std::max<int64_t>(1, (n_sel_max + kAttendTileK - 1) / kAttendTileK);
     if (base_blocks >= target_blocks || max_useful <= 1)
