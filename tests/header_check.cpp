@@ -14,6 +14,7 @@
 #include "gpu/stream.h"
 #include "kernels/activations.h"
 #include "kernels/cpu_quant.h"
+#include "kernels/dflash.h"
 #include "kernels/expert_cache.h"
 #include "kernels/gdn.h"
 #include "kernels/hc.h"

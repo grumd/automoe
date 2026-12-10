@@ -99,9 +99,39 @@ struct QuantTraits<QuantType::Q4_K> {
     static constexpr int vdr_mmvq = VDR_Q4_K_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
+    static constexpr int qr = QR4_K;
 
     static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q4_K_q8_1(vx, y, kbx, iqs);
+    }
+    // The pair is 32-value chunks chunk and chunk + 4 (iqs, iqs + qk/2): chunk c reads the 32 bytes
+    // qs[32 * (c / 2)], low nibble for even chunks and high nibble for odd ones, with scale-min pair c
+    // (dequantize_row_q4_K).
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q4_K* x = (const block_q4_K*)vx;
+        const float2 dm = __half22float2(x[ib].dm);
+        const int chunk0 = iqs / 32;
+        const int l = iqs % 32;
+        float vals[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int chunk = chunk0 + 4 * p;
+            uint8_t sc, m;
+            if (chunk < 4) {
+                sc = x[ib].scales[chunk] & 63;
+                m = x[ib].scales[chunk + 4] & 63;
+            } else {
+                sc = (x[ib].scales[chunk + 4] & 0xF) | ((x[ib].scales[chunk - 4] >> 6) << 4);
+                m = (x[ib].scales[chunk + 4] >> 4) | ((x[ib].scales[chunk] >> 6) << 4);
+            }
+            const float d1 = dm.x * sc;
+            const float m1 = dm.y * m;
+            const int q = x[ib].qs[(chunk / 2) * 32 + l];
+            const int qv = chunk % 2 ? q >> 4 : q & 0xF;
+            vals[p] = d1 * qv - m1;
+        }
+        v.x = vals[0];
+        v.y = vals[1];
     }
     template <int J, bool fallback>
     static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
