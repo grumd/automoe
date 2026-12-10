@@ -28,6 +28,8 @@ Model settings of the dumps: `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` (dense 
 | `parser_chats/*.json` | 8 request bodies for the parser oracle: reasoning on, off and low effort; a single tool call, two parallel calls, a call after reasoning, typed parameters (integer, boolean, object) and a multi-line string parameter. |
 | `prompts/code.txt` | a frozen copy of `src/gpu/device.cpp` (our own code), 1,835 tokens |
 | `prompts/long.txt` | the start of *The Adventures of Sherlock Holmes* by Arthur Conan Doyle (public domain), Project Gutenberg eBook #1661 (`https://www.gutenberg.org/cache/epub/1661/pg1661.txt`, SHA-256 `922e2a12ccb43a4c9544c260b2166c6ad2097aeb5957faeee113f173bb857cd0` when fetched on 2026-12-05). The Project Gutenberg header and licence are removed, line ends are LF, and it is cut at a paragraph end: 16,029 tokens. |
+| `prompts/dflash_chat.txt` | the rendered `system_user` chat prompt (the `chat/system_user.prompt.txt` golden), frozen for the DFlash2 `short` dump: 54 tokens. |
+| `prompts/dflash_8k.txt` | the largest paragraph prefix of `long.txt` under 8,000 tokens: 32,605 bytes, 7,955 tokens, LF. Used by the DFlash2 `8k` dump. |
 | `tokenizer_corpus.txt` | 291 lines: ASCII prose, contractions, numbers, whitespace (tabs, NBSP, ideographic and zero-width spaces, `\r`, `\v`, `\f`, U+2028 inside lines, an empty line), code, CJK, emoji (ZWJ, flags, skin tones, keycaps), combining marks, other scripts, RTL with bidi controls, control characters, special tokens and near misses, long repeats. Lines are split on `\n` only. |
 
 ## Fixtures
@@ -117,3 +119,62 @@ python3 -I tools/fixtures/vision_fixtures.py run mmproj-F16/IMG_5210
 - `doc` rewrites the generated part of `docs/reference/qwen4-35b-a3b-vision.md` (`tools/vision_inventory.py`).
 - Environment: `AUTOMOE_TEST_VISION_Q8_MMPROJ` points at the nokeepai Q8_0 projector (see `.env.example`). The five
   image paths are the user's, fixed in `vision_fixtures.py`; they are never copied into the repository.
+
+## DFlash2 fixtures: `dflash/`
+
+Reference data for the DFlash2 draft parity tests from the same pinned llama.cpp, whose
+`common/speculative.cpp` DFlash2 driver runs the draft. Two draft quants from the unsloth snapshot's `MTP/` directory
+(`dflash-Qwen4-35B-A3B-Q8_0.gguf`, `dflash-Qwen4-35B-A3B-Q4_K_M.gguf`) x three prompts: `short` (a rendered chat
+prompt, 54 tokens), `2k` (`prompts/code.txt`, 1,835 tokens) and `8k` (`prompts/dflash_8k.txt`, 7,955 tokens, the
+largest paragraph prefix of `long.txt` under 8,000 tokens). Six directories under `$AUTOMOE_TEST_DATA/dflash/<quant>/<prompt>/`.
+`docs/reference/dflash2-qwen4-35b-a3b.md` has the GGUF inventory, the `dflash.*` configuration and the proposals;
+`tools/fixtures/dflash_manifest.sha256` has the hashes.
+
+The target is the reference UD-Q4_K_XL split set (both shards are read) with the **BF16** engram PLE table, the
+reference configuration for the DFlash2 taps. The dumper is the public speculative path: after every target ubatch,
+`common_speculative_process()` gathers the five target layer inputs and injects them into the draft KV ring; then
+`common_speculative_draft()` runs one `[anchor, MASK x 7]` block at positions `n_tokens .. n_tokens + 7` and walks
+the selector lattice. `LLAMA_DFLASH_DEV=0` selects the host feature path (the one that keeps
+`llama_get_embeddings_layer_inp()` readable); `GGML_CUDA_DISABLE_FUSION=1` keeps the dumped nodes unfused.
+
+Each directory holds `tensors.bin`/`index.txt` (the `llama_dump` format, f32, names below), `tokens.txt`,
+`prompt.txt`, `proposals.txt`, `models.txt` (SHA-256 of the target shards, the engram, the draft and the prompt) and
+`run.txt` (exact command and configuration). The dumped names are:
+
+- `layer_inp-{20,24,28,32,36}`, all prompt rows: the fp32 mean over the 4 HC streams of the residual entering that
+  block, written by `qwen4exp` before the block's PLE call and HC mix (`src/models/qwen4exp.cpp:508-511`). These are
+  exactly the rows `inp_target_features` is built from, in `dflash.target_layers` order.
+- `inp_target_features` [10240, T]: the injection input, `layer_inp` rows concatenated in tap order.
+- `inp_g_embeddings` [2048, T]: `RMSNorm(fc * inp_target_features)`, the encoder output.
+- `Kcur_injected-<0..4>` [128, 2, T], `Vcur_injected-<0..4>`: the K/V written into the draft ring, K after the
+  per-head RMSNorm and RoPE at the absolute positions, V after the projection (no norm).
+- The block, 8 rows at `n_tokens..n_tokens+7`: `inp_noise_embd`, then per draft layer `noise_norm`,
+  `attn_conv_in`, `Qcur`, `Kcur`, `Vcur`, `attn_conv_out`, `ffn_inp`, `ffn_norm`, `ffn_conv_in`, `ffn_out`,
+  `ffn_conv_out`, `l_out`; then `result_norm`, `result_output` (target head logits) and `dflash2_lattice`.
+  `attn_conv_in`/`ffn_conv_in` are the **outputs** of the side-0 dynamic conv (the QKV/FFN inputs); `*_conv_out`
+  are the side-1 outputs before the residual. `Qcur`/`Kcur` are after the per-head norms and RoPE.
+- `dflash2_lattice` [2048, 8]: row 0 is zero padding; row `p` holds the 16 candidate ids (as f32) followed by the
+  16x16 selector scores at `[16 + pred*16 + succ]`, then zeros. Each row's candidates are **sorted by token id**
+  and the score block is permuted to match: llama.cpp's `ggml_top_k` leaves candidates unordered and their order
+  varies between runs, and sorting makes the dump reproducible. The greedy proposal of a position is unchanged.
+  `proposals.txt` holds the seven proposal ids, each position's predecessor index (in the sorted order), the
+  softmax q over the 16 candidates at temperature 1 and the `q_max` the `p_min` gate reads.
+
+### Regenerating
+
+```
+python3 -I tools/fixtures/dflash_fixtures.py                 # build, run all 6, manifest, doc
+python3 -I tools/fixtures/dflash_fixtures.py run q8_0/short  # one pair
+```
+
+- `build` compiles `dflash_dump.cpp` into `build/fixtures/` (git-ignored); it links `libllama-common.so`,
+  `libllama.so` and `libggml*.so` and is never part of the main build.
+- `run` runs on GPU 0 under `flock /tmp/automoe-gpu.lock` with `CUDA_VISIBLE_DEVICES=0`,
+  `GGML_CUDA_DISABLE_FUSION=1` and `LLAMA_DFLASH_DEV=0`. It removes each output directory first, checks the required
+  tensor names and the seven proposals, and writes `models.txt`.
+- `manifest` rewrites `dflash_manifest.sha256`; check with
+  `cd $AUTOMOE_TEST_DATA && sha256sum -c --ignore-missing <repo>/tools/fixtures/dflash_manifest.sha256`.
+- `doc` rewrites the generated part of `docs/reference/dflash2-qwen4-35b-a3b.md` (`tools/dflash_inventory.py`).
+- The fixtures reproduce byte for byte (the lattice is canonicalized): rerunning a pair and
+  `sha256sum -c --ignore-missing` passes. `run.txt` and `models.txt` hold absolute paths, so they match only on the
+  same checkout and snapshot.

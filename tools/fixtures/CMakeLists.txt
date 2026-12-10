@@ -45,3 +45,14 @@ target_link_libraries(vision_dump PRIVATE
     "${LLAMA_LIB_DIR}/libmtmd.so" "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
     "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
 set_target_properties(vision_dump PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")
+
+# The DFlash2 fixture dumper: target taps, draft injection/block activations, selector lattice and proposals.
+add_executable(dflash_dump dflash_dump.cpp)
+target_compile_features(dflash_dump PRIVATE cxx_std_20)
+target_compile_options(dflash_dump PRIVATE -Wall -Wextra)
+target_include_directories(dflash_dump SYSTEM PRIVATE
+    "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/common" "${LLAMA_CPP_DIR}/vendor")
+target_link_libraries(dflash_dump PRIVATE
+    "${LLAMA_LIB_DIR}/libllama-common.so" "${LLAMA_LIB_DIR}/libllama.so"
+    "${LLAMA_LIB_DIR}/libggml.so" "${LLAMA_LIB_DIR}/libggml-base.so")
+set_target_properties(dflash_dump PROPERTIES BUILD_RPATH "${LLAMA_LIB_DIR}")
