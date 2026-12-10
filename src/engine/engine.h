@@ -4,6 +4,7 @@
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +20,12 @@ namespace am {
 // One generation request, as tokens: the engine sits below `text`, so the server tokenizes (ARCHITECTURE.md 3).
 struct Request {
     std::vector<int32_t> prompt;
+    // Optional IMROPE positions for the prompt, one (t, y, x, z) per prompt cell (AoS). Empty means text, where a
+    // token's KV cell and its position are the same number.
+    std::vector<std::array<int32_t, 4>> prompt_positions{};
+    // Position of the first generated token; -1 derives it (prompt_positions.back()[0] + 1, or prompt size for
+    // text). A table must end on the vision_end cell, so this is its last cell's position + 1.
+    int64_t next_pos = -1;
     kernels::SamplingParams sampling; // the engine sets `step` to the position of each sampled token
     int max_tokens = 0;               // at least 1
     std::vector<int32_t> stop_tokens; // empty: run to max_tokens (ignore_eos)

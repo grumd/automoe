@@ -148,8 +148,14 @@ struct Sequence {
     std::shared_ptr<Channel> channel;
     Request request;
     std::vector<int32_t> tokens; // the prompt, then every sampled token
+    // A token's KV cell (its ordinal: pages, PLE rank, snapshots, context bound) and its IMROPE position are
+    // separate. Text has cell == position and prompt_positions stays empty; an image's cells can share one t.
+    std::vector<std::array<int32_t, 4>> prompt_positions; // one (t,y,x,z) per prompt cell; empty for text
+    int64_t gen_pos0 = 0;   // position of the first generated token
+    int64_t next_pos = 0;   // position of tokens[n_done]
+    bool cache_this_request = true; // false for a request with a position table (prefix-cache v1)
     int n_prompt = 0;
-    int64_t n_done = 0; // tokens whose KV and state are written
+    int64_t n_done = 0; // cells whose KV and state are written
     int n_generated = 0;
     int slot = -1;
     std::vector<int32_t> pages; // the page table: [0, cached_tokens) the cache's, then the sequence's own
@@ -183,6 +189,17 @@ struct Sequence {
     int64_t decode_report_ns = 0;
 
     bool prefilling() const { return n_done < n_prompt; }
+
+    // The one place that knows the sequence's positions: text is (cell, cell, cell, cell); a vision prompt cell reads
+    // its table; a generated (text) cell advances from gen_pos0.
+    std::array<int32_t, 4> pos4_of_cell(int64_t cell) const {
+        if (prompt_positions.empty())
+            return {int32_t(cell), int32_t(cell), int32_t(cell), int32_t(cell)};
+        if (cell < int64_t(prompt_positions.size()))
+            return prompt_positions[size_t(cell)];
+        const int64_t t = gen_pos0 + cell - n_prompt;
+        return {int32_t(t), int32_t(t), int32_t(t), int32_t(t)};
+    }
 };
 
 void log_prefill(const Sequence& s) {
@@ -237,14 +254,14 @@ struct PleReadAhead {
     bool valid = false;
     bool in_flight = false;
     uint64_t seq_id = 0;
-    int64_t start_pos = 0;
+    int64_t start_tok = 0;
     int n_tokens = 0;
     int buf_idx = 0;
 };
 
 struct NextPleAhead {
     const Sequence* seq = nullptr;
-    int64_t start_pos = 0;
+    int64_t start_tok = 0;
     int n_tokens = 0;
     int buf_idx = 0;
 };
@@ -563,8 +580,8 @@ struct Engine::Impl {
     void give_back(const PrefixCache::Freed& f);
     void shrink_at_idle();
 
-    std::span<const int32_t> predecessors(const Sequence& s, int64_t start, int32_t* out) const;
-    bool grow_pages(Sequence& s, int64_t end_pos);
+    std::span<const int32_t> predecessors(const Sequence& s, int64_t start_cell, int32_t* out) const;
+    bool grow_pages(Sequence& s, int64_t end_tok);
     void finish(Sequence& s, FinishReason reason, std::string error = {});
     void take_token(Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const Sequence& s) const;
@@ -800,8 +817,8 @@ void Engine::Impl::start_ple_ahead(const NextPleAhead& next) {
     };
     std::vector<int64_t> row_ids(size_t(next.n_tokens) * size_t(n_heads));
     ahead_prev.resize(size_t(n_prev));
-    const auto tok_span = std::span(next.seq->tokens).subspan(size_t(next.start_pos), size_t(next.n_tokens));
-    const auto prev_span = predecessors(*next.seq, next.start_pos, ahead_prev.data());
+    const auto tok_span = std::span(next.seq->tokens).subspan(size_t(next.start_tok), size_t(next.n_tokens));
+    const auto prev_span = predecessors(*next.seq, next.start_tok, ahead_prev.data());
     if (Status st = ple_hash_tokens(hcfg, tok_span, prev_span, row_ids); !st) {
         log_warn("engine: PLE read-ahead hash failed: {}", st.error().message);
         return;
@@ -813,7 +830,7 @@ void Engine::Impl::start_ple_ahead(const NextPleAhead& next) {
     ple_ahead = {.valid = true,
                  .in_flight = true,
                  .seq_id = next.seq->id,
-                 .start_pos = next.start_pos,
+                 .start_tok = next.start_tok,
                  .n_tokens = next.n_tokens,
                  .buf_idx = next.buf_idx};
 }
@@ -870,7 +887,9 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         rk.moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
 
     Status enqueued;
-    if (decode && use_graphs) {
+    // A decode step with a position table cannot replay a captured graph: the graph was captured with pool_pos null
+    // (text) and would rotate the completed indexer block at a cell. Such steps run eagerly on the prepared shape.
+    if (decode && use_graphs && !shape.position_table) {
         const size_t bucket = graph_bucket_for(shape);
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -878,7 +897,8 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
             return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
         });
     } else {
-        const StepShape launch_shape = decode ? decode_shape(shape.n_seqs, max_context) : shape;
+        const StepShape launch_shape =
+            decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
         enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
             return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
         });
@@ -1574,23 +1594,23 @@ void Engine::Impl::shrink_at_idle() {
              gib(int64_t(old_cache)), gib(int64_t(r0().moe->cache_bytes())));
 }
 
-std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t start, int32_t* out) const {
-    if (start == 0 || n_prev == 0)
+std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t start_cell, int32_t* out) const {
+    if (start_cell == 0 || n_prev == 0)
         return {};
     for (int k = 0; k < n_prev; ++k) {
-        const int64_t pos = start - n_prev + k;
-        out[k] = pos < 0 ? -1 : s.tokens[size_t(pos)];
+        const int64_t cell = start_cell - n_prev + k;
+        out[k] = cell < 0 ? -1 : s.tokens[size_t(cell)];
     }
     return {out, size_t(n_prev)};
 }
 
-bool Engine::Impl::grow_pages(Sequence& s, int64_t end_pos) {
-    if (end_pos > plan.max_context)
+bool Engine::Impl::grow_pages(Sequence& s, int64_t end_tok) {
+    if (end_tok > plan.max_context)
         return false;
-    const int need = pages_for(end_pos) - int(s.pages.size());
+    const int need = pages_for(end_tok) - int(s.pages.size());
     if (need > 0 && !make_room(need, 0))
         return false;
-    while (int64_t(s.pages.size()) * kPageTokens < end_pos)
+    while (int64_t(s.pages.size()) * kPageTokens < end_tok)
         s.pages.push_back(alloc_kv_page());
     return true;
 }
@@ -1624,7 +1644,7 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
     size_t own_from = size_t(s.cached_tokens / kPageTokens);
     std::vector<int32_t> dups;
-    if (cache && reason != FinishReason::Error && s.tip_written) {
+    if (cache && s.cache_this_request && reason != FinishReason::Error && s.tip_written) {
         const size_t n_tip = size_t(s.tip / kPageTokens);
         PrefixCache::Inserted r = cache->insert_tip(std::span(s.tokens).first(size_t(s.tip)),
                                                     std::span(s.pages).first(n_tip), s.tip_slot, s.lock);
@@ -1706,6 +1726,9 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     s.tokens = std::move(p.request.prompt);
     s.n_prompt = int(s.tokens.size());
     s.request = std::move(p.request);
+    s.prompt_positions = s.request.prompt_positions;
+    s.gen_pos0 = s.request.next_pos;
+    s.cache_this_request = s.prompt_positions.empty();
     s.slot = alloc_state_slot();
     if (s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
@@ -1737,10 +1760,11 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit) {
     }
     s.pages = std::move(hit.pages);
     s.n_done = hit.tokens;
+    s.next_pos = s.pos4_of_cell(s.n_done)[0];
     s.cached_tokens = hit.tokens;
     s.channel->admitted(hit.tokens);
     s.lock = s.resumed = hit.lock;
-    if (cache)
+    if (cache && s.cache_this_request)
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
     if (use_ngram)
         s.drafter.append(s.tokens);
@@ -1767,14 +1791,17 @@ void Engine::Impl::prefill_step(Sequence& s) {
         finish(s, FinishReason::Length);
         return;
     }
-    const bool split = want_prefill_split(n);
+    // A position table is prefill-only and cannot be split across the two pipeline halves (each half would need its
+    // own cell and position slices). Image-like requests always run the unpipelined eager path.
+    const bool table = !s.prompt_positions.empty();
+    const bool split = !table && want_prefill_split(n);
     // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
     // mapping it would only waste chunks and would mislabel the timed path as streamed.
     if (split)
         streamed = false;
     // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
     // prefill workspace borrows from the expert cache).
-    const bool tip_here = cache && !s.tip_written && s.tip > start && s.tip <= start + n;
+    const bool tip_here = cache && s.cache_this_request && !s.tip_written && s.tip > start && s.tip <= start + n;
     if (tip_here && s.tip_slot < 0)
         s.tip_slot = take_slot();
     const bool hook = tip_here && s.tip_slot >= 0;
@@ -1787,7 +1814,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const void* prefetched_raw = nullptr;
     int used_ahead_buf = -1;
     if (ple_rows && ple_ahead.valid) {
-        if (ple_ahead.seq_id == s.id && ple_ahead.start_pos == start && ple_ahead.n_tokens == n) {
+        if (ple_ahead.seq_id == s.id && ple_ahead.start_tok == start && ple_ahead.n_tokens == n) {
             if (Status st = drain_ple_ahead(); !st) {
                 log_error("engine: PLE read-ahead failed: {}", st.error().message);
                 finish(s, FinishReason::Error, st.error().message);
@@ -1809,24 +1836,39 @@ void Engine::Impl::prefill_step(Sequence& s) {
         const int next_n = choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, next_streamed);
         if (next_n > 0) {
             next_ahead = {.seq = &s,
-                          .start_pos = end_pos,
+                          .start_tok = end_pos,
                           .n_tokens = next_n,
                           .buf_idx = used_ahead_buf >= 0 ? (1 - used_ahead_buf) : 0};
             next_ahead_ptr = &next_ahead;
         }
     }
 
+    // A request with a position table stages its chunk's 4-tuples (AoS) plus, for each token, the 4-tuple of the
+    // block-first cell that qsa_pool_keys rotates the completed block with. Text stages neither: cell == position.
+    std::span<const int32_t> positions;
+    std::vector<int32_t> pool_positions;
+    if (table) {
+        const auto* prompt_pos = reinterpret_cast<const int32_t*>(s.prompt_positions.data());
+        positions = {prompt_pos + 4 * start, size_t(4 * n)};
+        const int ratio = r0().model->config().index_compress_ratio;
+        pool_positions.resize(size_t(4 * n));
+        for (int64_t j = 0; j < n; ++j)
+            std::copy_n(prompt_pos + 4 * (((start + j) / ratio) * ratio), 4, pool_positions.begin() + 4 * j);
+    }
     step_prev.resize(size_t(n_prev));
     step_plan.all_logits = false;
     step_plan.tokens = std::span(s.tokens).subspan(size_t(start), size_t(n));
     step_plan.seqs = {{.state_slot = s.slot,
                        .first_token = 0,
                        .n_tokens = n,
-                       .start_pos = start,
+                       .start_pos = s.next_pos,
+                       .start_tok = start,
+                       .positions = positions,
+                       .pool_positions = pool_positions,
                        .kv_pages = s.pages,
                        .ple_prev_tokens = predecessors(s, start, step_prev.data()),
                        .snapshot_slot = hook ? s.tip_slot : -1,
-                       .snapshot_pos = hook ? s.tip : -1}};
+                       .snapshot_tok = hook ? s.tip : -1}};
     const bool last = end_pos == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
     auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, prefetched_raw,
@@ -1846,6 +1888,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
             log_warn("engine: could not write the logit dump to {}", logit_dump);
     }
     s.n_done += n;
+    s.next_pos = s.pos4_of_cell(s.n_done)[0];
     if (use_mtp && s.mtp_slot >= 0) {
         std::vector<ModelRuntime> rts = mtp_runtimes();
         if (Status st = mtp->after_prefill(s.mtp_slot, step_plan, start, n, rts); !st)
@@ -1865,13 +1908,32 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     step_tokens.clear();
     step_tokens.push_back(s.tokens[size_t(s.n_done)]);
     step_tokens.insert(step_tokens.end(), drafts.begin(), drafts.end());
+    // A table request stages every verify cell's position and the block-first tuple for its indexer block. Text
+    // (empty prompt_positions) keeps the old path: no table, rope_neox, null pool positions.
+    std::vector<int32_t> positions;
+    std::vector<int32_t> pool_positions;
+    if (!s.prompt_positions.empty()) {
+        const int ratio = r0().model->config().index_compress_ratio;
+        positions.resize(size_t(4 * W));
+        pool_positions.resize(size_t(4 * W));
+        for (int j = 0; j < W; ++j) {
+            const int64_t cell = s.n_done + j;
+            const auto p4 = s.pos4_of_cell(cell);
+            const auto b4 = s.pos4_of_cell((cell / ratio) * ratio);
+            std::copy(p4.begin(), p4.end(), positions.begin() + 4 * j);
+            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * j);
+        }
+    }
     step_prev.resize(size_t(n_prev));
     step_plan.tokens = step_tokens;
     step_plan.all_logits = true;
     step_plan.seqs = {{.state_slot = s.slot,
                        .first_token = 0,
                        .n_tokens = W,
-                       .start_pos = s.n_done,
+                       .start_pos = s.next_pos,
+                       .start_tok = s.n_done,
+                       .positions = positions,
+                       .pool_positions = pool_positions,
                        .kv_pages = s.pages,
                        .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
 
@@ -1934,7 +1996,9 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         rk.moe->begin_decode_step(seq, use_cpu);
 
     Status enqueued;
-    const bool graphed = use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty();
+    // A table verify step runs eagerly: the captured graph has pool_pos null and would rotate at a cell.
+    const bool graphed =
+        use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty() && !shape.position_table;
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -1943,7 +2007,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                                                                 : rk.verify_graphs[size_t(W - 2)][bucket];
         });
     } else {
-        const StepShape launch_shape = verify_shape(W, plan.max_context);
+        const StepShape launch_shape = shape.position_table ? shape : verify_shape(W, plan.max_context);
         enqueued = launch_eager_ranks(launch_shape, use_cpu,
                                       [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
     }
@@ -2008,8 +2072,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         } else {
             const int mk = std::min(mtp_k, max_k);
             if (grow_pages(s, s.n_done + mk + 1)) {
-                if (mtp->draft(s.mtp_slot, s.n_done, mk, s.tokens, s.pages, s.slot, sampling_of(s), mtp_p_min,
-                               proposal, mtp_rts)) {
+                if (mtp->draft(s.mtp_slot, s.n_done, s.next_pos, mk, s.tokens, s.pages, s.slot, sampling_of(s),
+                               mtp_p_min, proposal, mtp_rts)) {
                     drafts = proposal.tokens;
                     spec_gated += uint64_t(proposal.gated);
                     if (proposal.tokens.empty())
@@ -2034,7 +2098,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         step_plan.seqs = {{.state_slot = s.slot,
                            .first_token = 0,
                            .n_tokens = 1,
-                           .start_pos = s.n_done,
+                           .start_pos = s.next_pos,
+                           .start_tok = s.n_done,
                            .kv_pages = s.pages,
                            .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
         auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
@@ -2045,7 +2110,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         }
         if (use_mtp && s.mtp_slot >= 0) {
             if (use_ngram && mtp->ready(s.mtp_slot)) {
-                const Status synced = mtp->after_plain(s.mtp_slot, s.n_done, s.tokens, s.pages, s.slot, mtp_rts);
+                const Status synced =
+                    mtp->after_plain(s.mtp_slot, s.n_done, s.next_pos, s.tokens, s.pages, s.slot, mtp_rts);
                 if (!synced)
                     log_warn("engine: MTP plain-step sync failed: {}", synced.error().message);
             } else {
@@ -2054,6 +2120,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         }
         note_decode(s, 1, round_sw.elapsed_ms());
         ++s.n_done;
+        s.next_pos = s.pos4_of_cell(s.n_done)[0];
         take_token(s, ids.value()[0]);
         return;
     }
@@ -2072,7 +2139,9 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     }
     const int L = res.value();
     const int64_t C = s.n_done;
+    const int64_t verify_pos = s.next_pos; // position of the window's first token, cell C
     s.n_done += L;
+    s.next_pos = s.pos4_of_cell(s.n_done)[0];
     // Roll back any excess tail KV pages allocated for rejected draft positions.
     const int keep_pages = pages_for(s.n_done);
     while (int(s.pages.size()) > keep_pages) {
@@ -2080,7 +2149,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         s.pages.pop_back();
     }
     if (use_mtp && s.mtp_slot >= 0) {
-        if (Status st = mtp->after_verify(s.mtp_slot, L, C, s.tokens, drafts, from_ngram, s.pages, s.slot, mtp_rts);
+        if (Status st =
+                mtp->after_verify(s.mtp_slot, L, C, verify_pos, s.tokens, drafts, from_ngram, s.pages, s.slot, mtp_rts);
             !st)
             log_warn("engine: MTP verify update failed: {}", st.error().message);
     }
@@ -2126,9 +2196,28 @@ void Engine::Impl::decode_step() {
     }
     if (batch.empty())
         return;
-    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty()) {
+    // A table request runs as a plain batched decode in v1: the MTP/n-gram draft and verify plans would need the
+    // same per-cell pool table before they can be exact (0069 wires image requests end to end).
+    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->prompt_positions.empty()) {
         spec_decode_single(*batch[0]);
         return;
+    }
+    // If any sequence in this step carries a position table, every sequence stages one: a table can complete an
+    // indexer block whose first cell is in an earlier step, which stage() cannot derive from the step alone. Text
+    // slices get equal positions and their block-first cell's position, so IMROPE is bit-identical to rope_neox.
+    const bool table = std::ranges::any_of(batch, [](const Sequence* s) { return !s->prompt_positions.empty(); });
+    std::vector<int32_t> positions;
+    std::vector<int32_t> pool_positions;
+    if (table) {
+        const int ratio = r0().model->config().index_compress_ratio;
+        positions.resize(4 * batch.size());
+        pool_positions.resize(4 * batch.size());
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto p4 = batch[i]->pos4_of_cell(batch[i]->n_done);
+            const auto b4 = batch[i]->pos4_of_cell((batch[i]->n_done / ratio) * ratio);
+            std::copy(p4.begin(), p4.end(), positions.begin() + 4 * std::ptrdiff_t(i));
+            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * std::ptrdiff_t(i));
+        }
     }
     step_tokens.clear();
     step_prev.resize(batch.size() * size_t(n_prev));
@@ -2139,12 +2228,17 @@ void Engine::Impl::decode_step() {
         const Sequence& s = *batch[i];
         step_tokens.push_back(s.tokens[size_t(s.n_done)]);
         step_params.push_back(sampling_of(s));
-        step_plan.seqs.push_back({.state_slot = s.slot,
-                                  .first_token = int(i),
-                                  .n_tokens = 1,
-                                  .start_pos = s.n_done,
-                                  .kv_pages = s.pages,
-                                  .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
+        step_plan.seqs.push_back(
+            {.state_slot = s.slot,
+             .first_token = int(i),
+             .n_tokens = 1,
+             .start_pos = s.next_pos,
+             .start_tok = s.n_done,
+             .positions = table ? std::span<const int32_t>(positions).subspan(4 * i, 4) : std::span<const int32_t>{},
+             .pool_positions =
+                 table ? std::span<const int32_t>(pool_positions).subspan(4 * i, 4) : std::span<const int32_t>{},
+             .kv_pages = s.pages,
+             .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
     }
     step_plan.tokens = step_tokens;
     const Stopwatch step_sw;
@@ -2159,6 +2253,7 @@ void Engine::Impl::decode_step() {
     for (size_t i = 0; i < batch.size(); ++i) {
         note_decode(*batch[i], 1, step_ms);
         ++batch[i]->n_done;
+        batch[i]->next_pos = batch[i]->pos4_of_cell(batch[i]->n_done)[0];
         if (use_mtp && batch[i]->mtp_slot >= 0)
             mtp->invalidate(batch[i]->mtp_slot);
         take_token(*batch[i], ids.value()[i]);
@@ -3091,6 +3186,24 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
     for (int32_t t : request.prompt)
         if (t < 0 || t >= m.n_vocab)
             return reject(std::format("prompt token {} is outside the vocabulary [0, {})", t, m.n_vocab));
+    if (request.next_pos < -1)
+        return reject(std::format("next_pos is {}, must be -1 or non-negative", request.next_pos));
+    if (!request.prompt_positions.empty()) {
+        if (request.prompt_positions.size() != request.prompt.size())
+            return reject(std::format("{} prompt positions for {} prompt cells", request.prompt_positions.size(),
+                                      request.prompt.size()));
+        for (size_t i = 0; i < request.prompt_positions.size(); ++i)
+            for (int32_t v : request.prompt_positions[i])
+                if (v < 0)
+                    return reject(std::format("prompt position {} at cell {} is negative", v, i));
+        // The table's last temporal position is the last cell's; the first generated token follows it.
+        if (request.next_pos < 0)
+            request.next_pos = int64_t(request.prompt_positions.back()[0]) + 1;
+    } else if (request.next_pos < 0) {
+        request.next_pos = int64_t(request.prompt.size());
+    }
+    if (request.next_pos > std::numeric_limits<int32_t>::max())
+        return reject(std::format("next_pos is {}, beyond the int32 positions", request.next_pos));
     if (request.max_tokens < 1)
         return reject(std::format("max_tokens is {}, must be at least 1", request.max_tokens));
     {
@@ -3157,7 +3270,11 @@ void Engine::run() {
             }
             // KV for the prompt past the cached prefix and for the running prompts' pages not allocated yet, and the
             // live state slot. The hit stays locked while room is made, so it can't be evicted for it.
-            PrefixCache::Match hit = m.cache ? m.cache->match(cand.request.prompt) : PrefixCache::Match{};
+            // Prefix-cache v1: the key is token ids only, so two images of the same size would collide.
+            // Image-like requests skip matching (and finish() skips the tip insertion), leaving cached_tokens 0.
+            PrefixCache::Match hit = m.cache && cand.request.prompt_positions.empty()
+                                         ? m.cache->match(cand.request.prompt)
+                                         : PrefixCache::Match{};
             // A hit's pages in RAM come back into VRAM pages.
             int pages = pages_for(int64_t(cand.request.prompt.size())) - int(hit.pages.size());
             for (const Sequence& s : m.running)

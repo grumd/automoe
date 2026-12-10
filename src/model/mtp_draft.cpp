@@ -190,13 +190,31 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
         }
     }
 
+    // The trunk chunk's cells and positions: text has one equal position per cell; a position table (image-like
+    // prefill) is sliced with each piece.
+    const SeqSlice& src = chunk.seqs[0];
+    const int64_t start_tok = src.start_tok < 0 ? start : src.start_tok;
+    const auto pos_at = [&](int64_t off) {
+        return src.positions.empty() ? src.start_pos + off : int64_t(src.positions[size_t(4 * off)]);
+    };
+    const auto positions_for = [&](int64_t off, int64_t len) {
+        return src.positions.empty() ? std::span<const int32_t>{}
+                                     : src.positions.subspan(size_t(4 * off), size_t(4 * len));
+    };
+    const auto pool_for = [&](int64_t off, int64_t len) {
+        return src.pool_positions.empty() ? std::span<const int32_t>{}
+                                          : src.pool_positions.subspan(size_t(4 * off), size_t(4 * len));
+    };
     StepPlan p1;
     p1.tokens = chunk.tokens.first(1);
-    p1.seqs = {{.state_slot = chunk.seqs[0].state_slot,
+    p1.seqs = {{.state_slot = src.state_slot,
                 .first_token = 0,
                 .n_tokens = 1,
-                .start_pos = start,
-                .kv_pages = chunk.seqs[0].kv_pages,
+                .start_pos = pos_at(0),
+                .start_tok = start_tok,
+                .positions = positions_for(0, 1),
+                .pool_positions = pool_for(0, 1),
+                .kv_pages = src.kv_pages,
                 .ple_prev_tokens = {}}};
     AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
@@ -209,11 +227,14 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
             const int64_t len = std::min(capacity, n - off);
             StepPlan p2;
             p2.tokens = chunk.tokens.subspan(size_t(off), size_t(len));
-            p2.seqs = {{.state_slot = chunk.seqs[0].state_slot,
+            p2.seqs = {{.state_slot = src.state_slot,
                         .first_token = 0,
                         .n_tokens = int(len),
-                        .start_pos = start + off,
-                        .kv_pages = chunk.seqs[0].kv_pages,
+                        .start_pos = pos_at(off),
+                        .start_tok = start_tok + off,
+                        .positions = positions_for(off, len),
+                        .pool_positions = pool_for(off, len),
+                        .kv_pages = src.kv_pages,
                         .ple_prev_tokens = {}}};
             std::vector<const float*> h_piece(ranks_.size());
             for (size_t r = 0; r < ranks_.size(); ++r)
@@ -224,7 +245,7 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
     }
 
     Slot& st = slots_[size_t(slot)];
-    st.kv_len = start + n;
+    st.kv_len = start_tok + n;
     st.has_h = true;
     st.has_prev = (n >= 2 || had_h);
     return {};
@@ -246,8 +267,8 @@ void MtpDraft::after_decode(int slot, std::span<const ModelRuntime> rts) {
     st.has_h = true;
 }
 
-Status MtpDraft::after_plain(int slot, int64_t p, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-                             int state_slot, std::span<const ModelRuntime> rts) {
+Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const int32_t> tokens,
+                             std::span<const int32_t> pages, int state_slot, std::span<const ModelRuntime> rts) {
     if (!valid(slot) || !valid_rts(rts))
         return make_error("MtpDraft::after_plain: slot {} or {} runtimes for {} ranks", slot, rts.size(),
                           ranks_.size());
@@ -264,7 +285,8 @@ Status MtpDraft::after_plain(int slot, int64_t p, std::span<const int32_t> token
         sp.seqs = {{.state_slot = state_slot,
                     .first_token = 0,
                     .n_tokens = 1,
-                    .start_pos = p - 1,
+                    .start_pos = pos - 1,
+                    .start_tok = p - 1,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
         const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
@@ -283,7 +305,8 @@ Status MtpDraft::after_plain(int slot, int64_t p, std::span<const int32_t> token
         sp.seqs = {{.state_slot = state_slot,
                     .first_token = 0,
                     .n_tokens = 1,
-                    .start_pos = p,
+                    .start_pos = pos,
+                    .start_tok = p,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
         const Status stp = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
@@ -304,7 +327,7 @@ Status MtpDraft::after_plain(int slot, int64_t p, std::span<const int32_t> token
     return {};
 }
 
-Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_t> tokens,
+Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span<const int32_t> tokens,
                               std::span<const int32_t> drafts, bool from_ngram, std::span<const int32_t> pages,
                               int state_slot, std::span<const ModelRuntime> rts) {
     if (!valid(slot) || !valid_rts(rts))
@@ -331,7 +354,8 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
         sp.seqs = {{.state_slot = state_slot,
                     .first_token = 0,
                     .n_tokens = 1,
-                    .start_pos = C - 1,
+                    .start_pos = pos - 1,
+                    .start_tok = C - 1,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
         const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
@@ -354,7 +378,8 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
             sp.seqs = {{.state_slot = state_slot,
                         .first_token = 0,
                         .n_tokens = 1,
-                        .start_pos = p,
+                        .start_pos = pos + (p - C),
+                        .start_tok = p,
                         .kv_pages = pages,
                         .ple_prev_tokens = {}}};
             const Status synced = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
@@ -381,9 +406,9 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, std::span<const int32_
     return {};
 }
 
-bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> tokens, std::span<const int32_t> pages,
-                     int state_slot, const kernels::SamplingParams& sampling, float p_min, Proposal& out,
-                     std::span<const ModelRuntime> rts) {
+bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::span<const int32_t> tokens,
+                     std::span<const int32_t> pages, int state_slot, const kernels::SamplingParams& sampling,
+                     float p_min, Proposal& out, std::span<const ModelRuntime> rts) {
     out = {};
     if (!valid(slot) || !valid_rts(rts) || k < 1 || k > max_drafts_ || n_done < 1 || size_t(n_done) >= tokens.size())
         return false;
@@ -399,7 +424,8 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
         cp.seqs = {{.state_slot = state_slot,
                     .first_token = 0,
                     .n_tokens = 1,
-                    .start_pos = n_done - 1,
+                    .start_pos = next_pos - 1,
+                    .start_tok = n_done - 1,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
         if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
@@ -418,7 +444,8 @@ bool MtpDraft::draft(int slot, int64_t n_done, int k, std::span<const int32_t> t
         dp.seqs = {{.state_slot = state_slot,
                     .first_token = 0,
                     .n_tokens = 1,
-                    .start_pos = n_done + j,
+                    .start_pos = next_pos + j,
+                    .start_tok = n_done + j,
                     .kv_pages = pages,
                     .ple_prev_tokens = {}}};
         auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());

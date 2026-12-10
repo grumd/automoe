@@ -799,7 +799,7 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         kernels::qsa_pool_keys(pool.idx_raw_base(0), pool.idx_raw_page_stride(), as<float>(d_k_norm.data()), kRmsEps,
                                64, kRopeBase, as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
                                pool.idx_pool_base(0), pool.idx_pool_page_stride(), T, page_tokens, idx_dim,
-                               compress_ratio, stream.get());
+                               compress_ratio, nullptr, 0, nullptr, stream.get());
 
         std::vector<uint16_t> pool_h(size_t(n_complete * idx_dim));
         gpu::copy_async(pool_h.data(), pool.idx_pool_base(0) + int64_t(page0) * pool.idx_pool_page_stride(),

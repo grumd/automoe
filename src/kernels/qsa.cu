@@ -6,6 +6,7 @@
 #include "kernels/qsa.h"
 #include "kernels/quant/common.cuh"
 #include "kernels/quant/mma.cuh"
+#include "kernels/rope_mrope.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -79,18 +80,18 @@ __device__ __forceinline__ uint32_t warp_inclusive_scan_u32(uint32_t v) {
 // ---------------------------------------------------------------------------------------------------------------------
 // 1. qsa_append_kv
 
-__global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* positions,
+__global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
                                 const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
                                 __half* k_cache, int64_t k_page_stride, __half* v_cache, int64_t v_page_stride,
                                 __half* idx_raw_cache, int64_t idx_raw_page_stride, int64_t page_tokens,
                                 int64_t kv_elems, int64_t idx_dim) {
     const int64_t tok = int64_t(blockIdx.x);
-    const int32_t pos = positions[tok];
-    if (pos < 0)
+    const int32_t cell = cells[tok];
+    if (cell < 0)
         return;
     const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
-    const int64_t lp = int64_t(pos) / page_tokens;
-    const int64_t off = int64_t(pos) % page_tokens;
+    const int64_t lp = int64_t(cell) / page_tokens;
+    const int64_t off = int64_t(cell) % page_tokens;
     const int64_t pp = int64_t(page_table[int64_t(seq) * page_table_stride + lp]);
 
     const float* k_src = k + tok * kv_elems;
@@ -115,17 +116,18 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
 // 2. qsa_pool_keys
 
 __global__ void k_qsa_pool_keys(const __half* idx_raw_cache, int64_t idx_raw_page_stride, const float* k_norm_gamma,
-                                float eps, int half_rope, float theta_scale, const int32_t* positions,
+                                float eps, int half_rope, float theta_scale, const int32_t* cells,
+                                const int32_t* pool_pos, int64_t pool_pos_stride, MropeSections sections,
                                 const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
                                 __half* idx_pool_cache, int64_t idx_pool_page_stride, int64_t page_tokens,
                                 int64_t idx_dim, int64_t compress_ratio) {
     const int64_t tok = int64_t(blockIdx.x);
-    const int32_t pos = positions[tok];
-    if (pos < 0 || (int64_t(pos) + 1) % compress_ratio != 0)
+    const int32_t cell = cells[tok];
+    if (cell < 0 || (int64_t(cell) + 1) % compress_ratio != 0)
         return;
 
     const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
-    const int64_t block_id = int64_t(pos) / compress_ratio;
+    const int64_t block_id = int64_t(cell) / compress_ratio;
     const int64_t blocks_per_page = page_tokens / compress_ratio;
     const int64_t lp = block_id / blocks_per_page;
     const int64_t bp = block_id % blocks_per_page;
@@ -174,10 +176,16 @@ __global__ void k_qsa_pool_keys(const __half* idx_raw_cache, int64_t idx_raw_pag
     }
     __syncthreads();
 
+    // Text (pool_pos == nullptr) rotates at the block's first cell, exactly as before. With positions staged, the
+    // pooled key uses the block-first 4-tuple, so an image's repeated temporal positions rotate like llama.cpp's
+    // new_pool_pos.
     const float first_pos = float(block_id * compress_ratio);
     const int rope_dims = 2 * half_rope;
     for (int p = int(threadIdx.x); p < half_rope; p += int(blockDim.x)) {
-        const float theta = first_pos * powf(theta_scale, float(p));
+        const float pos = pool_pos == nullptr
+                              ? first_pos
+                              : float(pool_pos[int64_t(mrope_section_of_pair(p, sections)) * pool_pos_stride + tok]);
+        const float theta = pos * powf(theta_scale, float(p));
         const float cos_t = cosf(theta);
         const float sin_t = sinf(theta);
         const float x0 = normed[p];
@@ -233,7 +241,7 @@ __device__ __forceinline__ float score_total(const float4 a) {
 
 template <int IdxDim>
 __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_cache, int64_t idx_pool_page_stride,
-                                    const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                                    const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                                     int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,
                                     int64_t blocks_per_page, int64_t compress_ratio, int64_t n_idx_heads, float scale,
                                     int64_t skip_if_le_blocks) {
@@ -260,9 +268,9 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
             const int64_t t = t0 + tid;
             int64_t nv = -1;
             if (t < n_tokens) {
-                const int32_t pos = __ldg(&positions[t]);
-                if (pos >= 0)
-                    nv = min_i64((int64_t(pos) + 1) / compress_ratio, max_blocks);
+                const int32_t cell = __ldg(&cells[t]);
+                if (cell >= 0)
+                    nv = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
                 if (nv <= skip_if_le_blocks)
                     nv = -1;
             }
@@ -417,11 +425,11 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
 // ---------------------------------------------------------------------------------------------------------------------
 // 4. qsa_indexer_select: fast-path & exact 8-bit MSB radix select + causal tail expansion
 
-__global__ void k_qsa_fast_select(const int32_t* positions, int32_t* sel_pos_out, int32_t* sel_count_out,
+__global__ void k_qsa_fast_select(const int32_t* cells, int32_t* sel_pos_out, int32_t* sel_count_out,
                                   int64_t n_sel_max) {
     const int64_t tok = int64_t(blockIdx.x);
-    const int32_t pos = positions[tok];
-    const int64_t count = pos >= 0 ? min_i64(int64_t(pos) + 1, n_sel_max) : 0;
+    const int32_t cell = cells[tok];
+    const int64_t count = cell >= 0 ? min_i64(int64_t(cell) + 1, n_sel_max) : 0;
     int32_t* row = sel_pos_out + tok * n_sel_max;
     for (int64_t i = int64_t(threadIdx.x); i < n_sel_max; i += int64_t(blockDim.x))
         row[i] = i < count ? int32_t(i) : -1;
@@ -429,7 +437,7 @@ __global__ void k_qsa_fast_select(const int32_t* positions, int32_t* sel_pos_out
         sel_count_out[tok] = int32_t(count);
 }
 
-__global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* positions, int32_t* sel_pos_out,
+__global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* cells, int32_t* sel_pos_out,
                                         int32_t* sel_count_out, int64_t max_blocks, int64_t n_top_blocks,
                                         int64_t compress_ratio, int64_t n_sel_max) {
     const int64_t tok = int64_t(blockIdx.x);
@@ -438,9 +446,9 @@ __global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* posi
     const int warp = tid / WARP_SIZE;
     constexpr int kWarps = kRadixBlockSize / WARP_SIZE;
 
-    const int32_t pos = positions[tok];
+    const int32_t cell = cells[tok];
     int32_t* out_row = sel_pos_out + tok * n_sel_max;
-    if (pos < 0) {
+    if (cell < 0) {
         for (int64_t i = int64_t(tid); i < n_sel_max; i += kRadixBlockSize)
             out_row[i] = -1;
         if (tid == 0)
@@ -448,10 +456,10 @@ __global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* posi
         return;
     }
 
-    const int64_t n_visible = min_i64((int64_t(pos) + 1) / compress_ratio, max_blocks);
-    // Device-side fast path: when every visible complete block fits in top_k, emit 0..pos directly.
+    const int64_t n_visible = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+    // Device-side fast path: when every visible complete block fits in top_k, emit 0..cell directly.
     if (n_visible <= n_top_blocks) {
-        const int64_t count = min_i64(int64_t(pos) + 1, n_sel_max);
+        const int64_t count = min_i64(int64_t(cell) + 1, n_sel_max);
         for (int64_t i = int64_t(tid); i < n_sel_max; i += kRadixBlockSize)
             out_row[i] = i < count ? int32_t(i) : -1;
         if (tid == 0)
@@ -572,10 +580,10 @@ __global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* posi
         __syncthreads();
     }
 
-    // Append incomplete causal tail [n_visible * compress_ratio .. pos] and pad remaining slots with -1.
+    // Append incomplete causal tail [n_visible * compress_ratio .. cell] and pad remaining slots with -1.
     const int64_t n_block_toks = int64_t(k_eff) * compress_ratio;
     const int64_t tail_start = n_visible * compress_ratio;
-    const int64_t tail_len = max_i64(0, (int64_t(pos) + 1) - tail_start);
+    const int64_t tail_len = max_i64(0, (int64_t(cell) + 1) - tail_start);
     const int64_t total_sel = min_i64(n_block_toks + tail_len, n_sel_max);
 
     for (int64_t i = n_block_toks + int64_t(tid); i < n_sel_max; i += kRadixBlockSize) {
@@ -1124,7 +1132,7 @@ int score_ctas_per_sm(int64_t idx_dim) {
 }
 
 void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
-                          const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                          const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                           int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,
                           int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t compress_ratio,
                           int64_t skip_if_le_blocks, cudaStream_t stream) {
@@ -1145,22 +1153,22 @@ void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, in
     switch (idx_dim) {
     case 16:
         k_qsa_indexer_score<16><<<grid, kScoreBlockSize, 0, stream>>>(
-            idx_q, pool_h, idx_pool_page_stride, positions, seq_ids, page_table, page_table_stride, scores_out,
+            idx_q, pool_h, idx_pool_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
             n_tokens, max_blocks, blocks_per_page, compress_ratio, n_idx_heads, scale, skip_if_le_blocks);
         break;
     case 32:
         k_qsa_indexer_score<32><<<grid, kScoreBlockSize, 0, stream>>>(
-            idx_q, pool_h, idx_pool_page_stride, positions, seq_ids, page_table, page_table_stride, scores_out,
+            idx_q, pool_h, idx_pool_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
             n_tokens, max_blocks, blocks_per_page, compress_ratio, n_idx_heads, scale, skip_if_le_blocks);
         break;
     case 64:
         k_qsa_indexer_score<64><<<grid, kScoreBlockSize, 0, stream>>>(
-            idx_q, pool_h, idx_pool_page_stride, positions, seq_ids, page_table, page_table_stride, scores_out,
+            idx_q, pool_h, idx_pool_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
             n_tokens, max_blocks, blocks_per_page, compress_ratio, n_idx_heads, scale, skip_if_le_blocks);
         break;
     case 128:
         k_qsa_indexer_score<128><<<grid, kScoreBlockSize, 0, stream>>>(
-            idx_q, pool_h, idx_pool_page_stride, positions, seq_ids, page_table, page_table_stride, scores_out,
+            idx_q, pool_h, idx_pool_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
             n_tokens, max_blocks, blocks_per_page, compress_ratio, n_idx_heads, scale, skip_if_le_blocks);
         break;
     default:
@@ -1185,7 +1193,7 @@ Status qsa_init() {
     return {};
 }
 
-void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* positions,
+void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
                    const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, uint16_t* k_cache,
                    int64_t k_page_stride, uint16_t* v_cache, int64_t v_page_stride, uint16_t* idx_raw_cache,
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
@@ -1198,17 +1206,18 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
 
     const int64_t kv_elems = n_kv_heads * head_dim;
     k_qsa_append_kv<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
-        k, v, idx_k_raw, positions, seq_ids, page_table, page_table_stride, reinterpret_cast<__half*>(k_cache),
+        k, v, idx_k_raw, cells, seq_ids, page_table, page_table_stride, reinterpret_cast<__half*>(k_cache),
         k_page_stride, reinterpret_cast<__half*>(v_cache), v_page_stride, reinterpret_cast<__half*>(idx_raw_cache),
         idx_raw_page_stride, page_tokens, kv_elems, idx_dim);
     gpu::check_last_error("qsa_append_kv");
 }
 
 void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, const float* k_norm_gamma, float eps,
-                   int64_t rope_dims, float freq_base, const int32_t* positions, const int32_t* seq_ids,
+                   int64_t rope_dims, float freq_base, const int32_t* cells, const int32_t* seq_ids,
                    const int32_t* page_table, int64_t page_table_stride, uint16_t* idx_pool_cache,
                    int64_t idx_pool_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t idx_dim,
-                   int64_t compress_ratio, cudaStream_t stream) {
+                   int64_t compress_ratio, const int32_t* pool_pos, int64_t pool_pos_stride, const int32_t* sections,
+                   cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || idx_dim <= 0 || compress_ratio <= 0 || page_tokens % compress_ratio != 0)
@@ -1218,6 +1227,15 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
         fatal("qsa_pool_keys: rope_dims ({}) must be even and in (0, {}]", rope_dims, idx_dim);
     if (freq_base <= 0.0f)
         fatal("qsa_pool_keys: freq_base ({}) must be positive", freq_base);
+    MropeSections sec{};
+    if (pool_pos != nullptr) {
+        if (sections == nullptr || pool_pos_stride <= 0)
+            fatal("qsa_pool_keys: pooled positions need sections and a positive stride");
+        sec = {sections[0], sections[1], sections[2], sections[3]};
+        if (sec.t < 0 || sec.y < 0 || sec.x < 0 || sec.z < 0 || sec.t + sec.y + sec.x + sec.z != rope_dims / 2)
+            fatal("qsa_pool_keys: sections {{ {}, {}, {}, {} }} must be non-negative and sum to rope_dims / 2 ({})",
+                  sec.t, sec.y, sec.x, sec.z, rope_dims / 2);
+    }
 
     const int block_x = std::min(kPoolMaxBlockSize, AM_PAD(int(idx_dim), WARP_SIZE));
     const int n_warps = block_x / WARP_SIZE;
@@ -1227,13 +1245,13 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
 
     k_qsa_pool_keys<<<unsigned(n_tokens), block_x, smem_bytes, stream>>>(
         reinterpret_cast<const __half*>(idx_raw_cache), idx_raw_page_stride, k_norm_gamma, eps, half_rope, theta_scale,
-        positions, seq_ids, page_table, page_table_stride, reinterpret_cast<__half*>(idx_pool_cache),
-        idx_pool_page_stride, page_tokens, idx_dim, compress_ratio);
+        cells, pool_pos, pool_pos_stride, sec, seq_ids, page_table, page_table_stride,
+        reinterpret_cast<__half*>(idx_pool_cache), idx_pool_page_stride, page_tokens, idx_dim, compress_ratio);
     gpu::check_last_error("qsa_pool_keys");
 }
 
 void qsa_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
-                       const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                       const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                        int64_t page_table_stride, float* scores_out, int64_t n_tokens, int64_t max_blocks,
                        int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t compress_ratio,
                        cudaStream_t stream) {
@@ -1243,7 +1261,7 @@ void qsa_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, int64
         page_tokens % compress_ratio != 0)
         fatal("qsa_indexer_score: invalid geometry");
 
-    launch_indexer_score(idx_q, idx_pool_cache, idx_pool_page_stride, positions, seq_ids, page_table, page_table_stride,
+    launch_indexer_score(idx_q, idx_pool_cache, idx_pool_page_stride, cells, seq_ids, page_table, page_table_stride,
                          scores_out, n_tokens, max_blocks, page_tokens, n_idx_heads, idx_dim, compress_ratio, 0,
                          stream);
 }
@@ -1266,7 +1284,7 @@ size_t qsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_
 }
 
 void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
-                        const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                        const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                         int64_t page_table_stride, int32_t* sel_pos_out, int32_t* sel_count_out, int64_t n_tokens,
                         int64_t max_context, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
                         int64_t compress_ratio, int64_t top_k, Workspace ws, cudaStream_t stream) {
@@ -1280,7 +1298,7 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
     const int64_t n_sel_max = top_k + compress_ratio - 1;
 
     if (max_context <= n_sel_max) {
-        k_qsa_fast_select<<<unsigned(n_tokens), kRadixBlockSize, 0, stream>>>(positions, sel_pos_out, sel_count_out,
+        k_qsa_fast_select<<<unsigned(n_tokens), kRadixBlockSize, 0, stream>>>(cells, sel_pos_out, sel_count_out,
                                                                               n_sel_max);
         gpu::check_last_error("qsa_fast_select");
         return;
@@ -1297,15 +1315,15 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
     for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk_tokens) {
         const int64_t ct = std::min<int64_t>(chunk_tokens, n_tokens - t0);
         const float* q_chunk = idx_q + t0 * n_idx_heads * idx_dim;
-        const int32_t* pos_chunk = positions + t0;
+        const int32_t* cell_chunk = cells + t0;
         const int32_t* seq_chunk = seq_ids != nullptr ? seq_ids + t0 : nullptr;
 
-        launch_indexer_score(q_chunk, idx_pool_cache, idx_pool_page_stride, pos_chunk, seq_chunk, page_table,
+        launch_indexer_score(q_chunk, idx_pool_cache, idx_pool_page_stride, cell_chunk, seq_chunk, page_table,
                              page_table_stride, scores_buf, ct, max_blocks, page_tokens, n_idx_heads, idx_dim,
                              compress_ratio, n_top_blocks, stream);
 
         k_qsa_radix_topk_expand<<<unsigned(ct), kRadixBlockSize, 0, stream>>>(
-            scores_buf, pos_chunk, sel_pos_out + t0 * n_sel_max, sel_count_out + t0, max_blocks, n_top_blocks,
+            scores_buf, cell_chunk, sel_pos_out + t0 * n_sel_max, sel_count_out + t0, max_blocks, n_top_blocks,
             compress_ratio, n_sel_max);
         gpu::check_last_error("qsa_radix_topk_expand");
     }
@@ -1441,16 +1459,16 @@ namespace {
 
 __global__ void k_kv_tier_mirror(const uint16_t* __restrict__ k_host, int64_t k_page_stride,
                                  const uint16_t* __restrict__ v_host, int64_t v_page_stride,
-                                 const int32_t* __restrict__ positions, const int32_t* __restrict__ seq_ids,
+                                 const int32_t* __restrict__ cells, const int32_t* __restrict__ seq_ids,
                                  const int32_t* __restrict__ page_table, int64_t page_table_stride,
                                  const int32_t* __restrict__ block_to_slot, uint16_t* __restrict__ k_vram,
                                  uint16_t* __restrict__ v_vram, int64_t page_tokens, int64_t compress_ratio,
                                  int64_t tok_elems) {
     const int64_t t = int64_t(blockIdx.x);
-    const int64_t pos = int64_t(positions[t]);
+    const int64_t cell = int64_t(cells[t]);
     const int64_t seq = seq_ids != nullptr ? int64_t(seq_ids[t]) : 0;
-    const int64_t lp = pos / page_tokens;
-    const int64_t in_page = pos % page_tokens;
+    const int64_t lp = cell / page_tokens;
+    const int64_t in_page = cell % page_tokens;
     const int64_t pp = int64_t(page_table[seq * page_table_stride + lp]);
     const int64_t blocks_per_page = page_tokens / compress_ratio;
     const int64_t b = pp * blocks_per_page + in_page / compress_ratio;
@@ -1609,14 +1627,14 @@ __global__ void k_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page,
 } // namespace
 
 void qsa_kv_tier_mirror(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
-                        const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+                        const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                         int64_t page_table_stride, const int32_t* block_to_slot, uint16_t* k_vram, uint16_t* v_vram,
                         int64_t n_tokens, int64_t page_tokens, int64_t compress_ratio, int64_t n_kv_heads,
                         int64_t head_dim, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     const int64_t tok_elems = n_kv_heads * head_dim;
-    k_kv_tier_mirror<<<unsigned(n_tokens), 128, 0, stream>>>(k_host, k_page_stride, v_host, v_page_stride, positions,
+    k_kv_tier_mirror<<<unsigned(n_tokens), 128, 0, stream>>>(k_host, k_page_stride, v_host, v_page_stride, cells,
                                                              seq_ids, page_table, page_table_stride, block_to_slot,
                                                              k_vram, v_vram, page_tokens, compress_ratio, tok_elems);
     gpu::check_last_error("qsa_kv_tier_mirror");

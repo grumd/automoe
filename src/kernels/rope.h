@@ -1,6 +1,6 @@
 #pragma once
 
-// Partial NEOX RoPE for text positions (QSA Q/K and indexer Q / pooled K).
+// Partial NEOX RoPE for text positions, and IMROPE for staged 4-tuples (QSA Q/K and indexer Q / pooled K).
 
 #include <cstdint>
 #include <driver_types.h>
@@ -14,5 +14,15 @@ namespace am::kernels {
 // - head_dim and rope_dims must be even, with 0 < rope_dims <= head_dim.
 void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
                int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream);
+
+// IMROPE (ggml GGML_ROPE_TYPE_IMROPE) over x[n_tokens, n_heads, head_dim]:
+// - positions is section-major [4][n_tokens]: section s of token t is positions[s * n_tokens + t]. Sections are
+//   (t, y, x, z).
+// - sections is {11, 11, 10, 0} and must be non-negative with sum == rope_dims / 2. Rotated pair p takes y when
+//   p % 3 == 1, x when p % 3 == 2 and t when p % 3 == 0 (ggml's rule; z is unused while it is zero).
+// - Everything else matches rope_neox, and four equal values for a token make the result bit-identical to
+//   rope_neox on that token.
+void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
+                int64_t head_dim, int64_t rope_dims, const int32_t* sections, float freq_base, cudaStream_t stream);
 
 } // namespace am::kernels

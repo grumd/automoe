@@ -124,7 +124,7 @@ public:
     const uint16_t* tier_k_vram(int attn_layer) const;
     const uint16_t* tier_v_vram(int attn_layer) const;
     const int32_t* tier_zero_page() const;
-    void tier_mirror(int attn_layer, const int32_t* positions, const int32_t* seq_ids, const int32_t* page_table,
+    void tier_mirror(int attn_layer, const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
                      int64_t page_table_stride, int64_t n_tokens, cudaStream_t stream) const;
     void tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                       int64_t page_table_stride, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,

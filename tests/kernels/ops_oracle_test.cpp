@@ -301,6 +301,98 @@ TEST_CASE("rope_neox matches ggml rope_multi (IMRoPE with equal text positions) 
     }
 }
 
+TEST_CASE("rope_mrope matches ggml IMROPE on grid positions and rope_neox bit-identically on equal ones") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    struct Shape {
+        const char* name;
+        int64_t n_heads;
+        int64_t head_dim;
+        int64_t rope_dims;
+    };
+    const Shape shapes[] = {
+        {"qsa_q_16x256", 16, 256, 64},
+        {"qsa_k_2x256", 2, 256, 64},
+        {"indexer_4x128", 4, 128, 64},
+    };
+    int sections[4] = {11, 11, 10, 0};
+
+    for (const Shape& s : shapes) {
+        size_t equal_diffs = 0;
+        size_t oracle_diffs = 0;
+        ErrorMetrics worst{};
+        for (int64_t T : kOpTokens) {
+            CAPTURE(s.name);
+            CAPTURE(T);
+            auto x = random_floats(size_t(T * s.n_heads * s.head_dim), uint64_t(T * 73 + s.n_heads));
+
+            // Text: four equal sections must reproduce rope_neox bit for bit.
+            std::vector<int32_t> equal(static_cast<size_t>(4 * T));
+            std::vector<int32_t> text(static_cast<size_t>(T));
+            for (int64_t t = 0; t < T; ++t) {
+                text[size_t(t)] = int32_t(t * 3 + 17);
+                for (int sec = 0; sec < 4; ++sec)
+                    equal[size_t(sec * T + t)] = text[size_t(t)];
+            }
+            auto d_x = upload(x, stream);
+            auto d_text = upload(text, stream);
+            auto d_equal = upload(equal, stream);
+            auto d_neox = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+            auto d_mrope = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+            kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_text.data()), as<float>(d_neox.data()), T,
+                               s.n_heads, s.head_dim, s.rope_dims, kRopeBase, stream.get());
+            kernels::rope_mrope(as<float>(d_x.data()), as<int32_t>(d_equal.data()), as<float>(d_mrope.data()), T,
+                                s.n_heads, s.head_dim, s.rope_dims, sections, kRopeBase, stream.get());
+            equal_diffs += compare_f32(download<float>(d_mrope, x.size(), stream),
+                                       download<float>(d_neox, x.size(), stream))
+                               .exact_mismatches;
+
+            // ggml IMROPE with the same equal positions: still bit-exact.
+            const oracle::Input in_eq[] = {
+                {GGML_TYPE_F32, {s.head_dim, s.n_heads, T, 1}, x.data()},
+                {GGML_TYPE_I32, {4 * T, 1, 1, 1}, equal.data()},
+            };
+            const auto ref_eq = oracle::run(in_eq, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return ggml_rope_multi(ctx, t[0], t[1], nullptr, int(s.rope_dims), sections,
+                                       GGML_ROPE_TYPE_IMROPE, 0, kRopeBase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            });
+            equal_diffs += compare_f32(download<float>(d_mrope, x.size(), stream), ref_eq).exact_mismatches;
+
+            // An image-like table: t advances by one per cell, y/x by the grid, z stays 0. Distinct sections must
+            // match ggml's IMROPE exactly, not just closely.
+            std::vector<int32_t> grid(static_cast<size_t>(4 * T));
+            for (int64_t t = 0; t < T; ++t) {
+                grid[size_t(t)] = int32_t(10 + t);
+                grid[size_t(T + t)] = int32_t(100 + 2 * t);
+                grid[size_t(2 * T + t)] = int32_t(1000 + t);
+                grid[size_t(3 * T + t)] = 0;
+            }
+            auto d_grid = upload(grid, stream);
+            kernels::rope_mrope(as<float>(d_x.data()), as<int32_t>(d_grid.data()), as<float>(d_mrope.data()), T,
+                                s.n_heads, s.head_dim, s.rope_dims, sections, kRopeBase, stream.get());
+            const auto got = download<float>(d_mrope, x.size(), stream);
+            const oracle::Input in_grid[] = {
+                {GGML_TYPE_F32, {s.head_dim, s.n_heads, T, 1}, x.data()},
+                {GGML_TYPE_I32, {4 * T, 1, 1, 1}, grid.data()},
+            };
+            const auto ref = oracle::run(in_grid, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return ggml_rope_multi(ctx, t[0], t[1], nullptr, int(s.rope_dims), sections,
+                                       GGML_ROPE_TYPE_IMROPE, 0, kRopeBase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            });
+            const ErrorMetrics m = compare_f32(got, ref);
+            oracle_diffs += m.exact_mismatches;
+            worst.rel_rms = std::max(worst.rel_rms, m.rel_rms);
+            worst.max_abs = std::max(worst.max_abs, m.max_abs);
+        }
+        CHECK(equal_diffs == 0);
+        CHECK(oracle_diffs == 0);
+        std::printf("[oracle] rope_mrope %-13s equal bit_diffs=%zu grid rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n",
+                    s.name, equal_diffs, worst.rel_rms, worst.max_abs, oracle_diffs);
+    }
+}
+
 TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
