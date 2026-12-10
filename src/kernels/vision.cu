@@ -596,8 +596,8 @@ void attention_dense_tc(const __half* q, const __half* k, const __half* v, float
         fatal("attention_dense_tc: head_dim {} is not the vision tower's {}", head_dim, kAttentionTcHeadDim);
     if (n_tokens > INT32_MAX || n_heads > INT32_MAX)
         fatal("attention_dense_tc: n_tokens {} or n_heads {} exceeds int", n_tokens, n_heads);
-    if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) % 16 != 0)
-        fatal("attention_dense_tc: q/k/v must be 16-byte aligned for the staged K/V copies");
+    if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) % 8 != 0)
+        fatal("attention_dense_tc: q/k/v must be 8-byte aligned for the staged K/V copies");
     if (!attention_tc_supported())
         fatal("attention_dense_tc: no tensor-core attention compiled for this device (it needs SM 8.0+)");
     if (scale <= 0.0f)

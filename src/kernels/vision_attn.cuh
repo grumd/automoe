@@ -38,7 +38,7 @@ constexpr int kThreads = kWarps * WARP_SIZE;
 constexpr int kQueriesPerWarp = 16;                   // cols_per_warp
 constexpr int kQueriesPerThread = 2;                  // cols_per_thread (the KQ C tile is 16x16)
 constexpr int kHalf2PerRow = kAttentionTcHeadDim / 2; // 36 real half2 per K/V row
-constexpr int kChunksPerRow = kHalf2PerRow / 4;       // 16-byte copies that cover them
+constexpr int kChunksPerRow = kHalf2PerRow / 4;       // 16-byte chunks: two 8-byte loads each
 constexpr int kPaddedHalf2 = 40;                      // GGML_PAD(72, 16) / 2: the mma's K/N tile covers 40 half2
 constexpr int kTileStride = kPaddedHalf2 + 4;         // 44 half2 per staged row: 40 keys, then 16 bytes of pad/meta
 constexpr float kKqMaxOffset = 3.0f * 0.6931f;        // FATTN_KQ_MAX_OFFSET
@@ -47,7 +47,7 @@ constexpr float kNegMax = -FLT_MAX / 2.0f;
 constexpr int kSmemBytes = kQueries * kTileStride * int(sizeof(half2));
 
 static_assert(kAttentionTcHeadDim == 72, "the kernel's tile geometry is the 72-wide head");
-static_assert(kHalf2PerRow % 4 == 0, "16-byte K/V copies need a whole number of half2");
+static_assert(kHalf2PerRow % 4 == 0, "the 16-byte chunking needs a whole number of half2");
 static_assert(kPaddedHalf2 == 40 && kHalf2PerRow == 36, "the staged tile holds 36 real + 4 pad half2 per row");
 
 // The reference's Q staging: one half2 per lane for D 0..31, four lanes for D 32..39, with the columns past the real
@@ -79,8 +79,11 @@ static __device__ __forceinline__ void load_q(const half2* __restrict__ q, int64
     }
 }
 
-// Stages one K or V tile: the first kHalf2PerRow half2 of each of the valid keys, 16 bytes at a time, and zeros for
-// the rows past the last key (the last K tile is partial). The pad columns stay as load_q left them.
+// Stages one K or V tile: the first kHalf2PerRow half2 of each of the valid keys and zeros for the rows past the
+// last key (the last K tile is partial). The global copy is two 8-byte loads per 16-byte chunk, so it never assumes
+// more than the layout guarantees: the per-head offset is head * head_dim * 2 bytes, which is only 8-byte aligned
+// for a head size whose half2 count is odd. The shared store is 16 bytes because kTileStride is a whole number of
+// them. The pad columns stay as load_q left them.
 static __device__ __forceinline__ void load_kv(const half2* __restrict__ kv, int64_t kv_stride, int key0,
                                                int valid_keys, half2* __restrict__ smem) {
     const int tid = int(threadIdx.y) * WARP_SIZE + int(threadIdx.x);
@@ -88,9 +91,9 @@ static __device__ __forceinline__ void load_kv(const half2* __restrict__ kv, int
     for (int i = tid; i < kKeys * kChunksPerRow; i += kThreads) {
         const int key = i / kChunksPerRow;
         const int chunk = i - key * kChunksPerRow;
+        const uint2* src = reinterpret_cast<const uint2*>(kv + int64_t(key0 + key) * kv_stride + chunk * 4);
         uint4* dst = reinterpret_cast<uint4*>(smem + key * kTileStride + chunk * 4);
-        *dst = key < valid_keys ? *reinterpret_cast<const uint4*>(kv + int64_t(key0 + key) * kv_stride + chunk * 4)
-                                : make_uint4(0, 0, 0, 0);
+        *dst = key < valid_keys ? make_uint4(src[0].x, src[0].y, src[1].x, src[1].y) : make_uint4(0, 0, 0, 0);
     }
 }
 

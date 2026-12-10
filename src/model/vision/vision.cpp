@@ -173,6 +173,8 @@ size_t layout_work(std::byte* base, const Config& c, const Weights& w, Work& out
     out.pos = take_f32(tokens * hidden);
     out.x = take_f32(tokens * hidden);
     out.qkv = take_f32(3 * tokens * hidden);
+    // The device the workspace will live on is the current one: load's caller sets it before Model::load, which is the
+    // same contract matmul_workspace_bytes (a per-device size) already relies on.
     if (kernels::attention_tc_supported())
         out.qkv16 = static_cast<__half*>(take(size_t(3 * tokens * hidden) * sizeof(__half)));
     out.attn = take_f32(tokens * hidden);
