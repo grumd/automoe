@@ -10,9 +10,9 @@
 // dispatch switches from instantiating a kernel that does not exist.
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K)
 
-// The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows). Each needs QuantTraits::qr and
-// QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0, Q5_1) has nothing else.
-#define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(IQ4_NL) X(BF16) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
+// The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
+// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0, Q5_1) has nothing else.
+#define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(Q4_K) X(IQ4_NL) X(BF16) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
 
 // The quant types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this list.
 #define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0)
