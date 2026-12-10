@@ -277,6 +277,31 @@ struct ParsedFile {
     std::vector<TensorInfo> tensors;
 };
 
+// general.type == value, when present and a string. Other files are not companions of that kind.
+bool general_type_is(const ParsedFile& f, std::string_view value) {
+    const MetaValue* v = find(f.meta, "general.type");
+    return v != nullptr && !v->is_array && v->type == GgufType::Str && as_chars(v->raw) == value;
+}
+
+// Whether a file carries a vision encoder: clip.has_vision_encoder true, or a positive clip.vision.block_count
+// (the two spellings llama.cpp accepts).
+Result<bool> has_vision_encoder(const ParsedFile& f) {
+    if (const MetaValue* v = find(f.meta, "clip.has_vision_encoder")) {
+        if (v->is_array || v->type != GgufType::Bool)
+            return wrong_type(*v, "bool");
+        if (v->raw[0] != std::byte{0})
+            return true;
+    }
+    if (const MetaValue* v = find(f.meta, "clip.vision.block_count")) {
+        if (v->is_array || !is_int(v->type))
+            return wrong_type(*v, "an integer");
+        AM_TRY(int64_t n, int_at(*v, 0));
+        if (n > 0)
+            return true;
+    }
+    return false;
+}
+
 Result<TensorInfo> read_tensor_info(Cursor& c, std::string_view name) {
     TensorInfo t;
     t.name = name;
@@ -407,6 +432,8 @@ struct GgufModel::Impl {
     std::string_view arch;
     std::vector<TensorInfo> tensors;
     std::unordered_map<std::string, size_t, StringHash, std::equal_to<>> index;
+    std::vector<MetaValue> mmproj_meta; // of the vision projector companion, empty when absent
+    int mmproj_file = -1;
 };
 
 GgufModel::GgufModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -472,16 +499,36 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         }
     }
 
-    // Companion kinds: a PLE-only file (the engram table) and an MTP pack (a standalone draft file, recognized by
-    // its .nextn. tensors). The pack's blk tensors replace the main set's; its own token_embd/output replicas are
-    // dropped.
+    // Companion kinds: a PLE-only file (the engram table), an MTP pack (a standalone draft file, recognized by
+    // its .nextn. tensors), and a vision projector (general.type = "mmproj"). The pack's blk tensors replace the
+    // main set's and its own token_embd/output replicas are dropped. The projector only adds tensors; its metadata
+    // is kept apart from the main file's.
     std::vector<char> ple_only(parsed.size(), 0);
     std::vector<char> pack(parsed.size(), 0);
+    std::vector<char> mmproj(parsed.size(), 0);
+    int mmproj_index = -1;
     for (size_t i = n_main; i < parsed.size(); ++i) {
         ple_only[i] = parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
         for (const TensorInfo& t : parsed[i].tensors)
             if (t.name.find(".nextn.") != std::string::npos)
                 pack[i] = 1;
+        if (!general_type_is(parsed[i], "mmproj"))
+            continue;
+        auto encoder = has_vision_encoder(parsed[i]);
+        if (!encoder)
+            return make_error("{}: {}", impl->paths[i], encoder.error().message);
+        if (!encoder.value())
+            return make_error("{}: general.type is mmproj but the file has no vision encoder (clip.has_vision_encoder "
+                              "is not true and clip.vision.block_count is not positive)",
+                              impl->paths[i]);
+        if (pack[i])
+            return make_error("{}: is both a vision projector (general.type mmproj) and an MTP pack (.nextn. tensors)",
+                              impl->paths[i]);
+        if (mmproj_index >= 0)
+            return make_error("more than one mmproj companion: {} and {}", impl->paths[size_t(mmproj_index)],
+                              impl->paths[i]);
+        mmproj_index = int(i);
+        mmproj[i] = 1;
     }
 
     for (size_t i = 0; i < parsed.size(); ++i) {
@@ -507,7 +554,10 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     }
 
     // Like llama.cpp, a companion's declared count is only a hint (the engram file declares its model's count).
+    // A mmproj's count is its own 334, so it is not compared with the combined model.
     for (size_t i = n_main; i < parsed.size(); ++i) {
+        if (mmproj[i])
+            continue;
         auto declared = get_u64(parsed[i].meta, "split.tensors.count");
         if (declared && declared.value() != impl->tensors.size())
             log_info("gguf: {} declares split.tensors.count {}, the model has {} tensors", impl->paths[i],
@@ -519,8 +569,8 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         if (!find(parsed[i].meta, "general.architecture"))
             continue;
         if (arch_file < parsed.size()) {
-            // A PLE-only companion or an MTP pack may restate the main arch; its metadata is ignored.
-            if (i >= n_main && (ple_only[i] || pack[i]))
+            // A PLE-only companion, an MTP pack or a mmproj may restate the main arch; its metadata is ignored.
+            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i]))
                 continue;
             return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
         }
@@ -529,6 +579,10 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     if (arch_file == parsed.size())
         return make_error("none of the files defines general.architecture (first: {})", impl->paths[0]);
     impl->meta = std::move(parsed[arch_file].meta);
+    if (mmproj_index >= 0) {
+        impl->mmproj_file = mmproj_index;
+        impl->mmproj_meta = std::move(parsed[size_t(mmproj_index)].meta);
+    }
     auto arch = get_str(impl->meta, "general.architecture");
     if (!arch)
         return make_error("{}: {}", impl->paths[arch_file], arch.error().message);
@@ -547,20 +601,20 @@ std::span<const std::string> GgufModel::files() const {
     return impl_->paths;
 }
 
-bool GgufModel::has(std::string_view key) const {
-    return find(impl_->meta, key) != nullptr;
+bool GgufMeta::has(std::string_view key) const {
+    return find(values_, key) != nullptr;
 }
 
-Result<uint64_t> GgufModel::u64(std::string_view key) const {
-    return get_u64(impl_->meta, key);
+Result<uint64_t> GgufMeta::u64(std::string_view key) const {
+    return get_u64(values_, key);
 }
 
-Result<int64_t> GgufModel::i64(std::string_view key) const {
-    return get_i64(impl_->meta, key);
+Result<int64_t> GgufMeta::i64(std::string_view key) const {
+    return get_i64(values_, key);
 }
 
-Result<double> GgufModel::f64(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<double> GgufMeta::f64(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array && v->type == GgufType::F32)
         return double(load<float>(v->raw.data()));
     if (!v->is_array && v->type == GgufType::F64)
@@ -568,20 +622,20 @@ Result<double> GgufModel::f64(std::string_view key) const {
     return wrong_type(*v, "a float");
 }
 
-Result<bool> GgufModel::boolean(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<bool> GgufMeta::boolean(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (v->is_array || v->type != GgufType::Bool)
         return wrong_type(*v, "bool");
     return v->raw[0] != std::byte{0};
 }
 
-Result<std::string> GgufModel::str(std::string_view key) const {
-    AM_TRY(std::string_view s, get_str(impl_->meta, key));
+Result<std::string> GgufMeta::str(std::string_view key) const {
+    AM_TRY(std::string_view s, get_str(values_, key));
     return std::string(s);
 }
 
-Result<std::vector<int64_t>> GgufModel::ints(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<std::vector<int64_t>> GgufMeta::ints(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array || !is_int(v->type))
         return wrong_type(*v, "an integer array");
     std::vector<int64_t> out(v->count);
@@ -591,8 +645,8 @@ Result<std::vector<int64_t>> GgufModel::ints(std::string_view key) const {
     return out;
 }
 
-Result<std::vector<double>> GgufModel::floats(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<std::vector<double>> GgufMeta::floats(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array || (v->type != GgufType::F32 && v->type != GgufType::F64))
         return wrong_type(*v, "a float array");
     std::vector<double> out(v->count);
@@ -602,8 +656,8 @@ Result<std::vector<double>> GgufModel::floats(std::string_view key) const {
     return out;
 }
 
-Result<std::vector<bool>> GgufModel::bools(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<std::vector<bool>> GgufMeta::bools(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array || v->type != GgufType::Bool)
         return wrong_type(*v, "a bool array");
     std::vector<bool> out(v->count);
@@ -612,8 +666,8 @@ Result<std::vector<bool>> GgufModel::bools(std::string_view key) const {
     return out;
 }
 
-Result<std::vector<std::string>> GgufModel::strs(std::string_view key) const {
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+Result<std::vector<std::string>> GgufMeta::strs(std::string_view key) const {
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array || v->type != GgufType::Str)
         return wrong_type(*v, "a string array");
     std::vector<std::string> out;
@@ -626,10 +680,10 @@ Result<std::vector<std::string>> GgufModel::strs(std::string_view key) const {
     return out;
 }
 
-Result<std::vector<int64_t>> GgufModel::per_layer_ints(std::string_view key, int n_layers) const {
+Result<std::vector<int64_t>> GgufMeta::per_layer_ints(std::string_view key, int n_layers) const {
     if (n_layers < 0)
         return make_error("per_layer_ints('{}'): n_layers is {}", key, n_layers);
-    AM_TRY(const MetaValue* v, lookup(impl_->meta, key));
+    AM_TRY(const MetaValue* v, lookup(values_, key));
     if (!v->is_array) {
         AM_TRY(int64_t x, i64(key));
         return std::vector<int64_t>(size_t(n_layers), x);
@@ -639,8 +693,64 @@ Result<std::vector<int64_t>> GgufModel::per_layer_ints(std::string_view key, int
     return ints(key);
 }
 
+bool GgufModel::has(std::string_view key) const {
+    return GgufMeta(impl_->meta).has(key);
+}
+
+Result<uint64_t> GgufModel::u64(std::string_view key) const {
+    return GgufMeta(impl_->meta).u64(key);
+}
+
+Result<int64_t> GgufModel::i64(std::string_view key) const {
+    return GgufMeta(impl_->meta).i64(key);
+}
+
+Result<double> GgufModel::f64(std::string_view key) const {
+    return GgufMeta(impl_->meta).f64(key);
+}
+
+Result<bool> GgufModel::boolean(std::string_view key) const {
+    return GgufMeta(impl_->meta).boolean(key);
+}
+
+Result<std::string> GgufModel::str(std::string_view key) const {
+    return GgufMeta(impl_->meta).str(key);
+}
+
+Result<std::vector<int64_t>> GgufModel::ints(std::string_view key) const {
+    return GgufMeta(impl_->meta).ints(key);
+}
+
+Result<std::vector<double>> GgufModel::floats(std::string_view key) const {
+    return GgufMeta(impl_->meta).floats(key);
+}
+
+Result<std::vector<bool>> GgufModel::bools(std::string_view key) const {
+    return GgufMeta(impl_->meta).bools(key);
+}
+
+Result<std::vector<std::string>> GgufModel::strs(std::string_view key) const {
+    return GgufMeta(impl_->meta).strs(key);
+}
+
+Result<std::vector<int64_t>> GgufModel::per_layer_ints(std::string_view key, int n_layers) const {
+    return GgufMeta(impl_->meta).per_layer_ints(key, n_layers);
+}
+
 std::span<const MetaValue> GgufModel::metadata() const {
     return impl_->meta;
+}
+
+bool GgufModel::has_mmproj() const {
+    return impl_->mmproj_file >= 0;
+}
+
+GgufMeta GgufModel::mmproj_meta() const {
+    return GgufMeta(impl_->mmproj_meta);
+}
+
+int GgufModel::mmproj_file() const {
+    return impl_->mmproj_file;
 }
 
 const TensorInfo* GgufModel::tensor(std::string_view name) const {

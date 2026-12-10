@@ -15,6 +15,7 @@
 #include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
+#include "model/vision/vision.h"
 #include "runtime/ple_hash.h"
 
 #include <algorithm>
@@ -510,6 +511,7 @@ struct Qwen4::Impl {
     Qwen4Config config;
     Qwen4Weights weights;
     std::optional<gpu::DeviceBuffer> arena;
+    std::optional<vision::Model> vision;
     StepScratch scratch;
     const float* last_residual_dev = nullptr;
 
@@ -1459,6 +1461,12 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     stream.sync();
     const double upload_ms = upload.elapsed_ms();
 
+    // The tower runs on rank 0 only; rank 1's VRAM stays with the expert cache.
+    if (model.has_mmproj() && tp_rank == 0) {
+        AM_TRY(vision::Model projector, vision::Model::load(model, device));
+        impl->vision.emplace(std::move(projector));
+    }
+
     // Update impl->config to this rank's local dimensions so KV, StateSlots, and step buffers follow automatically.
     if (tp_size > 1) {
         impl->config.n_head /= tp_size;
@@ -1478,6 +1486,12 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const char* mtp_str = impl->weights.has_mtp ? " + MTP" : (lc.has_mtp ? " + MTP (not loaded)" : "");
         log_info("model: qwen4exp, {} layers ({} GDN, {} QSA, {} PLE){}, {} x {} residual streams, low rank {}, vocab {}",
                  lc.n_layer, lc.n_layer - n_qsa, n_qsa, n_ple, mtp_str, lc.hc_count, lc.n_embd, lc.hc_rank, lc.n_vocab);
+        if (impl->vision) {
+            const vision::Model& v = *impl->vision;
+            log_info("model: vision projector {}, {}, {} blocks, hidden {}, {}, {:.2f} GiB", v.path(),
+                     v.config().projector_type, v.config().block_count, v.config().hidden, v.type_summary(),
+                     gib(v.weight_bytes()));
+        }
     }
     log_info("model{}: {} routed experts (top {}, local width {}), shared width {}, QSA {}/{} heads x {}, GDN {}/{} "
              "heads x {}",
@@ -1510,7 +1524,15 @@ std::span<const MoeLayerDesc> Qwen4::moe_layers() const {
 }
 
 size_t Qwen4::dense_bytes() const {
-    return impl_->arena->bytes();
+    return impl_->arena->bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0);
+}
+
+bool Qwen4::has_vision() const {
+    return impl_->vision.has_value();
+}
+
+const vision::Model* Qwen4::vision() const {
+    return impl_->vision ? &*impl_->vision : nullptr;
 }
 
 float* Qwen4::logits_ptr() const {

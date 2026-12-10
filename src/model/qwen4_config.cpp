@@ -144,7 +144,7 @@ Status read_ple(const GgufModel& m, Qwen4Config& c) {
 
 Result<Qwen4Config> Qwen4Config::from_gguf(const GgufModel& m) {
     if (m.arch() != "qwen4exp")
-        return make_error("unsupported architecture '{}': only qwen4exp is supported", m.arch());
+        return make_error("{}: unsupported architecture '{}': only qwen4exp is supported", m.files().front(), m.arch());
     AM_CHECK(check_defaults(m));
     Qwen4Config c;
 

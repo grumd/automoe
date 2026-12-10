@@ -1,0 +1,142 @@
+#include "model/vision/vision_weights.h"
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <string>
+#include <string_view>
+
+namespace am::vision {
+
+namespace {
+
+std::string shape_str(std::span<const int64_t> ne) {
+    std::string s = "[";
+    for (size_t i = 0; i < ne.size(); ++i)
+        s += std::format("{}{}", i ? ", " : "", ne[i]);
+    return s + "]";
+}
+
+enum class Role {
+    F32,    // norms, biases, the learned position embedding
+    Matmul, // the tower and merger matmuls
+    Patch,  // the patch conv kernels
+};
+
+bool type_ok(Role role, QuantType type) {
+    switch (role) {
+    case Role::F32:
+        return type == QuantType::F32;
+    case Role::Matmul:
+        return type == QuantType::BF16 || type == QuantType::F16 || type == QuantType::Q8_0;
+    case Role::Patch:
+        return type == QuantType::F32 || type == QuantType::F16 || type == QuantType::BF16;
+    }
+    return false;
+}
+
+std::string_view expected_types(Role role) {
+    switch (role) {
+    case Role::F32:
+        return "F32";
+    case Role::Matmul:
+        return "BF16, F16 or Q8_0";
+    case Role::Patch:
+        return "F32, F16 or BF16";
+    }
+    return "";
+}
+
+class Binder {
+public:
+    Binder(const GgufModel& model, std::vector<Weight*>& order)
+        : model_(model), order_(order), bound_(model.tensors().size(), false) {}
+
+    Status bind(Weight& w, const std::string& name, Role role, std::initializer_list<int64_t> shape) {
+        const TensorInfo* t = model_.tensor(name);
+        if (t == nullptr)
+            return make_error("missing tensor '{}'", name);
+        if (t->file_index != model_.mmproj_file())
+            return make_error("tensor '{}' is in {}, not in the mmproj {}", name, model_.files()[size_t(t->file_index)],
+                              model_.files()[size_t(model_.mmproj_file())]);
+        const size_t index = size_t(t - model_.tensors().data());
+        if (bound_[index])
+            return make_error("tensor '{}' is bound to two roles", name);
+        bound_[index] = true;
+
+        std::array<int64_t, 4> want{1, 1, 1, 1};
+        std::ranges::copy(shape, want.begin());
+        if (t->ne != want)
+            return make_error("tensor '{}' has shape {}, expected {}", name,
+                              shape_str(std::span(t->ne).first(size_t(t->n_dims))),
+                              shape_str(std::span(want).first(shape.size())));
+        if (!type_ok(role, t->type))
+            return make_error("tensor '{}' has type {}, expected {}", name, quant_info(t->type)->name,
+                              expected_types(role));
+        w.tensor = t;
+        order_.push_back(&w);
+        return {};
+    }
+
+    Status all_bound() const {
+        for (size_t i = 0; i < bound_.size(); ++i) {
+            const TensorInfo& t = model_.tensors()[i];
+            if (!bound_[i] && t.file_index == model_.mmproj_file())
+                return make_error("unknown tensor '{}' in the mmproj", t.name);
+        }
+        return {};
+    }
+
+private:
+    const GgufModel& model_;
+    std::vector<Weight*>& order_;
+    std::vector<bool> bound_;
+};
+
+} // namespace
+
+Result<std::vector<Weight*>> bind_vision_weights(const GgufModel& model, const Config& c, Weights& w) {
+    if (!model.has_mmproj())
+        return make_error("no mmproj companion was opened");
+    std::vector<Weight*> order;
+    Binder b(model, order);
+
+    const int64_t hidden = c.hidden;
+    const int64_t merged = int64_t(c.spatial_merge) * c.spatial_merge * hidden;
+    const int64_t projection = c.projection_dim;
+    const auto block = [](int il, std::string_view part) { return std::format("v.blk.{}.{}", il, part); };
+
+    AM_CHECK(b.bind(w.patch_embd[0], "v.patch_embd.weight", Role::Patch, {c.patch, c.patch, 3, hidden}));
+    AM_CHECK(b.bind(w.patch_embd[1], "v.patch_embd.weight.1", Role::Patch, {c.patch, c.patch, 3, hidden}));
+    AM_CHECK(b.bind(w.patch_bias, "v.patch_embd.bias", Role::F32, {hidden}));
+    AM_CHECK(b.bind(w.position_embd, "v.position_embd.weight", Role::F32, {hidden, c.position_count()}));
+
+    w.blocks.resize(size_t(c.block_count));
+    for (int il = 0; il < c.block_count; ++il) {
+        BlockWeights& bq = w.blocks[size_t(il)];
+        AM_CHECK(b.bind(bq.ln1_weight, block(il, "ln1.weight"), Role::F32, {hidden}));
+        AM_CHECK(b.bind(bq.ln1_bias, block(il, "ln1.bias"), Role::F32, {hidden}));
+        AM_CHECK(b.bind(bq.ln2_weight, block(il, "ln2.weight"), Role::F32, {hidden}));
+        AM_CHECK(b.bind(bq.ln2_bias, block(il, "ln2.bias"), Role::F32, {hidden}));
+        AM_CHECK(b.bind(bq.attn_qkv_weight, block(il, "attn_qkv.weight"), Role::Matmul, {hidden, 3 * hidden}));
+        AM_CHECK(b.bind(bq.attn_qkv_bias, block(il, "attn_qkv.bias"), Role::F32, {3 * hidden}));
+        AM_CHECK(b.bind(bq.attn_out_weight, block(il, "attn_out.weight"), Role::Matmul, {hidden, hidden}));
+        AM_CHECK(b.bind(bq.attn_out_bias, block(il, "attn_out.bias"), Role::F32, {hidden}));
+        AM_CHECK(b.bind(bq.ffn_up_weight, block(il, "ffn_up.weight"), Role::Matmul, {hidden, c.ffn}));
+        AM_CHECK(b.bind(bq.ffn_up_bias, block(il, "ffn_up.bias"), Role::F32, {c.ffn}));
+        AM_CHECK(b.bind(bq.ffn_down_weight, block(il, "ffn_down.weight"), Role::Matmul, {c.ffn, hidden}));
+        AM_CHECK(b.bind(bq.ffn_down_bias, block(il, "ffn_down.bias"), Role::F32, {hidden}));
+    }
+
+    AM_CHECK(b.bind(w.post_ln_weight, "v.post_ln.weight", Role::F32, {hidden}));
+    AM_CHECK(b.bind(w.post_ln_bias, "v.post_ln.bias", Role::F32, {hidden}));
+    AM_CHECK(b.bind(w.mm0_weight, "mm.0.weight", Role::Matmul, {merged, merged}));
+    AM_CHECK(b.bind(w.mm0_bias, "mm.0.bias", Role::F32, {merged}));
+    AM_CHECK(b.bind(w.mm2_weight, "mm.2.weight", Role::Matmul, {merged, projection}));
+    AM_CHECK(b.bind(w.mm2_bias, "mm.2.bias", Role::F32, {projection}));
+
+    AM_CHECK(b.all_bound());
+    return order;
+}
+
+} // namespace am::vision

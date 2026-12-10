@@ -2,18 +2,21 @@
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
 #include "../support/ram_budget.h"
+#include "../support/reference_model.h"
 #include "base/cpu.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/qwen4.h"
+#include "model/vision/vision.h"
 #include "runtime/moe.h"
 #include "runtime/state.h"
 #include "tiny_model.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <doctest.h>
 #include <filesystem>
@@ -84,6 +87,8 @@ TEST_CASE("dense weights upload byte for byte and experts are pinned") {
             visit(*d);
     }
     CHECK(n_dense == 86);
+    CHECK_FALSE(q.has_vision());
+    CHECK(q.vision() == nullptr);
     CHECK(q.dense_bytes() >= tensor_bytes);
     CHECK(q.dense_bytes() < tensor_bytes + 256 * n_dense);
 
@@ -450,4 +455,59 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
         }
     }
     CHECK(am::gpu::Graph::capture_count() == captures_after);
+}
+
+TEST_CASE("the reference model loads its vision projector and counts it in dense bytes") {
+    const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
+    if (!paths) {
+        am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
+        return;
+    }
+    const std::filesystem::path dir(std::getenv("AUTOMOE_TEST_MODEL_DIR"));
+    const std::string mmproj = (dir / "mmproj-BF16.gguf").string();
+    REQUIRE_MESSAGE(std::filesystem::exists(mmproj), "mmproj not found: ", mmproj);
+
+    std::vector<std::string> with_vision = *paths;
+    with_vision.push_back(mmproj);
+    const am::GgufModel model = must(am::GgufModel::open(with_vision));
+    CHECK(model.has_mmproj());
+
+    const am::Qwen4 q = must(am::Qwen4::load(model, 0));
+    REQUIRE(q.has_vision());
+    const am::vision::Model* v = q.vision();
+    REQUIRE(v != nullptr);
+    CHECK(v->path() == mmproj);
+    CHECK(v->config().block_count == 27);
+    CHECK(v->config().hidden == 1152);
+    CHECK(v->weight_bytes() == 902802368);
+    CHECK(v->vram_bytes() == 902807552); // 256-byte aligned starts
+    CHECK(v->vram_bytes() < v->weight_bytes() + 256 * 334);
+    CHECK(v->type_summary().find("BF16 x110") != std::string::npos);
+
+    // A few uploaded tensors equal their mapped bytes.
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const auto check_weight = [&](const am::vision::Weight& w) {
+        REQUIRE(w.tensor != nullptr);
+        REQUIRE(w.data != nullptr);
+        const size_t n = std::min<size_t>(4096, w.tensor->bytes);
+        std::vector<std::byte> got(n);
+        am::gpu::copy_async(got.data(), w.data, n, stream);
+        stream.sync();
+        CHECK(std::memcmp(got.data(), w.tensor->data, n) == 0);
+    };
+    check_weight(v->weights().patch_embd[0]);
+    check_weight(v->weights().blocks[26].ffn_down_weight);
+    check_weight(v->weights().mm2_weight);
+
+    // The dense plan covers the text tensors and the projector.
+    uint64_t text_bytes = 0;
+    for (const am::TensorInfo& t : model.tensors()) {
+        const bool mtp = t.name.starts_with("blk.40.");
+        const bool expert = t.name.ends_with("_exps.weight");
+        const bool mm = t.file_index == model.mmproj_file();
+        const bool ple = t.name == "per_layer_token_embd.weight";
+        if (!mtp && !expert && !ple && !mm)
+            text_bytes += t.bytes;
+    }
+    CHECK(q.dense_bytes() >= text_bytes + v->weight_bytes());
 }

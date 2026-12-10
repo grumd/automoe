@@ -380,6 +380,99 @@ TEST_CASE("companions") {
         check_fails(open_files({dir.file("main.gguf"), dir.file("second.gguf")}),
                     {"general.architecture", "main.gguf", "second.gguf"});
     }
+    SUBCASE("a mmproj companion adds its tensors and keeps its metadata apart") {
+        GgufWriter text = minimal();
+        text.str_array("tokenizer.ggml.tokens", {"t0", "t1", "t2", "t3"});
+        text.str("tokenizer.chat_template", "main-template");
+        text.tensor("token_embd.weight", QuantType::F32, {8, 4});
+        text.write(dir.file("text.gguf"));
+
+        GgufWriter mm;
+        mm.str("general.architecture", "clip"); // must not replace the text model's arch
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 1);
+        mm.str("clip.projector_type", "qwen3vl_merger");
+        mm.str("tokenizer.chat_template", "proj-template");
+        mm.str_array("tokenizer.ggml.tokens", {"p0", "p1", "p2", "p3", "p4"});
+        mm.tensor("v.patch_embd.weight", QuantType::F32, {16, 16, 3, 1152});
+        mm.tensor("mm.0.weight", QuantType::BF16, {4608, 4608});
+        mm.write(dir.file("mmproj.gguf"));
+
+        auto r = open_files({dir.file("text.gguf"), dir.file("mmproj.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        const GgufModel& m = r.value();
+        CHECK(m.has_mmproj());
+        CHECK(m.mmproj_file() == 1);
+        CHECK(m.arch() == "test");
+        CHECK(m.tensor("v.patch_embd.weight")->file_index == 1);
+        CHECK(m.tensor("mm.0.weight")->file_index == 1);
+        CHECK(m.mmproj_meta().str("clip.projector_type").value() == "qwen3vl_merger");
+        CHECK_FALSE(m.has("clip.projector_type")); // the text model's metadata is untouched
+        CHECK(m.strs("tokenizer.ggml.tokens").value() == std::vector<std::string>{"t0", "t1", "t2", "t3"});
+        CHECK(m.str("tokenizer.chat_template").value() == "main-template");
+        CHECK(m.mmproj_meta().str("tokenizer.chat_template").value() == "proj-template");
+    }
+    SUBCASE("a positive clip.vision.block_count also marks a vision encoder") {
+        GgufWriter mm;
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 0);
+        mm.u32("clip.vision.block_count", 27);
+        mm.write(dir.file("mmproj.gguf"));
+        auto r = open_files({dir.file("main.gguf"), dir.file("mmproj.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().has_mmproj());
+    }
+    SUBCASE("a second mmproj fails") {
+        GgufWriter a;
+        a.str("general.type", "mmproj");
+        a.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 1);
+        a.write(dir.file("mmproj_a.gguf"));
+        a.write(dir.file("mmproj_b.gguf"));
+        check_fails(open_files({dir.file("main.gguf"), dir.file("mmproj_a.gguf"), dir.file("mmproj_b.gguf")}),
+                    {"more than one mmproj", "mmproj_a.gguf", "mmproj_b.gguf"});
+    }
+    SUBCASE("a general.type=mmproj file without a vision encoder fails") {
+        GgufWriter mm;
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 0);
+        mm.write(dir.file("mmproj.gguf"));
+        check_fails(open_files({dir.file("main.gguf"), dir.file("mmproj.gguf")}),
+                    {"mmproj.gguf", "vision encoder", "clip.has_vision_encoder"});
+    }
+    SUBCASE("an mmproj alone opens as a clip file, and the model layer rejects it") {
+        GgufWriter mm;
+        mm.str("general.architecture", "clip");
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 1);
+        mm.write(dir.file("mmproj.gguf"));
+        auto r = open_files({dir.file("mmproj.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().arch() == "clip"); // GgufModel is architecture-agnostic; Qwen4Config checks qwen4exp
+    }
+    SUBCASE("a text model passed after the mmproj defines a second architecture") {
+        GgufWriter mm;
+        mm.str("general.architecture", "clip");
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 1);
+        mm.write(dir.file("mmproj.gguf"));
+        check_fails(open_files({dir.file("mmproj.gguf"), dir.file("main.gguf")}),
+                    {"general.architecture", "mmproj.gguf", "main.gguf"});
+    }
+    SUBCASE("a file that is both a mmproj and an MTP pack fails") {
+        GgufWriter mm;
+        mm.str("general.type", "mmproj");
+        mm.scalar<uint8_t>("clip.has_vision_encoder", GgufType::Bool, 1);
+        mm.tensor("blk.40.nextn.eh_proj.weight", QuantType::F32, {8});
+        mm.write(dir.file("both.gguf"));
+        check_fails(open_files({dir.file("main.gguf"), dir.file("both.gguf")}), {"both.gguf", "mmproj", "MTP pack"});
+    }
+    SUBCASE("without a mmproj the view is empty") {
+        auto r = open_files({dir.file("main.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK_FALSE(r.value().has_mmproj());
+        CHECK(r.value().mmproj_file() == -1);
+        CHECK(r.value().mmproj_meta().values().empty());
+    }
 }
 
 TEST_CASE("every truncation of a valid file fails cleanly") {

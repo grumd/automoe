@@ -101,6 +101,7 @@ TEST_CASE("the reference model loads as the inventory describes") {
     const am::Stopwatch dense_timer;
     const am::Qwen4 q = must(am::Qwen4::load(model, 0));
     const double dense_ms = dense_timer.elapsed_ms();
+    CHECK_FALSE(q.has_vision()); // no mmproj path: the text-only load is unchanged
     const am::Qwen4Weights& w = q.weights();
     CHECK(w.global.ple_table->name == "per_layer_token_embd.weight");
     CHECK(w.global.ple_table->type == am::QuantType::Q8_0); // the engram table, not the inline IQ4_NL one

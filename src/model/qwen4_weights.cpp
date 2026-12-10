@@ -100,12 +100,15 @@ public:
         return t;
     }
 
-    // Every tensor not bound must belong to an ignored MTP block.
+    // Every tensor not bound must belong to an ignored MTP block or the vision projector.
     Status check_all_bound(const Qwen4Config& c) const {
         for (size_t i = 0; i < bound_.size(); ++i) {
-            const std::string& name = m_.tensors()[i].name;
-            if (!bound_[i] && !(c.has_mtp && block_of(name) >= c.n_layer))
-                return make_error("unknown tensor '{}': not part of the qwen4exp layout this engine loads", name);
+            const TensorInfo& t = m_.tensors()[i];
+            if (bound_[i] || (m_.has_mmproj() && t.file_index == m_.mmproj_file()))
+                continue;
+            if (c.has_mtp && block_of(t.name) >= c.n_layer)
+                continue;
+            return make_error("unknown tensor '{}': not part of the qwen4exp layout this engine loads", t.name);
         }
         return {};
     }

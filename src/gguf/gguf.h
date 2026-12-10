@@ -37,8 +37,35 @@ struct MetaValue {
     std::span<const std::byte> raw; // scalars: the value (strings without their length); arrays: the element payload
 };
 
+// A file's metadata, with the same getters as GgufModel. GgufModel's own getters read the main file; the
+// mmproj companion's metadata is reached through mmproj_meta() so its keys never leak into the text model's.
+class GgufMeta {
+public:
+    GgufMeta() = default;
+    explicit GgufMeta(std::span<const MetaValue> values) : values_(values) {}
+
+    std::span<const MetaValue> values() const { return values_; }
+
+    // Integer getters accept any GGUF integer type that fits; float getters accept f32 and f64.
+    bool has(std::string_view key) const;
+    Result<uint64_t> u64(std::string_view key) const;
+    Result<int64_t> i64(std::string_view key) const;
+    Result<double> f64(std::string_view key) const;
+    Result<bool> boolean(std::string_view key) const;
+    Result<std::string> str(std::string_view key) const;
+    Result<std::vector<int64_t>> ints(std::string_view key) const;
+    Result<std::vector<double>> floats(std::string_view key) const;
+    Result<std::vector<std::string>> strs(std::string_view key) const;
+    Result<std::vector<bool>> bools(std::string_view key) const;
+    // A key that may hold either one integer for every layer or a per-layer array (llama.cpp's get_key_or_arr).
+    Result<std::vector<int64_t>> per_layer_ints(std::string_view key, int n_layers) const;
+
+private:
+    std::span<const MetaValue> values_;
+};
+
 // One model made of one or more GGUF files: split parts, plus companion files such as the engram (PLE)
-// table or an MTP pack. Files are mmapped read-only; nothing is copied at open.
+// table, an MTP pack, or a vision projector (mmproj). Files are mmapped read-only; nothing is copied at open.
 class GgufModel {
 public:
     // Opens the given files. A path to the first part of a split ("-00001-of-0000N.gguf") pulls in its
@@ -46,7 +73,8 @@ public:
     // general.architecture. Tensor names must be unique across files, except that a companion holding only
     // per_layer_token_embd.weight replaces that tensor of the main file or split set, and an MTP pack companion
     // (its tensors carry .nextn.) replaces the main set's blk tensors with its own, dropping its token_embd and
-    // output replicas.
+    // output replicas. An mmproj companion (general.type = "mmproj" with a vision encoder) only adds tensors; its
+    // metadata is kept apart and its general.architecture is ignored. At most one may be given.
     static Result<GgufModel> open(std::span<const std::string> paths);
 
     GgufModel(GgufModel&&) noexcept;
@@ -70,6 +98,12 @@ public:
     // A key that may hold either one integer for every layer or a per-layer array (llama.cpp's get_key_or_arr).
     Result<std::vector<int64_t>> per_layer_ints(std::string_view key, int n_layers) const;
     std::span<const MetaValue> metadata() const; // in file order
+
+    // The vision projector companion, when one was opened: its metadata (empty values when absent) and its index
+    // into files() (-1 when absent). Its tensors are in tensors() under v.* / mm.* and tensor() finds them.
+    bool has_mmproj() const;
+    GgufMeta mmproj_meta() const;
+    int mmproj_file() const;
 
     const TensorInfo* tensor(std::string_view name) const; // nullptr when absent
     std::span<const TensorInfo> tensors() const;

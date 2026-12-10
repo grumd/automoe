@@ -21,6 +21,7 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
     runtime/p2p.cpp runtime/ple_hash.cpp runtime/row_store.cpp runtime/state.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/mtp_draft.cpp model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
+    model/vision/vision.cpp model/vision/vision_config.cpp model/vision/vision_weights.cpp
   DEPS base gguf gpu kernels runtime)
 automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp engine/spec.cpp DEPS base gguf gpu kernels runtime model)
 automoe_module(text

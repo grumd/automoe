@@ -51,6 +51,7 @@ automoe_test(p2p_multigpu SOURCES runtime/p2p_test.cpp DEPS runtime LABELS gpu m
 set_tests_properties(p2p_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime LABELS gpu parity)
 automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
+automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model LABELS unit)
 automoe_test(model_gpu SOURCES model/model_gpu_test.cpp DEPS model LABELS gpu)
 automoe_test(model_tp_multigpu SOURCES model/model_tp_test.cpp DEPS model LABELS gpu multigpu)
 set_tests_properties(model_tp_multigpu PROPERTIES TIMEOUT 300)
