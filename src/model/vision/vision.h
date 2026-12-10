@@ -14,9 +14,13 @@
 
 namespace am::vision {
 
-// The most image tokens an image can have (PreprocessConfig::max_pixels at the tower's 32x32-pixel image token:
-// 4,096). The tower's workspace is sized for it once at load and encode() rejects a larger image.
-constexpr int kMaxImageTokens = 4096;
+// The most image tokens an image can have: the preprocessor's max_pixels at its default 32x32-pixel image token
+// (4,194,304 / 1,024 = 4,096). The tower's workspace is sized for it once at load and encode() rejects a larger image.
+constexpr int kMaxImageTokens = [] {
+    constexpr PreprocessConfig config{};
+    constexpr int side = config.patch * config.spatial_merge;
+    return config.max_pixels / (side * side);
+}();
 
 // Optional per-stage capture for the parity tests: encode copies each activation into the matching device buffer on
 // the stream right after computing it, so the caller reads them all after one synchronization. Every buffer is F32;

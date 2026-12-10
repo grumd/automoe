@@ -64,12 +64,15 @@ bool float_type(QuantType type) {
     return type == QuantType::F32 || type == QuantType::F16 || type == QuantType::BF16;
 }
 
-// kernels.h: a quantized matmul needs n_in to be a whole number of MMQ K tiles. llama.cpp's CUDA backend falls back
-// to a dequantizing cuBLAS matmul for a quantized weight that misses it, so the loader mirrors that fallback in F16.
+// kernels.h: our quantized matmul takes n_in in whole 256-value MMQ K tiles. That is this engine's contract, not
+// llama.cpp's: at the pinned commit ggml's CUDA MMQ takes Q8_0 at any K (the CUDA buffer pads each quantized row to
+// MATRIX_ROW_PADDING and the q8_1 tiles use the padded width), so the 0063 Q8_0 dumps come from int8 MMQ.
 constexpr int64_t kQuantKTile = 256;
 
-// Q8_0 -> F16 for a weight the matmul kernel cannot take: value = f16(d * q), the same product llama.cpp's
-// dequantize_block_q8_0_f16 kernel makes (d is f16, q int8, so the f32 product is exact and one rounding is the same).
+// Q8_0 -> F16 for a weight our matmul cannot take, the Q8_0 projector's 1152-wide qkv/out/up rows: value = f16(d * q)
+// with d f16 and q int8, so the f32 product is exact and the one rounding equals an f16 multiply. The F16 path then
+// rounds activations to f16 and accumulates in fp32 where the reference's MMQ quantizes them to q8_1; the two sides
+// run different arithmetic rather than one being an accumulation type we could copy.
 void dequantize_q8_0_to_f16(const void* src, void* dst, int64_t n_values) {
     if (n_values % 32 != 0)
         fatal("vision: a Q8_0 weight of {} values is not whole 32-value blocks", n_values);
@@ -239,13 +242,22 @@ Result<Model> Model::load(const GgufModel& model, int device) {
         return make_error("{}: the temporal patch kernels are {} and {}; one type is required", path,
                           quant_info(patch_type)->name, quant_info(weights.patch_embd[1].tensor->type)->name);
 
-    // A quantized weight whose rows are not a whole MMQ K tile is uploaded dequantized (see dequantize_q8_0_to_f16).
+    // A quantized weight whose rows are not a whole MMQ K tile is uploaded dequantized (see dequantize_q8_0_to_f16);
+    // dequantize_q8_0_to_f16 only knows Q8_0, so anything else must fail here rather than be misread.
+    size_t n_dequantized = 0;
     for (Weight* w : order) {
         const int64_t n_in = w->tensor->ne[0];
         w->storage = float_type(w->tensor->type) || n_in % kQuantKTile == 0 ? w->tensor->type : QuantType::F16;
-        if (w->storage == QuantType::F16 && w->tensor->type != QuantType::F16 && (n_in * 2) % 16 != 0)
+        if (w->storage == w->tensor->type)
+            continue;
+        if (w->tensor->type != QuantType::Q8_0)
+            return make_error("{}: {} is {} with a {} value row, which the matmul cannot take; only Q8_0 can be "
+                              "dequantized to F16",
+                              path, w->tensor->name, quant_info(w->tensor->type)->name, n_in);
+        if ((n_in * 2) % 16 != 0)
             return make_error("{}: {} has a {} value row, which the float matmul cannot take", path,
                               w->tensor->name, n_in);
+        ++n_dequantized;
     }
 
     std::vector<uint64_t> offsets;
@@ -298,6 +310,9 @@ Result<Model> Model::load(const GgufModel& model, int device) {
              "tokens",
              impl->path, c.block_count, c.hidden, c.ffn, c.n_head, c.head_dim, c.patch, c.position_grid,
              c.position_grid, kMaxImageTokens);
+    if (n_dequantized > 0)
+        log_info("vision: {} of {} tensors are F16 copies of Q8_0 weights whose rows are not a whole {} value K tile",
+                 n_dequantized, order.size(), kQuantKTile);
     log_info("vision: {:.2f} GiB weights in the arena ({} tensor bytes), {:.2f} GiB fixed workspace, {:.2f} GiB total",
              gib(impl->arena.bytes()), impl->tensor_bytes, gib(impl->workspace.bytes()),
              gib(uint64_t(impl->arena.bytes()) + impl->workspace.bytes()));

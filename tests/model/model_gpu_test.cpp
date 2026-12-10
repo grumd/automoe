@@ -529,5 +529,5 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
         if (!mtp && !expert && !ple && !mm)
             text_bytes += t.bytes;
     }
-    CHECK(q.dense_bytes() >= text_bytes + v->weight_bytes());
+    CHECK(q.dense_bytes() >= text_bytes + v->vram_bytes()); // the projector's weights and its workspace
 }
