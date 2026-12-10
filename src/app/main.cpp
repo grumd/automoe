@@ -33,10 +33,13 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --keep-free-ram-mib N      RAM to leave free (default 2048)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
-  --spec LIST                speculative decoding: off, mtp, ngram, or mtp,ngram (default off)
+  --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
   --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
+  --draft-model PATH         DFlash2 draft GGUF; required with --spec dflash and rejected otherwise
+  --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
+  --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0.5, 0 = off)
   --help                     this text
 )";
 
@@ -70,9 +73,13 @@ struct Cli {
     bool debug_prefix_cache = true;
     bool spec_mtp = false;
     bool spec_ngram = false;
+    bool spec_dflash = false;
     int spec_mtp_n_max = 2;
     int spec_ngram_n_max = 8;
+    int spec_dflash_n_max = 7;
     float spec_mtp_p_min = 0.5f;
+    float spec_dflash_p_min = 0.5f;
+    std::string draft_model;
     bool help = false;
 };
 
@@ -233,6 +240,7 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
         } else if (arg == "--spec") {
             cli.spec_mtp = false;
             cli.spec_ngram = false;
+            cli.spec_dflash = false;
             if (value == "off")
                 continue;
             for (size_t pos = 0; pos < value.size();) {
@@ -242,12 +250,28 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
                     cli.spec_mtp = true;
                 else if (item == "ngram")
                     cli.spec_ngram = true;
+                else if (item == "dflash")
+                    cli.spec_dflash = true;
                 else
-                    return am::make_error("--spec {}: expected off, mtp, ngram, or mtp,ngram", value);
+                    return am::make_error("--spec {}: expected off, mtp, ngram, mtp,ngram, or dflash", value);
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;
             }
+            if (cli.spec_dflash && (cli.spec_mtp || cli.spec_ngram))
+                return am::make_error("--spec {}: dflash cannot be combined with mtp or ngram", value);
+        } else if (arg == "--draft-model") {
+            cli.draft_model = value;
+        } else if (arg == "--spec-dflash-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 7)
+                return am::make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", value);
+            cli.spec_dflash_n_max = *n;
+        } else if (arg == "--spec-dflash-p-min") {
+            const std::optional<float> p = to_number<float>(value);
+            if (!p || *p < 0.0f || *p > 1.0f)
+                return am::make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", value);
+            cli.spec_dflash_p_min = *p;
         } else if (arg == "--spec-mtp-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 8)
@@ -275,6 +299,10 @@ am::Result<Cli> parse_cli(int argc, char** argv) {
         return am::make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cli.gpus.size());
     if (cli.gpus.size() == 2 && cli.gpus[0] == cli.gpus[1])
         return am::make_error("--gpus: duplicate device ordinal {}", cli.gpus[0]);
+    if (cli.spec_dflash && cli.draft_model.empty())
+        return am::make_error("--spec dflash needs --draft-model PATH (see --help)");
+    if (!cli.spec_dflash && !cli.draft_model.empty())
+        return am::make_error("--draft-model is only valid with --spec dflash (see --help)");
     return cli;
 }
 
@@ -343,6 +371,17 @@ int run(int argc, char** argv) {
         am::log_error("{}", chat_template.error().message);
         return 1;
     }
+    // The draft is its own GGUF, opened beside the target and kept alive for the engine's lifetime.
+    std::optional<am::GgufModel> draft_model;
+    if (!cli.draft_model.empty()) {
+        const std::vector<std::string> draft_paths{cli.draft_model};
+        am::Result<am::GgufModel> draft = am::GgufModel::open(draft_paths);
+        if (!draft) {
+            am::log_error("{}", draft.error().message);
+            return 1;
+        }
+        draft_model.emplace(std::move(draft).value());
+    }
 
     am::Result<am::Engine> engine =
         am::Engine::create(model.value(), {.device = cli.gpus.front(),
@@ -366,7 +405,11 @@ int run(int argc, char** argv) {
                                            .spec_mtp_n_max = cli.spec_mtp_n_max,
                                            .spec_ngram_n_max = cli.spec_ngram_n_max,
                                            .spec_mtp_p_min = cli.spec_mtp_p_min,
-                                           .kv_ram_offload = cli.kv_ram_offload});
+                                           .spec_dflash = cli.spec_dflash,
+                                           .spec_dflash_n_max = cli.spec_dflash_n_max,
+                                           .spec_dflash_p_min = cli.spec_dflash_p_min,
+                                           .kv_ram_offload = cli.kv_ram_offload},
+                              draft_model ? &*draft_model : nullptr);
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

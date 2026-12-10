@@ -7,6 +7,7 @@
 
 #include "base/log.h"
 #include "base/time.h"
+#include "gpu/device.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
 #include "kernels/norm.h"
@@ -67,16 +68,23 @@ int argmax_first(const float* row, int n) {
 // ---------------------------------------------------------------------------------------------------------------------
 // DflashHead
 
-Result<DflashHead> DflashHead::create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab) {
+Result<DflashHead> DflashHead::create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab,
+                                 Qwen4* peer, ModelRuntime peer_rt, cudaStream_t peer_stream, int target_device) {
     if (max_tokens <= 0)
         return make_error("dflash head: token rows {} is invalid", max_tokens);
     if (draft_vocab <= 0 || draft_vocab > target.config().n_vocab)
         return make_error("dflash head: draft vocabulary {} does not fit the target's {} rows", draft_vocab,
                           target.config().n_vocab);
+    if ((peer == nullptr) != (peer_stream == nullptr))
+        return make_error("dflash head: the TP peer model and stream must be given together");
     DflashHead h;
     h.target_ = &target;
     h.rt_ = rt;
     h.max_tokens_ = max_tokens;
+    h.peer_ = peer;
+    h.peer_rt_ = peer_rt;
+    h.peer_stream_ = peer_stream;
+    h.device_ = target_device >= 0 ? target_device : gpu::current_device_info().ordinal;
     return h;
 }
 
@@ -89,7 +97,18 @@ Result<const float*> DflashHead::project_logits(const float* h, int n_tokens, cu
         return make_error("dflash head: project_logits needs hidden rows");
     if (n_tokens > max_tokens_)
         return make_error("dflash head: {} rows exceed the {} allocated", n_tokens, max_tokens_);
-    return target_->project_logits(h, n_tokens, rt_, stream);
+    Result<const float*> logits = target_->project_logits(h, n_tokens, rt_, stream);
+    if (!logits)
+        return logits;
+    if (peer_ != nullptr) {
+        // Rank 0's call stored its hidden rows in the fixed peer slot and recorded the event; rank 1 waits, multiplies
+        // its vocab shard and writes it into rank 0's logits buffer. Rank 0's gather waits on rank 1's signal.
+        Result<const float*> peer_logits = peer_->project_logits(h, n_tokens, peer_rt_, peer_stream_);
+        if (!peer_logits)
+            return peer_logits;
+        gpu::set_device(device_);
+    }
+    return logits;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -669,6 +688,9 @@ Status DflashModel::draft(int slot, int64_t n_done, int32_t anchor, int k, const
     const Stopwatch selector_timer;
     d.walk(k, sampling, p_min, out);
     d.timing.selector_ms = selector_timer.elapsed_ms();
+    for (int32_t t : out.tokens)
+        if (t < 0 || t >= d.n_vocab)
+            return make_error("dflash: the selector produced token {} outside the vocab (non-finite logits?)", t);
     return {};
 }
 
