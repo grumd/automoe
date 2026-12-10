@@ -15,13 +15,17 @@ namespace am {
 // - 1-CTA LL inbox (2 parity slots of 65,536 floats = 1 MiB/GPU) for low-latency graph-capturable decode all-reduce
 // - 2-slot FP32 staging buffer (16 MiB/GPU) for full-bandwidth prefill all-reduce
 // - 2-slot one-way signal flags for LM head logits gather to rank 0
+// - an optional one-way rank 0 -> rank 1 hidden slot and its event for the DFlash draft head
 class TpComm {
 public:
     static constexpr int64_t kLlSlotLines = 65536;    // 32 tokens x 2048 floats (512 KiB/slot, 1 MiB/GPU)
     static constexpr int64_t kStageElems = 2 << 20;   // fallback stage size: 2M floats = 8 MiB/slot, 16 MiB/GPU
 
     // `stage_elems` is the largest tensor one all_reduce_f32 call may hand over (one per parity slot).
-    static Result<TpComm> create(std::span<const int> devices, int64_t stage_elems = kStageElems);
+    // `hidden_elems` allocates the fixed one-way rank 0 -> rank 1 hidden slot used by the DFlash draft head;
+    // 0 allocates nothing.
+    static Result<TpComm> create(std::span<const int> devices, int64_t stage_elems = kStageElems,
+                                 int64_t hidden_elems = 0);
     TpComm(TpComm&&) noexcept;
     TpComm& operator=(TpComm&&) noexcept;
     ~TpComm();
@@ -46,6 +50,11 @@ public:
     // Rank 1 writes its slice [vocab_offset, vocab_offset + local_vocab) directly into rank 0's buffer and signals.
     void gather_logits_f32(int rank, const float* local_logits, int64_t n_rows, int64_t local_vocab,
                            int64_t vocab_offset, int64_t full_vocab, cudaStream_t stream) const;
+
+    // DFlash draft head: rank 0 peer-copies its `h` [n_elems] into rank 1's fixed hidden slot and records the
+    // one-way event; rank 1 waits for it and gets its local copy. Returns rank 0's `h`, or rank 1's slot. The calls
+    // are ordered: rank 0's must be enqueued before rank 1's (the engine drives the ranks in lockstep).
+    Result<const float*> share_hidden_f32(int rank, const float* h, int64_t n_elems, cudaStream_t stream) const;
 
 private:
     struct Impl;

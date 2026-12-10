@@ -1,3 +1,8 @@
+// DFlash2 draft: weight upload, target-tap injection, the eager noise block, the selector walk and the target head
+// view. The forward math and the selector formulas are copied from llama.cpp (https://github.com/ggml-org/llama.cpp)
+// at commit c59af87cb91392d754ec61674829e3cd2644682c, files src/models/dflash.cpp and src/models/dflash2.cpp; MIT
+// license, Copyright (c) 2023-2026 the ggml authors. The ring/GQA attention and the selector kernels are ours (see
+// kernels/dflash.h).
 #include "model/dflash_draft.h"
 
 #include "base/log.h"
@@ -6,6 +11,7 @@
 #include "kernels/activations.h"
 #include "kernels/norm.h"
 #include "kernels/rope.h"
+#include "model/qwen4.h"
 
 #include <algorithm>
 #include <array>
@@ -61,41 +67,18 @@ int argmax_first(const float* row, int n) {
 // ---------------------------------------------------------------------------------------------------------------------
 // DflashHead
 
-Result<DflashHead> DflashHead::create(kernels::WeightView token_embd, kernels::WeightView output, int device,
-                                      int64_t vocab_offset, int64_t n_vocab, int max_tokens) {
-    if (token_embd.data == nullptr || output.data == nullptr)
-        return make_error("dflash head: the target's token_embd and output views must be uploaded");
-    if (token_embd.n_in <= 0 || token_embd.n_out <= 0 || output.n_in != token_embd.n_in || output.n_out <= 0)
-        return make_error("dflash head: token_embd [{} x {}] and output [{} x {}] do not share a width",
-                          token_embd.n_in, token_embd.n_out, output.n_in, output.n_out);
-    if (!kernels::gpu_gathers(token_embd.type))
-        return make_error("dflash head: token_embd type {} cannot be gathered", quant_info(token_embd.type)->name);
-    if (!kernels::gpu_supports(output.type))
-        return make_error("dflash head: output type {} has no matmul", quant_info(output.type)->name);
-    if (vocab_offset < 0 || n_vocab <= 0 || vocab_offset + n_vocab > output.n_out)
-        return make_error("dflash head: rows [{}, {}) are outside the output table of {} rows", vocab_offset,
-                          vocab_offset + n_vocab, output.n_out);
-    if (n_vocab > token_embd.n_out || max_tokens <= 0)
-        return make_error("dflash head: vocabulary {} (embedding table {}) or token rows {} is invalid", n_vocab,
-                          token_embd.n_out, max_tokens);
-
+Result<DflashHead> DflashHead::create(Qwen4& target, const ModelRuntime& rt, int max_tokens) {
+    if (max_tokens <= 0)
+        return make_error("dflash head: token rows {} is invalid", max_tokens);
     DflashHead h;
-    h.token_embd_ = token_embd;
-    h.output_ = output;
-    h.vocab_offset_ = vocab_offset;
-    h.n_vocab_ = n_vocab;
+    h.target_ = &target;
+    h.rt_ = &rt;
     h.max_tokens_ = max_tokens;
-    AM_TRY(h.logits_, gpu::DeviceBuffer::create(device, size_t(max_tokens) * size_t(n_vocab) * sizeof(float)));
-    const size_t ws_bytes = kernels::matmul_workspace_bytes(output.type, output.n_in, max_tokens);
-    AM_TRY(h.ws_, gpu::DeviceBuffer::create(device, std::max<size_t>(ws_bytes, 1)));
     return h;
 }
 
 void DflashHead::embed_tokens(const int32_t* ids, float* out, int n_tokens, cudaStream_t stream) const {
-    if (n_tokens <= 0)
-        return;
-    kernels::get_rows(token_embd_.type, token_embd_.data, token_embd_.row_bytes, token_embd_.n_in, ids, n_tokens, out,
-                      stream);
+    target_->embed_tokens(ids, out, n_tokens, stream);
 }
 
 Result<const float*> DflashHead::project_logits(const float* h, int n_tokens, cudaStream_t stream) {
@@ -103,12 +86,7 @@ Result<const float*> DflashHead::project_logits(const float* h, int n_tokens, cu
         return make_error("dflash head: project_logits needs hidden rows");
     if (n_tokens > max_tokens_)
         return make_error("dflash head: {} rows exceed the {} allocated", n_tokens, max_tokens_);
-    kernels::WeightView w = output_;
-    w.data = static_cast<const std::byte*>(output_.data) + uint64_t(vocab_offset_) * output_.row_bytes;
-    w.n_out = n_vocab_;
-    auto* logits = static_cast<float*>(logits_.value().data());
-    kernels::matmul(w, h, logits, n_tokens, {ws_.value().data(), ws_.value().bytes()}, stream);
-    return static_cast<const float*>(logits);
+    return target_->project_logits(h, n_tokens, *rt_, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -372,6 +350,12 @@ Status DflashModel::after_step(int slot, int64_t pos0, int n, int64_t first_row,
         return make_error("dflash: negative position {} or first row {}", pos0, first_row);
     if (pos0 + n > std::numeric_limits<int32_t>::max())
         return make_error("dflash: position {} is past the int32 range", pos0 + n);
+
+    // A step that starts at 0 begins a new sequence in this slot (a reused request or a reset prefix cache): drop the
+    // old committed range so attention never reads its rows. A prompt that starts past 0 (a prefix-cache hit) calls
+    // reset_slot() first; its first after_step's gap then sets valid_from to pos0.
+    if (pos0 == 0)
+        d.slots[size_t(slot)] = {};
 
     // A row older than the ring's live floor would overwrite the slot of a newer row: the caller must pass the
     // retained tail (the target tap scratch holds only the window). Re-writing live rows is idempotent and allowed.
@@ -682,6 +666,15 @@ Status DflashModel::draft(int slot, int64_t n_done, int32_t anchor, int k, const
     const Stopwatch selector_timer;
     d.walk(k, sampling, p_min, out);
     d.timing.selector_ms = selector_timer.elapsed_ms();
+    return {};
+}
+
+Status DflashModel::reset_slot(int slot, cudaStream_t stream) {
+    Impl& d = *impl_;
+    if (slot < 0 || slot >= d.max_seqs)
+        return make_error("dflash: slot {} is outside 0..{}", slot, d.max_seqs - 1);
+    d.slots[size_t(slot)] = {};
+    d.publish_state(stream);
     return {};
 }
 

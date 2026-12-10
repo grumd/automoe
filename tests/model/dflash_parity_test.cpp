@@ -10,6 +10,9 @@
 
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
+#include "../support/gguf_writer.h"
+#include "../support/ram_budget.h"
+#include "base/cpu.h"
 #include "base/time.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -17,6 +20,9 @@
 #include "kernels/kernels.h"
 #include "model/dflash_draft.h"
 #include "model/dflash_weights.h"
+#include "model/qwen4.h"
+#include "runtime/moe.h"
+#include "runtime/state.h"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +35,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -104,6 +112,26 @@ Metrics compare(const float* got, const float* ref, size_t n) {
         sum_diff2 += d * d;
         sum_ref2 += double(ref[i]) * double(ref[i]);
         max_abs = std::max(max_abs, std::abs(d));
+    }
+    const double denom = std::sqrt(sum_ref2);
+    return {denom > 0.0 ? std::sqrt(sum_diff2) / denom : std::sqrt(sum_diff2), max_abs};
+}
+
+// One tap of the target scratch [rows][n_taps][n_embd] against a fixture tap [n_embd, T] at rows [ref_row0, ...).
+Metrics compare_tap(const float* got, int64_t row_stride, int64_t tap, const std::vector<float>& ref,
+                    int64_t ref_row0, int64_t rows, int64_t n_embd) {
+    double sum_diff2 = 0.0;
+    double sum_ref2 = 0.0;
+    double max_abs = 0.0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* g = got + r * row_stride + tap * n_embd;
+        const float* f = ref.data() + (ref_row0 + r) * n_embd;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            const double d = double(g[i]) - double(f[i]);
+            sum_diff2 += d * d;
+            sum_ref2 += double(f[i]) * double(f[i]);
+            max_abs = std::max(max_abs, std::abs(d));
+        }
     }
     const double denom = std::sqrt(sum_ref2);
     return {denom > 0.0 ? std::sqrt(sum_diff2) / denom : std::sqrt(sum_diff2), max_abs};
@@ -289,27 +317,176 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // The target's token_embd and output, uploaded as 0084's Qwen4 views will be.
+    // The target itself: UD-Q4_K_XL plus the BF16 PLE table the dumps used. Its taps and shared head are
+    // target-only, so they are checked once, before the two draft variants. The 8k prompt is only run past the tap
+    // window: a causal prefix's rows do not depend on what follows it.
     const fs::path target_part = model_dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    const fs::path target_engram = model_dir / "engram" / "Qwen4-35B-A3B-engram-BF16.gguf_file";
     if (!fs::exists(target_part))
         FAIL("reference target not found: ", target_part.string());
-    std::vector<std::string> target_paths{target_part.string()};
+    if (!fs::exists(target_engram))
+        FAIL("BF16 PLE table not found: ", target_engram.string());
+    std::vector<std::string> target_paths{target_part.string(), target_engram.string()};
     const GgufModel target_model = must(GgufModel::open(target_paths));
-    const TensorInfo* te = target_model.tensor("token_embd.weight");
-    const TensorInfo* out = target_model.tensor("output.weight");
-    REQUIRE(te != nullptr);
-    REQUIRE(out != nullptr);
-    const gpu::DeviceBuffer te_buf = must(gpu::DeviceBuffer::create(0, te->bytes));
-    const gpu::DeviceBuffer out_buf = must(gpu::DeviceBuffer::create(0, out->bytes));
-    gpu::copy_async(te_buf.data(), te->data, te->bytes, stream);
-    gpu::copy_async(out_buf.data(), out->data, out->bytes, stream);
-    stream.sync();
-    const kernels::WeightView te_view{te_buf.data(), te->type, te->ne[0], te->ne[1],
-                                      row_bytes(*quant_info(te->type), te->ne[0])};
-    const kernels::WeightView out_view{out_buf.data(), out->type, out->ne[0], out->ne[1],
-                                       row_bytes(*quant_info(out->type), out->ne[0])};
-    MESSAGE("target head: token_embd ", quant_info(te->type)->name, " ", te->ne[0], "x", te->ne[1], ", output ",
-            quant_info(out->type)->name, " ", out->ne[0], "x", out->ne[1]);
+    Qwen4 target = must(Qwen4::load(target_model, 0));
+
+    const auto head_run = read_kv(fixtures / "q8_0" / "short" / "run.txt");
+    std::vector<int32_t> tap_layers;
+    {
+        std::istringstream ls(head_run.at("target_layers"));
+        int32_t il = 0;
+        while (ls >> il)
+            tap_layers.push_back(il);
+    }
+    REQUIRE(tap_layers.size() == 5);
+    const int tap_window = std::stoi(head_run.at("sliding_window"));
+    const int block = std::stoi(head_run.at("block_size"));
+    const int mask_id = std::stoi(head_run.at("mask_token_id"));
+    const int64_t target_n_embd = target.config().n_embd;
+
+    must(target.enable_dflash_taps(tap_layers, tap_window));
+    CHECK(target.dflash_bytes() ==
+          size_t(tap_window) * tap_layers.size() * size_t(target_n_embd) * sizeof(float));
+    CHECK(target.dflash_bytes() == size_t(80) << 20); // 2048 x 5 x 2048 fp32
+    CHECK(target.dflash_taps() != nullptr);
+    CHECK(target.dense_bytes() >= target.dflash_bytes()); // the memory plan's dense figure includes the scratch
+
+    constexpr int kTargetMaxTokens = 4096; // covers the 8k prompt's past-window prefix (tap_window + 123 rows)
+    must(target.reserve({.max_tokens = kTargetMaxTokens,
+                         .max_seqs = 1,
+                         .max_context = kTargetMaxTokens,
+                         .max_logit_rows = block,
+                         .page_tokens = 64}));
+    ExpertStore target_store =
+        must(ExpertStore::load(target.moe_layers(), detect_cpu(), am::test::default_ram_budget()));
+    MoeExecutor target_moe =
+        must(MoeExecutor::create(target_store, 0, kTargetMaxTokens, MoeExecutor::cache_floor_bytes(target_store)));
+    KvPool target_kv = must(KvPool::create(0, target.config().kv_geometry(64), kTargetMaxTokens / 64));
+    StateSlots target_states = must(StateSlots::create(0, target.config().state_layout(), 2));
+    RowStore target_ple = must(RowStore::open(*target.weights().global.ple_table, target_engram.string(), 4));
+    const ModelRuntime target_rt{
+        .moe = &target_moe, .kv = &target_kv, .states = &target_states, .ple_rows = &target_ple};
+    const int target_slot = target_states.allocate();
+    REQUIRE(target_slot >= 0);
+    std::vector<int32_t> target_pages(size_t(kTargetMaxTokens / 64));
+    std::iota(target_pages.begin(), target_pages.end(), 0);
+
+    const char* target_prompts[] = {"short", "2k", "8k"};
+    // The target's own taps track llama.cpp's `layer_inp` within the target's text-path divergence (the same
+    // cumulative rounding layer_parity bounds at 0.2 on the logits); the reduction itself is checked bit-exactly
+    // against our own l_last below.
+    const double kTapBound = 0.2;
+    struct TargetTaps {
+        std::vector<float> taps; // [rows][5][n_embd]
+        int64_t tokens = 0;      // the rows the target actually ran
+        int64_t pos0 = 0;        // the first row's global position
+        int64_t n = 0;           // kept rows
+    };
+    std::map<std::string, TargetTaps> captured;
+    am::test::TempDir target_tmp;
+    const std::string short_dump_dir = target_tmp.file("short_target_dump");
+    for (const char* prompt : target_prompts) {
+        CAPTURE(prompt);
+        const fs::path dir = fixtures / "q8_0" / prompt;
+        const DumpReader dump = must(DumpReader::open(dir));
+        const auto run = read_kv(dir / "run.txt");
+        const int64_t T = dump.n_tokens();
+        const int64_t used = std::string_view(prompt) == "8k" ? std::min<int64_t>(T, tap_window + 123) : T;
+        target_states.reset(target_slot, stream);
+        const StepPlan plan{
+            .tokens = std::span(dump.tokens()).first(size_t(used)),
+            .seqs = {{.state_slot = target_slot,
+                      .first_token = 0,
+                      .n_tokens = int(used),
+                      .start_pos = 0,
+                      .kv_pages = target_pages,
+                      .ple_prev_tokens = {}}},
+            .all_logits = false};
+        must(target.forward(plan, target_rt, stream.get(),
+                            std::string_view(prompt) == "short" ? short_dump_dir.c_str() : nullptr));
+
+        const int64_t n_keep = std::min<int64_t>(used, tap_window);
+        const int64_t ref_row0 = used - n_keep;
+        const size_t tap_row = size_t(tap_layers.size()) * size_t(target_n_embd);
+        std::vector<float> taps(size_t(n_keep) * tap_row);
+        gpu::copy_async(taps.data(), target.dflash_taps(), taps.size() * sizeof(float), stream);
+        stream.sync();
+        captured[prompt] = TargetTaps{taps, used, ref_row0, n_keep};
+        double worst_tap = 0.0;
+        for (size_t k = 0; k < tap_layers.size(); ++k) {
+            const std::string name = "layer_inp-" + std::to_string(tap_layers[k]);
+            const std::vector<float> ref = dump.read_f32(name);
+            REQUIRE(ref.size() == size_t(T * target_n_embd));
+            const Metrics m =
+                compare_tap(taps.data(), int64_t(tap_row), int64_t(k), ref, ref_row0, n_keep, target_n_embd);
+            worst_tap = std::max(worst_tap, m.rel_rms);
+            MESSAGE(prompt, " ", name, ": rel-RMS ", m.rel_rms);
+            CHECK_MESSAGE(m.rel_rms <= kTapBound, prompt, " ", name, " rel-RMS ", m.rel_rms);
+        }
+        MESSAGE(prompt, ": taps ", n_keep, " rows from ", ref_row0, "/", T, ", worst rel-RMS ", worst_tap);
+
+        if (std::string_view(prompt) == "short") {
+            const DumpReader dr = must(DumpReader::open(short_dump_dir));
+            const auto& ti = dr.info("layer_inp-20");
+            CHECK(ti.ne[0] == target_n_embd);
+            CHECK(ti.ne[1] == n_keep);
+            // The dump is the scratch's tap 0 compacted, bit for bit.
+            std::vector<float> t0(size_t(n_keep * target_n_embd));
+            for (int64_t t = 0; t < n_keep; ++t)
+                std::copy_n(taps.data() + size_t(t) * tap_row, size_t(target_n_embd),
+                            t0.data() + size_t(t) * target_n_embd);
+            CHECK(compare(dr.read_f32("layer_inp-20").data(), t0.data(), t0.size()).max_abs == 0.0);
+            // Every tap is the fp32 mean of the four residual streams entering that block (our own l_last of the
+            // previous layer), i.e. the fixture's convention, to fp32 reassociation.
+            for (size_t k = 0; k < tap_layers.size(); ++k) {
+                const std::vector<float> l =
+                    dr.read_f32("l_last-" + std::to_string(tap_layers[k] - 1)); // [n_embd, hc, T]
+                REQUIRE(l.size() == size_t(n_keep) * target_n_embd * target.config().hc_count);
+                std::vector<float> mean(size_t(n_keep * target_n_embd));
+                for (int64_t t = 0; t < n_keep; ++t)
+                    for (int64_t c = 0; c < target_n_embd; ++c) {
+                        double acc = 0.0;
+                        for (int64_t s = 0; s < target.config().hc_count; ++s)
+                            acc += double(l[size_t((t * target.config().hc_count + s) * target_n_embd + c)]);
+                        mean[size_t(t * target_n_embd + c)] = float(acc / target.config().hc_count);
+                    }
+                const Metrics m =
+                    compare_tap(taps.data(), int64_t(tap_row), int64_t(k), mean, 0, n_keep, target_n_embd);
+                CHECK_MESSAGE(m.rel_rms <= 1e-6, "layer_inp-", tap_layers[k], " is not the residual stream mean: ",
+                              m.rel_rms);
+            }
+        }
+        // The shared head against the same fixture: the 8 block embeddings and the target's projection of the
+        // fixture's result_norm (logit_scale is 1.0 and there is no final softcap).
+        const int anchor = std::stoi(run.at("anchor"));
+        std::vector<int32_t> ids_host(size_t(block), mask_id);
+        ids_host[0] = anchor;
+        const std::vector<float> h_host = dump.read_f32("result_norm");
+        const std::vector<float> emb_ref = dump.read_f32("inp_noise_embd");
+        const std::vector<float> logits_ref = dump.read_f32("result_output");
+        REQUIRE(h_host.size() == size_t(block * target_n_embd));
+        REQUIRE(emb_ref.size() == h_host.size());
+        REQUIRE(logits_ref.size() == size_t(block) * size_t(target.config().n_vocab));
+        const gpu::DeviceBuffer d_ids = must(gpu::DeviceBuffer::create(0, size_t(block) * sizeof(int32_t)));
+        const gpu::DeviceBuffer d_h = must(gpu::DeviceBuffer::create(0, h_host.size() * sizeof(float)));
+        const gpu::DeviceBuffer d_emb = must(gpu::DeviceBuffer::create(0, emb_ref.size() * sizeof(float)));
+        gpu::copy_async(d_ids.data(), ids_host.data(), size_t(block) * sizeof(int32_t), stream);
+        gpu::copy_async(d_h.data(), h_host.data(), h_host.size() * sizeof(float), stream);
+        target.embed_tokens(static_cast<const int32_t*>(d_ids.data()), static_cast<float*>(d_emb.data()), block,
+                            stream.get());
+        const float* d_logits = must(target.project_logits(static_cast<const float*>(d_h.data()), block, target_rt,
+                                                           stream.get()));
+        std::vector<float> emb(size_t(block * target_n_embd));
+        std::vector<float> logits(logits_ref.size());
+        gpu::copy_async(emb.data(), d_emb.data(), emb.size() * sizeof(float), stream);
+        gpu::copy_async(logits.data(), d_logits, logits.size() * sizeof(float), stream);
+        stream.sync();
+        const Metrics me = compare(emb.data(), emb_ref.data(), emb.size());
+        const Metrics ml = compare(logits.data(), logits_ref.data(), logits.size());
+        MESSAGE(prompt, ": embed_tokens rel-RMS ", me.rel_rms, ", project_logits rel-RMS ", ml.rel_rms);
+        CHECK_MESSAGE(me.rel_rms <= 1e-6, prompt, ": embed_tokens rel-RMS ", me.rel_rms);
+        CHECK_MESSAGE(ml.rel_rms <= 1e-5, prompt, ": project_logits rel-RMS ", ml.rel_rms);
+    }
 
     const Variant variants[] = {{"Q8_0", "q8_0"}, {"Q4_K_M", "q4_k_m"}};
     const char* prompts[] = {"short", "2k", "8k"};
@@ -331,7 +508,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         const size_t top_k = size_t(c.selector_top_k);
 
         DflashModel model = must(DflashModel::create(draft, {0, 1, max_inject}));
-        model.set_head(must(DflashHead::create(te_view, out_view, 0, 0, c.n_vocab, B)));
+        model.set_head(must(DflashHead::create(target, target_rt, B)));
         MESSAGE(std::string(variant.name), ": ring ", double(model.ring_bytes()) / (1024.0 * 1024.0), " MiB (",
                 model.max_seqs(), " seqs x ", model.ring_tokens(), " tokens), weights ",
                 double(model.weight_bytes()) / (1024.0 * 1024.0), " MiB, scratch ",
@@ -498,6 +675,19 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
             stream.sync();
             CHECK(same_proposal(proposal, again));
 
+            // p_min stops the walk before the first row whose max q is below it: just above the first row's q
+            // yields nothing, just below yields that row.
+            REQUIRE(proposal.token_p[0] < 1.0f);
+            const float q0 = proposal.token_p[0];
+            DflashProposal gated;
+            must(model.draft(0, T, anchor, n_pos, greedy, std::min(1.0f, q0 + 1e-3f), gated, stream.get()));
+            stream.sync();
+            CHECK(gated.tokens.empty());
+            must(model.draft(0, T, anchor, n_pos, greedy, q0 - 1e-3f, gated, stream.get()));
+            stream.sync();
+            CHECK(gated.tokens.size() >= 1);
+            CHECK(gated.tokens[0] == proposal.tokens[0]);
+
             kernels::SamplingParams sampled;
             sampled.temperature = 1.0f;
             sampled.seed = 1234;
@@ -546,9 +736,30 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
                 }
             }
 
+            // The target's own taps through the same draft: for the prompts that ran whole, the reference proposals
+            // must still come out (the 8k run only covered a prefix, so its fixture proposals do not apply).
+            const auto cap = captured.find(prompt);
+            if (cap != captured.end() && cap->second.tokens == T) {
+                const TargetTaps& ct = cap->second;
+                gpu::copy_async(d_features.data(), ct.taps.data(), ct.taps.size() * sizeof(float), stream);
+                must(model.reset_slot(0, stream.get()));
+                must(model.after_step(0, ct.pos0, int(ct.n), 0, static_cast<const float*>(d_features.data()),
+                                      stream.get()));
+                DflashProposal from_target;
+                must(model.draft(0, T, anchor, n_pos, greedy, 0.0f, from_target, stream.get()));
+                stream.sync();
+                REQUIRE(from_target.tokens.size() == proposal.tokens.size());
+                int mismatches = 0;
+                for (size_t j = 0; j < from_target.tokens.size(); ++j)
+                    mismatches += from_target.tokens[j] != proposal.tokens[j];
+                // Informational for 0085: the draft sees the target's own rounding here; the fixture-tap run above
+                // is the exact reference. The taps are within the target's text-path error, so a few near-boundary
+                // greedy ids move.
+                MESSAGE(at, ": proposals from our target taps off ", mismatches, "/", from_target.tokens.size());
+            }
             if (std::strcmp(prompt, "8k") == 0) {
                 DflashModel timed_model = must(DflashModel::create(draft, {0, 1, max_inject}));
-                timed_model.set_head(must(DflashHead::create(te_view, out_view, 0, 0, c.n_vocab, B)));
+                timed_model.set_head(must(DflashHead::create(target, target_rt, B)));
                 const Stopwatch injection_timer;
                 for (int64_t first = 0; first < T; first += max_inject) {
                     const int n = int(std::min<int64_t>(max_inject, T - first));

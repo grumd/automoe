@@ -1,7 +1,6 @@
 #pragma once
 
 #include "base/result.h"
-#include "gpu/memory.h"
 #include "kernels/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
@@ -11,35 +10,32 @@
 #include <cstdint>
 #include <driver_types.h>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <vector>
 
 namespace am {
 
-// The target model's token embeddings and LM head, which the draft reads and never owns. 0084 replaces
-// this view with Qwen4::embed_tokens / Qwen4::project_logits; the methods below keep those contracts.
+class Qwen4;
+struct ModelRuntime;
+
+// The target model's token embeddings and LM head, which the draft reads and never owns. A thin view over
+// Qwen4::embed_tokens / Qwen4::project_logits, keeping the draft's own interface.
 class DflashHead {
 public:
-    // `n_vocab` valid rows start at `vocab_offset` of the output table (rows past it are padding). `max_tokens` sizes
-    // the returned logits buffer; the draft block uses its block size.
-    static Result<DflashHead> create(kernels::WeightView token_embd, kernels::WeightView output, int device,
-                                     int64_t vocab_offset, int64_t n_vocab, int max_tokens);
+    // `target` and `rt` must outlive the head; the target's fixed decode logits buffers must be reserved.
+    // `max_tokens` bounds one projection (the draft block's size).
+    static Result<DflashHead> create(Qwen4& target, const ModelRuntime& rt, int max_tokens);
 
-    // out[t, :] = token_embd[ids[t], :] dequantized to fp32, [n_tokens, token_embd.n_in].
+    // out[t, :] = token_embd[ids[t], :] dequantized to fp32, [n_tokens, n_embd].
     void embed_tokens(const int32_t* ids, float* out, int n_tokens, cudaStream_t stream) const;
-    // logits[t, v] = output[vocab_offset + v] . h[t] for v < n_vocab, as fp32 [n_tokens, n_vocab]. Returns the
-    // device buffer, valid until the next call; the raw logits, before logit_scale or a softcap.
+    // Raw logits before logit_scale or a softcap: [n_tokens, n_vocab] on rank 0, this rank's shard on rank 1.
+    // Returns the target's fixed device buffer, valid until the next call.
     Result<const float*> project_logits(const float* h, int n_tokens, cudaStream_t stream);
 
 private:
-    kernels::WeightView token_embd_{};
-    kernels::WeightView output_{};
-    int64_t vocab_offset_ = 0;
-    int64_t n_vocab_ = 0;
+    Qwen4* target_ = nullptr;
+    const ModelRuntime* rt_ = nullptr;
     int max_tokens_ = 0;
-    std::optional<gpu::DeviceBuffer> logits_;
-    std::optional<gpu::DeviceBuffer> ws_;
 };
 
 // One draft layer's activations, in the order the block produces them.
@@ -123,6 +119,11 @@ public:
     // sampled round draws from softmax(scores / temperature) with the generator seeded by (seed, step).
     Status draft(int slot, int64_t n_done, int32_t anchor, int k, const kernels::SamplingParams& sampling, float p_min,
                  DflashProposal& out, cudaStream_t stream);
+
+    // Clears a slot's committed range when a sequence starts there (the engine calls it when a request acquires the
+    // slot, including a prefix-cache hit whose first after_step starts past 0). after_step also resets a slot whose
+    // first rows start at 0, so reusing one for a new prompt never reads the old ring.
+    Status reset_slot(int slot, cudaStream_t stream);
 
     size_t ring_bytes() const;
     size_t scratch_bytes() const;

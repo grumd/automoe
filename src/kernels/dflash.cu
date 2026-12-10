@@ -24,7 +24,7 @@ constexpr int kBlockSize = 256;
 // tap mean
 
 __global__ void k_dflash_tap_mean(const float* __restrict__ x, float* __restrict__ out, int64_t n_embd,
-                                  int64_t n_streams, int64_t src_row0, int64_t n_total) {
+                                  int64_t out_stride, int64_t n_streams, int64_t src_row0, int64_t n_total) {
     const float inv = 1.0f / float(n_streams);
     for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < n_total;
          idx += int64_t(gridDim.x) * blockDim.x) {
@@ -34,7 +34,7 @@ __global__ void k_dflash_tap_mean(const float* __restrict__ x, float* __restrict
         float acc = p[0];
         for (int64_t s = 1; s < n_streams; ++s)
             acc += p[s * n_embd];
-        out[idx] = acc * inv;
+        out[r * out_stride + c] = acc * inv;
     }
 }
 
@@ -318,16 +318,18 @@ __global__ void k_dflash_selector_score(const float* __restrict__ pred_rows, con
 // tap mean
 
 void dflash_tap_mean(const float* x, float* out, int64_t n_tokens, int64_t n_keep, int64_t n_streams, int64_t n_embd,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, int64_t out_stride) {
     if (n_tokens <= 0 || n_keep <= 0)
         return;
     if (n_keep > n_tokens || n_streams <= 0 || n_embd <= 0)
         fatal("dflash_tap_mean: invalid geometry (n_tokens {} n_keep {} n_streams {} n_embd {})", n_tokens, n_keep,
               n_streams, n_embd);
+    if (out_stride <= 0)
+        out_stride = n_embd;
     const int64_t n_total = n_keep * n_embd;
     const int64_t n_blocks = (n_total + kBlockSize - 1) / kBlockSize;
-    k_dflash_tap_mean<<<unsigned(n_blocks), kBlockSize, 0, stream>>>(x, out, n_embd, n_streams, n_tokens - n_keep,
-                                                                     n_total);
+    k_dflash_tap_mean<<<unsigned(n_blocks), kBlockSize, 0, stream>>>(x, out, n_embd, out_stride, n_streams,
+                                                                     n_tokens - n_keep, n_total);
     gpu::check_last_error("dflash_tap_mean");
 }
 

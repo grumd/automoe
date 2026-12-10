@@ -7,6 +7,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/dflash.h"
 #include "kernels/gdn.h"
 #include "kernels/hc.h"
 #include "kernels/kernels.h"
@@ -129,7 +130,31 @@ public:
         write_impl(name, "i32", dev_ptr, ne, stream);
     }
 
+    // Rows of `ne[0]` floats separated by `row_stride` floats: the interleaved tap scratch dumps as a contiguous
+    // [n_embd, rows] tensor, the fixture's layout.
+    void write_f32_strided(std::string_view name, const float* dev_ptr, int64_t row_stride,
+                           std::array<int64_t, 4> ne, cudaStream_t stream) {
+        const int64_t rows = ne[1] * ne[2] * ne[3];
+        const size_t row_bytes = size_t(ne[0]) * sizeof(float);
+        const size_t nbytes = row_bytes * size_t(rows);
+        host_buf_.resize(nbytes);
+        if (nbytes > 0) {
+            cudaMemcpy2DAsync(host_buf_.data(), row_bytes, dev_ptr, size_t(row_stride) * sizeof(float), row_bytes,
+                              size_t(rows), cudaMemcpyDeviceToHost, stream);
+            gpu::sync_stream(stream);
+        }
+        write_host(name, "f32", ne, nbytes);
+    }
+
 private:
+    void write_host(std::string_view name, const char* type_str, std::array<int64_t, 4> ne, size_t nbytes) {
+        if (nbytes > 0)
+            bin_.write(reinterpret_cast<const char*>(host_buf_.data()), std::streamsize(nbytes));
+        idx_ << name << ' ' << type_str << ' ' << ne[0] << ' ' << ne[1] << ' ' << ne[2] << ' ' << ne[3] << ' '
+             << offset_ << " all\n";
+        offset_ += nbytes;
+    }
+
     void write_impl(std::string_view name, const char* type_str, const void* dev_ptr, std::array<int64_t, 4> ne,
                     cudaStream_t stream) {
         const size_t nbytes = size_t(ne[0] * ne[1] * ne[2] * ne[3]) * 4;
@@ -137,11 +162,8 @@ private:
         if (nbytes > 0) {
             gpu::copy_async(host_buf_.data(), dev_ptr, nbytes, stream);
             gpu::sync_stream(stream);
-            bin_.write(reinterpret_cast<const char*>(host_buf_.data()), std::streamsize(nbytes));
         }
-        idx_ << name << ' ' << type_str << ' ' << ne[0] << ' ' << ne[1] << ' ' << ne[2] << ' ' << ne[3] << ' '
-             << offset_ << " all\n";
-        offset_ += nbytes;
+        write_host(name, type_str, ne, nbytes);
     }
 
     std::ofstream bin_;
@@ -522,6 +544,19 @@ struct Qwen4::Impl {
     std::optional<vision::Model> vision;
     StepScratch scratch;
     const float* last_residual_dev = nullptr;
+    // DFlash2 target taps: one scratch on rank 0, [window][layers][n_embd], plus the layer -> tap index map.
+    std::vector<int32_t> tap_layers;
+    std::vector<int> tap_of_layer;
+    int tap_window = 0;
+    std::optional<gpu::DeviceBuffer> tap_buf;
+
+    size_t tap_dim() const { return tap_layers.size() * size_t(config.n_embd); }
+    size_t tap_bytes() const { return tap_buf ? tap_buf->bytes() : 0; }
+    // One tap: the mean of the last n_keep of `n_tokens` residual rows into scratch rows [dest_row, dest_row + n_keep)
+    // of tap `tap`. The kernel writes the tail of the given residual, so a pipeline half writes its own tail at its
+    // share of the window.
+    void capture_tap(const float* residual, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
+                     cudaStream_t stream);
 
     Result<const StepBuffers*> select_buffers(const StepShape& shape, bool need_logits) const;
     Result<StepShape> stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits, bool skip_ple = false);
@@ -844,6 +879,20 @@ StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, 
     meta.d_slot_ids = slot;
     meta.d_page_table = pt;
     return meta;
+}
+
+void Qwen4::Impl::capture_tap(const float* residual, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
+                               cudaStream_t stream) {
+    if (!tap_buf || n_keep <= 0)
+        return;
+    const int64_t dim = int64_t(tap_dim());
+    if (tap < 0 || tap >= int(tap_layers.size()) || dest_row < 0 || dest_row + n_keep > tap_window ||
+        n_keep > n_tokens)
+        fatal("dflash taps: tap {} rows [{}, {}) of {} do not fit the {} retained", tap, dest_row, dest_row + n_keep,
+              n_tokens, tap_window);
+    auto* base = static_cast<float*>(tap_buf->data());
+    kernels::dflash_tap_mean(residual, base + dest_row * dim + int64_t(tap) * config.n_embd, n_tokens, n_keep,
+                             config.hc_count, config.n_embd, stream, dim);
 }
 
 void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const ModelRuntime& rt, const StepMeta& meta,
@@ -1243,8 +1292,18 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
                       half, bb.x, stream_b);
     kernels::hc_init(bb.x, bb.residual, c.n_embd, c.hc_count, half, stream_b);
 
+    // The taps of the whole step keep its last window; each pipeline half writes the tail of its own rows that falls
+    // inside that window, at its place in the scratch.
+    const int64_t tap_keep0 = tap_buf ? std::max<int64_t>(0, 2 * half - tap_window) : 0;
     const auto run_one = [&](const StepBuffers& b, const StepMeta& meta, const ModelRuntime& r, cudaStream_t st,
-                             int il) {
+                             int il, int64_t global_start) {
+        const int tap = tap_buf && il < int(tap_of_layer.size()) ? tap_of_layer[size_t(il)] : -1;
+        if (tap >= 0) {
+            const int64_t begin = std::max(tap_keep0, global_start);
+            const int64_t end = global_start + meta.T;
+            if (begin < end)
+                capture_tap(b.residual, tap, meta.T, end - begin, begin - tap_keep0, st);
+        }
         if (c.layers[size_t(il)].ple)
             run_ple(b, il, ple_of[size_t(il)], r, meta, b.residual, st, nullptr);
         run_layer(b, il, c.layers[size_t(il)], w.layers[size_t(il)], gdn_of[size_t(il)], qsa_of[size_t(il)], r, meta,
@@ -1256,15 +1315,15 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     // them so the executor's per-pass contract is the same as the eager path.
     rt.moe->begin_prefill(half, stream);
     for (int il = 0; il < c.n_layer; ++il) {
-        run_one(ba, ma, ra, stream, il);
+        run_one(ba, ma, ra, stream, il, 0);
         s.layer_events[size_t(il)].record(stream);
         if (il >= 1) {
             s.layer_events[size_t(il - 1)].make_wait(stream_b);
-            run_one(bb, mb, rb, stream_b, il - 1);
+            run_one(bb, mb, rb, stream_b, il - 1, half);
         }
     }
     s.layer_events[size_t(c.n_layer - 1)].make_wait(stream_b);
-    run_one(bb, mb, rb, stream_b, c.n_layer - 1);
+    run_one(bb, mb, rb, stream_b, c.n_layer - 1, half);
     rt.moe->end_prefill(stream_b);
     const float* logits =
         run_head(bb, mb, bb.residual, /*have_pre_norm=*/true, w.global.output_hc_norm, w.global.output_hc_down,
@@ -1599,7 +1658,7 @@ std::span<const MoeLayerDesc> Qwen4::moe_layers() const {
 }
 
 size_t Qwen4::dense_bytes() const {
-    return impl_->arena->bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0);
+    return impl_->arena->bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0) + impl_->tap_bytes();
 }
 
 bool Qwen4::has_vision() const {
@@ -1614,6 +1673,97 @@ Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cuda
     if (!impl_->vision)
         return make_error("encode_image: no vision projector is loaded on this rank");
     return impl_->vision->encode(image, stream);
+}
+
+Status Qwen4::enable_dflash_taps(std::span<const int32_t> layers, int window) {
+    Impl& m = *impl_;
+    if (window <= 0)
+        return make_error("Qwen4::enable_dflash_taps: window {} must be positive", window);
+    if (layers.empty())
+        return make_error("Qwen4::enable_dflash_taps: no tapped layers");
+    int32_t prev = -1;
+    for (int32_t il : layers) {
+        if (il < 0 || il >= m.config.n_layer)
+            return make_error("Qwen4::enable_dflash_taps: layer {} is outside [0, {})", il, m.config.n_layer);
+        if (il <= prev)
+            return make_error("Qwen4::enable_dflash_taps: layers must be strictly increasing ({} after {})", il, prev);
+        prev = il;
+    }
+    if (m.scratch.device || m.scratch.limits.max_tokens != 0)
+        return make_error("Qwen4::enable_dflash_taps: call it before reserve()");
+    m.tap_layers.assign(layers.begin(), layers.end());
+    m.tap_of_layer.assign(size_t(m.config.n_layer), -1);
+    for (size_t k = 0; k < m.tap_layers.size(); ++k)
+        m.tap_of_layer[size_t(m.tap_layers[k])] = int(k);
+    m.tap_window = window;
+    m.tap_buf.reset();
+    if (m.tp_rank == 0) {
+        const uint64_t elems = uint64_t(window) * uint64_t(m.tap_layers.size()) * uint64_t(m.config.n_embd);
+        if (elems > SIZE_MAX / sizeof(float))
+            return make_error("Qwen4::enable_dflash_taps: {} x {} x {} floats overflow", window, m.tap_layers.size(),
+                              m.config.n_embd);
+        AM_TRY(gpu::DeviceBuffer tap, gpu::DeviceBuffer::create(m.device, size_t(elems) * sizeof(float)));
+        m.tap_buf.emplace(std::move(tap));
+        log_info("dflash taps: {} layers x {} rows x {}, {:.1f} MiB on rank 0", m.tap_layers.size(), window,
+                 m.config.n_embd, double(m.tap_bytes()) / (1024.0 * 1024.0));
+    }
+    return {};
+}
+
+const float* Qwen4::dflash_taps() const {
+    return impl_->tap_buf ? static_cast<const float*>(impl_->tap_buf->data()) : nullptr;
+}
+
+size_t Qwen4::dflash_bytes() const {
+    return impl_->tap_bytes();
+}
+
+void Qwen4::embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaStream_t stream) const {
+    if (ids_dev == nullptr || out == nullptr || n_tokens <= 0)
+        return;
+    const Qwen4Config& c = impl_->config;
+    const DenseWeight& e = impl_->weights.global.token_embd;
+    const uint64_t row_b = row_bytes(*quant_info(e.tensor->type), c.n_embd);
+    kernels::get_rows(e.tensor->type, e.data, row_b, c.n_embd, ids_dev, n_tokens, out, stream);
+}
+
+Result<const float*> Qwen4::project_logits(const float* h, int n_tokens, const ModelRuntime& rt,
+                                           cudaStream_t stream) {
+    Impl& m = *impl_;
+    if (n_tokens <= 0)
+        return make_error("Qwen4::project_logits: {} rows", n_tokens);
+    if (m.scratch.limits.max_tokens == 0)
+        return make_error("Qwen4::project_logits: reserve() was not called");
+    if (n_tokens > m.scratch.limits.max_logit_rows)
+        return make_error("Qwen4::project_logits: {} rows exceed the {} reserved logit rows", n_tokens,
+                          m.scratch.limits.max_logit_rows);
+    const Qwen4Config& c = m.config;
+    const DenseWeight& out = m.weights.global.output;
+    const kernels::Workspace ws{m.scratch.b.ws, m.scratch.b.ws_bytes};
+
+    if (m.tp_size == 1) {
+        if (m.scratch.b.logits == nullptr)
+            return make_error("Qwen4::project_logits: no full logits buffer was reserved");
+        kernels::matmul(out.view(), h, m.scratch.b.logits, n_tokens, ws, stream);
+        return static_cast<const float*>(m.scratch.b.logits);
+    }
+
+    if (rt.tp == nullptr)
+        return make_error("Qwen4::project_logits: TP=2 needs rt.tp");
+    if (m.scratch.b.local_logits == nullptr)
+        return make_error("Qwen4::project_logits: no local logits buffer was reserved");
+    if (m.tp_rank == 0 && (m.scratch.b.logits == nullptr || rt.tp->rank0_logits() == nullptr ||
+                           static_cast<float*>(m.scratch.b.logits) != rt.tp->rank0_logits()))
+        return make_error("Qwen4::project_logits: TpComm does not write rank 0's logits buffer");
+    AM_TRY(const float* local_h,
+           rt.tp->share_hidden_f32(m.tp_rank, h, int64_t(n_tokens) * c.n_embd, stream));
+    kernels::matmul(out.view(), local_h, m.scratch.b.local_logits, n_tokens, ws, stream);
+    rt.tp->gather_logits_f32(m.tp_rank, m.scratch.b.local_logits, n_tokens, m.local_vocab, m.vocab_offset, c.n_vocab,
+                             stream);
+    // The gather leaves rank 1's slice in rank 0's buffer behind a stream-side wait; rank 0 cannot host-sync here
+    // because rank 1's call is enqueued next by the same host thread. The caller syncs after driving both ranks.
+    return m.tp_rank == 0 ? static_cast<const float*>(m.scratch.b.logits)
+                          : static_cast<const float*>(m.scratch.b.local_logits);
 }
 
 float* Qwen4::logits_ptr() const {
@@ -2087,12 +2237,25 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
 
     // 2. Trunk layers 0 .. n_layer - 1 (start N+1 MoE layer prefetch for streamed prefills before layer 0)
     rt.moe->begin_prefill(meta.T, stream);
+    const int64_t tap_keep = impl_->tap_buf ? std::min<int64_t>(meta.T, impl_->tap_window) : 0;
     bool have_pre_norm = false;
     int gdn_idx = 0;
     int qsa_idx = 0;
     int ple_idx = 0;
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerConfig& lc = c.layers[size_t(il)];
+        const int tap =
+            impl_->tap_buf && il < int(impl_->tap_of_layer.size()) ? impl_->tap_of_layer[size_t(il)] : -1;
+        if (tap >= 0) {
+            // The fixture's layer_inp: the hc-stream mean at the top of the block, before its PLE and HC mix. A step
+            // longer than the window keeps only its tail; the dump carries those rows.
+            impl_->capture_tap(s.residual, tap, meta.T, tap_keep, 0, stream);
+            if (dump_ptr != nullptr)
+                dump_ptr->write_f32_strided(
+                    std::format("layer_inp-{}", il),
+                    static_cast<const float*>(impl_->tap_buf->data()) + int64_t(tap) * c.n_embd,
+                    int64_t(impl_->tap_dim()), {c.n_embd, tap_keep, 1, 1}, stream);
+        }
         if (lc.ple) {
             impl_->run_ple(s, il, ple_idx, rt, meta, s.residual, stream, dump_ptr);
             ++ple_idx;

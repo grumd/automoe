@@ -230,6 +230,28 @@ TEST_CASE("dflash_tap_mean averages the streams in ascending order and keeps the
         CHECK(m.rel_rms < 1e-6);
     }
     std::printf("[dflash] tap_mean worst rel_rms=%.3e max_abs=%.3e\n", worst.rel_rms, worst.max_abs);
+
+    // 0084: an interleaved output stride writes one tap into a [rows][n_taps][n_embd] scratch and leaves the gaps.
+    {
+        const Shape s{9, 9, 4, 32};
+        const int64_t n_taps = 3;
+        const int64_t stride = n_taps * s.n_embd;
+        auto x = random_floats(size_t(s.n_tokens * s.n_streams * s.n_embd), 4242);
+        auto d_x = upload(x, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(s.n_keep * stride) * sizeof(float)));
+        gpu::memset_async(d_out.data(), 0, size_t(s.n_keep * stride) * sizeof(float), stream);
+        kernels::dflash_tap_mean(as<float>(d_x.data()), as<float>(d_out.data()) + 2 * s.n_embd, s.n_tokens, s.n_keep,
+                                 s.n_streams, s.n_embd, stream.get(), stride);
+        const auto got = download<float>(d_out, size_t(s.n_keep * stride), stream);
+        const auto ref = tap_mean_ref(x, s.n_tokens, s.n_keep, s.n_streams, s.n_embd);
+        for (int64_t r = 0; r < s.n_keep; ++r) {
+            for (int64_t c = 0; c < s.n_embd; ++c) {
+                CHECK(std::abs(got[size_t(r * stride + 2 * s.n_embd + c)] - ref[size_t(r * s.n_embd + c)]) <= 1e-6f);
+                CHECK(got[size_t(r * stride + c)] == 0.0f);
+                CHECK(got[size_t(r * stride + s.n_embd + c)] == 0.0f);
+            }
+        }
+    }
 }
 
 TEST_CASE("dflash_conv matches the build_dflash2_conv formula for both sides") {
