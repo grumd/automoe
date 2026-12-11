@@ -48,6 +48,15 @@ constexpr int kRoutes = 8;
 
 constexpr double kMaxRelRms = 1e-5;
 
+// The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq. Past it, where ggml has no MMQ for a
+// type (IQ1_M) its reference is dequant+cuBLAS: the weights round to fp16 while x stays fp32. Our tile's weights are
+// exact (the one-hot check below reads every dequantized weight back to 1e-7), but it quantizes x to int8 q8_1 per 32
+// values like every MMQ, which is what the 4e-3 difference is; the bound covers that. Every other type runs a
+// quantized kernel on both sides at every token count.
+double max_rel_rms(QuantType type, int64_t n_tokens) {
+    return type == QuantType::IQ1_M && n_tokens > 8 ? 6e-3 : kMaxRelRms;
+}
+
 ggml_type ggml_of(QuantType t) {
     return ggml_type(uint32_t(t));
 }
@@ -176,7 +185,7 @@ TEST_CASE("matmul matches ggml mul_mat") {
             const kernels::WeightView view{wd.data(), type, s.n_in, s.n_out, q.size() / size_t(s.n_out)};
 
             for (const int64_t n_tokens : kTokens) {
-                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): it has no dense kernel past mmvq's limit.
+                // A type without an MMQ has no kernel past mmvq's token limit.
                 if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
                     continue;
                 INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
@@ -189,9 +198,46 @@ TEST_CASE("matmul matches ggml mul_mat") {
                 const std::vector<float> got = test::run_matmul(view, x, n_tokens, dev.stream);
                 const Err e = compare(got, want);
                 summary.add("matmul", type, e);
-                CHECK(e.rel_rms <= kMaxRelRms);
+                CHECK(e.rel_rms <= max_rel_rms(type, n_tokens));
             }
         }
+    }
+
+    // IQ1_M's MMQ tile is exact integer arithmetic; one-hot activations are quantized exactly, so every weight of a
+    // block reads back (one 128-row tile, eight batches of 32 tokens covering all 256 values). That bounds the tile
+    // itself, while the comparison above carries the int8 activation quantization that ggml's fallback does not have.
+    // The reference is ggml's CUDA get_rows on the same block: IQ1_M is in ggml-cuda.cu's GGML_OP_GET_ROWS support
+    // switch and getrows.cu dequantizes it with dequantize_iq1_m at c59af87cb (any unsupported type aborts there), and
+    // the checks below fail if the reference is empty or inert.
+    {
+        constexpr int64_t n_in = 256, n_out = 128;
+        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(QuantType::IQ1_M), n_out, n_in, 9001);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), dev.stream);
+        const kernels::WeightView view{wd.data(), QuantType::IQ1_M, n_in, n_out, q.size() / size_t(n_out)};
+        std::vector<int32_t> ids(size_t(n_out), 0);
+        for (int32_t r = 0; r < n_out; ++r)
+            ids[size_t(r)] = r;
+        const oracle::Input rows_in[] = {{ggml_of(QuantType::IQ1_M), {n_in, n_out, 1, 1}, q.data()},
+                                         {GGML_TYPE_I32, {n_out, 1, 1, 1}, ids.data()}};
+        const std::vector<float> dec =
+            oracle::run(rows_in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+        REQUIRE(dec.size() == size_t(n_out * n_in));
+        REQUIRE(std::all_of(dec.begin(), dec.end(), [](float v) { return std::isfinite(v); }));
+        REQUIRE(std::any_of(dec.begin(), dec.end(), [](float v) { return v != 0.0f; }));
+        double max_abs = 0;
+        for (int64_t b = 0; b < 8; ++b) {
+            std::vector<float> x(size_t(32 * n_in), 0.0f);
+            for (int64_t t = 0; t < 32; ++t)
+                x[size_t(t * n_in + 32 * b + t)] = 1.0f;
+            const std::vector<float> got = test::run_matmul(view, x, 32, dev.stream);
+            for (int64_t t = 0; t < 32; ++t)
+                for (int64_t o = 0; o < n_out; ++o)
+                    max_abs = std::max(
+                        max_abs, double(std::abs(got[size_t(t * n_out + o)] - dec[size_t(o * n_in + 32 * b + t)])));
+        }
+        std::printf("IQ1_M one-hot tile exactness: max abs %.3e\n", max_abs);
+        CHECK(max_abs <= 1e-6);
     }
     summary.print();
 }
@@ -254,7 +300,7 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
             view_pinned.data = pinned.device_ptr();
 
             for (const int64_t n_tokens : kTokens) {
-                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): it has no bank kernel past mmvq's limit.
+                // A type without an MMQ has no bank kernel past mmvq's token limit.
                 if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
                     continue;
                 INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
@@ -271,7 +317,7 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
                     test::run_matmul_ids(view_pinned, x, ids, n_tokens, kRoutes, dev.stream);
                 const Err e = compare(got, want);
                 summary.add("matmul_ids", type, e);
-                CHECK(e.rel_rms <= kMaxRelRms);
+                CHECK(e.rel_rms <= max_rel_rms(type, n_tokens));
                 CHECK(got_pinned == got);
 
                 // A third of the routes skipped: their rows keep the sentinel, the others still match ggml.
@@ -296,7 +342,7 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
                     CHECK(touched == 0);
                     const Err e_skip = compare(got_kept, want_kept);
                     summary.add("matmul_ids-1", type, e_skip);
-                    CHECK(e_skip.rel_rms <= kMaxRelRms);
+                    CHECK(e_skip.rel_rms <= max_rel_rms(type, n_tokens));
                 }
             }
         }
@@ -331,8 +377,8 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id for float banks") {
             gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
             gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
             std::memcpy(pinned.host(), q.data(), q.size());
-            kernels::BankView view{vram.data(), type, s.n_in, s.n_out, matrix_bytes / size_t(s.n_out), matrix_bytes,
-                                   kExperts};
+            kernels::BankView view{vram.data(),  type,    s.n_in, s.n_out, matrix_bytes / size_t(s.n_out),
+                                   matrix_bytes, kExperts};
             kernels::BankView view_pinned = view;
             view_pinned.data = pinned.device_ptr();
 
@@ -482,14 +528,10 @@ TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
     };
     // The token embedding (IQ4_NL, rows of 2048) and PLE rows (Q8_0, rows of 128), Q8_0 with long rows, a BF16
     // table (the engram graft, rows of 2048), Q5_K/Q6_K token embeddings (2048) and Q5_0/Q5_1 PLE tables (128).
-    constexpr Table kTables[] = {{QuantType::IQ4_NL, 2048, 3000},
-                                 {QuantType::Q8_0, 128, 20000},
-                                 {QuantType::Q8_0, 2048, 3000},
-                                 {QuantType::BF16, 2048, 3000},
-                                 {QuantType::Q5_K, 2048, 3000},
-                                 {QuantType::Q6_K, 2048, 3000},
-                                 {QuantType::Q5_0, 128, 20000},
-                                 {QuantType::Q5_1, 128, 20000}};
+    constexpr Table kTables[] = {{QuantType::IQ4_NL, 2048, 3000}, {QuantType::Q8_0, 128, 20000},
+                                 {QuantType::Q8_0, 2048, 3000},   {QuantType::BF16, 2048, 3000},
+                                 {QuantType::Q5_K, 2048, 3000},   {QuantType::Q6_K, 2048, 3000},
+                                 {QuantType::Q5_0, 128, 20000},   {QuantType::Q5_1, 128, 20000}};
     std::mt19937 rng(11);
     uint64_t seed = 3000;
     for (const Table tb : kTables) {

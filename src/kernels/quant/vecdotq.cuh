@@ -729,8 +729,9 @@ vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ 
     return d1q * (ds.x * sumi + ds.y * delta);
 }
 
-// The type's only GPU kernel: llama.cpp has no IQ1_M MMQ (mmq.cuh has no loader, mmq_get_q8_1_ds_layout and
-// ggml_cuda_should_use_mmq exclude it), so it is not in AM_GPU_FEW_TYPES or AM_GPU_MMQ_TYPES.
+// The mmvq kernel, which is also the upstream reference for the type's MMQ tile (mmq_load_tiles_iq1_m): llama.cpp
+// has no IQ1_M MMQ (mmq.cuh has no loader, mmq_get_q8_1_ds_layout and ggml_cuda_should_use_mmq exclude it) and no
+// few-row kernel, so the wide-batch oracle is its dequant+cuBLAS fallback.
 #define VDR_IQ1_M_Q8_1_MMVQ 1
 
 // One 32-value sub-block per call, sub-block iqs: four codebook entries (8 values each) whose nibble values 0..2 are

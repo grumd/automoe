@@ -371,7 +371,7 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
-            // IQ1_M is mmvq-only (llama.cpp has no MMQ for it): it has no prefill-width kernel.
+            // A type without an MMQ has no kernel past mmvq's token limit.
             if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
                 continue;
             INFO(quant_info(type)->name, ", n_in ", n_in, ", tokens ", n_tokens);
