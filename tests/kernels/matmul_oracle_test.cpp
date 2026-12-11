@@ -206,6 +206,9 @@ TEST_CASE("matmul matches ggml mul_mat") {
     // IQ1_M's MMQ tile is exact integer arithmetic; one-hot activations are quantized exactly, so every weight of a
     // block reads back (one 128-row tile, eight batches of 32 tokens covering all 256 values). That bounds the tile
     // itself, while the comparison above carries the int8 activation quantization that ggml's fallback does not have.
+    // The reference is ggml's CUDA get_rows on the same block: IQ1_M is in ggml-cuda.cu's GGML_OP_GET_ROWS support
+    // switch and getrows.cu dequantizes it with dequantize_iq1_m at c59af87cb (any unsupported type aborts there), and
+    // the checks below fail if the reference is empty or inert.
     {
         constexpr int64_t n_in = 256, n_out = 128;
         const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(QuantType::IQ1_M), n_out, n_in, 9001);
@@ -219,6 +222,9 @@ TEST_CASE("matmul matches ggml mul_mat") {
                                          {GGML_TYPE_I32, {n_out, 1, 1, 1}, ids.data()}};
         const std::vector<float> dec =
             oracle::run(rows_in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+        REQUIRE(dec.size() == size_t(n_out * n_in));
+        REQUIRE(std::all_of(dec.begin(), dec.end(), [](float v) { return std::isfinite(v); }));
+        REQUIRE(std::any_of(dec.begin(), dec.end(), [](float v) { return v != 0.0f; }));
         double max_abs = 0;
         for (int64_t b = 0; b < 8; ++b) {
             std::vector<float> x(size_t(32 * n_in), 0.0f);
@@ -230,7 +236,7 @@ TEST_CASE("matmul matches ggml mul_mat") {
                     max_abs = std::max(
                         max_abs, double(std::abs(got[size_t(t * n_out + o)] - dec[size_t(o * n_in + 32 * b + t)])));
         }
-        INFO("IQ1_M one-hot tile exactness, max abs ", max_abs);
+        std::printf("IQ1_M one-hot tile exactness: max abs %.3e\n", max_abs);
         CHECK(max_abs <= 1e-6);
     }
     summary.print();

@@ -5,7 +5,8 @@
 // MMQ is our own kernel: llama.cpp has no loader for it and ggml_cuda_should_use_mmq excludes it, so ggml's wide-batch
 // reference is its dequant+cuBLAS fallback.
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
-    X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_M)
+    X(Q8_0)                                                                                                            \
+    X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M)
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
