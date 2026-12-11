@@ -44,7 +44,8 @@ std::vector<Output> run_multi(std::span<const Input> inputs, const BuildMultiOp&
 double time_op(std::span<const Input> inputs, const BuildOp& build, int n_ops, int reps);
 
 // ggml's reference quantization of n_rows rows of n_per_row values, on all cores.
-std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_t n_rows, int64_t n_per_row);
+std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_t n_rows, int64_t n_per_row,
+                              const float* imatrix = nullptr);
 
 // Random weights in [-1, 1), quantized by quantize() in chunks so that large banks need little memory.
 std::vector<uint8_t> random_quantized(ggml_type type, int64_t n_rows, int64_t n_per_row, uint64_t seed);

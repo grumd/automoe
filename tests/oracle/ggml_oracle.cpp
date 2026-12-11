@@ -153,7 +153,8 @@ double time_op(std::span<const Input> inputs, const BuildOp& build, int n_ops, i
     return seconds[size_t(reps / 2)] / n_ops;
 }
 
-std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_t n_rows, int64_t n_per_row) {
+std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_t n_rows, int64_t n_per_row,
+                              const float* imatrix) {
     if (int64_t(src.size()) != n_rows * n_per_row)
         die("quantize: size mismatch");
     const size_t row_size = ggml_row_size(type, n_per_row);
@@ -166,7 +167,7 @@ std::vector<uint8_t> quantize(ggml_type type, std::span<const float> src, int64_
         const int64_t r1 = n_rows * (t + 1) / n_threads;
         threads.emplace_back([&, r0, r1] {
             ggml_quantize_chunk(type, src.data() + r0 * n_per_row, dst.data() + size_t(r0) * row_size, 0, r1 - r0,
-                                n_per_row, nullptr);
+                                n_per_row, imatrix);
         });
     }
     for (std::thread& t : threads)
@@ -178,6 +179,10 @@ std::vector<uint8_t> random_quantized(ggml_type type, int64_t n_rows, int64_t n_
     const size_t row_size = ggml_row_size(type, n_per_row);
     std::vector<uint8_t> dst(row_size * size_t(n_rows));
     const int64_t chunk_rows = std::max<int64_t>(1, (int64_t(1) << 24) / n_per_row);
+    // IQ2_XXS, IQ2_XS and IQ1_S refuse to quantize without importance weights. A flat imatrix is a valid one and
+    // keeps the oracle blocks deterministic; the kernels are compared against ggml on those same blocks.
+    const std::vector<float> ones = ggml_quantize_requires_imatrix(type) ? std::vector<float>(n_per_row, 1.0f)
+                                                                        : std::vector<float>();
     std::vector<float> src;
     for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
         const int64_t rows = std::min(chunk_rows, n_rows - r0);
@@ -186,7 +191,7 @@ std::vector<uint8_t> random_quantized(ggml_type type, int64_t n_rows, int64_t n_
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
         for (float& v : src)
             v = dist(rng);
-        const std::vector<uint8_t> q = quantize(type, src, rows, n_per_row);
+        const std::vector<uint8_t> q = quantize(type, src, rows, n_per_row, ones.empty() ? nullptr : ones.data());
         std::copy(q.begin(), q.end(), dst.begin() + std::ptrdiff_t(size_t(r0) * row_size));
     }
     return dst;
