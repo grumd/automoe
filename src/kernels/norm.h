@@ -3,6 +3,8 @@
 // RMS norm family: plain, per-head (Q/K, indexer), per-stream (HC, PLE), gated (GDN out norm),
 // and scaled without gamma (GDN q/k L2 norm).
 
+#include "kernels/q8_1_out.h"
+
 #include <cstdint>
 #include <driver_types.h>
 
@@ -30,9 +32,15 @@ struct RmsNormEpilogue {
 //   out[r, c] = (x[r, c] * rsqrt(mean(x[r, :]^2) + eps)) * gamma[r % gamma_rows, c] * sigmoid(gate[r, c]) * scale
 // - gamma may be nullptr (no learned weight); when non-null, gamma_rows >= 1.
 // - out is contiguous [n_rows, row_size] and may alias x when x is contiguous.
+// - q8_1, when set, is the mmvq copy of out as [n_rows * row_size / q8_1.n_in, q8_1.n_in] (the consumer's layout).
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
-              float eps, cudaStream_t stream);
+              float eps, cudaStream_t stream, const Q8_1Out& q8_1 = {});
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
-              float eps, const RmsNormEpilogue& epilogue, cudaStream_t stream);
+              float eps, const RmsNormEpilogue& epilogue, cudaStream_t stream, const Q8_1Out& q8_1 = {});
+
+// Two norms of the same shape and epilogue in one launch (the GDN q and k L2 norms): out0 = norm(x0), out1 = norm(x1).
+void rms_norm_pair(const float* x0, const float* x1, const float* gamma, float* out0, float* out1, int64_t n_rows,
+                   int64_t row_size, int64_t gamma_rows, float eps, const RmsNormEpilogue& epilogue,
+                   cudaStream_t stream);
 
 } // namespace am::kernels
