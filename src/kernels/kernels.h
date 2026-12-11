@@ -57,8 +57,7 @@ bool cpu_supports(QuantType type);
 // F32, F16 and BF16 banks take the routed float matmul (no workspace). Expert banks are checked with this.
 bool gpu_supports_ids(QuantType type);
 
-// Whether `type` has an MMQ, and with it a dense or bank path past mmvq's token limit (AM_GPU_MMQ_TYPES). IQ1_M is
-// mmvq-only: llama.cpp has no MMQ for it either, so beyond that limit it has no kernel.
+// Whether `type` has an MMQ, and with it a dense or bank path past mmvq's token limit (AM_GPU_MMQ_TYPES).
 bool gpu_has_mmq(QuantType type);
 
 // Contracts of the matmuls (violations call fatal() where checked):

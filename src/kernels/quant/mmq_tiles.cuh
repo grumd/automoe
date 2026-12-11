@@ -202,8 +202,9 @@ static __device__ __forceinline__ void mmq_vec_dot_q8_0_q8_1_mma(const int* __re
     }
 }
 
-// IQ2_XS and IQ2_S have one scale per 16 values, so each m16n8k16 step (four ints, 16 values) multiplies its own
-// scale dA and the activation scale dB is shared by the two steps of a 32-value group.
+// IQ1_M, IQ2_XS and IQ2_S have one scale per 16 values, so each m16n8k16 step (four ints, 16 values) multiplies its
+// own scale dA and the activation scale dB is shared by the two steps of a 32-value group. IQ1_M's two 8-value deltas
+// are already in its tile values (mmq_load_tiles_iq1_m), so it needs no activation sum term.
 template <QuantType type, int J, bool fallback>
 static __device__ __forceinline__ void mmq_vec_dot_q8_0_16_q8_1_mma(const int* __restrict__ x,
                                                                     const int* __restrict__ y, float* __restrict__ sum,
@@ -867,6 +868,67 @@ static __device__ __forceinline__ void mmq_load_tiles_iq1_s(const char* __restri
         const float d1q = __half2float(bxi->d) * (((qh >> 11) & 0x0E) + 1);
         const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
         x_ds[i * sram_stride + kqsx] = make_half2(d1q, d1q * delta);
+    }
+}
+
+// IQ1_M: one 3-bit scale per 16 values and a delta sign per 8. The delta is folded into the tile exactly: a value is
+// grid + delta with grid 0..2 and delta -1 +/- 0.125, so 8 * (grid + delta) is the integer 8 * grid - 9 or 8 * grid - 7
+// and the per-16-value factor becomes d * (2*ls + 1) / 8. One scale float per 16 values remains, so the Q3_K tile
+// layout and the 16-value MMA apply and the delta costs no activation sum term.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq1_m(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                            const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    // 64 values per thread: eight codebook entries (a qs byte and two tile ints each) and one scale word, whose four
+    // 3-bit scales (shifts 0/3/6/9) are the thread's four 16-value scales.
+    constexpr int threads_per_row = 4;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq1_m* bxi = mmq_x_row<block_iq1_m>(x, kbx0, i, stride);
+
+        const int2 qs_packed = make_int2(get_int_b2(bxi->qs, 2 * kqsx + 0), get_int_b2(bxi->qs, 2 * kqsx + 1));
+        const uint8_t* qs = (const uint8_t*)&qs_packed;
+
+        const int qh_packed = get_int_b2(bxi->qh, kqsx);
+        const uint8_t* qh = (const uint8_t*)&qh_packed;
+
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int qhl = qh[g / 2] >> (4 * (g % 2));
+            const int grid = iq1s_grid_gpu[qs[g] | ((qhl & 0x07) << 8)];
+
+            const int delta8 = (qhl & 0x08) ? 0x09090909 : 0x07070707; // subtract 9 or 7 per byte
+
+            x_qs[i * sram_stride + 16 * kqsx + 2 * g + 0] = __vsub4(((grid >> 0) & 0x0F0F0F0F) << 3, delta8);
+            x_qs[i * sram_stride + 16 * kqsx + 2 * g + 1] = __vsub4(((grid >> 4) & 0x0F0F0F0F) << 3, delta8);
+        }
+
+        const uint16_t* sc = (const uint16_t*)bxi->scales;
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        const float d = __half2float(scale.f16) / 8;
+        const int scw = sc[kqsx];
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x_df[i * sram_stride + 4 * kqsx + j] = d * (2 * ((scw >> (3 * j)) & 0x07) + 1);
+        }
     }
 }
 

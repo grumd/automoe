@@ -153,7 +153,7 @@ enum class Path { mmvq, few, mmq };
 
 // Dense: the few-row MMQ from the type's threshold up to 24 tokens; routed: from one token past mmvq. Either way only
 // where mmq_few_fits() (row length, alignment) and, routed, where the pair sort's two ints per matrix fit into the
-// default shared memory. A type without an MMQ (IQ1_M) has no path past mmvq's token limit.
+// default shared memory. A type without an MMQ (none today) has no path past mmvq's token limit.
 Path dense_path(const WeightView& w, int64_t n_tokens) {
     const int few_min = few_min_tokens_dense(w.type);
     if (few_min > 0 && n_tokens >= few_min && few_row_device() &&
@@ -175,8 +175,8 @@ Path routed_path(const BankView& b, int64_t n_tokens) {
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
     if (!gpu_has_mmq(b.type))
-        fatal("matmul_ids: {} has no prefill kernel (llama.cpp has no MMQ for it) and mmvq handles at most {} tokens",
-              quant_info(b.type)->name, mmvq_max);
+        fatal("matmul_ids: {} has no MMQ kernel and mmvq handles at most {} tokens", quant_info(b.type)->name,
+              mmvq_max);
     return Path::mmq;
 }
 

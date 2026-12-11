@@ -114,8 +114,8 @@ TEST_CASE("matmul speed vs ggml") {
             gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
             gpu::copy_async(wd.data(), q.data(), q.size(), stream);
             const kernels::WeightView w{wd.data(), type, n_in, n_out, q.size() / size_t(n_out)};
-            for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(512)}) {
-                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): no dense path past mmvq's limit.
+            for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(512), int64_t(2048)}) {
+                // A type without an MMQ has no path past mmvq's token limit.
                 if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
                     continue;
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 2);
@@ -140,8 +140,8 @@ TEST_CASE("matmul speed vs ggml") {
             const uint64_t row_bytes = q.size() / size_t(kExperts * n_out);
             const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, row_bytes * uint64_t(n_out),
                                          kExperts};
-            for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(512)}) {
-                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): no bank path past mmvq's limit.
+            for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(512), int64_t(2048)}) {
+                // A type without an MMQ has no path past mmvq's token limit.
                 if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
                     continue;
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 4);
