@@ -33,7 +33,7 @@ constexpr QuantType kTypes[] = {
 #undef AM_TYPE_
 };
 
-constexpr int64_t kTokens[] = {1, 2, 3, 4, 5, 8, 16, 17, 32, 64, 128, 512, 2048};
+constexpr int64_t kTokens[] = {1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 32, 64, 128, 512, 2048};
 
 struct Shape {
     int64_t n_in;

@@ -50,7 +50,8 @@ int mmvq_max_tokens_dense(QuantType type) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-// Routed matmuls (get_mmvq_mmid_max_batch): the types upstream tunes below MMVQ_MAX_BATCH_SIZE on Turing and newer.
+// Routed matmuls (get_mmvq_mmid_max_batch). Upstream applies the per-type Turing/Ampere tuning only when the device
+// runs device code older than Ada; Ada and newer, Volta and older use MMVQ_MAX_BATCH_SIZE.
 struct RoutedMmvqLimit {
     QuantType type;
     int max_tokens;
@@ -62,6 +63,9 @@ constexpr RoutedMmvqLimit routed_mmvq_limits[] = {
 };
 
 int mmvq_max_tokens_routed(QuantType type) {
+    const int arch = highest_compiled_arch(device_cc());
+    if (arch < CC_TURING || arch >= CC_ADA_LOVELACE)
+        return MMVQ_MAX_BATCH_SIZE;
     for (const RoutedMmvqLimit& l : routed_mmvq_limits)
         if (l.type == type)
             return l.max_tokens;
