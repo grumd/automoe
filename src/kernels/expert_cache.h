@@ -74,9 +74,12 @@ constexpr uint64_t kPrefillUsage = 1;
 // - writes slot_ids[r], the slot of route r (-1 if inactive or CPU-routed), and the fetch list;
 // - adds the call, its distinct active experts and its misses to stats[0], stats[1], stats[2].
 // The pool must hold at least n_expert slots (the cache floor), so every miss finds a victim. One block.
+// `n_keys` is the pool's key count (pool layers x experts). When the pool's capacity covers every key and all of
+// this call's routes are already resident, nothing can be evicted and the call only maps the routes to their slots.
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
-                           cudaStream_t stream, bool demote = false, const ExpertSplitParams* split = nullptr);
+                           cudaStream_t stream, bool demote = false, const ExpertSplitParams* split = nullptr,
+                           int n_keys = 0);
 
 // One matrix of every expert (gate, up, gate_up or down): expert e at src + e * bytes, slot s at dst + s * bytes.
 struct ExpertMatrixCopy {

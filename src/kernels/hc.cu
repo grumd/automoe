@@ -7,6 +7,7 @@
 #include "gpu/device.h"
 #include "kernels/hc.h"
 #include "kernels/norm.cuh"
+#include "kernels/quant/quantize.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -21,6 +22,14 @@ bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
+// The flat producers' thread mapping is one block of kHcBlockSize values, so a consumer row must be whole blocks.
+void check_flat_q8_1(const Q8_1Out& q8_1, int64_t n_total, const char* what) {
+    if (q8_1.data == nullptr)
+        return;
+    if (q8_1.n_in <= 0 || q8_1.n_in % kHcBlockSize != 0 || n_total % q8_1.n_in != 0)
+        fatal("{}: q8_1 row width {} does not tile {} values in {} blocks", what, q8_1.n_in, n_total, kHcBlockSize);
+}
+
 __global__ void k_hc_init(const float* __restrict__ embd, float* __restrict__ residual, int64_t n_embd, int64_t hc,
                           int64_t n_total) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -32,18 +41,22 @@ __global__ void k_hc_init(const float* __restrict__ embd, float* __restrict__ re
 }
 
 __global__ void k_hc_down_silu(const float* in, int64_t in_stride, float* lo_out, int64_t low_rank, float scale,
-                               int64_t n_total) {
+                               int64_t n_total, void* q8_1, int64_t q8_1_n_in) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_total)
         return;
     const int64_t t = idx / low_rank;
     const int64_t c = idx - t * low_rank;
     const float v = in[t * in_stride + c] * scale;
-    lo_out[idx] = v / (1.0f + expf(-v));
+    const float out = v / (1.0f + expf(-v));
+    lo_out[idx] = out;
+    if (q8_1 != nullptr)
+        q8_1_store_flat(out, idx, q8_1_n_in, q8_1);
 }
 
 __global__ void k_hc_pre_gated(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out,
-                               int64_t n_embd, int64_t hc, int64_t n_total, float scale) {
+                               int64_t n_embd, int64_t hc, int64_t n_total, float scale, void* q8_1,
+                               int64_t q8_1_n_in) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_total)
         return;
@@ -56,7 +69,10 @@ __global__ void k_hc_pre_gated(const float* __restrict__ xn, const float* __rest
         const int64_t off = base + s * n_embd;
         sum += xn[off] * sigmoid_f32(gate[off]);
     }
-    out[idx] = scale * sum;
+    const float v = scale * sum;
+    out[idx] = v;
+    if (q8_1 != nullptr)
+        q8_1_store_flat(v, idx, q8_1_n_in, q8_1);
 }
 
 __global__ void k_hc_post(float* residual, const float* __restrict__ block_out,
@@ -81,7 +97,7 @@ template <int block_size, int vpt, bool do_vec, bool do_gamma, bool do_peer>
 __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ block_out,
                                    const float* __restrict__ block_out_peer, const float* __restrict__ inject,
                                    int64_t inject_stride, float inject_scale, const float* __restrict__ gamma,
-                                   float eps, float* xn_out, int ncols, int64_t hc) {
+                                   float eps, float* xn_out, int ncols, int64_t hc, void* q8_1, int64_t q8_1_n_in) {
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
 
@@ -135,12 +151,16 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
         }
         rms_norm_row_scalar<block_size, do_gamma, false>(r_row, dst_row, ncols, eps, g_row, nullptr, 1.0f, smem);
     }
+    if (q8_1 != nullptr) {
+        __syncthreads();
+        q8_1_store_norm_row(dst_row, row, ncols, q8_1_n_in, q8_1, block_size / WARP_SIZE);
+    }
 }
 
 template <bool do_gamma, bool do_peer>
 void launch_hc_post_rms_norm(float* residual, const float* block_out, const float* block_out_peer, const float* inject,
                              int64_t inject_stride, float inject_scale, const float* gamma, float eps, float* xn_out,
-                             int ncols, int64_t hc, int64_t n_rows, cudaStream_t stream) {
+                             int ncols, int64_t hc, int64_t n_rows, cudaStream_t stream, const Q8_1Out& q8_1) {
     const dim3 grid(unsigned(n_rows), 1, 1);
 
     bool vec = (ncols % 4 == 0) && is_aligned16(residual) && is_aligned16(block_out) && is_aligned16(xn_out);
@@ -150,8 +170,9 @@ void launch_hc_post_rms_norm(float* residual, const float* block_out, const floa
         vec = vec && is_aligned16(block_out_peer);
 
 #define AM_LAUNCH_HC_POST_RMS(BS, VPT, VEC)                                                                            \
-    k_hc_post_rms_norm<BS, VPT, VEC, do_gamma, do_peer><<<grid, BS, 0, stream>>>(                                     \
-        residual, block_out, block_out_peer, inject, inject_stride, inject_scale, gamma, eps, xn_out, ncols, hc)
+    k_hc_post_rms_norm<BS, VPT, VEC, do_gamma, do_peer>                                                                \
+        <<<grid, BS, 0, stream>>>(residual, block_out, block_out_peer, inject, inject_stride, inject_scale, gamma,     \
+                                  eps, xn_out, ncols, hc, q8_1.data, q8_1.n_in)
 
     // Same block_size / vpt dispatch as norm.cu so the fused kernel matches hc_post + rms_norm bit-identically.
     const int n4 = ncols / 4;
@@ -194,7 +215,7 @@ void hc_init(const float* embd, float* residual, int64_t n_embd, int64_t hc, int
 }
 
 void hc_down_silu(const float* in, int64_t in_stride, float* lo_out, int64_t low_rank, float scale, int64_t n_tokens,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, const Q8_1Out& q8_1) {
     if (n_tokens <= 0)
         return;
     if (low_rank <= 0)
@@ -203,21 +224,25 @@ void hc_down_silu(const float* in, int64_t in_stride, float* lo_out, int64_t low
     if (stride < low_rank)
         fatal("hc_down_silu: in_stride {} < low_rank {}", stride, low_rank);
     const int64_t n_total = n_tokens * low_rank;
+    check_flat_q8_1(q8_1, n_total, "hc_down_silu");
     const int64_t blocks = (n_total + kHcBlockSize - 1) / kHcBlockSize;
-    k_hc_down_silu<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(in, stride, lo_out, low_rank, scale, n_total);
+    k_hc_down_silu<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(in, stride, lo_out, low_rank, scale, n_total,
+                                                                  q8_1.data, q8_1.n_in);
     gpu::check_last_error("hc_down_silu");
 }
 
 void hc_pre_gated(const float* xn, const float* gate, float* out, int64_t n_embd, int64_t hc, int64_t n_tokens,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, const Q8_1Out& q8_1) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || hc <= 0)
         fatal("hc_pre_gated: invalid shape n_embd={} hc={}", n_embd, hc);
     const int64_t n_total = n_tokens * n_embd;
+    check_flat_q8_1(q8_1, n_total, "hc_pre_gated");
     const int64_t blocks = (n_total + kHcBlockSize - 1) / kHcBlockSize;
     const float scale = 1.0f / float(hc);
-    k_hc_pre_gated<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(xn, gate, out, n_embd, hc, n_total, scale);
+    k_hc_pre_gated<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(xn, gate, out, n_embd, hc, n_total, scale, q8_1.data,
+                                                                  q8_1.n_in);
     gpu::check_last_error("hc_pre_gated");
 }
 
@@ -239,7 +264,7 @@ void hc_post(float* residual, const float* block_out, const float* inject, int64
 
 void hc_post_rms_norm(float* residual, const float* block_out, const float* inject, int64_t inject_stride,
                       float inject_scale, const float* gamma, float eps, float* xn_out, int64_t n_embd, int64_t hc,
-                      int64_t n_tokens, cudaStream_t stream, const float* block_out_peer) {
+                      int64_t n_tokens, cudaStream_t stream, const float* block_out_peer, const Q8_1Out& q8_1) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || n_embd > INT32_MAX || hc <= 0)
@@ -249,21 +274,23 @@ void hc_post_rms_norm(float* residual, const float* block_out, const float* inje
     const int64_t stride = inject_stride == 0 ? hc : inject_stride;
     if (stride < hc)
         fatal("hc_post_rms_norm: inject_stride {} < hc {}", stride, hc);
+    if (q8_1.data != nullptr && (q8_1.n_in != n_embd * hc || q8_1.n_in % QK8_1 != 0))
+        fatal("hc_post_rms_norm: q8_1 row width {} instead of hc*n_embd = {}", q8_1.n_in, n_embd * hc);
     const int64_t n_rows = n_tokens * hc;
     if (gamma != nullptr) {
         if (block_out_peer != nullptr)
             launch_hc_post_rms_norm<true, true>(residual, block_out, block_out_peer, inject, stride, inject_scale,
-                                                gamma, eps, xn_out, int(n_embd), hc, n_rows, stream);
+                                                gamma, eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
         else
             launch_hc_post_rms_norm<true, false>(residual, block_out, nullptr, inject, stride, inject_scale, gamma, eps,
-                                                 xn_out, int(n_embd), hc, n_rows, stream);
+                                                 xn_out, int(n_embd), hc, n_rows, stream, q8_1);
     } else {
         if (block_out_peer != nullptr)
             launch_hc_post_rms_norm<false, true>(residual, block_out, block_out_peer, inject, stride, inject_scale,
-                                                 nullptr, eps, xn_out, int(n_embd), hc, n_rows, stream);
+                                                 nullptr, eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
         else
             launch_hc_post_rms_norm<false, false>(residual, block_out, nullptr, inject, stride, inject_scale, nullptr,
-                                                  eps, xn_out, int(n_embd), hc, n_rows, stream);
+                                                  eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
     }
 }
 

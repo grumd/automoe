@@ -43,6 +43,7 @@ automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABE
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
     kernels/hc_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
+    kernels/q8_1_fusion_test.cu
   DEPS kernels LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)

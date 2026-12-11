@@ -14,6 +14,7 @@
 
 #include "base/result.h"
 #include "gguf/quant.h"
+#include "kernels/q8_1_out.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +86,10 @@ public:
     // empty), `layout` an MmqDsLayout. Not for model code.
     void* slot(int64_t n_in, int64_t n_tokens, int path, int layout, bool& filled);
 
+    // Records that the producer already wrote q8_1's mmvq layout of x into the buffer, so the first mmvq consumer
+    // skips its quantize (a consumer on another path still quantizes its own).
+    void set_filled_mmvq(const Q8_1Out& q8_1, int64_t n_tokens);
+
 private:
     const float* x_ = nullptr;
     void* buffer_ = nullptr;
@@ -100,6 +105,11 @@ private:
 // Bytes of the shared q8_1 buffer for a producer of n_in-wide rows and at most n_tokens tokens: the largest of the
 // layouts a consumer may ask for.
 size_t q8_1_bytes(int64_t n_in, int64_t n_tokens);
+
+// The most tokens for which a producer's q8_1 copy is consumed: the dense Q8_0 consumers (the activations the model
+// fuses) all take the mmvq path up to this width on this device. A step past it must not ask producers to write the
+// copy (a consumer would fall back to its own quantization).
+int q8_1_shared_max_tokens();
 
 // y[t, o] = sum_i W[o, i] * x[t, i] for t < n_tokens. Float weights accumulate in fp32; F16 and BF16 batches past
 // the small-batch kernels round x to the weight's type, as ggml's cuBLAS path does.

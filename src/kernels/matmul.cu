@@ -342,8 +342,7 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         mul_mat_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::gemm:
-        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
-              float_tensor_cores(w.type, device_cc())},
+        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row, float_tensor_cores(w.type, device_cc())},
              stream);
         return;
     }
@@ -465,8 +464,8 @@ MmvqArgs dense_mmvq(Carver& c, const WeightView& w, int64_t stride_row, const fl
     return a;
 }
 
-void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, float* y, int64_t n_tokens,
-                 Workspace ws, cudaStream_t stream) {
+void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, float* y, int64_t n_tokens, Workspace ws,
+                 cudaStream_t stream) {
     if (is_float(w.type)) {
         check_float_call(w, x, ws);
         if (n_tokens > 0)
@@ -544,6 +543,16 @@ size_t q8_1_bytes(int64_t n_in, int64_t n_tokens) {
     return bytes;
 }
 
+int q8_1_shared_max_tokens() {
+    // The producers the model fuses feed dense Q8_0 matmuls; the few-row path starts at the type's threshold. A
+    // device without the few-row kernels keeps mmvq up to its batch limit.
+    const int mmvq_max = mmvq_max_tokens_dense(QuantType::Q8_0);
+    const int few_min = few_min_tokens_dense(QuantType::Q8_0);
+    if (few_min > 0 && few_row_device())
+        return std::min(mmvq_max, few_min - 1);
+    return mmvq_max;
+}
+
 void* Q8_1Activations::slot(int64_t n_in, int64_t n_tokens, int path, int layout, bool& filled) {
     if (buffer_ == nullptr || path_q8_1_bytes(Path(path - 1), n_in, n_tokens) > bytes_)
         return nullptr;
@@ -555,6 +564,15 @@ void* Q8_1Activations::slot(int64_t n_in, int64_t n_tokens, int path, int layout
         layout_ = layout;
     }
     return buffer_;
+}
+
+void Q8_1Activations::set_filled_mmvq(const Q8_1Out& q8_1, int64_t n_tokens) {
+    if (q8_1.data != buffer_)
+        fatal("Q8_1Activations: the producer wrote {}, the consumers read {}", q8_1.data, buffer_);
+    n_in_ = q8_1.n_in;
+    n_tokens_ = n_tokens;
+    path_ = int(Path::mmvq) + 1;
+    layout_ = -1;
 }
 
 void matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
@@ -594,8 +612,8 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
     mul_mat_vec_q_pair(a, b, stream);
 }
 
-size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used,
-                                  int64_t n_tokens, int n_routes) {
+size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
+                                  int n_routes) {
     if (is_float(type))
         return 0; // the routed float kernel has no workspace
     size_t bytes = 0;
@@ -646,8 +664,7 @@ void matmul_ids_float(const BankView& bank, const float* x, const int32_t* ids, 
 }
 
 void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_1Activations* shared,
-                     const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws,
-                     cudaStream_t stream) {
+                     const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws, cudaStream_t stream) {
     if (is_float(bank.type)) {
         (void)shared;
         matmul_ids_float(bank, x, ids, n_tokens, n_routes, y, stream);

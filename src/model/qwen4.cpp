@@ -179,9 +179,18 @@ struct StepBuffers {
     float* residual = nullptr;
     float* xn = nullptr;
     float* x = nullptr;
-    // The shared q8_1 copy of x for its Q8_0 consumers (kernels::q8_1_bytes); matmul fills it once per producer.
-    void* q8_1 = nullptr;
-    size_t q8_1_bytes = 0;
+    // The producers' shared q8_1 copies (kernels::Q8_1Out), one per live range: xn until its HC down matmul, x
+    // until the layer's last consumer, tmp right after its producer. `rows` is min(T, q8_1_shared_max_tokens()),
+    // so prefill shapes keep small buffers and the fusion off.
+    struct Q8_1Copy {
+        void* data = nullptr;
+        size_t bytes = 0;
+        int64_t n_in = 0;
+    };
+    Q8_1Copy q8_1_xn;
+    Q8_1Copy q8_1_x;
+    Q8_1Copy q8_1_tmp;
+    int64_t q8_1_rows = 0;
     float* blk_out = nullptr;
     float* hc_down_inj = nullptr;
     float* hc_lo = nullptr;
@@ -502,9 +511,20 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, cons
     failed = failed || b.meta_bytes == SIZE_MAX;
     b.meta_dev = static_cast<std::byte*>(cv.take_bytes(b.meta_bytes));
     b.ple_iota = (has_ple && ple_iota_ids > 0) ? cv.take<int32_t>(ple_iota_ids) : nullptr;
-    // Last, so the other buffers keep the addresses they had before it existed.
-    b.q8_1_bytes = kernels::q8_1_bytes(c.n_embd, int64_t(T));
-    b.q8_1 = cv.take_bytes(b.q8_1_bytes);
+    // Last, so the other buffers keep the addresses they had before they existed. xn and tmp only hold a producer's
+    // fused copy (decode/verify widths). x keeps the shared copy for every width: at prefill the fused producer is
+    // off, but the first consumer still quantizes it into this buffer and the rest reuse it, as before.
+    b.q8_1_rows = std::min<int64_t>(int64_t(T), kernels::q8_1_shared_max_tokens());
+    const int64_t q8_1_tmp_n_in =
+        std::max({int64_t(c.ssm_inner), int64_t(c.n_embd), int64_t(c.shared_ffn), int64_t(c.hc_rank)});
+    const auto layout_q8_1 = [&](StepBuffers::Q8_1Copy& dst, int64_t n_in, int64_t rows) {
+        dst.n_in = n_in;
+        dst.bytes = kernels::q8_1_bytes(n_in, rows);
+        dst.data = cv.take_bytes(dst.bytes);
+    };
+    layout_q8_1(b.q8_1_xn, hc_dim, b.q8_1_rows);
+    layout_q8_1(b.q8_1_x, c.n_embd, int64_t(T));
+    layout_q8_1(b.q8_1_tmp, q8_1_tmp_n_in, b.q8_1_rows);
 
     Carver ch(host);
     b.meta_host = static_cast<std::byte*>(ch.take_bytes(b.meta_bytes));
@@ -973,8 +993,24 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     const int64_t T = meta.T;
     const int64_t hc = c.hc_count;
     const int64_t hc_rank = c.hc_rank;
+    const int64_t hc_dim = hc * c.n_embd;
+    const int64_t q_dim = c.n_head * c.head_dim;
     const float inv_hc = 1.0f / float(hc);
     const kernels::Workspace ws{b.ws, b.ws_bytes};
+    // The producers below write their activation's q8_1 copy in the same launch when the step's consumers all take
+    // the mmvq path (decode/verify widths); the first consumer then skips its own quantize. Prefill keeps the
+    // separate quantize (the buffers only hold the fused row cap).
+    const bool q8_1_fused = b.q8_1_rows > 0 && T <= b.q8_1_rows;
+    // The producer's own row width, not the copy's capacity: the consumers request their weight's n_in.
+    const auto q8_1_out = [&](const StepBuffers::Q8_1Copy& copy, int64_t n_in) {
+        return q8_1_fused ? kernels::Q8_1Out{copy.data, n_in} : kernels::Q8_1Out{};
+    };
+    const auto make_q8_1 = [&](const float* x, const StepBuffers::Q8_1Copy& copy, int64_t n_in) {
+        kernels::Q8_1Activations qx(x, copy.data, copy.bytes);
+        if (q8_1_fused)
+            qx.set_filled_mmvq({copy.data, n_in}, T);
+        return qx;
+    };
     const auto mm = [&](const kernels::WeightView& w, const float* x, float* y, int64_t n) {
         kernels::matmul(w, x, y, n, ws, stream);
     };
@@ -986,11 +1022,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
 
     // 1. Attention HC mix
     if (!have_pre_norm)
-        kernels::rms_norm(residual, lw.hc_attn.norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream);
-    mm(lw.hc_attn.down_inject.view(), b.xn, b.hc_down_inj, T);
-    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream);
-    mm(lw.hc_attn.up.view(), b.hc_lo, b.hc_gate, T);
-    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
+        kernels::rms_norm(residual, lw.hc_attn.norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream,
+                          q8_1_out(b.q8_1_xn, hc_dim));
+    kernels::Q8_1Activations xq_xn = make_q8_1(b.xn, b.q8_1_xn, hc_dim);
+    mm_x(xq_xn, lw.hc_attn.down_inject.view(), b.hc_down_inj);
+    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream,
+                          q8_1_out(b.q8_1_tmp, hc_rank));
+    kernels::Q8_1Activations xq_lo = make_q8_1(b.hc_lo, b.q8_1_tmp, hc_rank);
+    mm_x(xq_lo, lw.hc_attn.up.view(), b.hc_gate);
+    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
+    kernels::Q8_1Activations xq_x = make_q8_1(b.x, b.q8_1_x, c.n_embd);
 
     // 2. Token mixer (GDN or QSA)
     const float* mixer_peer = nullptr;
@@ -1001,8 +1042,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t conv_dim = 2 * key_dim + value_dim;
         const int64_t qkvz_stride = conv_dim + value_dim;
 
-        kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
-        kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
+        kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq_x, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
         float* conv_snap = meta.snapshot_slot < 0 ? nullptr
@@ -1016,16 +1056,15 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                stash_w, meta.snapshot_tokens, conv_snap, 0, meta.n_seqs, meta.n_seq_tokens, conv_dim,
                                c.ssm_conv_kernel, stream);
 
-        // q/k L2 norm directly from strided [Q | K | V] per token
+        // q/k L2 norm directly from strided [Q | K | V] per token; both in one launch (one block per row each).
         const float eps_l2 = c.rms_eps / float(c.ssm_state);
         const float scale_l2 = 1.0f / std::sqrt(float(c.ssm_state));
         kernels::RmsNormEpilogue qk_ep{};
         qk_ep.scale = scale_l2;
         qk_ep.group_rows = c.ssm_n_k_head;
         qk_ep.x_group_stride = conv_dim;
-        kernels::rms_norm(b.gdn_conv, nullptr, b.gdn_q, T * c.ssm_n_k_head, c.ssm_state, 0, eps_l2, qk_ep, stream);
-        kernels::rms_norm(b.gdn_conv + key_dim, nullptr, b.gdn_k, T * c.ssm_n_k_head, c.ssm_state, 0, eps_l2, qk_ep,
-                          stream);
+        kernels::rms_norm_pair(b.gdn_conv, b.gdn_conv + key_dim, nullptr, b.gdn_q, b.gdn_k, T * c.ssm_n_k_head,
+                               c.ssm_state, 0, eps_l2, qk_ep, stream);
 
         const float* v_ptr = b.gdn_conv + 2 * key_dim;
         // gdn_recurrent has no snapshot hook, so a step that must write a snapshot runs the prefill kernel even when
@@ -1053,8 +1092,9 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         z_ep.x_group_stride = value_dim;
         z_ep.gate_group_stride = qkvz_stride;
         kernels::rms_norm(b.gdn_out, gw.norm.f32(), b.gdn_normed, T * c.ssm_n_v_head, c.ssm_state, 1, c.rms_eps, z_ep,
-                          stream);
-        mm(gw.out.view(), b.gdn_normed, b.blk_out, T);
+                          stream, q8_1_out(b.q8_1_tmp, c.ssm_inner));
+        kernels::Q8_1Activations xq_normed = make_q8_1(b.gdn_normed, b.q8_1_tmp, c.ssm_inner);
+        mm_x(xq_normed, gw.out.view(), b.blk_out);
         const float* mix_peer =
             rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mix_peer != nullptr) {
@@ -1071,9 +1111,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
         const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
 
-        kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
-        mm_x(xq, qw.q.view(), b.qsa_qg);
-        kernels::matmul_pair(qw.k.view(), qw.v.view(), xq, b.qsa_k, b.qsa_v, T, ws, stream);
+        mm_x(xq_x, qw.q.view(), b.qsa_qg);
+        kernels::matmul_pair(qw.k.view(), qw.v.view(), xq_x, b.qsa_k, b.qsa_v, T, ws, stream);
         mm(qw.index_q.view(), b.x, b.qsa_idx_q, T);
         mm(qw.index_k.view(), b.x, b.qsa_idx_k_raw, T);
 
@@ -1138,8 +1177,9 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
 
         // Output gate (strided gate from [q | gate] per head) + output projection
         kernels::sigmoid_mul(b.qsa_attn_out, b.qsa_qg + c.head_dim, b.qsa_attn_out, T * c.n_head, c.head_dim,
-                             2 * c.head_dim, stream);
-        mm(qw.out.view(), b.qsa_attn_out, b.blk_out, T);
+                             2 * c.head_dim, stream, q8_1_out(b.q8_1_tmp, q_dim));
+        kernels::Q8_1Activations xq_out = make_q8_1(b.qsa_attn_out, b.q8_1_tmp, q_dim);
+        mm_x(xq_out, qw.out.view(), b.blk_out);
         mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mixer_peer != nullptr) {
             kernels::add_inplace(b.blk_out, mixer_peer, T * c.n_embd, stream);
@@ -1151,15 +1191,19 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
 
     // 3. Attention HC combine + FFN HC norm
     kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, lw.hc_ffn.norm.f32(),
-                              c.rms_eps, b.xn, c.n_embd, hc, T, stream, mixer_peer);
+                              c.rms_eps, b.xn, c.n_embd, hc, T, stream, mixer_peer, q8_1_out(b.q8_1_xn, hc_dim));
     if (dumper != nullptr)
         dumper->write_f32(std::format("hc_combine-{}", il), residual, {c.n_embd, hc, T, 1}, stream);
 
     // 4. FFN HC mix
-    mm(lw.hc_ffn.down_inject.view(), b.xn, b.hc_down_inj, T);
-    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream);
-    mm(lw.hc_ffn.up.view(), b.hc_lo, b.hc_gate, T);
-    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
+    kernels::Q8_1Activations xq_xn2 = make_q8_1(b.xn, b.q8_1_xn, hc_dim);
+    mm_x(xq_xn2, lw.hc_ffn.down_inject.view(), b.hc_down_inj);
+    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream,
+                          q8_1_out(b.q8_1_tmp, hc_rank));
+    kernels::Q8_1Activations xq_lo2 = make_q8_1(b.hc_lo, b.q8_1_tmp, hc_rank);
+    mm_x(xq_lo2, lw.hc_ffn.up.view(), b.hc_gate);
+    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
+    kernels::Q8_1Activations xq_x2 = make_q8_1(b.x, b.q8_1_x, c.n_embd);
 
     // 5. MoE FFN (257-row router + shared scale, shared expert, routed experts + combine)
     const FfnWeights& fw = lw.ffn;
@@ -1170,13 +1214,13 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     if (dumper != nullptr)
         dumper->write_i32(std::format("ffn_moe_topk-{}", il), ids_dst, {c.n_expert_used, T, 1, 1}, stream);
 
-    kernels::Q8_1Activations xq(b.x, b.q8_1, b.q8_1_bytes);
-    kernels::matmul_pair(fw.shared_gate.view(), fw.shared_up.view(), xq, b.sh_gate, b.sh_up, T, ws, stream);
-    kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream);
-    mm(fw.shared_down.view(), b.sh_act, b.sh_out, T);
+    kernels::matmul_pair(fw.shared_gate.view(), fw.shared_up.view(), xq_x2, b.sh_gate, b.sh_up, T, ws, stream);
+    kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream, q8_1_out(b.q8_1_tmp, c.shared_ffn));
+    kernels::Q8_1Activations xq_act = make_q8_1(b.sh_act, b.q8_1_tmp, c.shared_ffn);
+    mm_x(xq_act, fw.shared_down.view(), b.sh_out);
 
     rt.moe->run(il, b.x, ids_dst, w_dst, T, b.blk_out, stream, b.sh_out, b.router_all + c.n_expert, c.n_expert + 1,
-                &xq);
+                &xq_x2);
     const float* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
     if (dumper != nullptr && ffn_peer != nullptr) {
         kernels::add_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
@@ -1188,7 +1232,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     // 6. FFN HC combine (fused with next norm unless followed by PLE or running in isolation)
     if (next_norm_gamma != nullptr) {
         kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, next_norm_gamma,
-                                  c.rms_eps, b.xn, c.n_embd, hc, T, stream, ffn_peer);
+                                  c.rms_eps, b.xn, c.n_embd, hc, T, stream, ffn_peer, q8_1_out(b.q8_1_xn, hc_dim));
     } else {
         kernels::hc_post(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, c.n_embd, hc, T, stream,
                          ffn_peer);
@@ -1205,15 +1249,32 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
     const GlobalWeights& gw = weights.global;
     const int64_t T = meta.T;
     const int64_t hc = c.hc_count;
+    const int64_t hc_rank = c.hc_rank;
+    const int64_t hc_dim = hc * c.n_embd;
     const float inv_hc = 1.0f / float(hc);
     const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const bool q8_1_fused = b.q8_1_rows > 0 && T <= b.q8_1_rows;
+    // The producer's own row width, not the copy's capacity: the consumers request their weight's n_in.
+    const auto q8_1_out = [&](const StepBuffers::Q8_1Copy& copy, int64_t n_in) {
+        return q8_1_fused ? kernels::Q8_1Out{copy.data, n_in} : kernels::Q8_1Out{};
+    };
+    const auto make_q8_1 = [&](const float* x, const StepBuffers::Q8_1Copy& copy, int64_t n_in) {
+        kernels::Q8_1Activations qx(x, copy.data, copy.bytes);
+        if (q8_1_fused)
+            qx.set_filled_mmvq({copy.data, n_in}, T);
+        return qx;
+    };
 
     if (!have_pre_norm)
-        kernels::rms_norm(residual, hc_norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream);
-    kernels::matmul(hc_down.view(), b.xn, b.hc_lo, T, ws, stream);
-    kernels::hc_down_silu(b.hc_lo, c.hc_rank, b.hc_lo, c.hc_rank, inv_hc, T, stream);
-    kernels::matmul(hc_up.view(), b.hc_lo, b.hc_gate, T, ws, stream);
-    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream);
+        kernels::rms_norm(residual, hc_norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream,
+                          q8_1_out(b.q8_1_xn, hc_dim));
+    kernels::Q8_1Activations xq_xn = make_q8_1(b.xn, b.q8_1_xn, hc_dim);
+    kernels::matmul(hc_down.view(), xq_xn, b.hc_lo, T, ws, stream);
+    kernels::hc_down_silu(b.hc_lo, c.hc_rank, b.hc_lo, c.hc_rank, inv_hc, T, stream, q8_1_out(b.q8_1_tmp, hc_rank));
+    kernels::Q8_1Activations xq_lo = make_q8_1(b.hc_lo, b.q8_1_tmp, hc_rank);
+    kernels::matmul(hc_up.view(), xq_lo, b.hc_gate, T, ws, stream);
+    kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
+    kernels::Q8_1Activations xq_x = make_q8_1(b.x, b.q8_1_x, c.n_embd);
     if (dumper != nullptr)
         dumper->write_f32("result_norm", b.x, {c.n_embd, T, 1, 1}, stream);
 
@@ -1231,13 +1292,19 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
         }
     }
     if (rt != nullptr && rt->tp != nullptr) {
-        kernels::matmul(gw.output.view(), lm_in, b.local_logits, meta.n_out, ws, stream);
+        if (lm_in == b.x)
+            kernels::matmul(gw.output.view(), xq_x, b.local_logits, meta.n_out, ws, stream);
+        else
+            kernels::matmul(gw.output.view(), lm_in, b.local_logits, meta.n_out, ws, stream);
         rt->tp->gather_logits_f32(tp_rank, b.local_logits, meta.n_out, local_vocab, vocab_offset, c.n_vocab, stream);
         if (dumper != nullptr && tp_rank == 0)
             dumper->write_f32("result_output", b.logits, {c.n_vocab, meta.n_out, 1, 1}, stream);
         return tp_rank == 0 ? b.logits : b.local_logits;
     }
-    kernels::matmul(gw.output.view(), lm_in, b.logits, meta.n_out, ws, stream);
+    if (lm_in == b.x)
+        kernels::matmul(gw.output.view(), xq_x, b.logits, meta.n_out, ws, stream);
+    else
+        kernels::matmul(gw.output.view(), lm_in, b.logits, meta.n_out, ws, stream);
     if (dumper != nullptr)
         dumper->write_f32("result_output", b.logits, {c.n_vocab, meta.n_out, 1, 1}, stream);
     return b.logits;
@@ -2023,8 +2090,8 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
             StepLimits half = max_prefill_limits;
             half.max_tokens /= 2;
             const size_t hc_dim = size_t(m.config.hc_count) * size_t(m.config.n_embd);
-            const size_t shared_residual = align_up(size_t(max_prefill_limits.max_tokens) * hc_dim * sizeof(float),
-                                                    kScratchAlign);
+            const size_t shared_residual =
+                align_up(size_t(max_prefill_limits.max_tokens) * hc_dim * sizeof(float), kScratchAlign);
             const size_t half_ws = compute_step_ws(m.config, m.weights, half);
             StepBuffers hb;
             AM_TRY(const auto half_sizes,
@@ -2161,14 +2228,12 @@ Status Qwen4::resize_prefill(int max_tokens, bool split) {
     const size_t hc_dim = size_t(m.config.hc_count) * size_t(m.config.n_embd);
     // The two halves share one contiguous [max_tokens, hc, n_embd] residual so MTP's after_prefill can read the whole
     // chunk unchanged. Each half writes its own range; the residual is not carved inside the half layouts.
-    const size_t shared_residual =
-        split ? align_up(size_t(max_tokens) * hc_dim * sizeof(float), kScratchAlign) : 0;
+    const size_t shared_residual = split ? align_up(size_t(max_tokens) * hc_dim * sizeof(float), kScratchAlign) : 0;
     StepBuffers a;
     StepBuffers b;
-    AM_TRY(const auto sizes_a,
-           layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, a,
-                               /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab, reuse_pf_logits,
-                               m.weights.has_mtp, /*omit_residual=*/split));
+    AM_TRY(const auto sizes_a, layout_step_buffers(m.config, cur, s.max_pages, s.ple_row_bytes, ws, nullptr, nullptr, a,
+                                                   /*ple_iota_tokens=*/0, m.tp_rank, m.tp_size, m.local_vocab,
+                                                   reuse_pf_logits, m.weights.has_mtp, /*omit_residual=*/split));
     size_t va_bytes = sizes_a.first;
     if (split) {
         AM_TRY(const auto sizes_b,
