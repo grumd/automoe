@@ -18,6 +18,7 @@
 #define CC_TURING 750 // int8 tensor cores (mma)
 #define CC_AMPERE 800
 #define CC_ORIN 870
+#define CC_ADA_LOVELACE 890
 #define CC_BLACKWELL 1200
 #define CC_GB10 1210
 
