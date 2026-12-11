@@ -238,7 +238,13 @@ def group_of(base: str) -> str:
 
 def gpu_matmul_types() -> set[str]:
     text = (REPO / 'src/kernels/quant/quant_types.h').read_text()
-    return set(re.findall(r'X\((\w+)\)', re.search(r'#define AM_GPU_QUANT_TYPES\(X\)(.*)', text)[1]))
+    # AM_GPU_QUANT_TYPES is AM_GPU_MMQ_TYPES(X) plus the mmvq-only types; parse both.
+    types: set[str] = set()
+    for macro in ('AM_GPU_MMQ_TYPES', 'AM_GPU_QUANT_TYPES'):
+        m = re.search(rf'#define {macro}\(X\)(.*)', text)
+        if m:
+            types |= set(re.findall(r'X\((\w+)\)', m.group(1)))
+    return types
 
 
 def human(n: float) -> str:
