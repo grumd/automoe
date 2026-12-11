@@ -37,7 +37,7 @@ struct QuantTraits<QuantType::Q8_0> {
     static constexpr int vdr_mmvq = VDR_Q8_0_Q8_1_MMVQ;
     static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
     static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
-    static_assert(MMQ_SRAM_LAYOUT_Q8_0 == MMQ_SRAM_LAYOUT_Q8_1,
+    static_assert(mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0) == mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_1),
                   "IQ1_S loads Q8_0 tiles but the MMA reads the Q8_1 stride");
     static constexpr int qr = QR8_0;
 
