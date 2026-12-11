@@ -395,7 +395,7 @@ struct MoeExecutor::Impl {
 
     // Active double-buffered streaming state across layers of one forward pass.
     bool force_streamed = false;
-    bool force_routed = false;   // the two-chunk prefill pipeline: never use the streaming double buffer
+    bool force_routed = false;  // the two-chunk prefill pipeline: never use the streaming double buffer
     bool prefill_serial = false; // serialise run() calls across the two pipeline streams
     bool stream_active = false;
     int stream_prefetched_layer = -1;
@@ -1213,8 +1213,6 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const Impl::Pool& pool = impl_->pools[size_t(l.pool)];
     const int top_k = b.top_k;
     const int64_t n_rows = n_tokens * top_k;
-    // The most routes any decode/verify call has; classify's per-route fast path only applies below it.
-    const int decode_route_limit = impl_->max_decode_tokens * top_k;
     const int64_t n_ff = b.down.n_in;
     const int64_t n_embd = b.down.n_out;
     const kernels::Workspace ws{sc.ws, sc.ws_bytes};
@@ -1327,7 +1325,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
 
     kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), sc.slot_ids,
                                    impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
-                                   use_cpu ? &split : nullptr, pool.n_layers * pool.n_expert, decode_route_limit);
+                                   use_cpu ? &split : nullptr);
     kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
 
     if (gate_up.data != nullptr) {

@@ -515,8 +515,8 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const Qwen4Config& c, cons
     // fused copy (decode/verify widths). x keeps the shared copy for every width: at prefill the fused producer is
     // off, but the first consumer still quantizes it into this buffer and the rest reuse it, as before.
     b.q8_1_rows = std::min<int64_t>(int64_t(T), kernels::q8_1_shared_max_tokens());
-    const int64_t q8_1_tmp_n_in =
-        std::max({int64_t(c.ssm_inner), int64_t(c.n_embd), int64_t(c.shared_ffn), int64_t(c.hc_rank)});
+    const int64_t q8_1_tmp_n_in = std::max({int64_t(c.ssm_inner), int64_t(c.n_embd), int64_t(c.shared_ffn),
+                                            int64_t(c.hc_rank), int64_t(c.n_head) * c.head_dim});
     const auto layout_q8_1 = [&](StepBuffers::Q8_1Copy& dst, int64_t n_in, int64_t rows) {
         dst.n_in = n_in;
         dst.bytes = kernels::q8_1_bytes(n_in, rows);

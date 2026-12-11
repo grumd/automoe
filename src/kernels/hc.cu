@@ -22,12 +22,13 @@ bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
-// The flat producers' thread mapping is one block of kHcBlockSize values, so a consumer row must be whole blocks.
+// The flat producers map one thread per value in kHcBlockSize-thread blocks; each warp must stay inside one row, so
+// a consumer row starts on a 32-value block boundary. The store helper writes a short row's padding tail itself.
 void check_flat_q8_1(const Q8_1Out& q8_1, int64_t n_total, const char* what) {
     if (q8_1.data == nullptr)
         return;
-    if (q8_1.n_in <= 0 || q8_1.n_in % kHcBlockSize != 0 || n_total % q8_1.n_in != 0)
-        fatal("{}: q8_1 row width {} does not tile {} values in {} blocks", what, q8_1.n_in, n_total, kHcBlockSize);
+    if (q8_1.n_in <= 0 || q8_1.n_in % QK8_1 != 0 || n_total % q8_1.n_in != 0)
+        fatal("{}: q8_1 row width {} does not tile {} values in {}-value blocks", what, q8_1.n_in, n_total, QK8_1);
 }
 
 __global__ void k_hc_init(const float* __restrict__ embd, float* __restrict__ residual, int64_t n_embd, int64_t hc,

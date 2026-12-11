@@ -569,6 +569,10 @@ void* Q8_1Activations::slot(int64_t n_in, int64_t n_tokens, int path, int layout
 void Q8_1Activations::set_filled_mmvq(const Q8_1Out& q8_1, int64_t n_tokens) {
     if (q8_1.data != buffer_)
         fatal("Q8_1Activations: the producer wrote {}, the consumers read {}", q8_1.data, buffer_);
+    const size_t needed = q8_1.n_in > 0 && n_tokens > 0 ? path_q8_1_bytes(Path::mmvq, q8_1.n_in, n_tokens) : SIZE_MAX;
+    if (needed > bytes_)
+        fatal("Q8_1Activations: a {} x {} mmvq copy needs {} B, the buffer holds {}", q8_1.n_in, n_tokens, needed,
+              bytes_);
     n_in_ = q8_1.n_in;
     n_tokens_ = n_tokens;
     path_ = int(Path::mmvq) + 1;

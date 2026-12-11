@@ -53,8 +53,7 @@ __device__ void block_argmin(uint64_t& u, int& s, uint64_t* warp_u, int* warp_s)
 __global__ void __launch_bounds__(kClassifyThreads)
     k_expert_cache_classify(ExpertCacheTables t, int pool_layer, int n_expert, const int32_t* __restrict__ ids,
                             int n_routes, int32_t* __restrict__ slot_ids, ExpertFetchList fetch,
-                            uint64_t* __restrict__ stats, bool demote, ExpertSplitParams split, int n_keys,
-                            int decode_route_limit) {
+                            uint64_t* __restrict__ stats, bool demote, ExpertSplitParams split) {
     extern __shared__ uint64_t smem64[];
     uint64_t* hit_usage = smem64;
     uint64_t* prev_seen = hit_usage + n_expert;
@@ -72,38 +71,6 @@ __global__ void __launch_bounds__(kClassifyThreads)
     const int tid = int(threadIdx.x);
     const int lane = tid % kWarp;
     const int warp = tid / kWarp;
-
-    // Capacity covers every key, so a miss always finds an empty slot and never evicts a hit: when this call's
-    // routes are all resident, the result is just their slot ids (usage cannot matter while nothing is evicted).
-    // Decode/verify widths only: a prefill route list is far longer and keeps the full scan below.
-    if (decode_route_limit > 0 && n_routes <= decode_route_limit && *t.n_slots >= n_keys && n_keys > 0) {
-        int route_miss = 0;
-        for (int r = tid; r < n_routes; r += kClassifyThreads) {
-            const int e = ids[r];
-            if (e >= 0 && t.slot_of[key_base + e] < 0)
-                route_miss = 1;
-        }
-        if (!__syncthreads_or(route_miss)) {
-            for (int r = tid; r < n_routes; r += kClassifyThreads) {
-                const int e = ids[r];
-                slot_ids[r] = e >= 0 ? t.slot_of[key_base + e] : -1;
-            }
-            if (has_split && tid == 0) {
-                split.mailbox->cpu_count = 0;
-                __threadfence_system();
-                *reinterpret_cast<volatile uint64_t*>(split.done_doorbell_ptr) = split.mailbox->step_seq;
-            }
-            if (tid == 0) {
-                int active = 0;
-                for (int r = 0; r < n_routes; ++r)
-                    active += ids[r] >= 0 ? 1 : 0;
-                *fetch.count = 0;
-                stats[0] += 1;
-                stats[1] += uint64_t(active);
-            }
-            return;
-        }
-    }
     for (int e = tid; e < n_expert; e += kClassifyThreads) {
         active[e] = 0;
         hit_usage[e] = UINT64_MAX;
@@ -395,8 +362,7 @@ __global__ void __launch_bounds__(kFetchThreads)
 
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
-                           cudaStream_t stream, bool demote, const ExpertSplitParams* split, int n_keys,
-                           int decode_route_limit) {
+                           cudaStream_t stream, bool demote, const ExpertSplitParams* split) {
     if (n_routes <= 0)
         return;
     if (n_expert < 1 || pool_layer < 0 || tables.n_slots == nullptr)
@@ -412,13 +378,11 @@ void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int 
         }
         sp = *split;
     }
-    if (n_keys < 0 || decode_route_limit < 0)
-        fatal("expert_cache_classify: negative key count {} or decode route limit {}", n_keys, decode_route_limit);
     const size_t smem = size_t(n_expert) * (2 * sizeof(uint64_t) + 3 * sizeof(int32_t));
     if (smem > gpu::current_device_info().smem_per_block)
         fatal("expert_cache_classify: {} experts need {} B of shared memory", n_expert, smem);
-    k_expert_cache_classify<<<1, kClassifyThreads, smem, stream>>>(
-        tables, pool_layer, n_expert, ids, n_routes, slot_ids, fetch, stats, demote, sp, n_keys, decode_route_limit);
+    k_expert_cache_classify<<<1, kClassifyThreads, smem, stream>>>(tables, pool_layer, n_expert, ids, n_routes,
+                                                                   slot_ids, fetch, stats, demote, sp);
     gpu::check_last_error("expert_cache_classify");
 }
 

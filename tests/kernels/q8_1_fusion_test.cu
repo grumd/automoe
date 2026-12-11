@@ -98,7 +98,7 @@ TEST_CASE("HC producers' q8_1 copies are bit-identical to quantize_row_q8_1") {
 
     SUBCASE("hc_down_silu, contiguous and in-place") {
         for (int64_t T : {int64_t(1), int64_t(2), int64_t(4)}) {
-            for (int64_t low_rank : {int64_t(256), int64_t(512)}) {
+            for (int64_t low_rank : {int64_t(128), int64_t(256), int64_t(512)}) {
                 CAPTURE(T);
                 CAPTURE(low_rank);
                 const int64_t stride = low_rank + 4;
@@ -316,7 +316,8 @@ TEST_CASE("swiglu, sigmoid_mul and rms_norm q8_1 copies are bit-identical to qua
         };
         // 4-stream residual rows and the GDN out norm (32 heads of 128), at T = 1, 2, 4.
         for (const Case c : {Case{4, 2048, 4, 8192}, Case{8, 2048, 4, 8192}, Case{16, 2048, 4, 8192},
-                             Case{32, 128, 32, 4096}, Case{64, 128, 32, 4096}, Case{128, 128, 32, 4096}}) {
+                             Case{32, 128, 32, 4096}, Case{64, 128, 32, 4096}, Case{128, 128, 32, 4096},
+                             Case{4, 32, 4, 128}, Case{8, 32, 4, 128}}) {
             CAPTURE(c.n_rows);
             CAPTURE(c.ncols);
             const size_t n = size_t(c.n_rows * c.ncols);

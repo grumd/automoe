@@ -35,8 +35,8 @@ static __device__ __forceinline__ void q8_1_store_block(float v, int lane, block
 }
 
 // One value of a flat producer whose output is [n_tokens, n_in]: thread `idx` holds value `idx`, and every warp
-// covers one 32-value block. n_in must be a multiple of 32; a row shorter than MATRIX_ROW_PADDING gets its tail
-// blocks written as zeros by the warp that holds the row's first blocks.
+// covers one 32-value block. Requires n_in % QK8_1 == 0 (every row boundary is block-aligned). A row shorter than
+// MATRIX_ROW_PADDING gets all of its zero tail blocks written by the warps that hold the row's real blocks.
 static __device__ __forceinline__ void q8_1_store_flat(float v, int64_t idx, int64_t n_in, void* q8_1) {
     const int64_t t = idx / n_in;
     const int64_t i = idx - t * n_in;
@@ -46,13 +46,15 @@ static __device__ __forceinline__ void q8_1_store_flat(float v, int64_t idx, int
     const int lane = int(i & (QK8_1 - 1));
     const int64_t b = i / QK8_1;
     q8_1_store_block(v, lane, row + b);
-    if (padded > blocks && b < padded - blocks)
-        q8_1_store_block(0.0f, lane, row + blocks + b);
+    // Warp b writes the row's tail blocks b, b + blocks, ... so any row width >= 32 covers the whole tail.
+    for (int64_t tb = b; tb < padded - blocks; tb += blocks)
+        q8_1_store_block(0.0f, lane, row + blocks + tb);
 }
 
 // A norm block's whole row of `ncols` values into the q8_1 copy of the consumer's [n_tokens, n_in] activation:
-// output row `row_index` starts at value row_index * ncols. ncols must be a multiple of 32 and n_in a multiple of
-// ncols; `n_warps` is the block's warp count.
+// output row `row_index` starts at value row_index * ncols. Requires ncols % QK8_1 == 0 and n_in % ncols == 0;
+// `n_warps` is the block's warp count. The segment that ends at the row's last value writes the row's zero tail
+// blocks (a row shorter than MATRIX_ROW_PADDING leaves them at the q8_1 stride).
 static __device__ __forceinline__ void q8_1_store_norm_row(const float* row, int64_t row_index, int ncols, int64_t n_in,
                                                            void* q8_1, int n_warps) {
     const int64_t first = row_index * ncols;
@@ -65,6 +67,12 @@ static __device__ __forceinline__ void q8_1_store_norm_row(const float* row, int
     const int nb = ncols / QK8_1;
     for (int b = warp; b < nb; b += n_warps)
         q8_1_store_block(row[b * QK8_1 + lane], lane, dst + b);
+    const int64_t blocks = n_in / QK8_1;
+    if (off + ncols == n_in) {
+        block_q8_1* row0 = dst - off / QK8_1;
+        for (int64_t tb = warp; tb < padded - blocks; tb += n_warps)
+            q8_1_store_block(0.0f, lane, row0 + blocks + tb);
+    }
 }
 
 // The mmq layout (block_q8_1_mmq, transposed by blocks of 128 values) of nrows rows of x.
