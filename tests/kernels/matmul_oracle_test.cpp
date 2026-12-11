@@ -176,6 +176,9 @@ TEST_CASE("matmul matches ggml mul_mat") {
             const kernels::WeightView view{wd.data(), type, s.n_in, s.n_out, q.size() / size_t(s.n_out)};
 
             for (const int64_t n_tokens : kTokens) {
+                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): it has no dense kernel past mmvq's limit.
+                if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
+                    continue;
                 INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
                 const oracle::Input in[] = {{ggml_of(type), {s.n_in, s.n_out, 1, 1}, q.data()},
@@ -251,6 +254,9 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
             view_pinned.data = pinned.device_ptr();
 
             for (const int64_t n_tokens : kTokens) {
+                // IQ1_M is mmvq-only (llama.cpp has no MMQ for it either): it has no bank kernel past mmvq's limit.
+                if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
+                    continue;
                 INFO(std::string(name_of(type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
                 const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
                 const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);

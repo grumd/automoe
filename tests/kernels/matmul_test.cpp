@@ -110,6 +110,8 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ2_XXS ? Layout{256, 66, {0}}
                      : type == QuantType::IQ2_XS  ? Layout{256, 74, {0}}
                      : type == QuantType::IQ2_S   ? Layout{256, 82, {0}}
+                     : type == QuantType::IQ1_S   ? Layout{256, 50, {0}}
+                     : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
@@ -119,6 +121,17 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
     for (size_t at = 0; at < data.size(); at += l.bytes)
         for (size_t s : l.scales)
             std::memcpy(data.data() + at + s, &d, sizeof(d));
+    if (type == QuantType::IQ1_M) {
+        // No separate d: its four nibbles are the top nibbles of the four scale words (bytes 1, 3, 5 and 7 of the
+        // 8-byte scales array). 0x1000 is 2^-11; the low bits stay random scales.
+        for (size_t at = 0; at < data.size(); at += l.bytes) {
+            uint8_t* sc = data.data() + at + l.bytes - 8;
+            sc[1] = 0x10;
+            sc[3] &= 0x0F;
+            sc[5] &= 0x0F;
+            sc[7] &= 0x0F;
+        }
+    }
     return data;
 }
 
@@ -353,10 +366,14 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
     std::mt19937 rng(5);
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_XS, QuantType::IQ3_XXS,
-          QuantType::IQ3_S, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S}) {
+          QuantType::IQ3_S, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S,
+          QuantType::IQ1_M}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
+            // IQ1_M is mmvq-only (llama.cpp has no MMQ for it): it has no prefill-width kernel.
+            if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
+                continue;
             INFO(quant_info(type)->name, ", n_in ", n_in, ", tokens ", n_tokens);
             const std::vector<uint8_t> q = random_blocks(type, size_t(n_matrices * n_out * n_in), uint64_t(n_in));
             const uint64_t row_bytes = q.size() / size_t(n_matrices * n_out);
@@ -388,7 +405,7 @@ TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
-          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S}) {
+          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
