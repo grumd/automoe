@@ -823,6 +823,53 @@ static __device__ __forceinline__ void mmq_load_tiles_iq2_s(const char* __restri
     }
 }
 
+// IQ1_S: the codebook's 0..2 nibble values go into the Q8_0 int8 MMA tile, and the per-32-value scale d1q sits in
+// x_ds.x where Q8_0 keeps its 8 block scales; x_ds.y is d1q * delta, the weight of the sub-block's activation sum in
+// the DS4 layout.
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_iq1_s(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                            const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    half2* x_ds = (half2*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR1_S);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq1_s* bxi = mmq_x_row<block_iq1_s>(x, kbx0, i, stride);
+
+        const int qs_packed = get_int_b2(bxi->qs, kqsx);
+        const uint8_t* qs = (const uint8_t*)&qs_packed;
+
+        const int qh = bxi->qh[kqsx];
+
+#pragma unroll
+        for (int l = 0; l < QR1_S / 2; ++l) {
+            const int grid = iq1s_grid_gpu[qs[l] | (((qh >> (3 * l)) & 0x07) << 8)];
+
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 0)] = (grid >> 0) & 0x0F0F0F0F;
+            x_qs[i * sram_stride + 8 * kqsx + (2 * l + 1)] = (grid >> 4) & 0x0F0F0F0F;
+        }
+
+        const float d1q = __half2float(bxi->d) * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        x_ds[i * sram_stride + kqsx] = make_half2(d1q, d1q * delta);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 template <QuantType type, int J, bool fallback>

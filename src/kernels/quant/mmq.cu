@@ -13,7 +13,7 @@ size_t nbytes_shared(QuantType type, const MmqConfig& config) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
         return mmq_nbytes_shared<QuantType::name>(config);
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_MMQ_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
         fatal("mul_mat_q: no kernel for this quant type");
@@ -76,7 +76,7 @@ void mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
     case QuantType::name:                                                                                              \
         mul_mat_q_case<QuantType::name>(args, stream);                                                                 \
         break;
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_MMQ_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
         fatal("mul_mat_q: no kernel for this quant type");
@@ -86,7 +86,7 @@ void mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
 
 void mmq_init() {
 #define AM_CASE_(name) mmq_init_type<QuantType::name>();
-    AM_GPU_QUANT_TYPES(AM_CASE_)
+    AM_GPU_MMQ_TYPES(AM_CASE_)
 #undef AM_CASE_
     gpu::check_last_error("mmq_init");
 }

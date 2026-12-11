@@ -97,10 +97,10 @@ MmqDsLayout ds_layout(QuantType type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
         return QuantTraits<QuantType::name>::ds_layout;
-        AM_GPU_QUANT_TYPES(AM_CASE_)
+        AM_GPU_MMQ_TYPES(AM_CASE_)
 #undef AM_CASE_
     default:
-        fatal("matmul: no GPU kernel for this quant type");
+        fatal("matmul: no quantized activation layout for this type");
     }
 }
 
@@ -134,13 +134,18 @@ enum class Path { mmvq, few, mmq };
 
 // Dense: the few-row MMQ from the type's threshold up to 24 tokens; routed: from one token past mmvq. Either way only
 // where mmq_few_fits() (row length, alignment) and, routed, where the pair sort's two ints per matrix fit into the
-// default shared memory.
+// default shared memory. A type without an MMQ (IQ1_M) has no path past mmvq's token limit.
 Path dense_path(const WeightView& w, int64_t n_tokens) {
     const int few_min = few_min_tokens_dense(w.type);
     if (few_min > 0 && n_tokens >= few_min && few_row_device() &&
         mmq_few_fits(w.type, w.n_in, w.n_out, n_tokens, false, w.data, w.row_bytes, w.row_bytes * uint64_t(w.n_out)))
         return Path::few;
-    return n_tokens <= mmvq_max_tokens_dense(w.type) ? Path::mmvq : Path::mmq;
+    const int mmvq_max = mmvq_max_tokens_dense(w.type);
+    if (n_tokens <= mmvq_max)
+        return Path::mmvq;
+    if (!gpu_has_mmq(w.type))
+        fatal("matmul: {} has no MMQ kernel and mmvq handles at most {} tokens", quant_info(w.type)->name, mmvq_max);
+    return Path::mmq;
 }
 
 Path routed_path(const BankView& b, int64_t n_tokens) {
@@ -149,6 +154,9 @@ Path routed_path(const BankView& b, int64_t n_tokens) {
     if (few_row_device() && size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
+    if (!gpu_has_mmq(b.type))
+        fatal("matmul_ids: {} has no prefill kernel (llama.cpp has no MMQ for it) and mmvq handles at most {} tokens",
+              quant_info(b.type)->name, kMmvqMaxTokensRouted);
     return Path::mmq;
 }
 
@@ -362,6 +370,18 @@ bool gpu_supports_ids(QuantType type) {
     return gpu_supports(type);
 }
 
+bool gpu_has_mmq(QuantType type) {
+    switch (type) {
+#define AM_CASE_(name)                                                                                                 \
+    case QuantType::name:                                                                                              \
+        return true;
+        AM_GPU_MMQ_TYPES(AM_CASE_)
+#undef AM_CASE_
+    default:
+        return false;
+    }
+}
+
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     if (is_float(type))
@@ -376,7 +396,7 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
     const int few_min = few_min_tokens_dense(type);
     if (few_min > 0 && n_tokens >= few_min)
         path_bytes(Path::few, std::min(n_tokens, kFewMaxTokens));
-    if (n_tokens > mmvq_max_tokens_dense(type))
+    if (n_tokens > mmvq_max_tokens_dense(type) && gpu_has_mmq(type))
         path_bytes(Path::mmq, n_tokens);
     return bytes;
 }
@@ -566,7 +586,7 @@ size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matric
     };
     const int64_t mmvq_max = kMmvqMaxTokensRouted;
     path_bytes(Path::mmvq, std::min(n_tokens, mmvq_max));
-    if (n_tokens > mmvq_max) {
+    if (n_tokens > mmvq_max && gpu_has_mmq(type)) {
         path_bytes(Path::few, std::min(n_tokens, kFewMaxTokens));
         path_bytes(Path::mmq, n_tokens);
     }
