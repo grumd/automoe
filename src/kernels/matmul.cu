@@ -50,8 +50,23 @@ int mmvq_max_tokens_dense(QuantType type) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-// Routed matmuls (get_mmvq_mmid_max_batch): the default for these types on every architecture from Turing on.
-constexpr int64_t kMmvqMaxTokensRouted = MMVQ_MAX_BATCH_SIZE;
+// Routed matmuls (get_mmvq_mmid_max_batch): the types upstream tunes below MMVQ_MAX_BATCH_SIZE on Turing and newer.
+struct RoutedMmvqLimit {
+    QuantType type;
+    int max_tokens;
+};
+constexpr RoutedMmvqLimit routed_mmvq_limits[] = {
+    {QuantType::IQ3_S, 6},
+    {QuantType::IQ3_XXS, 7},
+    {QuantType::IQ2_S, 7},
+};
+
+int mmvq_max_tokens_routed(QuantType type) {
+    for (const RoutedMmvqLimit& l : routed_mmvq_limits)
+        if (l.type == type)
+            return l.max_tokens;
+    return MMVQ_MAX_BATCH_SIZE;
+}
 
 // The few-row MMQ runs on Ampere to Blackwell (ggml_cuda_mmq_few_min_ncols), but on GB10 only with GB10 device
 // code (an L2 prefetch), which isn't ported.
@@ -149,14 +164,15 @@ Path dense_path(const WeightView& w, int64_t n_tokens) {
 }
 
 Path routed_path(const BankView& b, int64_t n_tokens) {
-    if (n_tokens <= kMmvqMaxTokensRouted)
+    const int mmvq_max = mmvq_max_tokens_routed(b.type);
+    if (n_tokens <= mmvq_max)
         return Path::mmvq;
     if (few_row_device() && size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
     if (!gpu_has_mmq(b.type))
         fatal("matmul_ids: {} has no prefill kernel (llama.cpp has no MMQ for it) and mmvq handles at most {} tokens",
-              quant_info(b.type)->name, kMmvqMaxTokensRouted);
+              quant_info(b.type)->name, mmvq_max);
     return Path::mmq;
 }
 
@@ -584,7 +600,7 @@ size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matric
         carve_routed(c, path, n_in, n_matrices, max_used, n, n_routes);
         bytes = std::max(bytes, c.used());
     };
-    const int64_t mmvq_max = kMmvqMaxTokensRouted;
+    const int64_t mmvq_max = mmvq_max_tokens_routed(type);
     path_bytes(Path::mmvq, std::min(n_tokens, mmvq_max));
     if (n_tokens > mmvq_max && gpu_has_mmq(type)) {
         path_bytes(Path::few, std::min(n_tokens, kFewMaxTokens));
