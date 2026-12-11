@@ -21,6 +21,7 @@
 #
 #   --model PATH            main GGUF; repeat for a split set (paths are sorted, the first is passed to the engines)
 #   --ple PATH              PLE table; default $AUTOMOE_TEST_MODEL_DIR/engram/Qwen4-35B-A3B-engram-BF16.gguf_file
+#   --no-ple                use the model's own PLE split part; do not substitute the BF16 table
 #   --run NAME              score directory name; default derived from the model file name
 #   --parts CSV             wiki,code,text,chat,long (default all); "all" means all five
 #   --llama-extra "..."     extra llama.cpp arguments, split on whitespace; repeatable
@@ -51,6 +52,7 @@ die() {
 
 models=()
 ple=
+no_ple=0
 run=
 parts_csv=wiki,code,text,chat,long
 llama_extra_args=()
@@ -70,6 +72,10 @@ while (($#)); do
             (($# >= 2)) || die "--ple needs a path"
             ple=$2
             shift 2
+            ;;
+        --no-ple)
+            no_ple=1
+            shift
             ;;
         --run)
             (($# >= 2)) || die "--run needs a name"
@@ -195,11 +201,13 @@ if ((any_run)); then
             [[ -f $split_part ]] || die "split part missing: $split_part"
         done
     fi
-    if [[ -z $ple ]]; then
+    if [[ $no_ple == 0 && -z $ple ]]; then
         [[ -n ${AUTOMOE_TEST_MODEL_DIR:-} ]] || die "no --ple and AUTOMOE_TEST_MODEL_DIR is unset"
         ple=$AUTOMOE_TEST_MODEL_DIR/engram/Qwen4-35B-A3B-engram-BF16.gguf_file
     fi
-    [[ -f $ple ]] || die "PLE table not found: $ple (pass --ple)"
+    if [[ -n $ple ]]; then
+        [[ -f $ple ]] || die "PLE table not found: $ple (pass --ple)"
+    fi
     for part in "${parts[@]}"; do
         ref=$DATA/kld/ref/$part
         [[ -f $ref.txt && -f $ref.bin ]] || die "reference for part '$part' not found: $ref.{txt,bin}"

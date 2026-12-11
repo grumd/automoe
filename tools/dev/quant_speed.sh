@@ -14,6 +14,7 @@
 #
 #   --model PATH    the GGUF to measure (part 1 of a split set); required
 #   --ple PATH      the PLE (engram) table, passed as a second --model; default: the cached BF16 table
+#   --no-ple        use the model's own PLE split part; do not substitute the BF16 table
 #   --mtp PATH      opt-in standalone MTP pack for --smoke-mtp; default: the main quant's inline MTP layer
 #   --label NAME    record label; derived from the model path by default
 #   --tokens N      generated tokens per timed run (default 256)
@@ -44,7 +45,7 @@ LOCK=/tmp/automoe-gpu.lock
 PLE_NAME=Qwen4-35B-A3B-engram-BF16.gguf_file
 
 MODE=bench
-MODEL= PLE= MTP= LABEL=
+MODEL= PLE= MTP= LABEL= NO_PLE=0
 TOKENS=256 REPEAT=3 DEPTHS=0 SPEC=off PORT=18095
 LABELS=()
 
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --model) [[ $# -ge 2 ]] || die "--model needs a path"; MODEL=$2; shift 2 ;;
     --ple) [[ $# -ge 2 ]] || die "--ple needs a path"; PLE=$2; shift 2 ;;
+    --no-ple) NO_PLE=1; shift ;;
     --mtp) [[ $# -ge 2 ]] || die "--mtp needs a path"; MTP=$2; shift 2 ;;
     --label) [[ $# -ge 2 ]] || die "--label needs a name"; LABEL=$2; shift 2 ;;
     --tokens) [[ $# -ge 2 ]] || die "--tokens needs a number"; TOKENS=$2; shift 2 ;;
@@ -102,7 +104,9 @@ else
     case $dir in snapshots|models|.) LABEL=$stem ;; *) LABEL=$dir ;; esac
   fi
   [[ $LABEL =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "label '$LABEL' must be [A-Za-z0-9._-]+"
-  if [[ -n $PLE ]]; then
+  if [[ $NO_PLE == 1 ]]; then
+    PLE=
+  elif [[ -n $PLE ]]; then
     [[ -f $PLE ]] || die "no PLE table at $PLE"
   else
     for c in \
@@ -227,7 +231,8 @@ stop_server() {
 
 start_server() {
   local spec=$1 logtag=${2:-$1}
-  SERVER=("$BIN" --model "$MODEL" --model "$PLE")
+  SERVER=("$BIN" --model "$MODEL")
+  [[ -n $PLE ]] && SERVER+=(--model "$PLE")
   if [[ $spec == mtp ]]; then
     if [[ -n $MTP ]]; then
       SERVER+=(--model "$MTP" --spec mtp --spec-mtp-n-max 2)
