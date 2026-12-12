@@ -84,6 +84,10 @@ def main():
     p.add_argument('--gpus', type=int, default=2, help='record only')
     p.add_argument('--tokens', type=int, default=128)
     p.add_argument('--repeat', type=int, default=1)
+    p.add_argument('--temperature', type=float, default=0.0)
+    p.add_argument('--top-p', type=float, default=None)
+    p.add_argument('--top-k', type=int, default=None)
+    p.add_argument('--thinking', action='store_true', help='chat template thinking on (default off)')
     p.add_argument('--compare', nargs=2, metavar=('REF', 'CAND'))
     args = p.parse_args()
 
@@ -109,11 +113,16 @@ def main():
     client = common.Client(cli)
     offset = Path(args.log).stat().st_size
     bad = False
+    overrides = {'temperature': args.temperature, 'chat_template_kwargs': {'enable_thinking': args.thinking}}
+    if args.top_p is not None:
+        overrides['top_p'] = args.top_p
+    if args.top_k is not None:
+        overrides['top_k'] = args.top_k
     for name, text in prompts():
         messages = [{'role': 'user', 'content': text}]
         for rep in range(args.repeat):
             t0 = time.perf_counter()
-            got = client.chat(messages, args.tokens)
+            got = client.chat(messages, args.tokens, overrides)
             time.sleep(0.5)  # let the request-end lines reach the log
             text_out, offset = log_slice(args.log, offset)
             stats = parse_automoe(text_out) if args.server == 'automoe' else parse_llama(text_out)
@@ -123,7 +132,8 @@ def main():
                 continue
             rec = {'bench': 'dflash_accept', 'server': args.server, 'prompt': name, 'run': rep,
                    'prompt_tokens': got['prompt_tokens'], 'completion_tokens': got['completion_tokens'],
-                   'decode_tps': got['decode_tps'], 'tokens': args.tokens, **stats}
+                   'decode_tps': got['decode_tps'], 'tokens': args.tokens, 'temperature': args.temperature,
+                   'thinking': args.thinking, **stats}
             with open(args.out, 'a') as f:
                 f.write(json.dumps(rec) + '\n')
             pos = ' '.join(f'{x:.3f}' for x in stats['pos'])

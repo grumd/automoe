@@ -733,7 +733,7 @@ Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const Mode
         }
         kernels::speculative_accept(logits, 1, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
                                     spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
-                                    sample_ws_bytes, rk.stream->get());
+                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/use_dflash);
         rk.states->commit(spec_slot_dev, spec_n_acc_dev, 1, W, *rk.verify_scratch, *rk.stream);
         gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, sizeof(int32_t), *rk.stream);
     }
