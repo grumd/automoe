@@ -676,3 +676,114 @@ TEST_CASE("speculative_accept: sampled drafts keep the target distribution") {
         check({.temperature = 1.0f, .top_k = 4, .top_p = 0.95f});
     }
 }
+
+TEST_CASE("speculative_accept: block verification keeps the joint target distribution") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_vocab = 8;
+    constexpr int n_cand = 4;
+    constexpr int64_t n_seqs = 32768;
+    constexpr int64_t W = 3; // two drafts and the bonus row
+
+    // Context-free targets per position and proposals near them, so prefixes are partly accepted.
+    const std::vector<float> target0 = {2.0f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f, -1.5f};
+    const std::vector<float> target1 = {-1.0f, 0.5f, 2.0f, 1.0f, 1.5f, -0.5f, 0.0f, -1.5f};
+    const std::vector<float> prop0 = {0.0f, 2.5f, 1.0f, 0.5f, -1.0f, 0.25f, -0.5f, 1.75f};
+    const std::vector<float> prop1 = {0.5f, 0.0f, 1.0f, 2.0f, 1.5f, -0.5f, 0.0f, -1.5f};
+
+    const auto run = [&](const kernels::SamplingParams& sampling, bool block) {
+        // Draft rows: [seq][2] with proposal 0 then 1; each seq draws with its own steps.
+        std::vector<float> prop_logits;
+        std::vector<kernels::SamplingParams> prop_params;
+        std::vector<kernels::SamplingParams> verify_params(static_cast<size_t>(n_seqs));
+        std::vector<float> target_logits;
+        for (int64_t i = 0; i < n_seqs; ++i) {
+            for (int k = 0; k < 2; ++k) {
+                const auto& pr = k == 0 ? prop0 : prop1;
+                prop_logits.insert(prop_logits.end(), pr.begin(), pr.end());
+                kernels::SamplingParams sp = sampling;
+                sp.seed = 777;
+                sp.step = uint64_t(i) * 8 + uint64_t(k);
+                prop_params.push_back(sp);
+            }
+            verify_params[size_t(i)] = sampling;
+            verify_params[size_t(i)].seed = 4321;
+            verify_params[size_t(i)].step = uint64_t(i) * 8;
+            target_logits.insert(target_logits.end(), target0.begin(), target0.end());
+            target_logits.insert(target_logits.end(), target1.begin(), target1.end());
+            target_logits.insert(target_logits.end(), target0.begin(), target0.end());
+        }
+        const int64_t n_drafts = n_seqs * 2;
+        auto d_prop_logits = upload(prop_logits, stream);
+        auto d_prop_params = upload(prop_params, stream);
+        auto d_drafts = must(gpu::DeviceBuffer::create(0, size_t(n_drafts) * sizeof(int32_t)));
+        auto d_cand_ids = must(gpu::DeviceBuffer::create(0, size_t(n_drafts) * n_cand * sizeof(int32_t)));
+        auto d_cand_q = must(gpu::DeviceBuffer::create(0, size_t(n_drafts) * n_cand * sizeof(float)));
+        const size_t dws = kernels::draft_sample_workspace_bytes(n_drafts, n_vocab);
+        auto d_dws = must(gpu::DeviceBuffer::create(0, dws));
+        kernels::sample_draft(static_cast<const float*>(d_prop_logits.data()), n_drafts, n_vocab,
+                              static_cast<const kernels::SamplingParams*>(d_prop_params.data()),
+                              static_cast<int32_t*>(d_drafts.data()), nullptr, static_cast<int32_t*>(d_cand_ids.data()),
+                              static_cast<float*>(d_cand_q.data()), n_cand, d_dws.data(), dws, stream.get());
+
+        auto d_logits = upload(target_logits, stream);
+        auto d_params = upload(verify_params, stream);
+        auto d_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * W) * sizeof(int32_t)));
+        auto d_nacc = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+        const size_t ws_bytes = kernels::speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+        kernels::speculative_accept(static_cast<const float*>(d_logits.data()), n_seqs, W, n_vocab,
+                                    static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                    static_cast<const int32_t*>(d_drafts.data()),
+                                    static_cast<int32_t*>(d_cand_ids.data()), static_cast<float*>(d_cand_q.data()),
+                                    n_cand, static_cast<int32_t*>(d_tokens.data()),
+                                    static_cast<int32_t*>(d_nacc.data()), d_ws.data(), ws_bytes, stream.get(), block);
+        return std::pair{download<int32_t>(d_tokens, size_t(n_seqs * W), stream),
+                         download<int32_t>(d_nacc, size_t(n_seqs), stream)};
+    };
+
+    const auto check = [&](const kernels::SamplingParams& sampling) {
+        const std::vector<double> p0 = cpu_ref_probs(target0, sampling);
+        const std::vector<double> p1 = cpu_ref_probs(target1, sampling);
+        std::mt19937_64 rng(99);
+        std::discrete_distribution<int> next1(p1.begin(), p1.end());
+        double mean_len[2] = {0.0, 0.0};
+        for (int b = 0; b < 2; ++b) {
+            const auto [tokens, nacc] = run(sampling, b == 1);
+            std::vector<int> joint(size_t(n_vocab * n_vocab), 0);
+            for (int64_t i = 0; i < n_seqs; ++i) {
+                const int32_t t0 = tokens[size_t(i * W)];
+                // One committed token: the next step would draw position 1 from the target.
+                const int32_t t1 = nacc[size_t(i)] >= 2 ? tokens[size_t(i * W + 1)] : next1(rng);
+                REQUIRE(t0 >= 0);
+                REQUIRE(t0 < n_vocab);
+                REQUIRE(t1 >= 0);
+                REQUIRE(t1 < n_vocab);
+                ++joint[size_t(t0 * n_vocab + t1)];
+                mean_len[b] += double(nacc[size_t(i)]);
+            }
+            mean_len[b] /= double(n_seqs);
+            for (int64_t a = 0; a < n_vocab; ++a) {
+                for (int64_t c = 0; c < n_vocab; ++c) {
+                    const double freq = double(joint[size_t(a * n_vocab + c)]) / double(n_seqs);
+                    const double want = p0[size_t(a)] * p1[size_t(c)];
+                    CAPTURE(b);
+                    CAPTURE(a);
+                    CAPTURE(c);
+                    CAPTURE(freq);
+                    CAPTURE(want);
+                    // ~4.5 sigma at n = 32768 for the largest cells.
+                    CHECK(std::abs(freq - want) < 0.012);
+                }
+            }
+        }
+        MESSAGE("mean committed tokens: token-wise ", mean_len[0], ", block ", mean_len[1]);
+        CHECK(mean_len[1] >= mean_len[0] - 0.01);
+    };
+
+    SUBCASE("fast path: temperature only") {
+        check({.temperature = 1.0f});
+    }
+    SUBCASE("sorted path: top_k and top_p") {
+        check({.temperature = 1.0f, .top_k = 4, .top_p = 0.95f});
+    }
+}

@@ -63,6 +63,8 @@ size_t speculative_accept_workspace_bytes(int64_t n_seqs, int64_t W, int64_t n_v
 // - cand_ids_dev/cand_q_dev: [n_seqs * (W - 1), n_cand] proposal q for each draft row. Greedy and n-gram drafts
 //   pass a one-hot row; a sampled MTP draft passes the draft head's truncated distribution. Draft j is accepted
 //   with min(1, p(d)/q(d)) and a rejected position draws from normalize(max(0, P - Q)).
+// - block_verify: accept with block verification instead (arXiv 2403.10444, Algorithm 2): the same target
+//   distribution, a longest-prefix acceptance at least as long in expectation. At most 15 drafts (W <= 16).
 // - out_tokens_dev: [n_seqs * W] committed tokens per sequence (first out_n_accepted[seq] entries are valid:
 //   L - 1 accepted drafts followed by 1 bonus token).
 // - out_n_accepted_dev: [n_seqs] number of committed tokens L in [1, W] per sequence (feeds StateSlots::commit).
@@ -70,6 +72,6 @@ size_t speculative_accept_workspace_bytes(int64_t n_seqs, int64_t W, int64_t n_v
 void speculative_accept(const float* logits, int64_t n_seqs, int64_t W, int64_t n_vocab,
                         const SamplingParams* params_dev, const int32_t* draft_ids_dev, int32_t* cand_ids_dev,
                         float* cand_q_dev, int64_t n_cand, int32_t* out_tokens_dev, int32_t* out_n_accepted_dev,
-                        void* workspace, size_t workspace_bytes, cudaStream_t stream);
+                        void* workspace, size_t workspace_bytes, cudaStream_t stream, bool block_verify = false);
 
 } // namespace am::kernels

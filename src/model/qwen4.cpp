@@ -582,11 +582,19 @@ struct Qwen4::Impl {
 
     size_t tap_dim() const { return tap_layers.size() * size_t(config.n_embd); }
     size_t tap_bytes() const { return tap_buf ? tap_buf->bytes() : 0; }
-    // One tap: the mean of the last n_keep of `n_tokens` residual rows into scratch rows [dest_row, dest_row + n_keep)
-    // of tap `tap`. The kernel writes the tail of the given residual, so a pipeline half writes its own tail at its
-    // share of the window.
-    void capture_tap(const float* residual, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
+    // One tap: the last n_keep of `n_tokens` rows of the tapped layer's attention input (b.x after the HC mix: the PLE
+    // add, the per-stream hc norm and the gated mix, the tensor SGLang's Qwen4 path captures for the DFlash2 drafter)
+    // into scratch rows [dest_row, dest_row + n_keep) of tap `tap`. The kernel writes the tail of the given rows, so a
+    // pipeline half writes its own tail at its share of the window.
+    void capture_tap(const float* attn_in, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
                      cudaStream_t stream);
+    // The tap run_layer captures after its HC mix; set by the layer loop right before run_layer, consumed (reset) there.
+    struct PendingTap {
+        int tap = -1;
+        int64_t n_keep = 0;
+        int64_t dest_row = 0;
+    };
+    PendingTap pending_tap;
 
     Result<const StepBuffers*> select_buffers(const StepShape& shape, bool need_logits) const;
     Result<StepShape> stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits, bool skip_ple = false);
@@ -934,7 +942,7 @@ StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, 
     return meta;
 }
 
-void Qwen4::Impl::capture_tap(const float* residual, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
+void Qwen4::Impl::capture_tap(const float* attn_in, int tap, int64_t n_tokens, int64_t n_keep, int64_t dest_row,
                                cudaStream_t stream) {
     if (!tap_buf || n_keep <= 0)
         return;
@@ -944,8 +952,8 @@ void Qwen4::Impl::capture_tap(const float* residual, int tap, int64_t n_tokens, 
         fatal("dflash taps: tap {} rows [{}, {}) of {} do not fit the {} retained", tap, dest_row, dest_row + n_keep,
               n_tokens, tap_window);
     auto* base = static_cast<float*>(tap_buf->data());
-    kernels::dflash_tap_mean(residual, base + dest_row * dim + int64_t(tap) * config.n_embd, n_tokens, n_keep,
-                             config.hc_count, config.n_embd, stream, dim);
+    kernels::dflash_tap_mean(attn_in, base + dest_row * dim + int64_t(tap) * config.n_embd, n_tokens, n_keep,
+                             /*n_streams=*/1, config.n_embd, stream, dim);
 }
 
 void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const ModelRuntime& rt, const StepMeta& meta,
@@ -1032,6 +1040,12 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     mm_x(xq_lo, lw.hc_attn.up.view(), b.hc_gate);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
     kernels::Q8_1Activations xq_x = make_q8_1(b.x, b.q8_1_x, c.n_embd);
+    if (pending_tap.tap >= 0) {
+        const PendingTap t = std::exchange(pending_tap, PendingTap{});
+        capture_tap(b.x, t.tap, T, t.n_keep, t.dest_row, stream);
+        if (dumper != nullptr)
+            dumper->write_f32(std::format("attn_mix-{}", il), b.x, {c.n_embd, T, 1, 1}, stream);
+    }
 
     // 2. Token mixer (GDN or QSA)
     const float* mixer_peer = nullptr;
@@ -1402,7 +1416,7 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
             const int64_t begin = std::max(tap_keep0, global_start);
             const int64_t end = global_start + meta.T;
             if (begin < end)
-                capture_tap(b.residual, tap, meta.T, end - begin, begin - tap_keep0, st);
+                pending_tap = {tap, end - begin, begin - tap_keep0};
         }
         if (c.layers[size_t(il)].ple)
             run_ple(b, il, ple_of[size_t(il)], r, meta, b.residual, st, nullptr);
@@ -2371,16 +2385,10 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         const LayerConfig& lc = c.layers[size_t(il)];
         const int tap =
             impl_->tap_buf && il < int(impl_->tap_of_layer.size()) ? impl_->tap_of_layer[size_t(il)] : -1;
-        if (tap >= 0) {
-            // The fixture's layer_inp: the hc-stream mean at the top of the block, before its PLE and HC mix. A step
-            // longer than the window keeps only its tail; the dump carries those rows.
-            impl_->capture_tap(s.residual, tap, meta.T, tap_keep, 0, stream);
-            if (dump_ptr != nullptr)
-                AM_CHECK(dump_ptr->write_f32_strided(
-                    std::format("layer_inp-{}", il),
-                    static_cast<const float*>(impl_->tap_buf->data()) + int64_t(tap) * c.n_embd,
-                    int64_t(impl_->tap_dim()), {c.n_embd, tap_keep, 1, 1}, stream));
-        }
+        // run_layer captures the tap from its attention input (after this block's PLE and HC mix). A step longer than
+        // the window keeps only its tail; the dump carries those rows.
+        if (tap >= 0)
+            impl_->pending_tap = {tap, tap_keep, 0};
         if (lc.ple) {
             impl_->run_ple(s, il, ple_idx, rt, meta, s.residual, stream, dump_ptr);
             ++ple_idx;
@@ -2397,6 +2405,11 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
 
         impl_->run_layer(s, il, lc, w.layers[size_t(il)], gdn_idx, qsa_idx, rt, meta, s.residual, have_pre_norm,
                          next_gamma, stream, dump_ptr, nullptr, nullptr);
+        if (tap >= 0 && dump_ptr != nullptr)
+            AM_CHECK(dump_ptr->write_f32_strided(
+                std::format("layer_inp-{}", il),
+                static_cast<const float*>(impl_->tap_buf->data()) + int64_t(tap) * c.n_embd,
+                int64_t(impl_->tap_dim()), {c.n_embd, tap_keep, 1, 1}, stream));
         have_pre_norm = next_gamma != nullptr;
         if (lc.mixer == MixerKind::Gdn)
             ++gdn_idx;

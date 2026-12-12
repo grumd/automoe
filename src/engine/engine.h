@@ -115,6 +115,9 @@ struct EngineOptions {
     int spec_mtp_n_max = 2;    // --spec-mtp-n-max: MTP drafts per round (verify width is this + 1)
     int spec_ngram_n_max = 8;  // --spec-ngram-n-max: n-gram drafts per round (verify width is this + 1)
     float spec_mtp_p_min = 0.5f; // --spec-mtp-p-min: drop an MTP draft whose proposal probability is below this
+    bool spec_dflash = false;     // --spec dflash: DFlash2 draft model; needs the --draft-model GgufModel
+    int spec_dflash_n_max = 7;    // --spec-dflash-n-max: DFlash2 proposals per round (verify width is this + 1)
+    float spec_dflash_p_min = 0.0f; // --spec-dflash-p-min: drop a proposal whose selected probability is below this (0 = off)
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
 };
 
@@ -128,6 +131,7 @@ struct MemoryPlan {
     uint64_t context = 0;          // the CUDA context, measured with a second one (counts it in the budget)
     uint64_t budget = 0;           // min(vram_total - keep_free, context + vram_allocatable)
     uint64_t dense = 0;
+    uint64_t dflash = 0;       // DFlash2 draft fixed VRAM on rank 0: weights, ring and scratch (rank 1: 0)
     uint64_t elastic_pool = 0; // the single VMM ChunkPool backing KV, states, and expert cache
     uint64_t kv = 0;           // initial mapped KV bytes inside elastic_pool
     uint64_t states = 0;       // initial mapped state slot bytes inside elastic_pool
@@ -175,8 +179,9 @@ class Engine {
 public:
     // Loads the model on options.device, pins the experts, builds the memory plan (measured with a warm-up step)
     // and logs it. Fails on anything the plan can't fit, naming the reserve when a budget is the cause.
-    // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore.
-    static Result<Engine> create(const GgufModel& model, const EngineOptions& options);
+    // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore. `draft` is the
+    // DFlash2 draft model, required with options.spec_dflash and rejected otherwise; it must outlive the Engine too.
+    static Result<Engine> create(const GgufModel& model, const EngineOptions& options, const GgufModel* draft = nullptr);
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
     // Finishes every request still queued or running with Error. Stop and join the run() thread first.

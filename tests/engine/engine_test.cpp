@@ -1,6 +1,7 @@
 // Engine on the tiny synthetic model: scheduling, stop conditions, cancellation, the channel under
 // concurrent use, deterministic sampling, the memory plan and no device allocation in steady state.
 #include "../gpu/gpu_test.h"
+#include "../model/tiny_dflash.h"
 #include "../model/tiny_model.h"
 #include "../support/ram_budget.h"
 #include "base/cpu.h"
@@ -1192,6 +1193,102 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
     CHECK(a.tokens.size() == 32);
     CHECK(a.tokens == b.tokens);
     CHECK(a.tokens != c.tokens);
+}
+
+TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad drafts") {
+    am::test::TempDir dir;
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    const std::string target_path = am::test::write_forward_tiny_gguf(dir, 1, /*with_mtp=*/false, 64);
+    using TinyDraft = am::test::TinyDflashT<256, 8, 32, 256>;
+    TinyDraft tiny;
+    tiny.block_size = 8;         // the published block width, so the verify is W = 8
+    tiny.target_layers = {1, 3}; // the tiny target has four trunk blocks
+    const std::string draft_path = tiny.write_finite(dir);
+    const std::vector<std::string> target_paths{target_path};
+    const std::vector<std::string> draft_paths{draft_path};
+    am::GgufModel target = must(am::GgufModel::open(target_paths));
+    am::GgufModel dflash = must(am::GgufModel::open(draft_paths));
+
+    // Long enough for a prefix-cache tip at floor64(96 - 16) = 64 on the second turn.
+    std::vector<int32_t> prompt;
+    for (int i = 1; i <= 96; ++i)
+        prompt.push_back(i % am::test::kForwardTinyVocab);
+    std::vector<int32_t> prompt2 = prompt;
+    for (int i = 1; i <= 8; ++i)
+        prompt2.push_back(int32_t((i * 5 + 2) % am::test::kForwardTinyVocab));
+
+    am::EngineOptions base_opt{.max_seqs = 2,
+                               .max_context = 512,
+                               .max_chunk = 128,
+                               .autotune = false,
+                               .probe_min_h2d_s = 0.0,
+                               .prefix_cache = true,
+                               .spec_mtp = false,
+                               .spec_ngram = false,
+                               .kv_ram_offload = am::KvRamOffload::Off};
+    am::EngineOptions dflash_opt = base_opt;
+    dflash_opt.spec_dflash = true;
+    dflash_opt.spec_dflash_n_max = 7;
+    dflash_opt.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random, not the real one
+
+    const auto run_with = [&](const am::EngineOptions& opt, const am::GgufModel* draft, bool expect_ok = true) {
+        auto eng = am::Engine::create(target, opt, draft);
+        if (expect_ok)
+            REQUIRE_MESSAGE(eng.ok(), eng.error().message);
+        else
+            REQUIRE(!eng);
+        if (!eng.ok())
+            return std::pair{Output{}, Output{}};
+        std::thread th([&] { eng.value().run(); });
+        Output first = collect(*eng.value().submit(greedy(prompt, 32)));
+        Output second = collect(*eng.value().submit(greedy(prompt2, 24)));
+        eng.value().stop();
+        th.join();
+        return std::pair{first, second};
+    };
+
+    const auto [ref1, ref2] = run_with(base_opt, nullptr);
+    const auto [df1, df2] = run_with(dflash_opt, &dflash);
+    CHECK(df1.tokens == ref1.tokens);
+    CHECK(df2.tokens == ref2.tokens);
+    CHECK(df2.finish.cached_tokens == ref2.finish.cached_tokens);
+    CHECK(df2.finish.cached_tokens > 0);
+
+    // Misuse fails at startup, before any allocation.
+    {
+        const auto eng = am::Engine::create(target, dflash_opt, nullptr);
+        REQUIRE(!eng);
+        CHECK(eng.error().message.find("needs --draft-model") != std::string::npos);
+    }
+    {
+        const auto eng = am::Engine::create(target, base_opt, &dflash);
+        REQUIRE(!eng);
+        CHECK(eng.error().message.find("only valid with --spec dflash") != std::string::npos);
+    }
+    {
+        TinyDraft bad = tiny;
+        bad.target_layers = {1, 4}; // the target has blocks 0..3
+        const std::string path = bad.write(dir, "dflash_bad_layer.gguf");
+        const std::vector<std::string> paths{path};
+        am::GgufModel bad_model = must(am::GgufModel::open(paths));
+        const auto eng = am::Engine::create(target, dflash_opt, &bad_model);
+        REQUIRE(!eng);
+        CHECK(eng.error().message.find("outside the target's") != std::string::npos);
+    }
+    {
+        TinyDraft bad = tiny;
+        bad.tokens.resize(TinyDraft::n_vocab);
+        for (int i = 0; i < TinyDraft::n_vocab; ++i)
+            bad.tokens[size_t(i)] = "t" + std::to_string(i);
+        bad.tokens[7] = "not-the-target-token";
+        const std::string path = bad.write(dir, "dflash_bad_vocab.gguf");
+        const std::vector<std::string> paths{path};
+        am::GgufModel bad_model = must(am::GgufModel::open(paths));
+        const auto eng = am::Engine::create(target, dflash_opt, &bad_model);
+        REQUIRE(!eng);
+        CHECK(eng.error().message.find("tokenizer differs") != std::string::npos);
+    }
 }
 
 TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {

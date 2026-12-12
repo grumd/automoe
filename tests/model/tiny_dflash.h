@@ -2,9 +2,14 @@
 
 // A tiny synthetic DFlash2 draft GGUF: 2 blocks, 2 target taps, small widths. Tests adjust the fields before
 // write(). Test code only.
+#include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
+#include "gguf/gguf.h"
 
 #include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -14,12 +19,17 @@
 
 namespace am::test {
 
-struct TinyDflash {
-    static constexpr int n_layer = 2, n_embd = 64, n_ff = 128;
-    static constexpr int n_head = 2, n_head_kv = 1, head_dim = 16;
+// The parameterized widths let the engine test match the 256-wide forward tiny target while keeping every quantized
+// matmul's n_in a multiple of 256 (MMQ_ITER_K).
+template <int NEmbd = 64, int NHead = 2, int NHeadDim = 16, int NFf = 128>
+struct TinyDflashT {
+    static constexpr int n_layer = 2, n_embd = NEmbd, n_ff = NFf;
+    static constexpr int n_head = NHead, n_head_kv = 1, head_dim = NHeadDim;
     static constexpr int rank = 32, top_k = 4;
-    static constexpr int conv_kernel = 2, conv_group = 8, block_size = 2;
+    static constexpr int conv_kernel = 2, conv_group = 8;
     static constexpr int n_vocab = 32, mask_token = 31, n_ctx = 64, n_swa = 16;
+    int block_size = 2; // 2 rows by default; the engine test asks for the published block of 8
+    std::vector<std::string> tokens; // empty: t0..t31
     static constexpr int q_dim = n_head * head_dim, kv_dim = n_head_kv * head_dim;
     static constexpr int conv_groups = n_embd / conv_group, conv_proj = 2 * conv_kernel * conv_groups;
     static constexpr int tap_dim = n_layer * n_embd;
@@ -80,10 +90,11 @@ struct TinyDflash {
         w.array<uint8_t>(q("attention.sliding_window_pattern"), GgufType::Bool, pattern);
         w.scalar<uint8_t>(q("attention.causal"), GgufType::Bool, causal ? 1 : 0);
 
-        std::vector<std::string> tokens;
-        for (int i = 0; i < n_vocab; ++i)
-            tokens.push_back("t" + std::to_string(i));
-        w.str_array("tokenizer.ggml.tokens", tokens);
+        std::vector<std::string> vocab = tokens;
+        if (vocab.empty())
+            for (int i = 0; i < n_vocab; ++i)
+                vocab.push_back("t" + std::to_string(i));
+        w.str_array("tokenizer.ggml.tokens", vocab);
         u32("tokenizer.ggml.mask_token_id", mask_token);
 
         for (const auto& [k, v] : ints)
@@ -135,6 +146,42 @@ struct TinyDflash {
         writer().write(path);
         return path;
     }
+
+    // The pattern bytes make F32 norms and Q8_0 scales non-finite; rewrite them small and finite so a forward runs
+    // (the load-only tests do not care either way).
+    std::string write_finite(const TempDir& dir, std::string_view name = "dflash.gguf") const {
+        const std::string path = write(dir, name);
+        std::ifstream in(path, std::ios::binary);
+        std::vector<char> buf{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        auto* file_base = reinterpret_cast<std::byte*>(buf.data());
+        const std::vector<std::string> paths{path};
+        const am::GgufModel m = must(am::GgufModel::open(paths));
+        for (const am::TensorInfo& ti : m.tensors()) {
+            std::byte* dst = file_base + ti.file_offset;
+            if (ti.type == am::QuantType::F32) {
+                auto* p = reinterpret_cast<float*>(dst);
+                const size_t n = ti.bytes / sizeof(float);
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = 0.02f * float(int((i * 13 + ti.file_offset) % 17) - 8);
+                    p[i] = (ti.name.find("norm") != std::string::npos) ? (1.0f + v) : v;
+                }
+            } else if (ti.type == am::QuantType::Q8_0) {
+                const size_t n_blocks = ti.bytes / 34;
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    std::byte* blk = dst + b * 34;
+                    const uint16_t scale = 0x1c00; // ~0.0039
+                    std::memcpy(blk, &scale, 2);
+                    for (size_t j = 0; j < 32; ++j)
+                        blk[2 + j] = std::byte(int8_t(int((b * 7 + j * 5 + ti.file_offset) % 11) - 5));
+                }
+            }
+        }
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+        return path;
+    }
 };
+
+using TinyDflash = TinyDflashT<>;
 
 } // namespace am::test

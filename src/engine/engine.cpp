@@ -11,6 +11,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "model/dflash_draft.h"
 #include "model/mtp_draft.h"
 #include "model/qwen4.h"
 #include "model/vision/vision.h"
@@ -101,6 +102,14 @@ constexpr int kPrefillPipelineMinTokens = 1024;
 // a pool (the cost of a needless pool is sleeping threads; the cost of a missing one is a GPU-only engine).
 constexpr size_t kEstSplitGraphReserveBytes = size_t(512) << 20;
 
+// A draft round's candidate distribution, in the shape the verify path stages: [n_tokens, n_cand] host rows.
+struct ProposalCandidates {
+    int n_tokens = 0;
+    const int32_t* cand_ids = nullptr;
+    const float* cand_q = nullptr;
+    int n_cand = 0;
+};
+
 // Per-request speed reports: decode every 5 s, prefill at every chunk boundary.
 constexpr int64_t kDecodeReportNs = 5'000'000'000;
 // UTF-8 plus-minus, so the source stays ASCII.
@@ -186,17 +195,23 @@ struct Sequence {
     int64_t tip = 0;       // the turn edge T; a snapshot there when T > P
     int tip_slot = -1;     // the snapshot at T, from the prefill chunk containing T until finish
     bool tip_written = false;
-    // Speculative decoding.
+    // Speculative decoding and DFlash2.
     SuffixDrafter drafter;
-    int mtp_slot = -1; // this sequence's MtpDraft chain, -1 when MTP is off
+    int mtp_slot = -1;    // this sequence's MtpDraft chain, -1 when MTP is off
+    int dflash_slot = -1; // this sequence's DFlash2 draft ring, -1 when DFlash is off
     // Speculation, per request (logged at finish; the engine keeps the session totals).
     uint64_t spec_rounds = 0;
     uint64_t spec_plain = 0;
     uint64_t spec_ngram = 0;
     uint64_t spec_drafted = 0;
     uint64_t spec_accepted = 0;
-    uint64_t spec_mtp_rounds = 0;   // rounds whose drafts came from the MTP chain
-    // Rounds accepting draft position i (prefix-inclusive): the MTP chain's acceptance per position, for the logs.
+    uint64_t spec_mtp_rounds = 0;    // rounds whose drafts came from the MTP chain
+    uint64_t spec_dflash_rounds = 0; // rounds whose drafts came from the DFlash2 draft
+    uint64_t spec_dflash_gated = 0;  // dflash drafts dropped by --spec-dflash-p-min
+    double spec_dflash_block_ms = 0; // the draft block forward, summed over calls
+    double spec_dflash_selector_ms = 0;
+    double spec_dflash_verify_ms = 0; // the target verify steps a dflash round took
+    // Rounds accepting draft position i (prefix-inclusive): the draft chain's acceptance per position, for the logs.
     std::array<uint64_t, kMaxNgramDraft> spec_acc_pos{};
     uint64_t spec_mtp_ready_miss = 0; // n-gram had no window and the MTP chain was not ready
     uint64_t spec_mtp_fail = 0;       // n-gram had no window, the MTP draft call failed
@@ -225,19 +240,20 @@ void log_prefill(const Sequence& s) {
              s.n_done - s.cached_tokens, s.n_prompt - s.cached_tokens, s.cached_tokens, s.prefill_speed.ms / 1000.0);
 }
 
-// The MTP chain's acceptance per draft position, "68%/31%/12%" down to its deepest accepted one. Empty when the
-// request never drafted with MTP, so the n-gram-only and spec-off runs are unchanged.
+// The draft chain's acceptance per draft position, "68%/31%/12%" down to its deepest accepted one. Empty when the
+// request never drafted, so the n-gram-only and spec-off runs are unchanged.
 std::string spec_accept_text(const Sequence& s) {
-    if (s.spec_mtp_rounds == 0)
+    if (s.spec_mtp_rounds == 0 && s.spec_dflash_rounds == 0)
         return {};
-    std::string out = "mtp accept ";
+    const uint64_t rounds = s.spec_dflash_rounds > 0 ? s.spec_dflash_rounds : s.spec_mtp_rounds;
+    std::string out = s.spec_dflash_rounds > 0 ? "dflash accept " : "mtp accept ";
     for (size_t i = 0; i < s.spec_acc_pos.size(); ++i) {
         if (i > 0) {
             if (s.spec_acc_pos[i] == 0)
                 break;
             out += '/';
         }
-        out += std::format("{}%", 100 * s.spec_acc_pos[i] / s.spec_mtp_rounds);
+        out += std::format("{}%", 100 * s.spec_acc_pos[i] / rounds);
     }
     return out;
 }
@@ -357,14 +373,23 @@ struct Engine::Impl {
     int mtp_k = 0;
     int ngram_k = 0;             // --spec-ngram-n-max: n-gram drafts per round
     float mtp_p_min = 0.0f;      // drop MTP drafts below this proposal probability
-    int verify_max_w = 1;        // 1 when speculation is off
-    std::optional<MtpDraft> mtp; // the model's MTP draft chains, one per running sequence
+    bool use_dflash = false;     // --spec dflash loaded and enabled
+    int dflash_k = 0;            // --spec-dflash-n-max
+    float dflash_p_min = 0.0f;   // --spec-dflash-p-min
+    DflashConfig dflash_config;
+    std::optional<DflashDraft> dflash_draft; // bound draft weights; the caller's GgufModel must outlive the engine
+    std::optional<DflashModel> dflash;       // rank-0 draft state and forward
+    std::vector<int> free_dflash_slots;      // draft ring slots, one per running sequence
+    int verify_max_w = 1;                   // 1 when speculation is off
+    std::optional<MtpDraft> mtp;            // the model's MTP draft chains, one per running sequence
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
     uint64_t spec_rounds = 0;
     uint64_t spec_drafted = 0;
     uint64_t spec_accepted = 0;
-    uint64_t spec_plain = 0; // rounds that ran as a plain W=1 step while speculation was on
-    uint64_t spec_gated = 0; // MTP drafts dropped by --spec-mtp-p-min
+    uint64_t spec_plain = 0;        // rounds that ran as a plain W=1 step while speculation was on
+    uint64_t spec_gated = 0;        // MTP drafts dropped by --spec-mtp-p-min
+    uint64_t spec_dflash_rounds = 0; // DFlash2 rounds (also counted in spec_rounds)
+    uint64_t spec_dflash_gated = 0;  // DFlash2 proposals dropped by --spec-dflash-p-min
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
@@ -495,10 +520,13 @@ struct Engine::Impl {
     }
     StepLimits decode_limits(int max_seqs, int max_context) const {
         const int max_tok = std::max(max_seqs, verify_max_w);
+        // The draft block always projects its whole 8-row block through the target's LM head, even when fewer rows
+        // are proposed, so the fixed logits rows cover the block size too.
+        const int logit_rows = std::max(max_tok, use_dflash ? dflash_config.block_size : 0);
         return {.max_tokens = max_tok,
                 .max_seqs = max_seqs,
                 .max_context = max_context,
-                .max_logit_rows = max_tok,
+                .max_logit_rows = logit_rows,
                 .page_tokens = kPageTokens};
     }
     StepLimits prefill_limits(int max_tokens, int max_context) const {
@@ -569,9 +597,12 @@ struct Engine::Impl {
     Status enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump, const ModelRuntime& rt);
     Status enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt);
     Status capture_decode_graphs(int max_context);
-    Result<int> run_verify_step(Sequence& s, std::span<const int32_t> drafts, const MtpDraft::Proposal* proposal,
+    Result<int> run_verify_step(Sequence& s, std::span<const int32_t> drafts, const ProposalCandidates* proposal,
                                 double& out_ms);
     void spec_decode_single(Sequence& s);
+    // Injects one served target step's taps into the sequence's draft ring (rank 0).
+    Status dflash_after_step(Sequence& s, int64_t pos0, int n, int64_t first_row);
+    void release_dflash_slot(Sequence& s);
     Status drain_ple_ahead();
     void cancel_ple_ahead();
     void start_ple_ahead(const NextPleAhead& next);
@@ -702,7 +733,7 @@ Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const Mode
         }
         kernels::speculative_accept(logits, 1, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
                                     spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
-                                    sample_ws_bytes, rk.stream->get());
+                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/use_dflash);
         rk.states->commit(spec_slot_dev, spec_n_acc_dev, 1, W, *rk.verify_scratch, *rk.stream);
         gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, sizeof(int32_t), *rk.stream);
     }
@@ -1041,7 +1072,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
     }
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
-        const int W = use_mtp ? (mtp_k + 1) : 2;
+        const int W = use_mtp ? (mtp_k + 1) : (use_dflash ? dflash_k + 1 : 2);
         std::vector<int32_t> wtoks(size_t(W), 0);
         StepPlan vp;
         vp.tokens = wtoks;
@@ -1070,7 +1101,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
             (void)sh;
         }
         const StepShape vsh = verify_shape(W, max_context);
-        if (use_graphs && use_mtp && !r0().verify_graphs.empty()) {
+        if (use_graphs && (use_mtp || use_dflash) && !r0().verify_graphs.empty()) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
                 rk.verify_graphs[size_t(W - 2)][0].launch(*rk.stream, 1);
@@ -1656,11 +1687,21 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     const uint64_t req_rounds = s.spec_rounds + s.spec_plain;
     if (req_rounds > 0) {
         const double pct = s.spec_drafted > 0 ? 100.0 * double(s.spec_accepted) / double(s.spec_drafted) : 0.0;
+        std::string extra;
+        if (s.spec_dflash_rounds > 0) {
+            const double rounds = double(s.spec_dflash_rounds);
+            extra = std::format("; dflash rounds {}, gated {}, block {:.2f} ms, selector {:.2f} ms, "
+                                "verify {:.2f} ms/round",
+                                s.spec_dflash_rounds, s.spec_dflash_gated, s.spec_dflash_block_ms / rounds,
+                                s.spec_dflash_selector_ms / rounds, s.spec_dflash_verify_ms / rounds);
+        } else {
+            extra = std::format("; mtp misses: ready {}, fail {}, gated {}", s.spec_mtp_ready_miss, s.spec_mtp_fail,
+                                s.spec_mtp_gated);
+        }
         log_info("req {}: speculate {} rounds ({} plain, {} n-gram), {} drafts, {} accepted ({:.1f}%), "
-                 "{:.2f} tokens/round; mtp misses: ready {}, fail {}, gated {}",
+                 "{:.2f} tokens/round{}",
                  s.id, req_rounds, s.spec_plain, s.spec_ngram, s.spec_drafted, s.spec_accepted, pct,
-                 double(req_rounds + s.spec_accepted) / double(req_rounds), s.spec_mtp_ready_miss, s.spec_mtp_fail,
-                 s.spec_mtp_gated);
+                 double(req_rounds + s.spec_accepted) / double(req_rounds), extra);
     }
     // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
     size_t own_from = size_t(s.cached_tokens / kPageTokens);
@@ -1713,6 +1754,7 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         mtp->release(s.mtp_slot);
         s.mtp_slot = -1;
     }
+    release_dflash_slot(s);
     release_images(s);
     s.done = true;
 }
@@ -1875,10 +1917,21 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
         s.drafter.append(s.tokens);
     if (use_mtp && s.cache_this_request)
         s.mtp_slot = mtp->acquire(hit.tokens);
+    if (use_dflash && s.cache_this_request && !free_dflash_slots.empty()) {
+        // A prefix-cache hit starts the ring cold at P: the first after_step's gap sets valid_from = P. There are no
+        // draft KV snapshots, so the output stays exact and only the acceptance is lower.
+        s.dflash_slot = free_dflash_slots.back();
+        free_dflash_slots.pop_back();
+        gpu::set_device(device);
+        if (Status st = dflash->reset_slot(s.dflash_slot, r0().stream->get()); !st) {
+            log_warn("engine: DFlash slot reset failed: {}", st.error().message);
+            release_dflash_slot(s);
+        }
+    }
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
-    if (!s.image_slices.empty() && (use_mtp || use_ngram))
-        log_info("req {}: MTP and n-gram are off for this image request (position table)", s.id);
+    if (!s.image_slices.empty() && (use_mtp || use_ngram || use_dflash))
+        log_info("req {}: speculation is off for this image request (position table)", s.id);
     running.push_back(std::move(s));
 }
 
@@ -1986,6 +2039,13 @@ void Engine::Impl::prefill_step(Sequence& s) {
         finish(s, FinishReason::Error, ids.error().message);
         return;
     }
+    if (use_dflash) {
+        // The tap scratch keeps the step's last min(T, window) rows at row 0; both eager and pipelined prefill use
+        // that convention.
+        const int keep = std::min(n, dflash_config.n_swa);
+        if (Status st = dflash_after_step(s, start + n - keep, keep, 0); !st)
+            log_warn("engine: DFlash tap injection after prefill failed: {}", st.error().message);
+    }
     if (last && !logit_dump.empty() && last_logits != nullptr) {
         std::vector<float> row(static_cast<size_t>(n_vocab));
         gpu::copy_async(row.data(), last_logits, row.size() * sizeof(float), *r0().stream);
@@ -2020,7 +2080,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
 }
 
 Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> drafts,
-                                          const MtpDraft::Proposal* proposal, double& out_ms) {
+                                          const ProposalCandidates* proposal, double& out_ms) {
     const int W = int(drafts.size()) + 1;
     const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
     step_tokens.clear();
@@ -2076,10 +2136,10 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     std::copy(drafts.begin(), drafts.end(), spec_drafts_host);
     spec_slot_host[0] = s.slot;
     if (proposal != nullptr) {
-        if (int(proposal->tokens.size()) != W - 1 || proposal->cand_ids == nullptr || proposal->cand_q == nullptr ||
+        if (proposal->n_tokens != W - 1 || proposal->cand_ids == nullptr || proposal->cand_q == nullptr ||
             proposal->n_cand != n_cand) {
-            return make_error("engine: MTP proposal shape ({}, {} candidates) != verify width {} with {}",
-                              proposal->tokens.size(), proposal->n_cand, W, n_cand);
+            return make_error("engine: proposal shape ({}, {} candidates) != verify width {} with {}",
+                              proposal->n_tokens, proposal->n_cand, W, n_cand);
         }
         std::copy(proposal->cand_ids, proposal->cand_ids + size_t(W - 1) * size_t(n_cand), spec_cand_ids_host);
         std::copy(proposal->cand_q, proposal->cand_q + size_t(W - 1) * size_t(n_cand), spec_cand_q_host);
@@ -2138,6 +2198,10 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     AM_CHECK(ple_io);
 
     const int L = std::clamp(spec_n_acc_host[0], 1, W);
+    // Only the committed prefix of the window enters the draft ring: the rejected draft rows were injected by the
+    // target's forward but must never be draft context.
+    if (Status st = dflash_after_step(s, s.n_done, L, 0); !st)
+        log_warn("engine: DFlash tap injection after verify failed: {}", st.error().message);
     if (ranks.size() == 2) {
         Rank& r1 = ranks[1];
         gpu::set_device(r1.device);
@@ -2157,6 +2221,20 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         }
     }
     return L;
+}
+
+Status Engine::Impl::dflash_after_step(Sequence& s, int64_t pos0, int n, int64_t first_row) {
+    if (!use_dflash || s.dflash_slot < 0 || n <= 0)
+        return {};
+    gpu::set_device(device);
+    return dflash->after_step(s.dflash_slot, pos0, n, first_row, r0().model->dflash_taps(), r0().stream->get());
+}
+
+void Engine::Impl::release_dflash_slot(Sequence& s) {
+    if (s.dflash_slot >= 0) {
+        free_dflash_slots.push_back(s.dflash_slot);
+        s.dflash_slot = -1;
+    }
 }
 
 void Engine::Impl::spec_decode_single(Sequence& s) {
@@ -2183,7 +2261,12 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     if (use_mtp && s.mtp_slot >= 0)
         mtp_rts = mtp_runtimes();
     MtpDraft::Proposal proposal;
-    const MtpDraft::Proposal* proposal_ptr = nullptr;
+    ProposalCandidates proposal_view;
+    const ProposalCandidates* proposal_ptr = nullptr;
+    bool from_dflash = false;
+    // DFlash rows the verify path stages: one slot per proposal row, padded to the verify candidate width.
+    std::vector<int32_t> dflash_cand_ids;
+    std::vector<float> dflash_cand_q;
     if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && max_k >= 1) {
         if (!mtp->ready(s.mtp_slot)) {
             ++s.spec_mtp_ready_miss;
@@ -2196,10 +2279,43 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                     spec_gated += uint64_t(proposal.gated);
                     if (proposal.tokens.empty())
                         ++s.spec_mtp_gated;
-                    proposal_ptr = &proposal;
+                    proposal_view = {int(proposal.tokens.size()), proposal.cand_ids, proposal.cand_q, proposal.n_cand};
+                    proposal_ptr = &proposal_view;
                 } else {
                     ++s.spec_mtp_fail;
                 }
+            }
+        }
+    }
+    if (drafts.empty() && use_dflash && s.dflash_slot >= 0 && max_k >= 1) {
+        const int dk = std::min({dflash_k, max_k, dflash_config.block_size - 1});
+        if (grow_pages(s, s.n_done + dk + 1)) {
+            DflashProposal dp;
+            gpu::set_device(device);
+            const Status st = dflash->draft(s.dflash_slot, s.n_done, s.tokens[size_t(s.n_done)], dk, sampling_of(s),
+                                            dflash_p_min, dp, r0().stream->get());
+            s.spec_dflash_block_ms += dflash->timing().block_ms;
+            s.spec_dflash_selector_ms += dflash->timing().selector_ms;
+            if (!st) {
+                log_warn("engine: DFlash draft failed: {}", st.error().message);
+            } else if (dp.tokens.empty()) {
+                ++spec_dflash_gated;
+                ++s.spec_dflash_gated;
+            } else {
+                drafts = dp.tokens;
+                from_dflash = true;
+                const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
+                const int top_k = int(dp.cand_ids.size() / dp.tokens.size());
+                dflash_cand_ids.assign(size_t(drafts.size()) * size_t(n_cand), -1);
+                dflash_cand_q.assign(size_t(drafts.size()) * size_t(n_cand), 0.0f);
+                for (size_t j = 0; j < drafts.size(); ++j)
+                    for (int c = 0; c < top_k && c < n_cand; ++c) {
+                        dflash_cand_ids[j * size_t(n_cand) + size_t(c)] =
+                            dp.cand_ids[j * size_t(top_k) + size_t(c)];
+                        dflash_cand_q[j * size_t(n_cand) + size_t(c)] = dp.cand_q[j * size_t(top_k) + size_t(c)];
+                    }
+                proposal_view = {int(drafts.size()), dflash_cand_ids.data(), dflash_cand_q.data(), n_cand};
+                proposal_ptr = &proposal_view;
             }
         }
     }
@@ -2226,6 +2342,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
             finish(s, FinishReason::Error, ids.error().message);
             return;
         }
+        if (Status st = dflash_after_step(s, s.n_done, 1, 0); !st)
+            log_warn("engine: DFlash tap injection after decode failed: {}", st.error().message);
         if (use_mtp && s.mtp_slot >= 0) {
             if (use_ngram && mtp->ready(s.mtp_slot)) {
                 const Status synced =
@@ -2279,8 +2397,14 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     ++s.spec_rounds;
     s.spec_drafted += uint64_t(W - 1);
     s.spec_accepted += uint64_t(L - 1);
-    if (!from_ngram) {
+    if (from_dflash) {
+        ++spec_dflash_rounds;
+        ++s.spec_dflash_rounds;
+        s.spec_dflash_verify_ms += verify_ms;
+    } else if (!from_ngram) {
         ++s.spec_mtp_rounds;
+    }
+    if (from_dflash || !from_ngram) {
         for (int i = 0; i < L - 1 && i < int(s.spec_acc_pos.size()); ++i)
             ++s.spec_acc_pos[size_t(i)];
     }
@@ -2368,6 +2492,11 @@ void Engine::Impl::decode_step() {
         return;
     }
     const double step_ms = step_sw.elapsed_ms();
+    // The tap scratch holds one row per step token in plan order; each sequence's row is its batch index.
+    for (size_t i = 0; i < batch.size(); ++i) {
+        if (Status st = dflash_after_step(*batch[i], batch[i]->n_done, 1, int64_t(i)); !st)
+            log_warn("engine: DFlash tap injection after decode failed: {}", st.error().message);
+    }
     for (size_t i = 0; i < batch.size(); ++i) {
         note_decode(*batch[i], 1, step_ms);
         ++batch[i]->n_done;
@@ -2412,12 +2541,22 @@ void Engine::Impl::finish_all(const std::string& error) {
     queue.clear();
 }
 
-Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options) {
+Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options, const GgufModel* dflash_gguf) {
     const EngineOptions& o = options;
     if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
         o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
         return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
                           o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
+    if (o.spec_dflash && dflash_gguf == nullptr)
+        return make_error("--spec dflash needs --draft-model PATH");
+    if (!o.spec_dflash && dflash_gguf != nullptr)
+        return make_error("--draft-model is only valid with --spec dflash");
+    if (o.spec_dflash && (o.spec_mtp || o.spec_ngram))
+        return make_error("--spec dflash cannot be combined with mtp or ngram");
+    if (o.spec_dflash_n_max < 1 || o.spec_dflash_n_max > 7)
+        return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", o.spec_dflash_n_max);
+    if (o.spec_dflash_p_min < 0.0f || o.spec_dflash_p_min > 1.0f)
+        return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", o.spec_dflash_p_min);
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
     const std::vector<int> devs = o.devices.empty() ? std::vector<int>{o.device} : o.devices;
     if (devs.empty() || devs.size() > 2)
@@ -2505,9 +2644,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     // Speculation is opt-in (--spec). Dumps are per-step, so they disable it; warn rather than surprise.
     const bool want_mtp = o.spec_mtp;
     const bool want_ngram = o.spec_ngram;
-    if (!o.dump_dir.empty() && (want_mtp || want_ngram))
+    const bool want_dflash = o.spec_dflash;
+    if (!o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash))
         log_warn("speculative decoding is disabled while --debug dump is on (dumps are per-step)");
-    const bool spec = o.dump_dir.empty() && (want_mtp || want_ngram);
+    const bool spec = o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash);
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
@@ -2528,7 +2668,45 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
     m.mtp_p_min = o.spec_mtp_p_min;
     m.ngram_k = m.use_ngram ? std::clamp(o.spec_ngram_n_max, 1, kMaxNgramDraft) : 0;
-    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1});
+    if (spec && want_dflash) {
+        // The draft is its own GGUF: load it after the target, validate it against the target's tables,
+        // then enable the target taps it consumes. Tap scratch joins dense_bytes(), so this happens before reserve.
+        AM_TRY(DflashDraft loaded, DflashDraft::load(*dflash_gguf));
+        const DflashConfig dc = loaded.config();
+        if (dc.n_embd != c.n_embd)
+            return make_error("--draft-model: the draft's embedding width {} differs from the target's {}", dc.n_embd,
+                              c.n_embd);
+        if (dc.n_vocab != m.n_vocab)
+            return make_error("--draft-model: the draft vocabulary {} differs from the target's {}", dc.n_vocab,
+                              m.n_vocab);
+        for (int layer : dc.target_layers)
+            if (layer >= c.n_layer)
+                return make_error("--draft-model: target tap {} is outside the target's {} blocks", layer, c.n_layer);
+        if (dc.selector_top_k > kernels::kDraftCandidates)
+            return make_error("--draft-model: selector top-k {} exceeds the {}-candidate verify staging", dc.selector_top_k,
+                              kernels::kDraftCandidates);
+        AM_TRY(std::vector<std::string> target_tokens, model.strs("tokenizer.ggml.tokens"));
+        AM_TRY(std::vector<std::string> draft_tokens, dflash_gguf->strs("tokenizer.ggml.tokens"));
+        if (target_tokens != draft_tokens) {
+            size_t at = 0;
+            while (at < target_tokens.size() && at < draft_tokens.size() && target_tokens[at] == draft_tokens[at])
+                ++at;
+            return make_error("--draft-model: the draft tokenizer differs from the target's ({} vs {} tokens, first "
+                              "difference at {})",
+                              draft_tokens.size(), target_tokens.size(), at);
+        }
+        AM_CHECK(m.r0().model->enable_dflash_taps(dc.target_layers, dc.n_swa));
+        m.use_dflash = true;
+        m.dflash_k = o.spec_dflash_n_max;
+        m.dflash_p_min = o.spec_dflash_p_min;
+        m.dflash_config = dc;
+        m.dflash_draft.emplace(std::move(loaded));
+        log_info("dflash: {} blocks, {} taps, block {} (mask {}), selector top-k {}, window {}; p_min {:.2f}, k {}",
+                 dc.n_layer, dc.target_layers.size(), dc.block_size, dc.mask_token, dc.selector_top_k, dc.n_swa,
+                 m.dflash_p_min, m.dflash_k);
+    }
+    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
+                               m.use_dflash ? m.dflash_k + 1 : 1});
     m.draft_policy = DraftPolicy(m.verify_max_w);
     if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
@@ -2570,7 +2748,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
         // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
         const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(c.n_embd);
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems));
+        // The draft head's fixed rank 0 -> rank 1 hidden slot is 8 x n_embd; only rank 0 runs the draft block.
+        const int64_t hidden_elems = m.use_dflash ? int64_t(m.dflash_config.block_size) * int64_t(c.n_embd) : 0;
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, hidden_elems));
         m.tp.emplace(std::move(comm));
         if (split) {
             AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
@@ -2606,6 +2786,25 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
 
     // Decide KV RAM tier: in auto mode, enable only when full VRAM KV cannot fit the target context
     // (explicit --max-context, or 256k tokens in auto mode) alongside the expert cache floor and fixed overhead.
+    if (m.use_dflash) {
+        // The draft's weights, ring and scratch are fixed VRAM on rank 0, allocated before the pool and before the
+        // sequence-cap fit test so both see the cost. It is sized for the configured cap; a lowered cap just leaves
+        // the extra ring slots unused. The tap scratch is already part of dense_bytes().
+        gpu::set_device(m.device);
+        const int inject_rows = std::min(m.dflash_config.n_swa, std::max(1, m.prefill_max_tokens));
+        AM_TRY(DflashModel dm,
+               DflashModel::create(*m.dflash_draft,
+                                   {.device = m.device, .max_seqs = o.max_seqs, .max_inject_rows = inject_rows}));
+        const uint64_t weights = dm.weight_bytes();
+        const uint64_t ring = dm.ring_bytes();
+        const uint64_t scratch = dm.scratch_bytes();
+        plan.dflash = weights + ring + scratch;
+        m.dflash.emplace(std::move(dm));
+        log_info("dflash: fixed {:.1f} MiB on GPU {} (weights {:.1f}, ring {:.1f} for up to {} sequences, scratch "
+                 "{:.1f}); target taps {:.1f} MiB in dense; the elastic pool and sequence cap are sized after both",
+                 mib(int64_t(plan.dflash)), m.device, mib(int64_t(weights)), mib(int64_t(ring)), o.max_seqs,
+                 mib(int64_t(scratch)), mib(int64_t(m.r0().model->dflash_bytes())));
+    }
     constexpr int kKvTierCacheBlocks = 4096; // 16,384 tokens/layer in fixed VRAM block cache
     const int64_t left_after_dense = engine_budget - used();
     AM_TRY(const uint64_t avail_ram_now, available_ram_bytes());
@@ -2666,6 +2865,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                           "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
                           mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
+    m.free_dflash_slots.resize(size_t(cap));
+    for (int i = 0; i < cap; ++i)
+        m.free_dflash_slots[size_t(i)] = cap - 1 - i; // pop_back hands out 0, 1, ...
     const int decode_max_tok = std::max(cap, m.verify_max_w);
     // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
     const int seq_slots = o.prefix_cache ? 2 : 1;
@@ -3076,6 +3278,17 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         if (m.cpu_pools[r])
             AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
     }
+    if (m.use_dflash) {
+        // The draft's selector reads the target's fixed logits buffer and TP gather, so the head is bound once the
+        // permanent model is reserved and the communicator has rank 0's logits address.
+        ModelRuntime head_rt = m.runtime(0);
+        Qwen4* peer = m.ranks.size() > 1 ? &*m.ranks[1].model : nullptr;
+        ModelRuntime peer_rt = m.ranks.size() > 1 ? m.runtime(1) : ModelRuntime{};
+        cudaStream_t peer_stream = m.ranks.size() > 1 ? m.ranks[1].stream->get() : nullptr;
+        AM_TRY(DflashHead head, DflashHead::create(*m.ranks[0].model, head_rt, m.dflash_config.block_size, m.n_vocab,
+                                                   peer, peer_rt, peer_stream, m.device));
+        m.dflash->set_head(std::move(head));
+    }
 
     // One line per rank: store, cache bound at the target context, residency, pool and why, cores.
     for (size_t r = 0; r < m.ranks.size(); ++r) {
@@ -3217,7 +3430,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.cache = m.r0().moe->cache_bytes();
     plan.cache_mapped = m.r0().moe->mapped_cache_bytes();
     const int64_t used_final = used();
-    plan.unaccounted = used_final - int64_t(plan.dense + plan.elastic_pool + plan.workspace + plan.graphs);
+    plan.unaccounted =
+        used_final - int64_t(plan.dense + plan.dflash + plan.elastic_pool + plan.workspace + plan.graphs);
     plan.left = engine_budget - used_final;
     m.record_snapshot();
 
@@ -3231,9 +3445,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  m.has_cpu_pools() ? "plain + CPU-split" : "plain");
     else
         log_info("engine: decode eager ({})", o.decode_graphs ? "dump syncs in-step" : "--debug graphs=off");
-    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, workspace {:.0f} MiB, graphs {:.0f} MiB",
-             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), mib(int64_t(plan.workspace)),
-             mib(int64_t(plan.graphs)));
+    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, dflash {:.2f} GiB (rank 0), workspace {:.0f} "
+             "MiB, graphs {:.0f} MiB",
+             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), gib(int64_t(plan.dflash)),
+             mib(int64_t(plan.workspace)), mib(int64_t(plan.graphs)));
     if (plan.vision > 0)
         log_info("memory plan: vision headroom {:.0f} MiB for image embedding buffers", mib(int64_t(plan.vision)));
     log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} x {} MiB, sized after {:.0f} ms warm-up): KV {:.2f} GiB "
@@ -3256,10 +3471,12 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         log_info("prefix cache: off (--debug prefix-cache=off)");
     }
     if (m.verify_max_w > 1) {
-        log_info("speculative decoding: MTP {}, n-gram {}, W={}, scratch {:.0f} MiB/GPU",
+        log_info("speculative decoding: MTP {}, n-gram {}, dflash {}, W={}, scratch {:.0f} MiB/GPU",
                  m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
-                 m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"), m.verify_max_w,
-                 mib(int64_t(verify_scratch_bytes)));
+                 m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"),
+                 m.use_dflash ? std::format("on (k={}, p_min={:.2f}, rank 0)", m.dflash_k, m.dflash_p_min)
+                              : std::string("off"),
+                 m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");
     }
@@ -3483,6 +3700,9 @@ void Engine::run() {
     }
     if (m.spec_gated > 0)
         log_info("speculative decoding: {} drafts dropped below --spec-mtp-p-min {:.2f}", m.spec_gated, m.mtp_p_min);
+    if (m.spec_dflash_rounds > 0)
+        log_info("dflash: {} rounds, {} proposals dropped below --spec-dflash-p-min {:.2f}", m.spec_dflash_rounds,
+                 m.spec_dflash_gated, m.dflash_p_min);
     m.finish_all("engine stopped");
 }
 

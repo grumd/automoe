@@ -372,10 +372,6 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
     std::iota(target_pages.begin(), target_pages.end(), 0);
 
     const char* target_prompts[] = {"short", "2k", "8k"};
-    // The target's own taps track llama.cpp's `layer_inp` within the target's text-path divergence (the same
-    // cumulative rounding layer_parity bounds at 0.2 on the logits); the reduction itself is checked bit-exactly
-    // against our own l_last below.
-    const double kTapBound = 0.2;
     struct TargetTaps {
         std::vector<float> taps; // [rows][5][n_embd]
         int64_t tokens = 0;      // the rows the target actually ran
@@ -412,18 +408,10 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         gpu::copy_async(taps.data(), target.dflash_taps(), taps.size() * sizeof(float), stream);
         stream.sync();
         captured[prompt] = TargetTaps{taps, used, ref_row0, n_keep};
-        double worst_tap = 0.0;
-        for (size_t k = 0; k < tap_layers.size(); ++k) {
-            const std::string name = "layer_inp-" + std::to_string(tap_layers[k]);
-            const std::vector<float> ref = dump.read_f32(name);
-            REQUIRE(ref.size() == size_t(T * target_n_embd));
-            const Metrics m =
-                compare_tap(taps.data(), int64_t(tap_row), int64_t(k), ref, ref_row0, n_keep, target_n_embd);
-            worst_tap = std::max(worst_tap, m.rel_rms);
-            MESSAGE(prompt, " ", name, ": rel-RMS ", m.rel_rms);
-            CHECK_MESSAGE(m.rel_rms <= kTapBound, prompt, " ", name, " rel-RMS ", m.rel_rms);
-        }
-        MESSAGE(prompt, ": taps ", n_keep, " rows from ", ref_row0, "/", T, ", worst rel-RMS ", worst_tap);
+        // The taps are the attention-stage input of each tapped block (after its PLE add, hc norm and gated mix),
+        // the tensor SGLang's Qwen4 path feeds the DFlash2 drafter. llama.cpp's fixture `layer_inp` is the mean
+        // of the residual streams at block input, a different tensor, so the fixture is not compared here.
+        MESSAGE(prompt, ": taps ", n_keep, " rows from ", ref_row0, "/", T);
 
         if (std::string_view(prompt) == "short") {
             const DumpReader dr = must(DumpReader::open(short_dump_dir));
@@ -436,24 +424,12 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
                 std::copy_n(taps.data() + size_t(t) * tap_row, size_t(target_n_embd),
                             t0.data() + size_t(t) * target_n_embd);
             CHECK(compare(dr.read_f32("layer_inp-20").data(), t0.data(), t0.size()).max_abs == 0.0);
-            // Every tap is the fp32 mean of the four residual streams entering that block (our own l_last of the
-            // previous layer), i.e. the fixture's convention, to fp32 reassociation.
+            // Every tap is that block's attention input (our own attn_mix dump), bit for bit.
             for (size_t k = 0; k < tap_layers.size(); ++k) {
-                const std::vector<float> l =
-                    dr.read_f32("l_last-" + std::to_string(tap_layers[k] - 1)); // [n_embd, hc, T]
-                REQUIRE(l.size() == size_t(n_keep) * target_n_embd * target.config().hc_count);
-                std::vector<float> mean(size_t(n_keep * target_n_embd));
-                for (int64_t t = 0; t < n_keep; ++t)
-                    for (int64_t c = 0; c < target_n_embd; ++c) {
-                        double acc = 0.0;
-                        for (int64_t s = 0; s < target.config().hc_count; ++s)
-                            acc += double(l[size_t((t * target.config().hc_count + s) * target_n_embd + c)]);
-                        mean[size_t(t * target_n_embd + c)] = float(acc / target.config().hc_count);
-                    }
-                const Metrics m =
-                    compare_tap(taps.data(), int64_t(tap_row), int64_t(k), mean, 0, n_keep, target_n_embd);
-                CHECK_MESSAGE(m.rel_rms <= 1e-6, "layer_inp-", tap_layers[k], " is not the residual stream mean: ",
-                              m.rel_rms);
+                const std::vector<float> x = dr.read_f32("attn_mix-" + std::to_string(tap_layers[k])); // [n_embd, T]
+                REQUIRE(x.size() == size_t(n_keep) * target_n_embd);
+                const Metrics m = compare_tap(taps.data(), int64_t(tap_row), int64_t(k), x, 0, n_keep, target_n_embd);
+                CHECK_MESSAGE(m.max_abs == 0.0, "tap ", tap_layers[k], " is not the attention input: ", m.max_abs);
             }
         }
         // The shared head against the same fixture: the 8 block embeddings and the target's projection of the

@@ -22,8 +22,11 @@ class DflashHead {
 public:
     // `target` must outlive the head; the target's fixed decode logits buffers must be reserved. `rt` is copied
     // (the engine's runtime() returns by value). `max_tokens` bounds one projection (the draft block's size), and
-    // `draft_vocab` must fit the target's table.
-    static Result<DflashHead> create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab);
+    // `draft_vocab` must fit the target's table. In TP=2, `peer` is rank 1's model with its runtime and stream:
+    // project_logits drives both halves of the sharded LM head (rank 0 first, as Qwen4::project_logits requires).
+    static Result<DflashHead> create(Qwen4& target, ModelRuntime rt, int max_tokens, int64_t draft_vocab,
+                                     Qwen4* peer = nullptr, ModelRuntime peer_rt = {},
+                                     cudaStream_t peer_stream = nullptr, int target_device = -1);
 
     // out[t, :] = token_embd[ids[t], :] dequantized to fp32, [n_tokens, n_embd].
     void embed_tokens(const int32_t* ids, float* out, int n_tokens, cudaStream_t stream) const;
@@ -35,6 +38,10 @@ private:
     Qwen4* target_ = nullptr;
     ModelRuntime rt_{};
     int max_tokens_ = 0;
+    Qwen4* peer_ = nullptr; // rank 1 in TP=2; null otherwise
+    ModelRuntime peer_rt_{};
+    cudaStream_t peer_stream_ = nullptr;
+    int device_ = 0; // rank 0's device, restored after driving the peer
 };
 
 // One draft layer's activations, in the order the block produces them.
