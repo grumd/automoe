@@ -247,9 +247,29 @@ TEST_CASE("a numbered split is opened by its first part") {
         write_parts(1, -1, 6);
         check_fails(open_files({part(0)}), {part(2), "split.no is 1, expected 2"});
     }
-    SUBCASE("a missing part") {
+    SUBCASE("a missing part whose tensors no other file holds fails") {
         write_parts(2, 1, 6);
-        check_fails(open_files({part(0)}), {part(1)});
+        check_fails(open_files({part(0)}), {part(1), "supply the part"});
+    }
+    SUBCASE("a missing part loads when another file holds its tensors") {
+        write_parts(2, 1, 6);
+        GgufWriter fill;
+        fill.tensor("t1.a", QuantType::F32, {8});
+        fill.tensor("t1.b", QuantType::F16, {4, 2});
+        fill.write(dir.file("fill.gguf"));
+        auto r = open_files({part(0), dir.file("fill.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        const GgufModel& m = r.value();
+        REQUIRE(m.files().size() == 3);
+        CHECK(m.files()[0] == part(0));
+        CHECK(m.files()[1] == part(2));
+        CHECK(m.files()[2] == dir.file("fill.gguf"));
+        REQUIRE(m.tensors().size() == 6);
+        CHECK(m.tensor("t0.a")->file_index == 0); // part 0
+        CHECK(m.tensor("t2.a")->file_index == 1); // part 2, the first opened after the gap
+        CHECK(m.tensor("t1.a")->file_index == 2); // from the companion
+        CHECK(m.tensor("t1.b")->type == QuantType::F16);
+        CHECK(m.arch() == "test");
     }
     SUBCASE("a wrong split.tensors.count") {
         write_parts(2, -1, 7);
