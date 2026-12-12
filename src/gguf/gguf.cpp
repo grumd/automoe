@@ -590,16 +590,17 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         for (const TensorInfo& t : impl->tensors)
             if (int(t.file_index) != mmproj_index)
                 ++merged;
-        const auto declared = get_u64(parsed[0].meta, "split.tensors.count");
-        if (declared && merged < declared.value())
-            return make_error("{} is missing, and the other files hold {} of the {} tensors the split declares; "
-                              "supply the part or a file that holds its tensors",
-                              absent, merged, declared.value());
-        if (declared)
+        if (find(parsed[0].meta, "split.tensors.count")) {
+            AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
+            if (merged < declared)
+                return make_error("{} is missing, and the other files hold {} of the {} tensors the split declares; "
+                                  "supply the part or a file that holds its tensors",
+                                  absent, merged, declared);
             log_warn("gguf: {} is missing; the merged model has {} tensors, the split declares {}", absent, merged,
-                     declared.value());
-        else
+                     declared);
+        } else {
             log_warn("gguf: {} is missing; the split declares no tensor count, loading without it", absent);
+        }
     }
 
     // Like llama.cpp, a companion's declared count is only a hint (the engram file declares its model's count).

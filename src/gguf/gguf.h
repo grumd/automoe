@@ -74,9 +74,9 @@ public:
     // comes from the one file that defines general.architecture. Tensor names must be unique across files,
     // except that a companion holding only per_layer_token_embd.weight replaces that tensor of the main file
     // or split set, and an MTP pack companion (its tensors carry .nextn.) replaces the main set's blk tensors
-    // with its own, dropping its token_embd and
-    // output replicas. An mmproj companion (general.type = "mmproj" with a vision encoder) only adds tensors; its
-    // metadata is kept apart and its general.architecture is ignored. At most one may be given.
+    // with its own, dropping its token_embd and output replicas. An mmproj companion (general.type = "mmproj"
+    // with a vision encoder) only adds tensors; its metadata is kept apart and its general.architecture is
+    // ignored. At most one may be given.
     static Result<GgufModel> open(std::span<const std::string> paths);
 
     GgufModel(GgufModel&&) noexcept;
