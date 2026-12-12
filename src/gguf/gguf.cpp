@@ -450,18 +450,43 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     // The main set is one file or the parts of a numbered split; the other paths are companions. A lone
     // "-00001-of-00001" file is not a split set, as in llama.cpp.
     const int n_split = first_split_count(paths[0]);
+    std::vector<std::string> main;
     if (n_split > 1) {
         const std::string_view prefix = std::string_view(paths[0]).substr(0, paths[0].size() - kSplitTail);
         for (int i = 0; i < n_split; ++i)
-            impl->paths.push_back(std::format("{}-{:05}-of-{:05}.gguf", prefix, i + 1, n_split));
+            main.push_back(std::format("{}-{:05}-of-{:05}.gguf", prefix, i + 1, n_split));
     } else {
-        impl->paths.push_back(paths[0]);
+        main.push_back(paths[0]);
+    }
+
+    // A part other than the first may be absent: the last part is often just the PLE table, and a user who
+    // supplies the engram file instead should not have to download it. The tensor count below verifies that
+    // the remaining files still hold everything the split declares.
+    std::vector<int> shard; // the split index of each opened main file
+    std::vector<std::string> missing;
+    std::vector<ParsedFile> parsed;
+    for (size_t i = 0; i < main.size(); ++i) {
+        auto file = MappedFile::open(main[i]);
+        if (!file) {
+            struct stat st{};
+            const bool absent = ::stat(main[i].c_str(), &st) != 0 && errno == ENOENT;
+            if (i == 0 || !absent)
+                return file.error();
+            missing.push_back(main[i]);
+            continue;
+        }
+        shard.push_back(int(i));
+        impl->paths.push_back(main[i]);
+        impl->maps.push_back(std::move(file).value());
+        auto p = parse(impl->maps.back().bytes(), int(impl->paths.size() - 1));
+        if (!p)
+            return make_error("{}: {}", impl->paths.back(), p.error().message);
+        parsed.push_back(std::move(p).value());
     }
     const size_t n_main = impl->paths.size();
     impl->paths.insert(impl->paths.end(), paths.begin() + 1, paths.end());
 
-    std::vector<ParsedFile> parsed;
-    for (size_t i = 0; i < impl->paths.size(); ++i) {
+    for (size_t i = n_main; i < impl->paths.size(); ++i) {
         AM_TRY(MappedFile file, MappedFile::open(impl->paths[i]));
         impl->maps.push_back(std::move(file));
         auto p = parse(impl->maps.back().bytes(), int(i));
@@ -475,23 +500,25 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         auto count = get_u64(parsed[0].meta, "split.count");
         if (!count)
             return make_error("{}: {}", impl->paths[0], count.error().message);
-        if (count.value() != n_main)
+        const size_t expected = n_split > 1 ? size_t(n_split) : n_main;
+        if (count.value() != expected)
             return make_error("{}: split.count is {}, but {} part(s) were opened; open the split by its "
                               "-00001-of-{:05}.gguf part",
-                              impl->paths[0], count.value(), n_main, count.value());
+                              impl->paths[0], count.value(), expected, count.value());
     }
 
     if (n_split > 1) {
-        size_t found = 0;
         for (size_t i = 0; i < n_main; ++i) {
             auto no = get_u64(parsed[i].meta, "split.no");
             if (!no)
                 return make_error("{}: {}", impl->paths[i], no.error().message);
-            if (no.value() != i)
-                return make_error("{}: split.no is {}, expected {}", impl->paths[i], no.value(), i);
-            found += parsed[i].tensors.size();
+            if (no.value() != size_t(shard[i]))
+                return make_error("{}: split.no is {}, expected {}", impl->paths[i], no.value(), shard[i]);
         }
-        if (find(parsed[0].meta, "split.tensors.count")) {
+        if (missing.empty() && find(parsed[0].meta, "split.tensors.count")) {
+            size_t found = 0;
+            for (size_t i = 0; i < n_main; ++i)
+                found += parsed[i].tensors.size();
             AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
             if (declared != found)
                 return make_error("{}: split.tensors.count is {}, but the {} parts hold {} tensors", impl->paths[0],
@@ -550,6 +577,29 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
                 return make_error("tensor '{}' is in both {} and {}", t.name, impl->paths[size_t(old.file_index)],
                                   impl->paths[i]);
             }
+        }
+    }
+
+    // A missing part is tolerated only when the merged model still reaches the split's declared tensor count:
+    // another file must hold what the part held. The mmproj's own tensors do not count towards that total.
+    if (!missing.empty()) {
+        std::string absent;
+        for (const std::string& p : missing)
+            absent += (absent.empty() ? "" : ", ") + p;
+        size_t merged = 0;
+        for (const TensorInfo& t : impl->tensors)
+            if (int(t.file_index) != mmproj_index)
+                ++merged;
+        if (find(parsed[0].meta, "split.tensors.count")) {
+            AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
+            if (merged < declared)
+                return make_error("{} is missing, and the other files hold {} of the {} tensors the split declares; "
+                                  "supply the part or a file that holds its tensors",
+                                  absent, merged, declared);
+            log_warn("gguf: {} is missing; the merged model has {} tensors, the split declares {}", absent, merged,
+                     declared);
+        } else {
+            log_warn("gguf: {} is missing; the split declares no tensor count, loading without it", absent);
         }
     }
 

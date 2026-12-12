@@ -69,12 +69,14 @@ private:
 class GgufModel {
 public:
     // Opens the given files. A path to the first part of a split ("-00001-of-0000N.gguf") pulls in its
-    // siblings; the other paths are companions. Metadata comes from the one file that defines
-    // general.architecture. Tensor names must be unique across files, except that a companion holding only
-    // per_layer_token_embd.weight replaces that tensor of the main file or split set, and an MTP pack companion
-    // (its tensors carry .nextn.) replaces the main set's blk tensors with its own, dropping its token_embd and
-    // output replicas. An mmproj companion (general.type = "mmproj" with a vision encoder) only adds tensors; its
-    // metadata is kept apart and its general.architecture is ignored. At most one may be given.
+    // siblings; the other paths are companions. A sibling other than the first may be absent when another
+    // file holds its tensors: the merged model must still reach the split's declared tensor count. Metadata
+    // comes from the one file that defines general.architecture. Tensor names must be unique across files,
+    // except that a companion holding only per_layer_token_embd.weight replaces that tensor of the main file
+    // or split set, and an MTP pack companion (its tensors carry .nextn.) replaces the main set's blk tensors
+    // with its own, dropping its token_embd and output replicas. An mmproj companion (general.type = "mmproj"
+    // with a vision encoder) only adds tensors; its metadata is kept apart and its general.architecture is
+    // ignored. At most one may be given.
     static Result<GgufModel> open(std::span<const std::string> paths);
 
     GgufModel(GgufModel&&) noexcept;
