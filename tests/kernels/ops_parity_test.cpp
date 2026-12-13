@@ -19,8 +19,10 @@
 #include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
-#include "runtime/ple_hash.h"
-#include "runtime/state.h"
+#include "model/ple_hash.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1015,13 +1017,7 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
                       n_embd, hc, kRmsEps, stream.get());
 
     const int64_t hist = int64_t(conv_kernel - 1) * int64_t(ngram);
-    const StateLayout layout{
-        .n_gdn_layers = 0,
-        .gdn_state_elems = 0,
-        .gdn_conv_elems = 0,
-        .n_ple_layers = 1,
-        .ple_conv_elems = hist * hc_dim,
-    };
+    const StateLayout layout{.regions = {StateRegionSpec{.n_layers = 1, .elems_per_layer = hist * hc_dim}}};
     StateSlots slots = must(StateSlots::create(0, layout, 1));
     const int slot = slots.allocate();
     REQUIRE(slot == 0);
@@ -1030,7 +1026,7 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     auto d_slot_ids = upload(slot_ids, stream);
 
     kernels::ple_conv_silu(as<float>(d_normed.data()), as<uint16_t>(d_w_conv.data()), QuantType::F16,
-                           slots.ple_conv_base(0), slots.ple_conv_slot_stride(), as<int32_t>(d_slot_ids.data()),
+                           slots.region_base(0, 0), slots.region_slot_stride(0), as<int32_t>(d_slot_ids.data()),
                            as<float>(d_conv_out.data()), nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, T, hc_dim,
                            conv_kernel, ngram, stream.get());
 

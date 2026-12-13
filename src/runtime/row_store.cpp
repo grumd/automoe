@@ -1,4 +1,4 @@
-// Disk-backed row store for large GGUF tables (PLE).
+// Disk-backed row store for large GGUF tables.
 // Design derived from Lowtide (row_store_ext.cpp, Apache-2.0): pread worker pool into caller-provided
 // (pinned) memory with per-gather row deduplication, never faulting the GgufModel mmap.
 // Uses buffered pread + POSIX_FADV_RANDOM (a benchmark showed identical cold latency to
@@ -6,7 +6,7 @@
 
 #include "base/log.h"
 #include "gguf/quant.h"
-#include "runtime/state.h"
+#include "runtime/row_store.h"
 
 #include <algorithm>
 #include <atomic>

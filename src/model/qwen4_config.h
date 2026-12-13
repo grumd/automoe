@@ -2,7 +2,8 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/state_slots.h"
 
 #include <array>
 #include <cstddef>
@@ -86,6 +87,10 @@ struct Qwen4Config {
     KvGeometry kv_geometry(int page_tokens, bool include_mtp = false) const;
     // Recurrent state of one sequence at fp32: per GDN layer the delta-rule state and the conv history,
     // plus the PLE conv history of each PLE layer.
+    static constexpr int kRegionGdnState = 0;
+    static constexpr int kRegionGdnConv = 1;
+    static constexpr int kRegionPleConv = 2;
+
     StateLayout state_layout() const;
     size_t state_bytes_per_slot() const;
 

@@ -1,7 +1,7 @@
 // Unit tests for runtime::RowStore on a synthetic temp file (no GPU required).
 
 #include "gguf/quant.h"
-#include "runtime/state.h"
+#include "runtime/row_store.h"
 
 #include <chrono>
 #include <cstdint>

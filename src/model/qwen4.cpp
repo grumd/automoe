@@ -17,7 +17,7 @@
 #include "kernels/rope.h"
 #include "kernels/router.h"
 #include "model/vision/vision.h"
-#include "runtime/ple_hash.h"
+#include "model/ple_hash.h"
 
 #include <algorithm>
 #include <array>
@@ -982,15 +982,18 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     kernels::rms_norm(b.ple_gated, pw.norm_conv.f32(), b.ple_conv_in, T * hc, c.n_embd, hc, c.rms_eps, stream);
     float* conv_snap = meta.snapshot_slot < 0
                            ? nullptr
-                           : rt.states->ple_conv_base(ple_idx) + meta.snapshot_slot * rt.states->ple_conv_slot_stride();
-    float* stash_ple = rt.verify_scratch != nullptr ? rt.verify_scratch->ple_conv_base(ple_idx) : nullptr;
+                           : rt.states->region_base(Qwen4Config::kRegionPleConv, ple_idx) +
+                                 meta.snapshot_slot * rt.states->region_slot_stride(Qwen4Config::kRegionPleConv);
+    float* stash_ple = rt.verify_scratch != nullptr
+                           ? rt.verify_scratch->region_base(Qwen4Config::kRegionPleConv, ple_idx)
+                           : nullptr;
     const int64_t stash_stride = rt.verify_scratch != nullptr ? rt.verify_scratch->entry_stride() : 0;
     const int64_t stash_w = rt.verify_scratch != nullptr ? rt.verify_scratch->max_width() : 0;
     kernels::ple_conv_silu(b.ple_conv_in, static_cast<const uint16_t*>(pw.conv1d.data), pw.conv1d.tensor->type,
-                           rt.states->ple_conv_base(ple_idx), rt.states->ple_conv_slot_stride(), meta.d_slot_ids,
-                           nullptr, b.ple_gated, residual, stash_ple, stash_stride, stash_w, meta.snapshot_tokens,
-                           conv_snap, 0, meta.n_seqs, meta.n_seq_tokens, hc_dim, c.ple_conv_kernel, c.ple_ngram,
-                           stream);
+                           rt.states->region_base(Qwen4Config::kRegionPleConv, ple_idx),
+                           rt.states->region_slot_stride(Qwen4Config::kRegionPleConv), meta.d_slot_ids, nullptr,
+                           b.ple_gated, residual, stash_ple, stash_stride, stash_w, meta.snapshot_tokens, conv_snap, 0,
+                           meta.n_seqs, meta.n_seq_tokens, hc_dim, c.ple_conv_kernel, c.ple_ngram, stream);
 }
 
 void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc, const LayerWeights& lw, int gdn_idx,
@@ -1059,16 +1062,20 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq_x, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
         kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
                            b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
-        float* conv_snap = meta.snapshot_slot < 0 ? nullptr
-                                                  : rt.states->gdn_conv_base(gdn_idx) +
-                                                        meta.snapshot_slot * rt.states->gdn_conv_slot_stride();
-        float* stash_conv = rt.verify_scratch != nullptr ? rt.verify_scratch->gdn_conv_base(gdn_idx) : nullptr;
+        float* conv_snap = meta.snapshot_slot < 0
+                               ? nullptr
+                               : rt.states->region_base(Qwen4Config::kRegionGdnConv, gdn_idx) +
+                                     meta.snapshot_slot * rt.states->region_slot_stride(Qwen4Config::kRegionGdnConv);
+        float* stash_conv = rt.verify_scratch != nullptr
+                                ? rt.verify_scratch->region_base(Qwen4Config::kRegionGdnConv, gdn_idx)
+                                : nullptr;
         const int64_t stash_stride = rt.verify_scratch != nullptr ? rt.verify_scratch->entry_stride() : 0;
         const int64_t stash_w = rt.verify_scratch != nullptr ? rt.verify_scratch->max_width() : 0;
-        kernels::gdn_conv_silu(b.gdn_qkvz, qkvz_stride, gw.conv1d.f32(), rt.states->gdn_conv_base(gdn_idx),
-                               rt.states->gdn_conv_slot_stride(), meta.d_slot_ids, b.gdn_conv, stash_conv, stash_stride,
-                               stash_w, meta.snapshot_tokens, conv_snap, 0, meta.n_seqs, meta.n_seq_tokens, conv_dim,
-                               c.ssm_conv_kernel, stream);
+        kernels::gdn_conv_silu(b.gdn_qkvz, qkvz_stride, gw.conv1d.f32(),
+                               rt.states->region_base(Qwen4Config::kRegionGdnConv, gdn_idx),
+                               rt.states->region_slot_stride(Qwen4Config::kRegionGdnConv), meta.d_slot_ids, b.gdn_conv,
+                               stash_conv, stash_stride, stash_w, meta.snapshot_tokens, conv_snap, 0, meta.n_seqs,
+                               meta.n_seq_tokens, conv_dim, c.ssm_conv_kernel, stream);
 
         // q/k L2 norm directly from strided [Q | K | V] per token; both in one launch (one block per row each).
         const float eps_l2 = c.rms_eps / float(c.ssm_state);
@@ -1084,19 +1091,25 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         // gdn_recurrent has no snapshot hook, so a step that must write a snapshot runs the prefill kernel even when
         // shorter than 64 tokens.
         if (rt.verify_scratch == nullptr && (meta.n_seq_tokens >= kGdnPrefillTokens || meta.snapshot_slot >= 0)) {
-            float* state_snap = meta.snapshot_slot < 0 ? nullptr
-                                                       : rt.states->gdn_state_base(gdn_idx) +
-                                                             meta.snapshot_slot * rt.states->gdn_state_slot_stride();
+            float* state_snap = meta.snapshot_slot < 0
+                                    ? nullptr
+                                    : rt.states->region_base(Qwen4Config::kRegionGdnState, gdn_idx) +
+                                          meta.snapshot_slot *
+                                              rt.states->region_slot_stride(Qwen4Config::kRegionGdnState);
             kernels::gdn_prefill_recurrent(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
-                                           rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),
-                                           meta.d_slot_ids, b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
+                                           rt.states->region_base(Qwen4Config::kRegionGdnState, gdn_idx),
+                                           rt.states->region_slot_stride(Qwen4Config::kRegionGdnState), meta.d_slot_ids,
+                                           b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
                                            meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
         } else {
-            float* stash_state = rt.verify_scratch != nullptr ? rt.verify_scratch->gdn_state_base(gdn_idx) : nullptr;
+            float* stash_state = rt.verify_scratch != nullptr
+                                     ? rt.verify_scratch->region_base(Qwen4Config::kRegionGdnState, gdn_idx)
+                                     : nullptr;
             kernels::gdn_recurrent(b.gdn_q, 0, b.gdn_k, 0, v_ptr, conv_dim, b.gdn_g, b.gdn_beta,
-                                   rt.states->gdn_state_base(gdn_idx), rt.states->gdn_state_slot_stride(),
-                                   meta.d_slot_ids, b.gdn_out, stash_state, stash_stride, stash_w, meta.n_seqs,
-                                   meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
+                                   rt.states->region_base(Qwen4Config::kRegionGdnState, gdn_idx),
+                                   rt.states->region_slot_stride(Qwen4Config::kRegionGdnState), meta.d_slot_ids,
+                                   b.gdn_out, stash_state, stash_stride, stash_w, meta.n_seqs, meta.n_seq_tokens,
+                                   c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
         }
 
         // Gated RMS norm reading Z directly from strided [QKV | Z] per token

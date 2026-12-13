@@ -45,13 +45,13 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
     kernels/q8_1_fusion_test.cu
   DEPS kernels LABELS gpu)
-automoe_test(runtime_unit SOURCES runtime/ple_hash_test.cpp runtime/row_store_test.cpp runtime/tuner_test.cpp
+automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime LABELS gpu)
 automoe_test(p2p_multigpu SOURCES runtime/p2p_test.cpp DEPS runtime LABELS gpu multigpu)
 set_tests_properties(p2p_multigpu PROPERTIES TIMEOUT 300)
-automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime LABELS gpu parity)
-automoe_test(model_unit SOURCES model/model_unit_test.cpp DEPS model LABELS unit)
+automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime model LABELS gpu parity)
+automoe_test(model_unit SOURCES model/model_unit_test.cpp model/ple_hash_test.cpp DEPS model LABELS unit)
 automoe_test(dflash_unit SOURCES model/dflash_unit_test.cpp DEPS model LABELS unit)
 automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model LABELS unit)
 automoe_test(vision_image_test SOURCES model/vision_image_test.cpp DEPS model LABELS unit)

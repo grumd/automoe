@@ -8,7 +8,9 @@
 #include "model/qwen4.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 #include "tiny_model.h"
 
 #include <algorithm>
@@ -461,7 +463,7 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
         am::gpu::set_device(0);
         const size_t bytes = st0.bytes_per_slot();
         std::vector<float> out(bytes / sizeof(float));
-        const auto* base = reinterpret_cast<const std::byte*>(st0.gdn_state_base(0));
+        const auto* base = reinterpret_cast<const std::byte*>(st0.region_base(am::Qwen4Config::kRegionGdnState, 0));
         am::gpu::copy_async(out.data(), base + size_t(slot) * bytes, bytes, s0);
         s0.sync();
         return out;

@@ -13,7 +13,10 @@
 #include "kernels/kernels.h"
 #include "kernels/ple.h"
 #include "kernels/qsa.h"
-#include "runtime/state.h"
+#include "runtime/host_tier.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 
 #include <algorithm>
 #include <chrono>
@@ -82,6 +85,18 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     return m;
 }
 
+constexpr int kRegState = 0;
+constexpr int kRegConv = 1;
+constexpr int kRegPle = 2;
+
+StateLayout make_layout(int n_gdn, int64_t gdn_state, int64_t gdn_conv, int n_ple, int64_t ple_conv) {
+    return StateLayout{.regions = {
+                           StateRegionSpec{.n_layers = n_gdn, .elems_per_layer = gdn_state},
+                           StateRegionSpec{.n_layers = n_gdn, .elems_per_layer = gdn_conv},
+                           StateRegionSpec{.n_layers = n_ple, .elems_per_layer = ple_conv},
+                       }};
+}
+
 } // namespace
 
 TEST_CASE("StateSlots allocate, release, exhaustion, reset, and copy") {
@@ -89,28 +104,22 @@ TEST_CASE("StateSlots allocate, release, exhaustion, reset, and copy") {
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // Invalid creation arguments return errors.
-    CHECK(!StateSlots::create(0, StateLayout{}, 4).ok());
-    CHECK(!StateSlots::create(0, StateLayout{1, 64, 64, 0, 0}, 0).ok());
-    CHECK(!VerifyScratch::create(0, StateLayout{1, 64, 64, 0, 0}, 0, 4).ok());
+    CHECK(!StateSlots::create(0, make_layout(-1, 64, 64, 0, 0), 4).ok());
+    CHECK(!StateSlots::create(0, make_layout(1, 64, 64, 0, 0), 0).ok());
+    CHECK(!VerifyScratch::create(0, make_layout(1, 64, 64, 0, 0), 0, 4).ok());
 
     // Overflowing layouts / allocation sizes return errors rather than wrapping.
     constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
-    CHECK(!StateSlots::create(0, StateLayout{1, kMaxI64, 0, 0, 0}, 1).ok());
-    CHECK(!StateSlots::create(0, StateLayout{1000000, kMaxI64 / 100, 0, 0, 0}, 1).ok());
-    CHECK(!StateSlots::create(0, StateLayout{1, kMaxI64 / 4, 0, 0, 0}, 8).ok());
-    CHECK(!VerifyScratch::create(0, StateLayout{1, kMaxI64 / 4, 0, 0, 0}, 4, 4).ok());
+    CHECK(!StateSlots::create(0, make_layout(1, kMaxI64, 0, 0, 0), 1).ok());
+    CHECK(!StateSlots::create(0, make_layout(1000000, kMaxI64 / 100, 0, 0, 0), 1).ok());
+    CHECK(!StateSlots::create(0, make_layout(1, kMaxI64 / 4, 0, 0, 0), 8).ok());
+    CHECK(!VerifyScratch::create(0, make_layout(1, kMaxI64 / 4, 0, 0, 0), 4, 4).ok());
 
-    const StateLayout layout{
-        .n_gdn_layers = 2,
-        .gdn_state_elems = 4 * 16 * 16,
-        .gdn_conv_elems = 3 * 128,
-        .n_ple_layers = 1,
-        .ple_conv_elems = 9 * 128,
-    };
+    const StateLayout layout = make_layout(2, 4 * 16 * 16, 3 * 128, 1, 9 * 128);
     StateSlots slots = must(StateSlots::create(0, layout, 3));
     CHECK(slots.n_slots() == 3);
     CHECK(slots.bytes_per_slot() >=
-          size_t(2 * layout.gdn_state_elems + 2 * layout.gdn_conv_elems + layout.ple_conv_elems) * sizeof(float));
+          size_t(2 * layout.regions[kRegState].elems_per_layer + 2 * layout.regions[kRegConv].elems_per_layer + layout.regions[kRegPle].elems_per_layer) * sizeof(float));
 
     // Allocate until exhausted, then release and re-allocate.
     const int s0 = slots.allocate();
@@ -125,47 +134,47 @@ TEST_CASE("StateSlots allocate, release, exhaustion, reset, and copy") {
     CHECK(slots.allocate() == -1);
 
     // Fill slot s0 across all GDN state, GDN conv, and PLE conv buffers, copy to s2, verify exact match, then reset s0.
-    const auto gdn0 = random_floats(size_t(layout.gdn_state_elems), 1);
-    const auto gdn1 = random_floats(size_t(layout.gdn_state_elems), 2);
-    const auto conv0 = random_floats(size_t(layout.gdn_conv_elems), 3);
-    const auto conv1 = random_floats(size_t(layout.gdn_conv_elems), 4);
-    const auto ple0 = random_floats(size_t(layout.ple_conv_elems), 5);
+    const auto gdn0 = random_floats(size_t(layout.regions[kRegState].elems_per_layer), 1);
+    const auto gdn1 = random_floats(size_t(layout.regions[kRegState].elems_per_layer), 2);
+    const auto conv0 = random_floats(size_t(layout.regions[kRegConv].elems_per_layer), 3);
+    const auto conv1 = random_floats(size_t(layout.regions[kRegConv].elems_per_layer), 4);
+    const auto ple0 = random_floats(size_t(layout.regions[kRegPle].elems_per_layer), 5);
 
-    gpu::copy_async(slots.gdn_state_base(0) + int64_t(s0) * slots.gdn_state_slot_stride(), gdn0.data(),
+    gpu::copy_async(slots.region_base(kRegState, 0) + int64_t(s0) * slots.region_slot_stride(kRegState), gdn0.data(),
                     gdn0.size() * sizeof(float), stream);
-    gpu::copy_async(slots.gdn_state_base(1) + int64_t(s0) * slots.gdn_state_slot_stride(), gdn1.data(),
+    gpu::copy_async(slots.region_base(kRegState, 1) + int64_t(s0) * slots.region_slot_stride(kRegState), gdn1.data(),
                     gdn1.size() * sizeof(float), stream);
-    gpu::copy_async(slots.gdn_conv_base(0) + int64_t(s0) * slots.gdn_conv_slot_stride(), conv0.data(),
+    gpu::copy_async(slots.region_base(kRegConv, 0) + int64_t(s0) * slots.region_slot_stride(kRegConv), conv0.data(),
                     conv0.size() * sizeof(float), stream);
-    gpu::copy_async(slots.gdn_conv_base(1) + int64_t(s0) * slots.gdn_conv_slot_stride(), conv1.data(),
+    gpu::copy_async(slots.region_base(kRegConv, 1) + int64_t(s0) * slots.region_slot_stride(kRegConv), conv1.data(),
                     conv1.size() * sizeof(float), stream);
-    gpu::copy_async(slots.ple_conv_base(0) + int64_t(s0) * slots.ple_conv_slot_stride(), ple0.data(),
+    gpu::copy_async(slots.region_base(kRegPle, 0) + int64_t(s0) * slots.region_slot_stride(kRegPle), ple0.data(),
                     ple0.size() * sizeof(float), stream);
 
     slots.copy(s2, s0, stream);
-    CHECK(download_ptr(slots.gdn_state_base(0) + int64_t(s2) * slots.gdn_state_slot_stride(), gdn0.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegState, 0) + int64_t(s2) * slots.region_slot_stride(kRegState), gdn0.size(), stream) ==
           gdn0);
-    CHECK(download_ptr(slots.gdn_state_base(1) + int64_t(s2) * slots.gdn_state_slot_stride(), gdn1.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegState, 1) + int64_t(s2) * slots.region_slot_stride(kRegState), gdn1.size(), stream) ==
           gdn1);
-    CHECK(download_ptr(slots.gdn_conv_base(0) + int64_t(s2) * slots.gdn_conv_slot_stride(), conv0.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegConv, 0) + int64_t(s2) * slots.region_slot_stride(kRegConv), conv0.size(), stream) ==
           conv0);
-    CHECK(download_ptr(slots.gdn_conv_base(1) + int64_t(s2) * slots.gdn_conv_slot_stride(), conv1.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegConv, 1) + int64_t(s2) * slots.region_slot_stride(kRegConv), conv1.size(), stream) ==
           conv1);
-    CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(s2) * slots.ple_conv_slot_stride(), ple0.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegPle, 0) + int64_t(s2) * slots.region_slot_stride(kRegPle), ple0.size(), stream) ==
           ple0);
 
     slots.reset(s0, stream);
     const auto z_gdn =
-        download_ptr(slots.gdn_state_base(0) + int64_t(s0) * slots.gdn_state_slot_stride(), gdn0.size(), stream);
+        download_ptr(slots.region_base(kRegState, 0) + int64_t(s0) * slots.region_slot_stride(kRegState), gdn0.size(), stream);
     const auto z_conv =
-        download_ptr(slots.gdn_conv_base(1) + int64_t(s0) * slots.gdn_conv_slot_stride(), conv1.size(), stream);
+        download_ptr(slots.region_base(kRegConv, 1) + int64_t(s0) * slots.region_slot_stride(kRegConv), conv1.size(), stream);
     const auto z_ple =
-        download_ptr(slots.ple_conv_base(0) + int64_t(s0) * slots.ple_conv_slot_stride(), ple0.size(), stream);
+        download_ptr(slots.region_base(kRegPle, 0) + int64_t(s0) * slots.region_slot_stride(kRegPle), ple0.size(), stream);
     CHECK(std::all_of(z_gdn.begin(), z_gdn.end(), [](float x) { return x == 0.0f; }));
     CHECK(std::all_of(z_conv.begin(), z_conv.end(), [](float x) { return x == 0.0f; }));
     CHECK(std::all_of(z_ple.begin(), z_ple.end(), [](float x) { return x == 0.0f; }));
     // s2 must be unaffected by resetting s0.
-    CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(s2) * slots.ple_conv_slot_stride(), ple0.size(), stream) ==
+    CHECK(download_ptr(slots.region_base(kRegPle, 0) + int64_t(s2) * slots.region_slot_stride(kRegPle), ple0.size(), stream) ==
           ple0);
 }
 
@@ -186,13 +195,7 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
     constexpr int64_t hist_len = d_conv - 1;
     constexpr int64_t ple_conv_elems = 3 * 128;
 
-    const StateLayout layout{
-        .n_gdn_layers = 1,
-        .gdn_state_elems = n_v_heads * head_dim * head_dim,
-        .gdn_conv_elems = hist_len * conv_dim,
-        .n_ple_layers = 1,
-        .ple_conv_elems = ple_conv_elems,
-    };
+    const StateLayout layout = make_layout(1, n_v_heads * head_dim * head_dim, hist_len * conv_dim, 1, ple_conv_elems);
 
     // Allocate two pools: one for verify+commit, one for step-by-step reference.
     StateSlots slots = must(StateSlots::create(0, layout, n_seqs + 1));
@@ -207,16 +210,16 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
     // Random initial committed states for all 3 sequences.
     std::vector<std::vector<float>> init_gdn(n_seqs), init_conv(n_seqs), init_ple(n_seqs);
     for (int s = 0; s < n_seqs; ++s) {
-        init_gdn[size_t(s)] = random_range(size_t(layout.gdn_state_elems), uint64_t(10 + s), -0.2f, 0.2f);
-        init_conv[size_t(s)] = random_range(size_t(layout.gdn_conv_elems), uint64_t(20 + s), -1.0f, 1.0f);
-        init_ple[size_t(s)] = random_range(size_t(layout.ple_conv_elems), uint64_t(30 + s), -1.0f, 1.0f);
+        init_gdn[size_t(s)] = random_range(size_t(layout.regions[kRegState].elems_per_layer), uint64_t(10 + s), -0.2f, 0.2f);
+        init_conv[size_t(s)] = random_range(size_t(layout.regions[kRegConv].elems_per_layer), uint64_t(20 + s), -1.0f, 1.0f);
+        init_ple[size_t(s)] = random_range(size_t(layout.regions[kRegPle].elems_per_layer), uint64_t(30 + s), -1.0f, 1.0f);
 
         auto write_init = [&](const StateSlots& pool, int slot) {
-            gpu::copy_async(pool.gdn_state_base(0) + int64_t(slot) * pool.gdn_state_slot_stride(),
+            gpu::copy_async(pool.region_base(kRegState, 0) + int64_t(slot) * pool.region_slot_stride(kRegState),
                             init_gdn[size_t(s)].data(), init_gdn[size_t(s)].size() * 4, stream);
-            gpu::copy_async(pool.gdn_conv_base(0) + int64_t(slot) * pool.gdn_conv_slot_stride(),
+            gpu::copy_async(pool.region_base(kRegConv, 0) + int64_t(slot) * pool.region_slot_stride(kRegConv),
                             init_conv[size_t(s)].data(), init_conv[size_t(s)].size() * 4, stream);
-            gpu::copy_async(pool.ple_conv_base(0) + int64_t(slot) * pool.ple_conv_slot_stride(),
+            gpu::copy_async(pool.region_base(kRegPle, 0) + int64_t(slot) * pool.region_slot_stride(kRegPle),
                             init_ple[size_t(s)].data(), init_ple[size_t(s)].size() * 4, stream);
         };
         write_init(slots, slot_ids[size_t(s)]);
@@ -234,7 +237,7 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
         for (int w = 0; w < W; ++w) {
             ple_steps[size_t(s)][size_t(w)] =
                 random_range(size_t(ple_conv_elems), uint64_t(200 + s * 10 + w), -1.0f, 1.0f);
-            gpu::copy_async(scratch.ple_conv_base(0) + int64_t(s * W + w) * scratch.entry_stride(),
+            gpu::copy_async(scratch.region_base(kRegPle, 0) + int64_t(s * W + w) * scratch.entry_stride(),
                             ple_steps[size_t(s)][size_t(w)].data(), size_t(ple_conv_elems) * 4, stream);
         }
     }
@@ -249,9 +252,9 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
     auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * W * n_v_heads * head_dim) * 4));
 
     // 1. Run non-mutating verify pass (conv + recurrent) into scratch.
-    kernels::gdn_conv_silu(as<float>(d_qkv_in.data()), conv_dim, as<float>(d_conv_w.data()), slots.gdn_conv_base(0),
-                           slots.gdn_conv_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_qkv_out.data()),
-                           scratch.gdn_conv_base(0), scratch.entry_stride(), W, -1, nullptr, 0, n_seqs, W, conv_dim,
+    kernels::gdn_conv_silu(as<float>(d_qkv_in.data()), conv_dim, as<float>(d_conv_w.data()), slots.region_base(kRegConv, 0),
+                           slots.region_slot_stride(kRegConv), as<int32_t>(d_slots.data()), as<float>(d_qkv_out.data()),
+                           scratch.region_base(kRegConv, 0), scratch.entry_stride(), W, -1, nullptr, 0, n_seqs, W, conv_dim,
                            d_conv, stream.get());
 
     // Normalize q and k slices of qkv_out on host for simplicity (same q, k fed to step-by-step reference).
@@ -272,20 +275,20 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
     auto d_v = upload(v_all, stream);
 
     kernels::gdn_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
-                           as<float>(d_g.data()), as<float>(d_beta.data()), slots.gdn_state_base(0),
-                           slots.gdn_state_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_out.data()),
-                           scratch.gdn_state_base(0), scratch.entry_stride(), W, n_seqs, W, n_v_heads, n_k_heads,
+                           as<float>(d_g.data()), as<float>(d_beta.data()), slots.region_base(kRegState, 0),
+                           slots.region_slot_stride(kRegState), as<int32_t>(d_slots.data()), as<float>(d_out.data()),
+                           scratch.region_base(kRegState, 0), scratch.entry_stride(), W, n_seqs, W, n_v_heads, n_k_heads,
                            head_dim, stream.get());
 
     // 2. Verify committed state is COMPLETELY untouched before commit().
     for (int s = 0; s < n_seqs; ++s) {
         const int slot = slot_ids[size_t(s)];
-        CHECK(download_ptr(slots.gdn_state_base(0) + int64_t(slot) * slots.gdn_state_slot_stride(),
-                           size_t(layout.gdn_state_elems), stream) == init_gdn[size_t(s)]);
-        CHECK(download_ptr(slots.gdn_conv_base(0) + int64_t(slot) * slots.gdn_conv_slot_stride(),
-                           size_t(layout.gdn_conv_elems), stream) == init_conv[size_t(s)]);
-        CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(slot) * slots.ple_conv_slot_stride(),
-                           size_t(layout.ple_conv_elems), stream) == init_ple[size_t(s)]);
+        CHECK(download_ptr(slots.region_base(kRegState, 0) + int64_t(slot) * slots.region_slot_stride(kRegState),
+                           size_t(layout.regions[kRegState].elems_per_layer), stream) == init_gdn[size_t(s)]);
+        CHECK(download_ptr(slots.region_base(kRegConv, 0) + int64_t(slot) * slots.region_slot_stride(kRegConv),
+                           size_t(layout.regions[kRegConv].elems_per_layer), stream) == init_conv[size_t(s)]);
+        CHECK(download_ptr(slots.region_base(kRegPle, 0) + int64_t(slot) * slots.region_slot_stride(kRegPle),
+                           size_t(layout.regions[kRegPle].elems_per_layer), stream) == init_ple[size_t(s)]);
     }
 
     // 3. Commit inside a CUDA graph (proves commit(L) is graph-capturable with L on device).
@@ -303,13 +306,13 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
         for (int w = 0; w < accepted_L[size_t(s)]; ++w) {
             const int64_t tok = int64_t(s) * W + w;
             kernels::gdn_conv_silu(as<float>(d_qkv_in.data()) + tok * conv_dim, conv_dim, as<float>(d_conv_w.data()),
-                                   ref_slots.gdn_conv_base(0), ref_slots.gdn_conv_slot_stride(),
+                                   ref_slots.region_base(kRegConv, 0), ref_slots.region_slot_stride(kRegConv),
                                    as<int32_t>(d_one_slot.data()), as<float>(d_ref_qkv_out.data()), nullptr, 0, 0, -1,
                                    nullptr, 0, 1, 1, conv_dim, d_conv, stream.get());
             kernels::gdn_recurrent(as<float>(d_q.data()) + tok * key_dim, 0, as<float>(d_k.data()) + tok * key_dim, 0,
                                    as<float>(d_v.data()) + tok * value_dim, 0, as<float>(d_g.data()) + tok * n_v_heads,
-                                   as<float>(d_beta.data()) + tok * n_v_heads, ref_slots.gdn_state_base(0),
-                                   ref_slots.gdn_state_slot_stride(), as<int32_t>(d_one_slot.data()),
+                                   as<float>(d_beta.data()) + tok * n_v_heads, ref_slots.region_base(kRegState, 0),
+                                   ref_slots.region_slot_stride(kRegState), as<int32_t>(d_one_slot.data()),
                                    as<float>(d_ref_out.data()), nullptr, 0, 0, 1, 1, n_v_heads, n_k_heads, head_dim,
                                    stream.get());
         }
@@ -322,22 +325,22 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
         const int rslot = ref_slot_ids[size_t(s)];
         const int L = accepted_L[size_t(s)];
 
-        const auto got_gdn = download_ptr(slots.gdn_state_base(0) + int64_t(slot) * slots.gdn_state_slot_stride(),
-                                          size_t(layout.gdn_state_elems), stream);
+        const auto got_gdn = download_ptr(slots.region_base(kRegState, 0) + int64_t(slot) * slots.region_slot_stride(kRegState),
+                                          size_t(layout.regions[kRegState].elems_per_layer), stream);
         const auto ref_gdn =
-            download_ptr(ref_slots.gdn_state_base(0) + int64_t(rslot) * ref_slots.gdn_state_slot_stride(),
-                         size_t(layout.gdn_state_elems), stream);
+            download_ptr(ref_slots.region_base(kRegState, 0) + int64_t(rslot) * ref_slots.region_slot_stride(kRegState),
+                         size_t(layout.regions[kRegState].elems_per_layer), stream);
         CHECK(max_abs_diff(got_gdn, ref_gdn) == 0.0);
 
-        const auto got_conv = download_ptr(slots.gdn_conv_base(0) + int64_t(slot) * slots.gdn_conv_slot_stride(),
-                                           size_t(layout.gdn_conv_elems), stream);
+        const auto got_conv = download_ptr(slots.region_base(kRegConv, 0) + int64_t(slot) * slots.region_slot_stride(kRegConv),
+                                           size_t(layout.regions[kRegConv].elems_per_layer), stream);
         const auto ref_conv =
-            download_ptr(ref_slots.gdn_conv_base(0) + int64_t(rslot) * ref_slots.gdn_conv_slot_stride(),
-                         size_t(layout.gdn_conv_elems), stream);
+            download_ptr(ref_slots.region_base(kRegConv, 0) + int64_t(rslot) * ref_slots.region_slot_stride(kRegConv),
+                         size_t(layout.regions[kRegConv].elems_per_layer), stream);
         CHECK(max_abs_diff(got_conv, ref_conv) == 0.0);
 
-        const auto got_ple = download_ptr(slots.ple_conv_base(0) + int64_t(slot) * slots.ple_conv_slot_stride(),
-                                          size_t(layout.ple_conv_elems), stream);
+        const auto got_ple = download_ptr(slots.region_base(kRegPle, 0) + int64_t(slot) * slots.region_slot_stride(kRegPle),
+                                          size_t(layout.regions[kRegPle].elems_per_layer), stream);
         const auto& expected_ple = (L == 0) ? init_ple[size_t(s)] : ple_steps[size_t(s)][size_t(L - 1)];
         CHECK(got_ple == expected_ple);
     }
@@ -351,13 +354,7 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
     constexpr int n_seqs = 3;
     constexpr int scratch_W = 6;
     constexpr int call_W = 3;
-    const StateLayout layout{
-        .n_gdn_layers = 1,
-        .gdn_state_elems = 64,
-        .gdn_conv_elems = 64,
-        .n_ple_layers = 1,
-        .ple_conv_elems = 64,
-    };
+    const StateLayout layout = make_layout(1, 64, 64, 1, 64);
 
     StateSlots slots = must(StateSlots::create(0, layout, n_seqs));
     VerifyScratch scratch = must(VerifyScratch::create(0, layout, n_seqs, scratch_W));
@@ -366,11 +363,11 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
     std::vector<std::vector<float>> init_vals(n_seqs);
     for (int s = 0; s < n_seqs; ++s) {
         init_vals[size_t(s)] = random_range(64, uint64_t(1000 + s), -1.0f, 1.0f);
-        gpu::copy_async(slots.gdn_state_base(0) + int64_t(s) * slots.gdn_state_slot_stride(),
+        gpu::copy_async(slots.region_base(kRegState, 0) + int64_t(s) * slots.region_slot_stride(kRegState),
                         init_vals[size_t(s)].data(), 64 * sizeof(float), stream);
-        gpu::copy_async(slots.gdn_conv_base(0) + int64_t(s) * slots.gdn_conv_slot_stride(), init_vals[size_t(s)].data(),
+        gpu::copy_async(slots.region_base(kRegConv, 0) + int64_t(s) * slots.region_slot_stride(kRegConv), init_vals[size_t(s)].data(),
                         64 * sizeof(float), stream);
-        gpu::copy_async(slots.ple_conv_base(0) + int64_t(s) * slots.ple_conv_slot_stride(), init_vals[size_t(s)].data(),
+        gpu::copy_async(slots.region_base(kRegPle, 0) + int64_t(s) * slots.region_slot_stride(kRegPle), init_vals[size_t(s)].data(),
                         64 * sizeof(float), stream);
     }
 
@@ -380,11 +377,11 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
         for (int w = 0; w < scratch_W; ++w) {
             stashed[size_t(s)][size_t(w)] = random_range(64, uint64_t(2000 + s * 10 + w), -1.0f, 1.0f);
             const int64_t off = int64_t(s * scratch_W + w) * scratch.entry_stride();
-            gpu::copy_async(scratch.gdn_state_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+            gpu::copy_async(scratch.region_base(kRegState, 0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
                             stream);
-            gpu::copy_async(scratch.gdn_conv_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+            gpu::copy_async(scratch.region_base(kRegConv, 0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
                             stream);
-            gpu::copy_async(scratch.ple_conv_base(0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
+            gpu::copy_async(scratch.region_base(kRegPle, 0) + off, stashed[size_t(s)][size_t(w)].data(), 64 * sizeof(float),
                             stream);
         }
     }
@@ -400,10 +397,10 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
     for (int s = 0; s < n_seqs; ++s) {
         const auto& expected = (accepted[size_t(s)] <= call_W) ? stashed[size_t(s)][size_t(accepted[size_t(s)] - 1)]
                                                                : init_vals[size_t(s)];
-        CHECK(download_ptr(slots.gdn_state_base(0) + int64_t(s) * slots.gdn_state_slot_stride(), 64, stream) ==
+        CHECK(download_ptr(slots.region_base(kRegState, 0) + int64_t(s) * slots.region_slot_stride(kRegState), 64, stream) ==
               expected);
-        CHECK(download_ptr(slots.gdn_conv_base(0) + int64_t(s) * slots.gdn_conv_slot_stride(), 64, stream) == expected);
-        CHECK(download_ptr(slots.ple_conv_base(0) + int64_t(s) * slots.ple_conv_slot_stride(), 64, stream) == expected);
+        CHECK(download_ptr(slots.region_base(kRegConv, 0) + int64_t(s) * slots.region_slot_stride(kRegConv), 64, stream) == expected);
+        CHECK(download_ptr(slots.region_base(kRegPle, 0) + int64_t(s) * slots.region_slot_stride(kRegPle), 64, stream) == expected);
     }
 }
 
@@ -414,15 +411,15 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 
     // Invalid creation arguments return errors.
     CHECK(!KvPool::create(0, KvGeometry{}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, 128, 4, 0}, 0).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
-    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, 128, 4, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, 2, 128, 4, 0}, 0).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, 2, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
+    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, 2, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, 2, 128, 4, 0}, 4).ok());
 
     // Overflowing dimensions return errors rather than wrapping.
     constexpr int kMaxInt = std::numeric_limits<int>::max();
-    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, 128, 1, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, 128, 4, 0}, 1000000).ok());
+    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, 2, 128, 1, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, 2, 128, 4, 0}, 1000000).ok());
 
     const KvGeometry geom{
         .n_attn_layers = 2,
@@ -558,13 +555,7 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
     constexpr int64_t D = 3;
     constexpr int64_t H = (K - 1) * D;
 
-    const StateLayout layout{
-        .n_gdn_layers = 0,
-        .gdn_state_elems = 0,
-        .gdn_conv_elems = 0,
-        .n_ple_layers = 1,
-        .ple_conv_elems = H * C,
-    };
+    const StateLayout layout = make_layout(0, 0, 0, 1, H * C);
 
     StateSlots slots = must(StateSlots::create(0, layout, n_seqs + 1));
     StateSlots ref_slots = must(StateSlots::create(0, layout, n_seqs));
@@ -578,10 +569,10 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
     std::vector<std::vector<float>> init_hist(static_cast<size_t>(n_seqs));
     for (int s = 0; s < n_seqs; ++s) {
         init_hist[size_t(s)] = random_floats(size_t(H * C), uint64_t(800 + s));
-        gpu::copy_async(slots.ple_conv_base(0) + int64_t(slot_ids[size_t(s)]) * slots.ple_conv_slot_stride(),
+        gpu::copy_async(slots.region_base(kRegPle, 0) + int64_t(slot_ids[size_t(s)]) * slots.region_slot_stride(kRegPle),
                         init_hist[size_t(s)].data(), init_hist[size_t(s)].size() * sizeof(float), stream);
-        gpu::copy_async(ref_slots.ple_conv_base(0) +
-                            int64_t(ref_slot_ids[size_t(s)]) * ref_slots.ple_conv_slot_stride(),
+        gpu::copy_async(ref_slots.region_base(kRegPle, 0) +
+                            int64_t(ref_slot_ids[size_t(s)]) * ref_slots.region_slot_stride(kRegPle),
                         init_hist[size_t(s)].data(), init_hist[size_t(s)].size() * sizeof(float), stream);
     }
 
@@ -599,14 +590,14 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
     auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
 
     // Verify pass: must NOT mutate committed slots.
-    kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), QuantType::F16, slots.ple_conv_base(0),
-                           slots.ple_conv_slot_stride(), as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr,
-                           nullptr, scratch.ple_conv_base(0), scratch.entry_stride(), scratch.max_width(), -1, nullptr,
+    kernels::ple_conv_silu(as<float>(d_x.data()), as<uint16_t>(d_w.data()), QuantType::F16, slots.region_base(kRegPle, 0),
+                           slots.region_slot_stride(kRegPle), as<int32_t>(d_slots.data()), as<float>(d_out.data()), nullptr,
+                           nullptr, scratch.region_base(kRegPle, 0), scratch.entry_stride(), scratch.max_width(), -1, nullptr,
                            0, n_seqs, W, C, K, D, stream.get());
 
     for (int s = 0; s < n_seqs; ++s) {
         const auto cur =
-            download_ptr(slots.ple_conv_base(0) + int64_t(slot_ids[size_t(s)]) * slots.ple_conv_slot_stride(),
+            download_ptr(slots.region_base(kRegPle, 0) + int64_t(slot_ids[size_t(s)]) * slots.region_slot_stride(kRegPle),
                          size_t(H * C), stream);
         CHECK(cur == init_hist[size_t(s)]);
     }
@@ -621,16 +612,16 @@ TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matc
         auto d_one_slot = upload(one_slot, stream);
         for (int t = 0; t < accepted_L[size_t(s)]; ++t) {
             const float* xt = as<float>(d_x.data()) + (int64_t(s) * W + t) * C;
-            kernels::ple_conv_silu(xt, as<uint16_t>(d_w.data()), QuantType::F16, ref_slots.ple_conv_base(0),
-                                   ref_slots.ple_conv_slot_stride(), as<int32_t>(d_one_slot.data()),
+            kernels::ple_conv_silu(xt, as<uint16_t>(d_w.data()), QuantType::F16, ref_slots.region_base(kRegPle, 0),
+                                   ref_slots.region_slot_stride(kRegPle), as<int32_t>(d_one_slot.data()),
                                    as<float>(d_ref_out.data()), nullptr, nullptr, nullptr, 0, 0, -1, nullptr, 0, 1, 1,
                                    C, K, D, stream.get());
         }
         const auto got =
-            download_ptr(slots.ple_conv_base(0) + int64_t(slot_ids[size_t(s)]) * slots.ple_conv_slot_stride(),
+            download_ptr(slots.region_base(kRegPle, 0) + int64_t(slot_ids[size_t(s)]) * slots.region_slot_stride(kRegPle),
                          size_t(H * C), stream);
-        const auto exp = download_ptr(ref_slots.ple_conv_base(0) +
-                                          int64_t(ref_slot_ids[size_t(s)]) * ref_slots.ple_conv_slot_stride(),
+        const auto exp = download_ptr(ref_slots.region_base(kRegPle, 0) +
+                                          int64_t(ref_slot_ids[size_t(s)]) * ref_slots.region_slot_stride(kRegPle),
                                       size_t(H * C), stream);
         CHECK(max_abs_diff(got, exp) == 0.0);
     }
@@ -709,32 +700,26 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
 
     SUBCASE("StateSlots") {
         // ~4 MiB per slot so each slot spans multiple 2 MiB chunks.
-        const StateLayout layout{
-            .n_gdn_layers = 4,
-            .gdn_state_elems = 16 * 128 * 128, // 1 MiB per layer -> 4 MiB per slot
-            .gdn_conv_elems = 3 * 256,
-            .n_ple_layers = 1,
-            .ple_conv_elems = 9 * 256,
-        };
+        const StateLayout layout = make_layout(4, 16 * 128 * 128, 3 * 256, 1, 9 * 256);
         StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/4, /*initial_slots=*/1));
         CHECK(st.n_slots() == 1);
         CHECK(st.max_slots() == 4);
         CHECK(st.used_slots() == 0);
-        const float* base0 = st.gdn_state_base(0);
-        const int64_t stride = st.gdn_state_slot_stride();
+        const float* base0 = st.region_base(kRegState, 0);
+        const int64_t stride = st.region_slot_stride(kRegState);
 
         const int s0 = st.allocate();
         REQUIRE(s0 == 0);
         CHECK(st.used_slots() == 1);
         const auto pat = random_floats(256, 42);
-        gpu::copy_async(st.gdn_state_base(0), pat.data(), pat.size() * sizeof(float), stream);
+        gpu::copy_async(st.region_base(kRegState, 0), pat.data(), pat.size() * sizeof(float), stream);
         stream.sync();
 
         const size_t mapped_1 = st.mapped_bytes();
         must(st.resize(3));
         CHECK(st.n_slots() == 3);
-        CHECK(st.gdn_state_base(0) == base0);
-        CHECK(st.gdn_state_slot_stride() == stride);
+        CHECK(st.region_base(kRegState, 0) == base0);
+        CHECK(st.region_slot_stride(kRegState) == stride);
         CHECK(st.mapped_bytes() > mapped_1);
 
         const int s1 = st.allocate();
@@ -750,7 +735,7 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         must(st.resize(1));
         CHECK(st.n_slots() == 1);
         CHECK(st.mapped_bytes() == mapped_1);
-        CHECK(download_ptr(st.gdn_state_base(0), pat.size(), stream) == pat);
+        CHECK(download_ptr(st.region_base(kRegState, 0), pat.size(), stream) == pat);
 
         st.release(s0);
         must(st.resize(0));
@@ -766,8 +751,7 @@ TEST_CASE("KvPool and StateSlots allocate the lowest free id, so held ids pack l
     const KvGeometry geom{
         .n_attn_layers = 1, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/64, /*initial_pages=*/8));
-    const StateLayout layout{
-        .n_gdn_layers = 1, .gdn_state_elems = 4096, .gdn_conv_elems = 64, .n_ple_layers = 1, .ple_conv_elems = 64};
+    const StateLayout layout = make_layout(1, 4096, 64, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/16, /*initial_slots=*/8));
 
     const auto check_pool = [](auto& pool, int n) {
@@ -811,8 +795,7 @@ TEST_CASE("the RAM tier: KV pages and state slots round-trip bit-exactly, within
     const KvGeometry geom{
         .n_attn_layers = 2, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/32, /*initial_pages=*/16));
-    const StateLayout layout{
-        .n_gdn_layers = 2, .gdn_state_elems = 16384, .gdn_conv_elems = 192, .n_ple_layers = 1, .ple_conv_elems = 64};
+    const StateLayout layout = make_layout(2, 16384, 192, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/8, /*initial_slots=*/4));
     const size_t page = kv.page_stride_bytes();
     const size_t slot = st.bytes_per_slot();
@@ -841,7 +824,7 @@ TEST_CASE("the RAM tier: KV pages and state slots round-trip bit-exactly, within
         slot_src[i] = uint8_t(i * 7 + 3);
     const int s0 = st.allocate();
     const int s1 = st.allocate();
-    auto* st_base = reinterpret_cast<uint8_t*>(st.gdn_state_base(0));
+    auto* st_base = reinterpret_cast<uint8_t*>(st.region_base(kRegState, 0));
     gpu::copy_async(st_base + size_t(s0) * slot, slot_src.data(), slot, stream);
     gpu::copy_async(st_base + size_t(s1) * slot, slot_src.data() + slot, slot, stream);
 
@@ -983,4 +966,87 @@ TEST_CASE("RowStore: async doorbell ring on completion, I/O error, and watchdog 
         CHECK(db.load() == 3);
         stream.sync(); // unblocked by error ring
     }
+}
+
+TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    // Invalid kv_elem_bytes or mismatched compress_ratio/idx_dim fail.
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 1, 0, 0, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 2, 0, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 2, 64, 0, 0}, 4).ok());
+
+    const KvGeometry geom{
+        .n_attn_layers = 2,
+        .page_tokens = 64,
+        .n_kv_heads = 2,
+        .head_dim = 128,
+        .kv_elem_bytes = 2,
+        .idx_dim = 0,
+        .compress_ratio = 0,
+    };
+    CHECK(!geom.has_indexer());
+
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(16) << 20));
+    CHECK(!KvPool::create_tiered(chunks, geom, 4, 2, 4).ok());
+    CHECK(KvPool::tier_vram_bytes_for(geom, 4, 4) == 0);
+
+    KvPool kv = must(KvPool::create(0, geom, 4));
+    const size_t expected_kv_page_bytes = 2 * size_t(64) * 2 * 128 * sizeof(uint16_t);
+    CHECK(kv.page_bytes() == expected_kv_page_bytes);
+    CHECK(kv.page_stride_bytes() == 2 * expected_kv_page_bytes);
+    CHECK(kv.idx_raw_base(0) == nullptr);
+    CHECK(kv.idx_pool_base(0) == nullptr);
+    CHECK(kv.idx_raw_page_stride() == 0);
+    CHECK(kv.idx_pool_page_stride() == 0);
+
+    const int p0 = kv.allocate();
+    REQUIRE(p0 == 0);
+    std::vector<uint16_t> k_pat(256), v_pat(256);
+    for (size_t i = 0; i < k_pat.size(); ++i) {
+        k_pat[i] = uint16_t(0x2000 + i);
+        v_pat[i] = uint16_t(0x3000 + i);
+    }
+    gpu::copy_async(kv.k_base(1) + int64_t(p0) * kv.k_page_stride(), k_pat.data(), k_pat.size() * sizeof(uint16_t),
+                    stream);
+    gpu::copy_async(kv.v_base(1) + int64_t(p0) * kv.v_page_stride(), v_pat.data(), v_pat.size() * sizeof(uint16_t),
+                    stream);
+    std::vector<uint16_t> k_got(k_pat.size()), v_got(v_pat.size());
+    gpu::copy_async(k_got.data(), kv.k_base(1) + int64_t(p0) * kv.k_page_stride(), k_got.size() * sizeof(uint16_t),
+                    stream);
+    gpu::copy_async(v_got.data(), kv.v_base(1) + int64_t(p0) * kv.v_page_stride(), v_got.size() * sizeof(uint16_t),
+                    stream);
+    stream.sync();
+    CHECK(k_got == k_pat);
+    CHECK(v_got == v_pat);
+}
+
+TEST_CASE("StateSlots and VerifyScratch support empty StateLayout as a 0-byte no-op") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const StateLayout empty_layout{};
+    CHECK(empty_layout.empty());
+
+    StateSlots slots = must(StateSlots::create(0, empty_layout, 4));
+    VerifyScratch scratch = must(VerifyScratch::create(0, empty_layout, 2, 4));
+    CHECK(slots.bytes_per_slot() == 0);
+    CHECK(slots.mapped_bytes() == 0);
+    CHECK(scratch.entry_stride() == 0);
+    CHECK(scratch.raw_base() == nullptr);
+
+    const int s0 = slots.allocate();
+    const int s1 = slots.allocate();
+    CHECK(s0 == 0);
+    CHECK(s1 == 1);
+    slots.reset(s0, stream);
+    slots.copy(s1, s0, stream);
+    slots.commit(nullptr, nullptr, 2, 4, scratch, stream);
+    slots.release(s1);
+    slots.release(s0);
+    must(slots.resize(2));
+    CHECK(slots.n_slots() == 2);
+    CHECK(slots.mapped_bytes() == 0);
+    stream.sync();
 }

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/state_slots.h"
 
 #include <cstdint>
 #include <memory>

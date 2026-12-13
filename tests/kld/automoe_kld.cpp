@@ -19,7 +19,9 @@
 #include "model/qwen4.h"
 #include "model/vision/vision_image.h"
 #include "runtime/moe.h"
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 
 #include <algorithm>
 #include <atomic>

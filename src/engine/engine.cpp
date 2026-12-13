@@ -18,8 +18,11 @@
 #include "runtime/cpu_moe.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/ple_hash.h"
-#include "runtime/state.h"
+#include "model/ple_hash.h"
+#include "runtime/host_tier.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 #include "runtime/tuner.h"
 
 #include <algorithm>

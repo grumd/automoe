@@ -291,15 +291,22 @@ KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp) const {
 }
 
 StateLayout Qwen4Config::state_layout() const {
-    StateLayout s;
+    int n_gdn_layers = 0;
+    int n_ple_layers = 0;
     for (const LayerConfig& l : layers) {
-        s.n_gdn_layers += l.mixer == MixerKind::Gdn ? 1 : 0;
-        s.n_ple_layers += l.ple ? 1 : 0;
+        n_gdn_layers += l.mixer == MixerKind::Gdn ? 1 : 0;
+        n_ple_layers += l.ple ? 1 : 0;
     }
     const int64_t conv_channels = 2 * int64_t(ssm_n_k_head) * ssm_state + ssm_inner;
-    s.gdn_state_elems = s.n_gdn_layers > 0 ? int64_t(ssm_n_v_head) * ssm_state * ssm_state : 0;
-    s.gdn_conv_elems = s.n_gdn_layers > 0 ? int64_t(ssm_conv_kernel - 1) * conv_channels : 0;
-    s.ple_conv_elems = s.n_ple_layers > 0 ? int64_t(ple_conv_kernel - 1) * ple_ngram * hc_count * n_embd : 0;
+    const int64_t gdn_state_elems = n_gdn_layers > 0 ? int64_t(ssm_n_v_head) * ssm_state * ssm_state : 0;
+    const int64_t gdn_conv_elems = n_gdn_layers > 0 ? int64_t(ssm_conv_kernel - 1) * conv_channels : 0;
+    const int64_t ple_conv_elems = n_ple_layers > 0 ? int64_t(ple_conv_kernel - 1) * ple_ngram * hc_count * n_embd : 0;
+    StateLayout s;
+    s.regions = {
+        StateRegionSpec{.n_layers = n_gdn_layers, .elems_per_layer = gdn_state_elems},
+        StateRegionSpec{.n_layers = n_gdn_layers, .elems_per_layer = gdn_conv_elems},
+        StateRegionSpec{.n_layers = n_ple_layers, .elems_per_layer = ple_conv_elems},
+    };
     return s;
 }
 

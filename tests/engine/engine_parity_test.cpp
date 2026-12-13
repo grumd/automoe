@@ -11,7 +11,9 @@
 #include "kernels/kernels.h"
 #include "model/qwen4.h"
 #include "runtime/moe.h"
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
 

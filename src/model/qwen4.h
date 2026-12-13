@@ -6,7 +6,9 @@
 #include "model/qwen4_weights.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/state.h"
+#include "runtime/kv_pool.h"
+#include "runtime/row_store.h"
+#include "runtime/state_slots.h"
 
 #include <array>
 #include <memory>
