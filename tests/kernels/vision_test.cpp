@@ -7,7 +7,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
-#include "kernels/vision.h"
+#include "kernels/arch/vision.h"
 #include "matmul_test_util.h"
 
 #include <algorithm>

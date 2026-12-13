@@ -4,7 +4,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "kernels/hc.h"
+#include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
 #include "matmul_test_util.h"

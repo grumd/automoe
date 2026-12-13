@@ -8,7 +8,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "kernels/gdn.h"
+#include "kernels/arch/gdn.h"
 #include "kernels/kernels.h"
 #include "matmul_test_util.h"
 

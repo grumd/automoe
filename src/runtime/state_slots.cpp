@@ -2,7 +2,7 @@
 
 #include "base/log.h"
 #include "gpu/memory.h"
-#include "kernels/gdn.h"
+#include "kernels/arch/gdn.h"
 #include "runtime/pool_internal.h"
 
 #include <algorithm>

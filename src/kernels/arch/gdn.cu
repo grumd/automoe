@@ -12,8 +12,8 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
-#include "kernels/conv_history.cuh"
-#include "kernels/gdn.h"
+#include "kernels/arch/conv_history.cuh"
+#include "kernels/arch/gdn.h"
 #include "kernels/quant/common.cuh"
 
 #include <cmath>

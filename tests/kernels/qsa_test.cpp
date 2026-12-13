@@ -11,7 +11,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
-#include "kernels/qsa.h"
+#include "kernels/arch/qsa.h"
 #include "matmul_test_util.h"
 
 #include <algorithm>

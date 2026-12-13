@@ -5,7 +5,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
-#include "kernels/dflash.h"
+#include "kernels/arch/dflash.h"
 #include "kernels/norm.cuh"
 #include "kernels/norm.h"
 #include "kernels/rope.h"

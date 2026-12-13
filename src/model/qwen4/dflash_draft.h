@@ -1,7 +1,7 @@
 #pragma once
 
 #include "base/result.h"
-#include "kernels/dflash.h"
+#include "kernels/arch/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
 #include "model/qwen4/dflash_weights.h"

@@ -1,0 +1,234 @@
+#pragma once
+
+// GGML block struct layouts for all supported GPU quantized types (copied from llama.cpp ggml-common.h).
+
+#include "gguf/quant.h"
+
+#include <cstdint>
+#include <cuda_fp16.h>
+
+namespace am::kernels {
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Blocks (GGUF layout)
+
+#define QK_K 256
+#define K_SCALE_SIZE 12
+
+#define QK8_0 32
+#define QR8_0 1
+#define QI8_0 (QK8_0 / (4 * QR8_0))
+#define QK4_0 32
+#define QR4_0 2
+#define QI4_0 (QK4_0 / (4 * QR4_0))
+#define QK8_1 32
+#define QR8_1 1
+#define QI8_1 (QK8_1 / (4 * QR8_1))
+#define QR4_K 2
+#define QI4_K (QK_K / (4 * QR4_K))
+#define QR5_K 2
+#define QI5_K (QK_K / (4 * QR5_K))
+#define QR6_K 2
+#define QI6_K (QK_K / (4 * QR6_K))
+#define QK4_NL 32
+#define QR4_NL 2
+#define QR4_XS 2
+#define QI4_XS (QK_K / (4 * QR4_XS))
+#define QR2_XXS 4
+#define QI2_XXS (QK_K / (4 * QR2_XXS))
+#define QR2_XS 4
+#define QI2_XS (QK_K / (4 * QR2_XS))
+#define QR2_S 4
+#define QI2_S (QK_K / (4 * QR2_S))
+#define QR3_XXS 4
+#define QI3_XXS (QK_K / (4 * QR3_XXS))
+#define QR3_S 4
+#define QI3_S (QK_K / (4 * QR3_S))
+#define QR1_S 8
+#define QI1_S (QK_K / (4 * QR1_S))
+#define QR1_M 8
+#define QI1_M (QK_K / (4 * QR1_M))
+#define NGRID_IQ1S 2048
+#define IQ1S_DELTA 0.125f
+#define IQ1M_DELTA 0.125f
+#define QK5_0 32
+#define QR5_0 2
+#define QK5_1 32
+#define QR5_1 2
+
+struct block_q8_0 {
+    half d;
+    int8_t qs[QK8_0];
+};
+static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0);
+
+// Matmul only: 4-bit values biased by 8, low nibble first (ggml's block_q4_0).
+struct block_q4_0 {
+    half d;
+    uint8_t qs[QK4_0 / 2];
+};
+static_assert(sizeof(block_q4_0) == sizeof(half) + QK4_0 / 2);
+
+// Gathered only (token embeddings): 4-bit indices into kvalues_iq4nl.
+struct block_iq4_nl {
+    half d;
+    uint8_t qs[QK4_NL / 2];
+};
+static_assert(sizeof(block_iq4_nl) == sizeof(half) + QK4_NL / 2);
+
+// Matmul and routed banks: 4-bit indices into kvalues_iq4nl, one 6-bit scale (biased by 32) per 32 values. The low
+// four scale bits of sub-block j are the nibble of scales_l[j / 2], the high two bits 2*j and 2*j + 1 of scales_h.
+struct block_iq4_xs {
+    half d;
+    uint16_t scales_h;
+    uint8_t scales_l[QK_K / 64];
+    uint8_t qs[QK_K / 2];
+};
+static_assert(sizeof(block_iq4_xs) == sizeof(half) + sizeof(uint16_t) + QK_K / 64 + QK_K / 2);
+
+// Matmul and routed banks: eight 32-value sub-blocks of eight 8-bit grid indices into iq3xxs_grid (the
+// values are 3-bit). The 32 bytes
+// after the indices hold, per sub-block, four 7-bit sign masks (the eighth sign is their parity) and a 4-bit ls.
+struct block_iq3_xxs {
+    half d;
+    uint8_t qs[3 * QK_K / 8];
+};
+static_assert(sizeof(block_iq3_xxs) == sizeof(half) + 3 * QK_K / 8);
+
+// Matmul and routed banks: per 32-value sub-block eight 8-bit indices into iq3s_grid (the ninth bit in qh; the
+// values are 3-bit), eight
+// sign bits in signs and one 4-bit scale ls; d * ls is the scale and the stored quant is 2*L+1.
+struct block_iq3_s {
+    half d;
+    uint8_t qs[QK_K / 4];
+    uint8_t qh[QK_K / 32];
+    uint8_t signs[QK_K / 8];
+    uint8_t scales[QK_K / 64];
+};
+static_assert(sizeof(block_iq3_s) == sizeof(half) + 13 * (QK_K / 32) + QK_K / 64);
+
+// Matmul and routed banks: eight 32-value sub-blocks of four 8-value grid entries into iq2xxs_grid. Each sub-block is
+// eight bytes: the four grid index bytes, then four 7-bit sign masks (the eighth sign is their parity) with the 4-bit
+// scale ls in the top of the last byte. The stored quant is L and the sub-block scale is d * (2*ls + 1) / 8.
+struct block_iq2_xxs {
+    half d;
+    uint16_t qs[QK_K / 8];
+};
+static_assert(sizeof(block_iq2_xxs) == sizeof(half) + QK_K / 8 * sizeof(uint16_t));
+
+// Matmul and routed banks: per 32-value sub-block four 9-bit indices into iq2xs_grid and their four 7-bit sign masks
+// packed into the same uint16, then one scale byte per sub-block: the low nibble scales the first 16 values and the
+// high nibble the second.
+struct block_iq2_xs {
+    half d;
+    uint16_t qs[QK_K / 8];
+    uint8_t scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_xs) == sizeof(half) + QK_K / 8 * sizeof(uint16_t) + QK_K / 32);
+
+// Matmul and routed banks: per 32-value sub-block four 8-bit indices into iq2s_grid (the two high bits in qh) and four
+// full sign bytes, then one scale byte per sub-block: the low nibble scales the first 16 values and the high nibble
+// the second.
+struct block_iq2_s {
+    half d;
+    uint8_t qs[QK_K / 4];
+    uint8_t qh[QK_K / 32];
+    uint8_t scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_s) == sizeof(half) + QK_K / 4 + QK_K / 16);
+
+// Matmul and routed banks: per 32-value sub-block four 8-bit low bits of the grid indices in qs and one uint16 in qh:
+// the entries' three high bits in bits 0..11, the 3-bit scale (the stored scale is 2*ls + 1) in bits 12..14 and the
+// delta sign in bit 15. The codebook values are 0..2 and the stored value is d * (2*ls + 1) * (grid + delta), with
+// delta -1 +/- 0.125.
+struct block_iq1_s {
+    half d;
+    uint8_t qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_s) == sizeof(half) + QK_K / 8 + QK_K / 32 * sizeof(uint16_t));
+
+// Matmul and routed banks, no separate d: each of the four uint16 words of scales packs four 3-bit sub-block scales
+// in its low 12 bits and one nibble of the fp16 d in bits 12..15; qh holds two 3-bit high index bits and two delta
+// sign bits per byte, so the 16-value halves of a 32-value sub-block have their own scale and delta.
+struct block_iq1_m {
+    uint8_t qs[QK_K / 8];
+    uint8_t qh[QK_K / 16];
+    uint8_t scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_m) == QK_K / 8 + QK_K / 16 + QK_K / 32);
+
+// block_iq1_m's fp16 scale, assembled from the top nibbles of its four scale words.
+union iq1m_scale_t {
+    half f16;
+    uint16_t u16;
+};
+
+
+// Gathered only (PLE table): 5-bit quants, the fifth bit in qh.
+struct block_q5_0 {
+    half d;
+    uint8_t qh[4];
+    uint8_t qs[QK5_0 / 2];
+};
+static_assert(sizeof(block_q5_0) == sizeof(half) + sizeof(uint32_t) + QK5_0 / 2);
+
+struct block_q5_1 {
+    half2 dm;
+    uint8_t qh[4];
+    uint8_t qs[QK5_1 / 2];
+};
+static_assert(sizeof(block_q5_1) == 2 * sizeof(half) + sizeof(uint32_t) + QK5_1 / 2);
+
+
+// Activations: d and d * sum(qs).
+struct block_q8_1 {
+    half2 ds;
+    int8_t qs[QK8_1];
+};
+static_assert(sizeof(block_q8_1) == 2 * sizeof(half) + QK8_1);
+
+struct block_q4_K {
+    half2 dm; // super-block scale for the quantized scales and mins
+    uint8_t scales[K_SCALE_SIZE];
+    uint8_t qs[QK_K / 2];
+};
+static_assert(sizeof(block_q4_K) == 2 * sizeof(half) + K_SCALE_SIZE + QK_K / 2);
+
+struct block_q5_K {
+    half2 dm;
+    uint8_t scales[K_SCALE_SIZE];
+    uint8_t qh[QK_K / 8];
+    uint8_t qs[QK_K / 2];
+};
+static_assert(sizeof(block_q5_K) == 2 * sizeof(half) + K_SCALE_SIZE + QK_K / 2 + QK_K / 8);
+
+struct block_q6_K {
+    uint8_t ql[QK_K / 2];
+    uint8_t qh[QK_K / 4];
+    int8_t scales[QK_K / 16];
+    half d;
+};
+static_assert(sizeof(block_q6_K) == sizeof(half) + QK_K / 16 + 3 * QK_K / 4);
+
+
+// Verify every block struct layout matches the single GGUF quant geometry table in gguf/quant.h.
+static_assert(sizeof(block_q8_0) == quant_block_bytes(QuantType::Q8_0));
+static_assert(sizeof(block_q8_1) == quant_block_bytes(QuantType::Q8_1));
+static_assert(sizeof(block_q4_0) == quant_block_bytes(QuantType::Q4_0));
+static_assert(sizeof(block_q5_0) == quant_block_bytes(QuantType::Q5_0));
+static_assert(sizeof(block_q5_1) == quant_block_bytes(QuantType::Q5_1));
+static_assert(sizeof(block_q4_K) == quant_block_bytes(QuantType::Q4_K));
+static_assert(sizeof(block_q5_K) == quant_block_bytes(QuantType::Q5_K));
+static_assert(sizeof(block_q6_K) == quant_block_bytes(QuantType::Q6_K));
+static_assert(sizeof(block_iq4_nl) == quant_block_bytes(QuantType::IQ4_NL));
+static_assert(sizeof(block_iq4_xs) == quant_block_bytes(QuantType::IQ4_XS));
+static_assert(sizeof(block_iq3_xxs) == quant_block_bytes(QuantType::IQ3_XXS));
+static_assert(sizeof(block_iq3_s) == quant_block_bytes(QuantType::IQ3_S));
+static_assert(sizeof(block_iq2_xxs) == quant_block_bytes(QuantType::IQ2_XXS));
+static_assert(sizeof(block_iq2_xs) == quant_block_bytes(QuantType::IQ2_XS));
+static_assert(sizeof(block_iq2_s) == quant_block_bytes(QuantType::IQ2_S));
+static_assert(sizeof(block_iq1_s) == quant_block_bytes(QuantType::IQ1_S));
+static_assert(sizeof(block_iq1_m) == quant_block_bytes(QuantType::IQ1_M));
+
+} // namespace am::kernels

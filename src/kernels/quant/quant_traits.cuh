@@ -5,6 +5,7 @@
 
 #include "kernels/quant/mmq_few_dot.cuh"
 #include "kernels/quant/mmq_tiles.cuh"
+#include "kernels/quant/quant_types.h"
 #include "kernels/quant/vecdotq.cuh"
 
 namespace am::kernels {
@@ -558,5 +559,29 @@ struct QuantTraits<QuantType::BF16> {
         v.y = __uint_as_float(uint32_t(x[i + 1]) << 16);
     }
 };
+
+// Compile-time completeness checks tying quant_types.h dispatch lists to QuantTraits and gguf::quant_block_*.
+#define AM_ASSERT_GPU_MMQ_TRAITS_(name)                                                                                \
+    static_assert(QuantTraits<QuantType::name>::qk == int(quant_block_elems(QuantType::name)),                         \
+                  "QuantTraits<" #name ">::qk must match AM_QUANT_TYPES");                                             \
+    static_assert(sizeof(typename QuantTraits<QuantType::name>::block) == quant_block_bytes(QuantType::name),          \
+                  "QuantTraits<" #name ">::block size must match AM_QUANT_TYPES");                                     \
+    static_assert(QuantTraits<QuantType::name>::qi > 0 && QuantTraits<QuantType::name>::vdr_mmvq > 0,                  \
+                  "QuantTraits<" #name "> missing qi or vdr_mmvq");
+AM_GPU_QUANT_TYPES(AM_ASSERT_GPU_MMQ_TRAITS_)
+AM_GPU_MMQ_TYPES(AM_ASSERT_GPU_MMQ_TRAITS_)
+#undef AM_ASSERT_GPU_MMQ_TRAITS_
+
+#define AM_ASSERT_GPU_FEW_TRAITS_(name)                                                                                \
+    static_assert(QuantTraits<QuantType::name>::few_min_tokens > 0 && QuantTraits<QuantType::name>::few_nstages > 0,   \
+                  "QuantTraits<" #name "> missing few-row MMQ traits");
+AM_GPU_FEW_TYPES(AM_ASSERT_GPU_FEW_TRAITS_)
+#undef AM_ASSERT_GPU_FEW_TRAITS_
+
+#define AM_ASSERT_GPU_GATHER_TRAITS_(name)                                                                             \
+    static_assert(QuantTraits<QuantType::name>::qk > 0 && QuantTraits<QuantType::name>::qr > 0,                        \
+                  "QuantTraits<" #name "> missing gather qk/qr traits");
+AM_GPU_GATHER_TYPES(AM_ASSERT_GPU_GATHER_TRAITS_)
+#undef AM_ASSERT_GPU_GATHER_TRAITS_
 
 } // namespace am::kernels

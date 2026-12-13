@@ -8,8 +8,8 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/common.cuh"
-#include "kernels/vision.h"
-#include "kernels/vision_attn.cuh"
+#include "kernels/arch/vision.h"
+#include "kernels/arch/vision_attn.cuh"
 
 #include <algorithm>
 #include <cmath>

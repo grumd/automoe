@@ -5,7 +5,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
-#include "kernels/hc.h"
+#include "kernels/arch/hc.h"
 #include "kernels/norm.cuh"
 #include "kernels/quant/quantize.cuh"
 

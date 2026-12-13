@@ -3,7 +3,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
-#include "kernels/qsa.h"
+#include "kernels/arch/qsa.h"
 #include "runtime/pool_internal.h"
 
 #include <algorithm>

@@ -61,6 +61,29 @@ struct QuantInfo {
 // nullptr for ids this build doesn't know.
 const QuantInfo* quant_info(QuantType type);
 
+// Compile-time block geometry derived directly from AM_QUANT_TYPES.
+constexpr uint32_t quant_block_elems(QuantType type) {
+    switch (type) {
+#define AM_QUANT_ELEMS_(name, id, elems, bytes)                                                                        \
+    case QuantType::name:                                                                                              \
+        return elems;
+        AM_QUANT_TYPES(AM_QUANT_ELEMS_)
+#undef AM_QUANT_ELEMS_
+    }
+    return 0;
+}
+
+constexpr uint32_t quant_block_bytes(QuantType type) {
+    switch (type) {
+#define AM_QUANT_BYTES_(name, id, elems, bytes)                                                                        \
+    case QuantType::name:                                                                                              \
+        return bytes;
+        AM_QUANT_TYPES(AM_QUANT_BYTES_)
+#undef AM_QUANT_BYTES_
+    }
+    return 0;
+}
+
 // Bytes of one row of n elements; n must be a multiple of block_elems.
 inline uint64_t row_bytes(const QuantInfo& q, int64_t n) {
     return uint64_t(n) / q.block_elems * q.block_bytes;

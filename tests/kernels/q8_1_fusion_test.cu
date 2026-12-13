@@ -7,7 +7,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
-#include "kernels/hc.h"
+#include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
 #include "kernels/quant/quantize.cuh"

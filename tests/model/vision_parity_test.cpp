@@ -9,7 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
-#include "kernels/vision.h"
+#include "kernels/arch/vision.h"
 #include "model/qwen4/vision/vision.h"
 #include "model/vision_image.h"
 

@@ -13,7 +13,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "kernels/dflash.h"
+#include "kernels/arch/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/rope.h"
 #include "matmul_test_util.h"

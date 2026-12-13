@@ -4,8 +4,8 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
-#include "kernels/conv_history.cuh"
-#include "kernels/ple.h"
+#include "kernels/arch/conv_history.cuh"
+#include "kernels/arch/ple.h"
 #include "kernels/quant/common.cuh"
 
 #include <cmath>

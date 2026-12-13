@@ -7,14 +7,14 @@
 #include "kernels/float/gemm.cuh"
 #include "kernels/float/mmf.cuh"
 #include "kernels/float/mmvf.cuh"
-#include "kernels/gdn.h"
+#include "kernels/arch/gdn.h"
 #include "kernels/kernels.h"
-#include "kernels/qsa.h"
+#include "kernels/arch/qsa.h"
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
 #include "kernels/quant/quantize.cuh"
-#include "kernels/vision.h"
+#include "kernels/arch/vision.h"
 
 #include <algorithm>
 #include <mutex>
