@@ -163,14 +163,22 @@ struct TinyModel {
                 t(n("ple_norm_conv.weight"), Q::F32, {hc_dim});
                 t(n("ple_conv1d.weight"), Q::F16, {ple_conv, hc_dim});
             }
-            t(n("ffn_gate_inp.weight"), Q::F32, {n_embd, n_expert});
-            t(n("ffn_gate_inp_shexp.weight"), Q::F32, {n_embd});
-            t(n("ffn_gate_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
-            t(n("ffn_up_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
-            t(n("ffn_down_shexp.weight"), Q::Q8_0, {shared_ffn, n_embd});
-            t(n("ffn_gate_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
-            t(n("ffn_up_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
-            t(n("ffn_down_exps.weight"), Q::Q8_0, {expert_ffn, n_embd, n_expert});
+            const bool is_dense = ints.contains("qwen4exp.expert_count") && ints.at("qwen4exp.expert_count") == 0;
+            if (is_dense) {
+                const int64_t df = ints.contains("qwen4exp.feed_forward_length") ? ints.at("qwen4exp.feed_forward_length") : 128;
+                t(n("ffn_gate.weight"), Q::Q8_0, {n_embd, df});
+                t(n("ffn_up.weight"), Q::Q8_0, {n_embd, df});
+                t(n("ffn_down.weight"), Q::Q8_0, {df, n_embd});
+            } else {
+                t(n("ffn_gate_inp.weight"), Q::F32, {n_embd, n_expert});
+                t(n("ffn_gate_inp_shexp.weight"), Q::F32, {n_embd});
+                t(n("ffn_gate_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
+                t(n("ffn_up_shexp.weight"), Q::Q8_0, {n_embd, shared_ffn});
+                t(n("ffn_down_shexp.weight"), Q::Q8_0, {shared_ffn, n_embd});
+                t(n("ffn_gate_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
+                t(n("ffn_up_exps.weight"), Q::Q8_0, {n_embd, expert_ffn, n_expert});
+                t(n("ffn_down_exps.weight"), Q::Q8_0, {expert_ffn, n_embd, n_expert});
+            }
             if (il >= int(gdn.size())) {
                 t(n("nextn.eh_proj.weight"), Q::Q8_0, {2 * n_embd, n_embd});
                 t(n("nextn.enorm.weight"), Q::F32, {n_embd});

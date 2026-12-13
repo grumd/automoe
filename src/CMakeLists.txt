@@ -21,9 +21,15 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
     runtime/kv_pool.cpp runtime/moe_executor.cpp runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp
     runtime/tuner.cpp
   DEPS base gguf gpu kernels)
-automoe_module(model SOURCES model/dflash_config.cpp model/dflash_draft.cpp model/dflash_weights.cpp model/mtp_draft.cpp
-    model/ple_hash.cpp model/qwen4.cpp model/qwen4_config.cpp model/qwen4_weights.cpp
-    model/vision/vision.cpp model/vision/vision_config.cpp model/vision/vision_image.cpp model/vision/vision_weights.cpp
+automoe_module(model SOURCES
+    model/model_factory.cpp
+    model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_weights.cpp
+    model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp
+    model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
+    model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_prefill.cpp
+    model/qwen4/qwen4_weights.cpp
+    model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
+    model/qwen4/vision/vision_image.cpp model/qwen4/vision/vision_weights.cpp
   DEPS base gguf gpu kernels runtime)
 # stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
 # own warnings don't fail the build.

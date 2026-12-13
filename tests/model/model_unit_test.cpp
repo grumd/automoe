@@ -1,5 +1,5 @@
 // Config parsing, validation and role binding on tiny synthetic qwen4exp files. No GPU.
-#include "model/qwen4.h"
+#include "model/qwen4/qwen4.h"
 #include "tiny_model.h"
 
 #include <doctest.h>
@@ -278,7 +278,7 @@ TEST_CASE("tensor errors name the tensor") {
     }
 }
 
-TEST_CASE("dense FFN models parse but don't load") {
+TEST_CASE("dense FFN models parse and bind cleanly") {
     TinyModel tiny;
     tiny.ints["qwen4exp.expert_count"] = 0;
     tiny.drop.insert("qwen4exp.expert_used_count");
@@ -288,12 +288,18 @@ TEST_CASE("dense FFN models parse but don't load") {
     CHECK(c.dense_ffn == 128);
     CHECK(c.layers[0].ffn == FfnKind::Dense);
 
-    // Rejected before any GPU work, so this needs no device.
     TempDir dir;
     GgufModel m = open_model(tiny.write(dir));
-    auto q = am::Qwen4::load(m, 0);
-    REQUIRE_FALSE(q.ok());
-    CHECK(q.error().message.find("dense qwen4exp models") != std::string::npos);
+    Qwen4Weights w;
+    auto r = am::bind_qwen4_weights(m, c, w);
+    REQUIRE_MESSAGE(r.ok(), r.error().message);
+    CHECK(w.moe.empty());
+    for (const am::LayerWeights& lw : w.layers) {
+        CHECK_FALSE(lw.is_moe);
+        CHECK(lw.dense_ffn.gate.tensor != nullptr);
+        CHECK(lw.dense_ffn.up.tensor != nullptr);
+        CHECK(lw.dense_ffn.down.tensor != nullptr);
+    }
 }
 
 TEST_CASE("every tensor is bound to one role or ignored") {

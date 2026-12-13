@@ -7,7 +7,7 @@
 #include "base/time.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "model/qwen4.h"
+#include "model/qwen4/qwen4.h"
 #include "runtime/moe.h"
 
 #include <cstdlib>

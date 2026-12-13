@@ -2,9 +2,10 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
-#include "model/vision/vision_config.h"
-#include "model/vision/vision_image.h"
-#include "model/vision/vision_weights.h"
+#include "model/vision_encoder.h"
+#include "model/qwen4/vision/vision_config.h"
+#include "model/qwen4/vision/vision_image.h"
+#include "model/qwen4/vision/vision_weights.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,12 +38,12 @@ struct EncodeCapture {
 
 // The loaded vision projector: config, weights in one device arena and the fixed tower workspace. The tower runs and
 // loads on rank 0 only in TP=2; its weights and workspace are counted in the memory plan.
-class Model {
+class Model : public VisionEncoder {
 public:
     static Result<Model> load(const GgufModel& model, int device);
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
-    ~Model();
+    ~Model() override;
 
     // Encodes one image through the 27 blocks and the qwen3vl_merger projector and returns the device embeddings
     // [image_tokens, projection_dim] F32, valid until the next encode. Everything is enqueued on `stream` and nothing
@@ -50,14 +51,17 @@ public:
     // The image data is staged through the tower's pinned buffer, so a second encode must not be enqueued before the
     // first one's copy has completed (serialize encodes, as the engine does).
     Result<const float*> encode(const Preprocessed& image, cudaStream_t stream, EncodeCapture* capture = nullptr);
+    Result<const float*> encode_preprocessed(const Preprocessed& image, cudaStream_t stream) override {
+        return encode(image, stream, nullptr);
+    }
 
     const Config& config() const;
     const Weights& weights() const;
-    const std::string& path() const;         // the mmproj file
-    uint64_t weight_bytes() const;           // tensor bytes, alignment padding excluded
-    size_t workspace_bytes() const;          // the fixed tower workspace: activations, staging and matmul scratch
-    size_t vram_bytes() const;               // the arena, alignment padding included, plus the workspace
-    const std::string& type_summary() const; // "F32 x224, BF16 x110", for the startup log
+    const std::string& path() const override;         // the mmproj file
+    uint64_t weight_bytes() const override;           // tensor bytes, alignment padding excluded
+    size_t workspace_bytes() const override;          // the fixed tower workspace: activations, staging and matmul scratch
+    size_t vram_bytes() const override;               // the arena, alignment padding included, plus the workspace
+    const std::string& type_summary() const override; // "F32 x224, BF16 x110", for the startup log
 
 private:
     struct Impl;

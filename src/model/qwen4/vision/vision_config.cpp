@@ -1,4 +1,4 @@
-#include "model/vision/vision_config.h"
+#include "model/qwen4/vision/vision_config.h"
 
 #include <format>
 #include <limits>

@@ -19,7 +19,7 @@
 #include "kernels/qsa.h"
 #include "kernels/rope.h"
 #include "kernels/router.h"
-#include "model/ple_hash.h"
+#include "model/qwen4/ple_hash.h"
 #include "runtime/kv_pool.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"

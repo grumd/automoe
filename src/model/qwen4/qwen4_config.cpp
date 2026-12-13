@@ -1,4 +1,4 @@
-#include "model/qwen4_config.h"
+#include "model/qwen4/qwen4_config.h"
 
 #include "base/log.h"
 

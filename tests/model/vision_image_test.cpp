@@ -3,7 +3,7 @@
 // (stb_image decode, smart_resize, Pillow bicubic, normalize) without a GPU or a model load.
 #include "../support/dump_reader.h"
 #include "../support/test_env.h"
-#include "model/vision/vision_image.h"
+#include "model/qwen4/vision/vision_image.h"
 
 #include <algorithm>
 #include <array>

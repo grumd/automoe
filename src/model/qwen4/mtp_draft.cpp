@@ -1,4 +1,4 @@
-#include "model/mtp_draft.h"
+#include "model/qwen4/mtp_draft.h"
 
 #include "gpu/device.h"
 #include "kernels/sampler.h"

@@ -1,9 +1,9 @@
 // The mmproj companion's config and weights: the 3 reference projectors and tiny synthetic files. No GPU.
 #include "../support/gguf_writer.h"
 #include "../support/test_env.h"
-#include "model/qwen4_config.h"
-#include "model/vision/vision_config.h"
-#include "model/vision/vision_weights.h"
+#include "model/qwen4/qwen4_config.h"
+#include "model/qwen4/vision/vision_config.h"
+#include "model/qwen4/vision/vision_weights.h"
 #include "tiny_model.h"
 
 #include <algorithm>

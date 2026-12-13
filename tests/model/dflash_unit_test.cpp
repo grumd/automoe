@@ -2,7 +2,7 @@
 // file. Load-only, no GPU.
 #include "../support/gguf_writer.h"
 #include "../support/test_env.h"
-#include "model/dflash_weights.h"
+#include "model/qwen4/dflash_weights.h"
 #include "tiny_dflash.h"
 #include "tiny_model.h"
 

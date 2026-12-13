@@ -1,4 +1,4 @@
-#include "model/vision/vision.h"
+#include "model/qwen4/vision/vision.h"
 
 #include "base/log.h"
 #include "gpu/memory.h"

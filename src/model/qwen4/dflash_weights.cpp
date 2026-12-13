@@ -1,4 +1,4 @@
-#include "model/dflash_weights.h"
+#include "model/qwen4/dflash_weights.h"
 
 #include "base/log.h"
 

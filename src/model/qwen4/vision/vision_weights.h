@@ -2,7 +2,7 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
-#include "model/vision/vision_config.h"
+#include "model/qwen4/vision/vision_config.h"
 
 #include <array>
 #include <vector>

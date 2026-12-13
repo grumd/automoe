@@ -1,4 +1,4 @@
-#include "model/qwen4_weights.h"
+#include "model/qwen4/qwen4_weights.h"
 
 #include <algorithm>
 #include <array>
@@ -180,24 +180,31 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
         AM_CHECK(b.dense(p.conv1d, name("ple_conv1d.weight"), Role::Conv, {c.ple_conv_kernel, hc_dim}));
     }
 
-    // Load rejects dense FFNs before binding, so every layer here is MoE.
-    FfnWeights& f = w.ffn;
-    // The shared scale is bound (and so uploaded) right after the router: together they are one matmul
-    // (router_and_shared_scale), which Qwen4::load checks.
-    AM_CHECK(b.dense(f.router, name("ffn_gate_inp.weight"), Role::F32, {n_embd, c.n_expert}));
-    AM_CHECK(b.dense(f.shared_scale, name("ffn_gate_inp_shexp.weight"), Role::F32, {n_embd}));
-    AM_CHECK(b.dense(f.shared_gate, name("ffn_gate_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
-    AM_CHECK(b.dense(f.shared_up, name("ffn_up_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
-    AM_CHECK(b.dense(f.shared_down, name("ffn_down_shexp.weight"), Role::Matrix, {c.shared_ffn, n_embd}));
+    w.is_moe = (lc.ffn == FfnKind::Moe);
+    if (w.is_moe) {
+        FfnWeights& f = w.ffn;
+        // The shared scale is bound (and so uploaded) right after the router: together they are one matmul
+        // (router_and_shared_scale), which Qwen4::load checks.
+        AM_CHECK(b.dense(f.router, name("ffn_gate_inp.weight"), Role::F32, {n_embd, c.n_expert}));
+        AM_CHECK(b.dense(f.shared_scale, name("ffn_gate_inp_shexp.weight"), Role::F32, {n_embd}));
+        AM_CHECK(b.dense(f.shared_gate, name("ffn_gate_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
+        AM_CHECK(b.dense(f.shared_up, name("ffn_up_shexp.weight"), Role::Matrix, {n_embd, c.shared_ffn}));
+        AM_CHECK(b.dense(f.shared_down, name("ffn_down_shexp.weight"), Role::Matrix, {c.shared_ffn, n_embd}));
 
-    MoeLayerDesc d;
-    d.layer = il;
-    d.n_expert = c.n_expert;
-    d.top_k = c.n_expert_used;
-    AM_TRY(d.gate, b.bank(name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
-    AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
-    AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
-    moe.push_back(d);
+        MoeLayerDesc d;
+        d.layer = il;
+        d.n_expert = c.n_expert;
+        d.top_k = c.n_expert_used;
+        AM_TRY(d.gate, b.bank(name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+        AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+        AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
+        moe.push_back(d);
+    } else {
+        DenseFfnWeights& df = w.dense_ffn;
+        AM_CHECK(b.dense(df.gate, name("ffn_gate.weight"), Role::Matrix, {n_embd, c.dense_ffn}));
+        AM_CHECK(b.dense(df.up, name("ffn_up.weight"), Role::Matrix, {n_embd, c.dense_ffn}));
+        AM_CHECK(b.dense(df.down, name("ffn_down.weight"), Role::Matrix, {c.dense_ffn, n_embd}));
+    }
     return {};
 }
 
@@ -205,8 +212,6 @@ Status bind_layer(Binder& b, LayerWeights& w, std::vector<MoeLayerDesc>& moe, co
 
 Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, const Qwen4Config& c, Qwen4Weights& w,
                                                      bool load_mtp) {
-    if (c.n_expert == 0)
-        return make_error("dense qwen4exp models (expert_count 0) are not supported yet");
     std::vector<DenseWeight*> dense;
     Binder b(model, dense);
     const int64_t hc_dim = int64_t(c.hc_count) * c.n_embd;
@@ -251,7 +256,7 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
     if (load_mtp && c.has_mtp) {
         const int il = c.n_layer;
         const auto name = [&](std::string_view part) { return std::format("blk.{}.{}", il, part); };
-        const LayerConfig mtp_lc = mtp_layer_config();
+        const LayerConfig mtp_lc = mtp_layer_config(c.n_expert > 0 ? FfnKind::Moe : FfnKind::Dense);
         AM_CHECK(bind_layer(b, w.mtp.layer, w.moe, c, il, mtp_lc));
         AM_CHECK(b.dense(w.mtp.eh_proj, name("nextn.eh_proj.weight"), Role::Matrix, {2 * int64_t(c.n_embd), c.n_embd}));
         AM_CHECK(b.dense(w.mtp.enorm, name("nextn.enorm.weight"), Role::F32, {c.n_embd}));

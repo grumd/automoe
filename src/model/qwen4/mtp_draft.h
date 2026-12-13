@@ -3,7 +3,7 @@
 #include "base/result.h"
 #include "gpu/memory.h"
 #include "kernels/sampler.h"
-#include "model/qwen4.h"
+#include "model/qwen4/qwen4.h"
 
 #include <cstdint>
 #include <optional>

@@ -3,7 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/kernels.h"
-#include "model/qwen4_config.h"
+#include "model/qwen4/qwen4_config.h"
 #include "runtime/moe.h"
 
 #include <vector>
@@ -55,13 +55,21 @@ struct FfnWeights {
     kernels::WeightView router_and_shared_scale() const;
 };
 
-// A trunk layer. Only the mixer of the layer's kind is bound, and ple only on PLE layers.
+// Dense SwiGLU FFN weights for layers with FfnKind::Dense (no router or routed experts).
+struct DenseFfnWeights {
+    DenseWeight gate, up, down;
+};
+
+// A trunk layer. Only the mixer of the layer's kind is bound, ple only on PLE layers,
+// and either `ffn` (when `is_moe`) or `dense_ffn` (when `!is_moe`).
 struct LayerWeights {
     HcWeights hc_attn, hc_ffn;
     GdnWeights gdn;
     QsaWeights qsa;
     PleWeights ple;
+    bool is_moe = true;
     FfnWeights ffn;
+    DenseFfnWeights dense_ffn;
 };
 
 struct GlobalWeights {

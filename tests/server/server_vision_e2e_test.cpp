@@ -9,7 +9,7 @@
 #include "../support/test_env.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
-#include "model/vision/vision_image.h"
+#include "model/qwen4/vision/vision_image.h"
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"

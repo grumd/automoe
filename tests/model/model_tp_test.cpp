@@ -5,7 +5,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "model/qwen4.h"
+#include "model/qwen4/qwen4.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
 #include "runtime/kv_pool.h"

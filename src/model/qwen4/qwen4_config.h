@@ -21,9 +21,9 @@ struct LayerConfig {
     bool ple = false;
 };
 
-// The inline MTP block: one QSA + MoE layer with no PLE (ARCHITECTURE.md 8). Binding (qwen4_weights) and the draft
-// forward (qwen4) must agree on it, so it is defined once here.
-inline LayerConfig mtp_layer_config() { return {.mixer = MixerKind::Qsa, .ffn = FfnKind::Moe, .ple = false}; }
+// The inline MTP block: one QSA + MoE (or Dense for dense models) layer with no PLE. Binding (qwen4_weights) and
+// the draft forward (qwen4) must agree on it, so it is defined once here.
+inline LayerConfig mtp_layer_config(FfnKind ffn = FfnKind::Moe) { return {.mixer = MixerKind::Qsa, .ffn = ffn, .ple = false}; }
 
 // Everything the qwen4exp forward pass needs, read from GGUF metadata (the keys llama.cpp's
 // load_hparams and load_arch_hparams read for qwen4exp). Optional parts are plain fields: a variant

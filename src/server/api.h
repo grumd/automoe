@@ -5,7 +5,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
-#include "model/vision/vision_image.h"
+#include "model/qwen4/vision/vision_image.h"
 #include "text/qwen_output.h"
 
 #include <array>

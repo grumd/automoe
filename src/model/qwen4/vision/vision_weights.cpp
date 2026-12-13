@@ -1,4 +1,4 @@
-#include "model/vision/vision_weights.h"
+#include "model/qwen4/vision/vision_weights.h"
 
 #include <algorithm>
 #include <array>

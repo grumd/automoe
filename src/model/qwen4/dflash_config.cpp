@@ -1,4 +1,4 @@
-#include "model/dflash_config.h"
+#include "model/qwen4/dflash_config.h"
 
 #include <cmath>
 #include <format>

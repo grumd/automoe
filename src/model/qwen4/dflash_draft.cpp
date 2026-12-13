@@ -3,7 +3,7 @@
 // at commit c59af87cb91392d754ec61674829e3cd2644682c, files src/models/dflash.cpp and src/models/dflash2.cpp; MIT
 // license, Copyright (c) 2023-2026 the ggml authors. The ring/GQA attention and the selector kernels are ours (see
 // kernels/dflash.h).
-#include "model/dflash_draft.h"
+#include "model/qwen4/dflash_draft.h"
 
 #include "base/log.h"
 #include "base/time.h"
@@ -12,7 +12,7 @@
 #include "kernels/activations.h"
 #include "kernels/norm.h"
 #include "kernels/rope.h"
-#include "model/qwen4.h"
+#include "model/qwen4/qwen4.h"
 
 #include <algorithm>
 #include <array>

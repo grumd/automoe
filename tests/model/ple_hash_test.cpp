@@ -1,6 +1,6 @@
 // Unit tests for PLE n-gram hashing (no GPU required).
 
-#include "model/ple_hash.h"
+#include "model/qwen4/ple_hash.h"
 
 #include <array>
 #include <cstdint>

@@ -4,8 +4,8 @@
 #include "kernels/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
-#include "model/dflash_weights.h"
-#include "model/qwen4.h"
+#include "model/qwen4/dflash_weights.h"
+#include "model/qwen4/qwen4.h"
 
 #include <cstddef>
 #include <cstdint>

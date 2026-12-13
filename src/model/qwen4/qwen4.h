@@ -2,110 +2,19 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
-#include "model/qwen4_config.h"
-#include "model/qwen4_weights.h"
-#include "runtime/moe.h"
-#include "runtime/p2p.h"
-#include "runtime/kv_pool.h"
-#include "runtime/row_store.h"
-#include "runtime/state_slots.h"
+#include "model/model.h"
+#include "model/qwen4/qwen4_config.h"
+#include "model/qwen4/qwen4_weights.h"
+#include "model/qwen4/vision/vision.h"
 
-#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
-#include <vector>
 
 namespace am {
 
-namespace vision {
-class Model;
-struct Preprocessed;
-}
-
-// One image's embeddings in a prompt: prompt cells [first_token, first_token + n_tokens) receive rows
-// [0, n_tokens) of embeddings[rank], row-major [n_tokens, n_embd]. A prefill chunk that splits the image copies only
-// the rows it contains. The engine encodes on rank 0 and peer-copies the block to rank 1 in TP=2.
-struct ImageSlice {
-    int64_t first_token = 0;
-    int n_tokens = 0;
-    std::array<const float*, 2> embeddings{};
-};
-
-// One sequence's part of a step. Decode steps have n_tokens = 1 (or W when verifying a draft);
-// a prefill chunk is one sequence with many tokens (ARCHITECTURE.md section 5).
-struct SeqSlice {
-    int state_slot = 0;  // StateSlots index
-    int first_token = 0; // into StepPlan::tokens
-    int n_tokens = 0;
-    // start_pos is the IMROPE position (temporal section) of the first token; start_tok is its KV cell. Text has
-    // cell == position. An image's N cells share one temporal position, so only the KV cell fixes pages, indexer
-    // pool membership and PLE rank. start_tok < 0 means start_pos, which is what every text-only plan uses.
-    int64_t start_pos = 0;
-    int64_t start_tok = -1;
-    // Optional per-cell 4-tuples (t, y, x, z), AoS: token j's section s is positions[4 * j + s]. Empty means text,
-    // where all four sections are start_pos + j. pool_positions, when set, is the block-first 4-tuple for a token
-    // that completes a compress_ratio indexer block; empty falls back to positions.
-    std::span<const int32_t> positions{};
-    std::span<const int32_t> pool_positions{};
-    std::span<const int32_t> kv_pages;        // pages covering [0, start_tok + n_tokens)
-    std::span<const int32_t> ple_prev_tokens; // oldest-first (ple_ngram - 1) tokens before first_token (empty at cell 0)
-    // Prefill only (prefix cache): the GDN and PLE state after the cells before snapshot_tok also goes to
-    // snapshot_slot. One sequence per step, with snapshot_tok - start_tok in (0, n_tokens] (ARCHITECTURE.md 4). -1
-    // when unused.
-    int snapshot_slot = -1;
-    int64_t snapshot_tok = -1;
-    // Image embeddings to splice over this slice's token embeddings after the token-embedding gather (prefill only,
-    // and only with a position table). Empty for text.
-    std::span<const ImageSlice> images{};
-};
-
-struct StepPlan {
-    std::span<const int32_t> tokens;
-    std::vector<SeqSlice> seqs;
-    bool all_logits = false; // logits for every token (parity tests), else for each sequence's last token
-};
-
-// What fixes a step's launch configuration. enqueue() reads everything else (tokens, positions, slots, pages, PLE
-// rows) from the staging prepare() wrote, so one capture of a shape replays for every step that fits it.
-struct StepShape {
-    int n_seqs = 0;
-    int n_seq_tokens = 0;
-    int64_t max_context = 0; // bound for context-sized launches (the indexer): at least every sequence's cell context
-    bool all_logits = false;
-    int snapshot_slot = -1;       // the staged prefill's snapshot slot (SeqSlice), -1 for none and in decode graphs
-    int64_t snapshot_tokens = -1; // the snapshot cell offset into the step
-    // Trailing so old aggregate initializers keep working. position_table: the step staged per-cell 4-tuples, so QSA
-    // rotates with IMROPE and the pooled indexer key at the block first cell's tuple (prefill only).
-    bool position_table = false;
-    int64_t max_position = 0; // exclusive bound of the staged positions, for int32 validation only
-};
-
-// The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never
-// allocates; a step beyond these limits fails.
-struct StepLimits {
-    int max_tokens = 0;      // tokens in one step
-    int max_seqs = 0;        // sequences in one step
-    int64_t max_context = 0; // cells of the longest sequence, the step's own tokens included
-    int max_logit_rows = 0;  // logits per step: one per sequence, or one per token with all_logits
-    int page_tokens = 0;     // the KvPool's page size, which bounds the page table
-};
-
-// The services the model uses. Owned by the engine; the model holds no memory policy of its own.
-struct ModelRuntime {
-    MoeExecutor* moe = nullptr;
-    KvPool* kv = nullptr;
-    StateSlots* states = nullptr;
-    RowStore* ple_rows = nullptr;
-    const gpu::Doorbell* ple_ready = nullptr;
-    uint64_t ple_wait_seq = 0;
-    const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
-    const TpComm* tp = nullptr;               // non-null when running TP=2
-    const TpComm* tp_b = nullptr;             // two-chunk prefill: the second chunk's communicator (TP=2 only)
-    cudaStream_t stream_b = nullptr;          // two-chunk prefill: the second chunk's stream (TP=2 only)
-    VerifyScratch* verify_scratch = nullptr;  // non-null for non-mutating speculative verify
-};
-
-class Qwen4 {
+class Qwen4 : public Model {
 public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on
     // `device` and describes the routed experts to the runtime (moe_layers()). When `tp_size > 1`, uploads only
@@ -113,25 +22,27 @@ public:
     // When `load_mtp` is true and the GGUF carries an MTP block (`nextn_predict_layers > 0`), binds and uploads it.
     // `model` must outlive the Qwen4.
     static Result<Qwen4> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1,
-                              bool load_mtp = false);
+                              bool load_mtp = false, int page_tokens = 64);
     Qwen4(Qwen4&&) noexcept;
     Qwen4& operator=(Qwen4&&) noexcept;
-    ~Qwen4();
+    ~Qwen4() override;
 
+    const ModelSpec& spec() const override;
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
     bool has_mtp() const;
     std::span<const MoeLayerDesc> moe_layers() const;
-    size_t dense_bytes() const;       // this rank's text arena plus vision projector, padding included
-    bool has_vision() const;          // the mmproj is loaded on this rank (rank 0 only in TP=2)
-    const vision::Model* vision() const; // nullptr without an mmproj
+    size_t dense_bytes() const override;       // this rank's text arena plus vision projector, padding included
+    bool has_vision() const;                   // the mmproj is loaded on this rank (rank 0 only in TP=2)
+    vision::Model* vision() override;          // nullptr without an mmproj
+    const vision::Model* vision() const override;
     // Encodes one preprocessed image through the vision tower and returns its device embeddings
     // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
     Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
     // Encodes one image, copies its [image_tokens, n_embd] block to `dst`, and waits for the copy. The tower has one
     // pinned staging buffer (vision.h), so consecutive encodes on a stream must go through this call.
     Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream);
-    float* logits_ptr() const;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
+    float* logits_ptr() const override;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
 
     // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call
     // it before reserve() (the scratch is part of dflash_bytes(), which the memory plan counts). Each step writes the
@@ -157,50 +68,51 @@ public:
 
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
     // first step: forward() and the *_for_test calls fail without it.
-    Status reserve(const StepLimits& limits);
+    Status reserve(const StepLimits& limits) override;
     // Reserves fixed decode step buffers (`decode_limits`, fixed DeviceBuffer so decode CUDA graphs never move)
     // plus an elastic VirtualBuffer in `pool` for prefill steps up to `max_prefill_limits` (initially 0 mapped).
     // `pool` must outlive the elastic reservation (call release_elastic() before destroying `pool`).
-    Status reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_limits, const StepLimits& max_prefill_limits);
+    Status reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_limits,
+                           const StepLimits& max_prefill_limits) override;
     // Releases any elastic prefill VirtualBuffer (caller must fence the stream first).
-    void release_elastic();
+    void release_elastic() override;
     // Maps exact chunks in the elastic prefill buffer for `max_tokens` (0 releases all prefill chunks back to pool).
     // With `split`, maps two half-size buffer sets (the two-chunk prefill pipeline) instead of one full-size set.
     // Caller must fence the stream before shrinking.
-    Status resize_prefill(int max_tokens, bool split = false);
+    Status resize_prefill(int max_tokens, bool split = false) override;
     // Whether this TP=2 model may run `n_tokens` as two equal contiguous halves, one layer apart. `min_tokens` is the
     // caller's plan-derived profitability floor. Consulted before resize_prefill().
-    bool pipeline_capable(int64_t n_tokens, int64_t min_tokens) const;
+    bool pipeline_capable(int64_t n_tokens, int64_t min_tokens) const override;
     // The largest single step the currently mapped buffers can serve (decode, the single prefill set, or one half of
     // the pipeline). MTP's after_prefill uses it to split its post-prefill pass when the trunk ran split.
-    int64_t prefill_step_capacity() const;
+    int64_t prefill_step_capacity() const override;
     // The VRAM reserve() allocates for `limits` (SIZE_MAX for limits it rejects).
-    size_t step_bytes(const StepLimits& limits) const;
+    size_t step_bytes(const StepLimits& limits) const override;
     // Exact ChunkPool chunks needed for elastic prefill at `max_tokens` (0 if <= decode max_tokens, SIZE_MAX on error).
-    size_t prefill_chunks_for(int max_tokens, bool split = false) const;
+    size_t prefill_chunks_for(int max_tokens, bool split = false) const override;
     // Exact ChunkPool chunks needed for elastic prefill at `limits` (without reserving); SIZE_MAX on error.
-    size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const;
-    size_t mapped_prefill_bytes() const;
-    size_t fixed_step_bytes() const;
+    size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const override;
+    size_t mapped_prefill_bytes() const override;
+    size_t fixed_step_bytes() const override;
 
     // prepare() + enqueue() + fence_staging() for eager callers. Returns device logits [n_out, n_vocab], valid until
     // the next step. When `dump_dir` is set, writes per-layer activations in the format of the llama.cpp reference
     // fixtures (--debug dump=layers).
     Result<const float*> forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
-                                 const char* dump_dir = nullptr);
+                                 const char* dump_dir = nullptr) override;
 
     // A step's host work: validates `plan` against the reserved limits, waits until the GPU has read the previous
     // step's staging (fence_staging), and writes the step metadata and PLE rows into the pinned staging at fixed
     // addresses. Returns the plan's shape, with its exact context.
-    Result<StepShape> prepare(const StepPlan& plan, const ModelRuntime& rt);
+    Result<StepShape> prepare(const StepPlan& plan, const ModelRuntime& rt) override;
     // Capturable: copies the staging to the device and enqueues the whole step on `stream`; returns device logits.
     // The staged step must have the shape's n_seqs, n_seq_tokens and all_logits and a context of at most
     // shape.max_context. `dump_dir` syncs, so it is for eager steps only.
     Result<const float*> enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
-                                 const char* dump_dir = nullptr);
+                                 const char* dump_dir = nullptr) override;
     // Marks the work enqueued on `stream` so far (enqueue, or a graph launch of it) as reading the staging: the next
     // prepare() waits for it.
-    void fence_staging(cudaStream_t stream);
+    void fence_staging(cudaStream_t stream) override;
 
     // Runs the MTP block (blk.<n_layer>) on `plan`'s tokens and trunk/prev-draft residual `h_dev` [T, hc, n_embd].
     // Writes the MTP layer's output residual [T, hc, n_embd] to `h_out_dev` when non-null.

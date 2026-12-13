@@ -10,8 +10,8 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "kernels/vision.h"
-#include "model/vision/vision.h"
-#include "model/vision/vision_image.h"
+#include "model/qwen4/vision/vision.h"
+#include "model/qwen4/vision/vision_image.h"
 
 #include <algorithm>
 #include <cmath>
