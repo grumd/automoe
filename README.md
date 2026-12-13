@@ -35,11 +35,11 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 | `--host HOST` | `127.0.0.1` | Listen address. |
 | `--port N` | `8080` | Listen port. |
 | `--gpus LIST` | `0` | Comma-separated CUDA device ordinals (1 or 2 GPUs; 2 GPUs run tensor-parallel). |
-| `--max-context N\|auto` | `auto` | Maximum context length in tokens (`auto` picks the largest that fits VRAM and, with KV tier, RAM). |
-| `--kv-ram-offload MODE` | `auto` | QSA KV cache host-RAM tier: `auto`, `on`, or `off`. |
+| `--max-context N\|auto` | `auto` | Maximum context length in tokens (`auto` picks the largest that fits VRAM and, with KV offload, RAM). |
+| `--kv-ram-offload MODE` | `auto` | Offload KV cache to system RAM behind a VRAM cache (`auto`, `on`, or `off`). |
 | `--keep-free-vram-mib N` | `0` | VRAM headroom to leave free on each GPU (MiB). |
-| `--keep-free-ram-mib N` | `2048` | Host RAM headroom to leave free (MiB). |
-| `--prefix-cache-ram-mib N\|auto` | `8192` | Host RAM cap for cached session history and older snapshots in MiB (`0` = VRAM-only, `auto` = remaining RAM). Always bounded by `--keep-free-ram-mib`. |
+| `--keep-free-ram-mib N` | `2048` | System RAM headroom to leave free (MiB). |
+| `--prefix-cache-ram-mib N\|auto` | `8192` | System RAM cap for cached past sessions and rewind points in MiB (`0` = VRAM-only, `auto` = use remaining RAM). |
 | `--spec LIST` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, or `dflash`. |
 | `--spec-mtp-n-max N` | `2` | MTP drafts per round (`1..8`). |
 | `--spec-mtp-p-min P` | `0.5` | Drop MTP drafts with probability below `P` (`0` = off). |
@@ -48,12 +48,20 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 | `--spec-dflash-n-max N` | `7` | DFlash2 drafts per round (`1..7`). |
 | `--spec-dflash-p-min P` | `0` | Drop DFlash2 drafts with probability below `P` (`0` = off). |
 
-### Automatic Memory & Placement
+### Memory & Tuning
 
-- **Experts:** When 100% of routed experts + target-context KV + a minimal prefill workspace fit in VRAM — or when host RAM cannot pin the expert store but 100% of experts fit in VRAM — experts upload directly from the GGUF into VRAM with **0 GiB pinned host RAM** and stay permanently resident (prefill chunks automatically size to remaining free VRAM). Otherwise, experts are pinned in host RAM with an elastic VRAM cache and CPU offload.
-- **KV RAM tier (`--kv-ram-offload auto`):** Stays `off` when all weights/experts + full VRAM KV for the advertised context fit in VRAM (or when tiering wouldn't save VRAM, or host RAM lacks headroom). Otherwise turns `on`, storing QSA K/V pages in pinned host RAM behind a fixed VRAM block cache (32K tokens/layer) so long context does not evict experts. Passing a smaller manual `--max-context` lets `auto` keep KV in VRAM when everything fits.
-- **Context (`--max-context auto`):** Picks the largest context up to the model's limit that fits the elastic VRAM pool (and available host RAM when KV tier is active).
-- **Session history (`--prefix-cache-ram-mib`):** Live turn-edge tip snapshots stay in VRAM (~32 MiB/GPU on TP=2) and are unaffected by this cap; older 8K-spaced rewind snapshots and inactive sessions spill to pinned host RAM up to this cap (default `8192` MiB), always clamped by `--keep-free-ram-mib`.
+Most setups work out of the box with just `--model` (and `--gpus 0,1` for two GPUs). At startup, `automoe` measures your GPUs, RAM, and CPU and configures placement automatically:
+
+- **Expert cache:** When all routed experts fit in VRAM alongside the KV cache, they load directly into VRAM without keeping a duplicate copy in RAM. Otherwise, `automoe` caches the hottest experts in VRAM and runs cache misses on the CPU.
+- **KV cache (`--kv-ram-offload auto`):** Uses FP16 KV. Stays fully in VRAM when all experts and the target context fit; otherwise offloads the KV cache to RAM behind a VRAM block cache so long context doesn't evict experts from VRAM.
+- **Context length (`--max-context auto`):** Picks the largest context up to the model's limit that fits available VRAM (and RAM when KV offload is active).
+- **Session prefix cache (`--prefix-cache-ram-mib`):** Keeps the active session's state in VRAM and spills older rewind points and inactive sessions to RAM up to the cap (default `8192` MiB), so switching back to earlier chats avoids re-prefilling.
+
+**Common adjustments:**
+
+- **Keep everything in VRAM at a shorter context:** Set `--max-context` (e.g. `131072` or `262144`) if you don't need the full context window and want `auto` to keep KV purely in VRAM.
+- **Leave memory for other apps:** Set `--keep-free-vram-mib` or `--keep-free-ram-mib`.
+- **Cache more (or fewer) past sessions:** Raise `--prefix-cache-ram-mib` (or pass `auto`) when juggling multiple long agent sessions, or lower it / set `0` to save RAM. It never affects the active session.
 
 ### Examples
 
