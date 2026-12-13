@@ -4,7 +4,7 @@
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
 #include "model/model.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 
 #include <array>
 #include <atomic>
@@ -197,6 +197,8 @@ public:
     void stop();
 
     const MemoryPlan& memory_plan() const;
+    // Architecture name advertised by the loaded model (e.g. "qwen4exp").
+    std::string_view arch() const;
     // Default sampling parameters advertised by the loaded model.
     const SamplingDefaults& sampling_defaults() const;
     // Whether rank 0 loaded a vision projector (an image request without one is rejected by the server).

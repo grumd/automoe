@@ -3,10 +3,9 @@
 // The OpenAI chat completions API as plain functions over JSON and text, so the HTTP layer only moves bytes.
 
 #include "base/result.h"
-#include "gguf/gguf.h"
 #include "kernels/sampler.h"
-#include "model/qwen4/vision/vision_image.h"
-#include "text/qwen_output.h"
+#include "model/vision_image.h"
+#include "text/output_parser.h"
 
 #include <array>
 #include <cstdint>
@@ -19,9 +18,10 @@
 
 namespace am {
 
-// What the model's GGUF recommends (general.sampling.*), else llama.cpp's defaults: what a request without the
-// field samples with, as llama-server does.
-kernels::SamplingParams sampling_defaults(const GgufModel& model);
+struct SamplingDefaults;
+
+// Converts a model's advertised SamplingDefaults (e.g. from Engine::sampling_defaults()) into SamplingParams.
+kernels::SamplingParams sampling_defaults(const SamplingDefaults& defaults);
 
 // One validated chat completion request.
 struct ChatRequest {
@@ -84,7 +84,8 @@ struct MessageDelta {
 // still be forming), the output parser, and the difference to what was already sent.
 class ReplyStream {
 public:
-    ReplyStream(std::vector<std::string> stop, bool reasoning_open, nlohmann::ordered_json tools, uint64_t id_seed);
+    ReplyStream(const OutputParser& parser, std::vector<std::string> stop, bool reasoning_open,
+                nlohmann::ordered_json tools, uint64_t id_seed);
 
     // Adds generated text and returns what the client hasn't seen yet. After a stop string matched, it adds nothing.
     MessageDelta push(std::string_view piece);
@@ -96,6 +97,7 @@ public:
 private:
     MessageDelta advance(const ParsedMessage& now);
 
+    const OutputParser* parser_;
     std::vector<std::string> stop_;
     bool reasoning_open_;
     nlohmann::ordered_json tools_;

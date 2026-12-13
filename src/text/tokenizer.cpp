@@ -4,6 +4,7 @@
 // token-to-piece. Restructured; llama.cpp's per-model special cases are dropped.
 #include "text/tokenizer.h"
 
+#include "text/pre_tokenizer.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -14,17 +15,6 @@
 namespace am {
 
 namespace {
-
-// Pre-tokenizers by tokenizer.ggml.pre name (llama.cpp maps "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35).
-struct PreTokenizer {
-    std::string_view name;
-    void (*split)(std::span<const uint32_t> cpts, std::vector<size_t>& lengths);
-    bool ignore_merges; // a pre-token that is already a vocab entry skips the merges
-};
-
-constexpr PreTokenizer pre_tokenizers[] = {
-    {"qwen4", unicode::split_qwen35, true},
-};
 
 // tokenizer.ggml.token_type values (llama.cpp's llama_token_type).
 enum class TokenType : uint8_t { Undefined, Normal, Unknown, Control, UserDefined, Unused, Byte };
@@ -209,9 +199,7 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
     if (kind != "gpt2")
         return make_error("tokenizer: unsupported tokenizer.ggml.model '{}' (supported: gpt2)", kind);
     AM_TRY(const std::string pre, model.str("tokenizer.ggml.pre"));
-    for (const PreTokenizer& p : pre_tokenizers)
-        if (p.name == pre)
-            t.pre = &p;
+    t.pre = find_pre_tokenizer(pre);
     if (t.pre == nullptr)
         return make_error("tokenizer: unsupported tokenizer.ggml.pre '{}' for gpt2 (supported: qwen4)", pre);
 

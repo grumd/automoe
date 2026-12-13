@@ -1,23 +1,11 @@
 #pragma once
 
+#include "text/output_parser.h"
+
 #include <nlohmann/json.hpp>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace am {
-
-struct ToolCall {
-    std::string id; // set by the server, stable for the life of a response
-    std::string name;
-    std::string arguments_json; // a JSON object once the call is complete; a prefix of one while it streams
-};
-
-struct ParsedMessage {
-    std::string reasoning;
-    std::string content;
-    std::vector<ToolCall> tool_calls;
-};
 
 // Parses what the model generated after the generation prompt: reasoning (<think>...</think>) and Qwen3-Coder XML
 // tool calls, the format of the qwen4exp templates, as llama.cpp's qwen3-coder parser does. `reasoning_open`: the

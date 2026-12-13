@@ -4,7 +4,7 @@
 // the tiled, bilinear, lanczos, torchvision and padding paths are not copied. The smart_resize target is the
 // llama.cpp mtmd dyn-size calc_size_preserved_ratio used for Qwen3-VL images, rounded half-even.
 
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"

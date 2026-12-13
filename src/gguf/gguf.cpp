@@ -1,21 +1,15 @@
 // GGUF v3 reader. Format and validation follow ggml's reader (ggml/src/gguf.cpp); split and companion rules
 // follow llama.cpp's model loader (src/llama-model-loader.cpp), both at llama.cpp c59af87cb.
-#include "gguf/gguf.h"
-
-#include "base/log.h"
-#include "base/time.h"
+#include "gguf/gguf_internal.h"
 
 #include <bit>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <format>
-#include <functional>
 #include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -27,7 +21,6 @@ namespace {
 
 constexpr uint32_t kGgufVersion = 3;
 constexpr uint64_t kDefaultAlignment = 32;
-constexpr std::string_view kPleTensor = "per_layer_token_embd.weight";
 
 template <class T>
 T load(const std::byte* p) {
@@ -40,40 +33,7 @@ std::string_view as_chars(std::span<const std::byte> s) {
     return {reinterpret_cast<const char*>(s.data()), s.size()};
 }
 
-// A read-only mapping of a whole file.
-class MappedFile {
-public:
-    static Result<MappedFile> open(const std::string& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
-            return make_error("cannot open {}: {}", path, std::strerror(errno));
-        struct stat st{};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return make_error("cannot open {}: not a regular file", path);
-        }
-        const size_t size = size_t(st.st_size);
-        void* p = size > 0 ? mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0) : nullptr;
-        const int err = errno;
-        ::close(fd);
-        if (p == MAP_FAILED)
-            return make_error("cannot mmap {}: {}", path, std::strerror(err));
-        return MappedFile({static_cast<const std::byte*>(p), size});
-    }
 
-    MappedFile(MappedFile&& o) noexcept : bytes_(std::exchange(o.bytes_, {})) {}
-    MappedFile& operator=(MappedFile&&) = delete;
-    ~MappedFile() {
-        if (!bytes_.empty())
-            munmap(const_cast<std::byte*>(bytes_.data()), bytes_.size());
-    }
-
-    std::span<const std::byte> bytes() const { return bytes_; }
-
-private:
-    explicit MappedFile(std::span<const std::byte> bytes) : bytes_(bytes) {}
-    std::span<const std::byte> bytes_;
-};
 
 // Bounds-checked sequential reads over a file's bytes.
 class Cursor {
@@ -272,36 +232,6 @@ Result<MetaValue> read_value(Cursor& c, std::string_view key) {
     return v;
 }
 
-struct ParsedFile {
-    std::vector<MetaValue> meta;
-    std::vector<TensorInfo> tensors;
-};
-
-// general.type == value, when present and a string. Other files are not companions of that kind.
-bool general_type_is(const ParsedFile& f, std::string_view value) {
-    const MetaValue* v = find(f.meta, "general.type");
-    return v != nullptr && !v->is_array && v->type == GgufType::Str && as_chars(v->raw) == value;
-}
-
-// Whether a file carries a vision encoder: clip.has_vision_encoder true, or a positive clip.vision.block_count
-// (the two spellings llama.cpp accepts).
-Result<bool> has_vision_encoder(const ParsedFile& f) {
-    if (const MetaValue* v = find(f.meta, "clip.has_vision_encoder")) {
-        if (v->is_array || v->type != GgufType::Bool)
-            return wrong_type(*v, "bool");
-        if (v->raw[0] != std::byte{0})
-            return true;
-    }
-    if (const MetaValue* v = find(f.meta, "clip.vision.block_count")) {
-        if (v->is_array || !is_int(v->type))
-            return wrong_type(*v, "an integer");
-        AM_TRY(int64_t n, int_at(*v, 0));
-        if (n > 0)
-            return true;
-    }
-    return false;
-}
-
 Result<TensorInfo> read_tensor_info(Cursor& c, std::string_view name) {
     TensorInfo t;
     t.name = name;
@@ -336,7 +266,7 @@ Result<TensorInfo> read_tensor_info(Cursor& c, std::string_view name) {
     return t;
 }
 
-Result<ParsedFile> parse(std::span<const std::byte> file, int file_index) {
+Result<gguf_detail::ParsedFile> parse_file_impl(std::span<const std::byte> file, int file_index) {
     Cursor c(file);
     AM_TRY(auto magic, c.bytes(4, "magic"));
     if (as_chars(magic) != "GGUF")
@@ -347,7 +277,7 @@ Result<ParsedFile> parse(std::span<const std::byte> file, int file_index) {
     AM_TRY(uint64_t n_tensors, c.get<uint64_t>("tensor count"));
     AM_TRY(uint64_t n_kv, c.get<uint64_t>("metadata count"));
 
-    ParsedFile f;
+    gguf_detail::ParsedFile f;
     std::unordered_set<std::string_view> seen;
     for (uint64_t i = 0; i < n_kv; ++i) {
         AM_TRY(std::string_view key, c.str("metadata key"));
@@ -393,30 +323,59 @@ Result<ParsedFile> parse(std::span<const std::byte> file, int file_index) {
     return f;
 }
 
-// Numbered split parts end in "-00001-of-0000N.gguf", as llama.cpp's llama_split_path writes them.
-constexpr std::string_view kSplitFirst = "-00001-of-", kSplitExt = ".gguf";
-constexpr size_t kSplitTail = kSplitFirst.size() + 5 + kSplitExt.size();
+} // namespace
 
-// N for the first part of a numbered split, else 0.
-int first_split_count(std::string_view path) {
-    if (path.size() <= kSplitTail || !path.ends_with(kSplitExt) ||
-        !path.substr(path.size() - kSplitTail).starts_with(kSplitFirst))
-        return 0;
-    int n = 0;
-    for (char ch : path.substr(path.size() - 5 - kSplitExt.size(), 5)) {
-        if (ch < '0' || ch > '9')
-            return 0;
-        n = n * 10 + (ch - '0');
+namespace gguf_detail {
+
+Result<MappedFile> MappedFile::open(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return make_error("cannot open {}: {}", path, std::strerror(errno));
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return make_error("cannot open {}: not a regular file", path);
     }
-    return n;
+    const size_t size = size_t(st.st_size);
+    void* p = size > 0 ? mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0) : nullptr;
+    const int err = errno;
+    ::close(fd);
+    if (p == MAP_FAILED)
+        return make_error("cannot mmap {}: {}", path, std::strerror(err));
+    return MappedFile({static_cast<const std::byte*>(p), size});
 }
 
-struct StringHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
-};
+MappedFile::~MappedFile() {
+    if (!bytes_.empty())
+        munmap(const_cast<std::byte*>(bytes_.data()), bytes_.size());
+}
 
-} // namespace
+std::string_view as_chars(std::span<const std::byte> s) {
+    return ::am::as_chars(s);
+}
+bool is_int(GgufType t) {
+    return ::am::is_int(t);
+}
+Error wrong_type(const MetaValue& v, std::string_view expected) {
+    return ::am::wrong_type(v, expected);
+}
+Result<int64_t> int_at(const MetaValue& v, uint64_t i) {
+    return ::am::int_at(v, i);
+}
+const MetaValue* find(std::span<const MetaValue> meta, std::string_view key) {
+    return ::am::find(meta, key);
+}
+Result<uint64_t> get_u64(std::span<const MetaValue> meta, std::string_view key) {
+    return ::am::get_u64(meta, key);
+}
+Result<std::string_view> get_str(std::span<const MetaValue> meta, std::string_view key) {
+    return ::am::get_str(meta, key);
+}
+Result<ParsedFile> parse_file(std::span<const std::byte> file, int file_index) {
+    return ::am::parse_file_impl(file, file_index);
+}
+
+} // namespace gguf_detail
 
 std::string_view gguf_type_name(GgufType type) {
     static constexpr std::string_view names[] = {"u8",   "i8",  "u16", "i16", "u32", "i32", "f32",
@@ -425,223 +384,10 @@ std::string_view gguf_type_name(GgufType type) {
     return i < std::size(names) ? names[i] : "unknown";
 }
 
-struct GgufModel::Impl {
-    std::vector<std::string> paths;
-    std::vector<MappedFile> maps;
-    std::vector<MetaValue> meta; // of the file that defines general.architecture
-    std::string_view arch;
-    std::vector<TensorInfo> tensors;
-    std::unordered_map<std::string, size_t, StringHash, std::equal_to<>> index;
-    std::vector<MetaValue> mmproj_meta; // of the vision projector companion, empty when absent
-    int mmproj_file = -1;
-};
-
 GgufModel::GgufModel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GgufModel::GgufModel(GgufModel&&) noexcept = default;
 GgufModel& GgufModel::operator=(GgufModel&&) noexcept = default;
 GgufModel::~GgufModel() = default;
-
-Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
-    const Stopwatch timer;
-    if (paths.empty())
-        return make_error("no GGUF files given");
-    auto impl = std::make_unique<Impl>();
-
-    // The main set is one file or the parts of a numbered split; the other paths are companions. A lone
-    // "-00001-of-00001" file is not a split set, as in llama.cpp.
-    const int n_split = first_split_count(paths[0]);
-    std::vector<std::string> main;
-    if (n_split > 1) {
-        const std::string_view prefix = std::string_view(paths[0]).substr(0, paths[0].size() - kSplitTail);
-        for (int i = 0; i < n_split; ++i)
-            main.push_back(std::format("{}-{:05}-of-{:05}.gguf", prefix, i + 1, n_split));
-    } else {
-        main.push_back(paths[0]);
-    }
-
-    // A part other than the first may be absent: the last part is often just the PLE table, and a user who
-    // supplies the engram file instead should not have to download it. The tensor count below verifies that
-    // the remaining files still hold everything the split declares.
-    std::vector<int> shard; // the split index of each opened main file
-    std::vector<std::string> missing;
-    std::vector<ParsedFile> parsed;
-    for (size_t i = 0; i < main.size(); ++i) {
-        auto file = MappedFile::open(main[i]);
-        if (!file) {
-            struct stat st{};
-            const bool absent = ::stat(main[i].c_str(), &st) != 0 && errno == ENOENT;
-            if (i == 0 || !absent)
-                return file.error();
-            missing.push_back(main[i]);
-            continue;
-        }
-        shard.push_back(int(i));
-        impl->paths.push_back(main[i]);
-        impl->maps.push_back(std::move(file).value());
-        auto p = parse(impl->maps.back().bytes(), int(impl->paths.size() - 1));
-        if (!p)
-            return make_error("{}: {}", impl->paths.back(), p.error().message);
-        parsed.push_back(std::move(p).value());
-    }
-    const size_t n_main = impl->paths.size();
-    impl->paths.insert(impl->paths.end(), paths.begin() + 1, paths.end());
-
-    for (size_t i = n_main; i < impl->paths.size(); ++i) {
-        AM_TRY(MappedFile file, MappedFile::open(impl->paths[i]));
-        impl->maps.push_back(std::move(file));
-        auto p = parse(impl->maps.back().bytes(), int(i));
-        if (!p)
-            return make_error("{}: {}", impl->paths[i], p.error().message);
-        parsed.push_back(std::move(p).value());
-    }
-
-    // A split part opened under another name would otherwise load as a partial model.
-    if (find(parsed[0].meta, "split.count")) {
-        auto count = get_u64(parsed[0].meta, "split.count");
-        if (!count)
-            return make_error("{}: {}", impl->paths[0], count.error().message);
-        const size_t expected = n_split > 1 ? size_t(n_split) : n_main;
-        if (count.value() != expected)
-            return make_error("{}: split.count is {}, but {} part(s) were opened; open the split by its "
-                              "-00001-of-{:05}.gguf part",
-                              impl->paths[0], count.value(), expected, count.value());
-    }
-
-    if (n_split > 1) {
-        for (size_t i = 0; i < n_main; ++i) {
-            auto no = get_u64(parsed[i].meta, "split.no");
-            if (!no)
-                return make_error("{}: {}", impl->paths[i], no.error().message);
-            if (no.value() != size_t(shard[i]))
-                return make_error("{}: split.no is {}, expected {}", impl->paths[i], no.value(), shard[i]);
-        }
-        if (missing.empty() && find(parsed[0].meta, "split.tensors.count")) {
-            size_t found = 0;
-            for (size_t i = 0; i < n_main; ++i)
-                found += parsed[i].tensors.size();
-            AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
-            if (declared != found)
-                return make_error("{}: split.tensors.count is {}, but the {} parts hold {} tensors", impl->paths[0],
-                                  declared, n_main, found);
-        }
-    }
-
-    // Companion kinds: a PLE-only file (the engram table), an MTP pack (a standalone draft file, recognized by
-    // its .nextn. tensors), and a vision projector (general.type = "mmproj"). The pack's blk tensors replace the
-    // main set's and its own token_embd/output replicas are dropped. The projector only adds tensors; its metadata
-    // is kept apart from the main file's.
-    std::vector<char> ple_only(parsed.size(), 0);
-    std::vector<char> pack(parsed.size(), 0);
-    std::vector<char> mmproj(parsed.size(), 0);
-    int mmproj_index = -1;
-    for (size_t i = n_main; i < parsed.size(); ++i) {
-        ple_only[i] = parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
-        for (const TensorInfo& t : parsed[i].tensors)
-            if (t.name.find(".nextn.") != std::string::npos)
-                pack[i] = 1;
-        if (!general_type_is(parsed[i], "mmproj"))
-            continue;
-        auto encoder = has_vision_encoder(parsed[i]);
-        if (!encoder)
-            return make_error("{}: {}", impl->paths[i], encoder.error().message);
-        if (!encoder.value())
-            return make_error("{}: general.type is mmproj but the file has no vision encoder (clip.has_vision_encoder "
-                              "is not true and clip.vision.block_count is not positive)",
-                              impl->paths[i]);
-        if (pack[i])
-            return make_error("{}: is both a vision projector (general.type mmproj) and an MTP pack (.nextn. tensors)",
-                              impl->paths[i]);
-        if (mmproj_index >= 0)
-            return make_error("more than one mmproj companion: {} and {}", impl->paths[size_t(mmproj_index)],
-                              impl->paths[i]);
-        mmproj_index = int(i);
-        mmproj[i] = 1;
-    }
-
-    for (size_t i = 0; i < parsed.size(); ++i) {
-        for (TensorInfo& t : parsed[i].tensors) {
-            const auto [it, inserted] = impl->index.try_emplace(t.name, impl->tensors.size());
-            if (inserted) {
-                impl->tensors.push_back(std::move(t));
-                continue;
-            }
-            TensorInfo& old = impl->tensors[it->second];
-            const bool from_main = size_t(old.file_index) < n_main;
-            if (from_main && (ple_only[i] || (pack[i] && t.name.starts_with("blk.")))) {
-                log_info("gguf: {} replaces {} of {}", impl->paths[i], t.name, impl->paths[size_t(old.file_index)]);
-                old = std::move(t);
-            } else if (from_main && pack[i]) {
-                log_info("gguf: {} keeps {} of {} (mtp pack copy dropped)", impl->paths[i], t.name,
-                         impl->paths[size_t(old.file_index)]);
-            } else {
-                return make_error("tensor '{}' is in both {} and {}", t.name, impl->paths[size_t(old.file_index)],
-                                  impl->paths[i]);
-            }
-        }
-    }
-
-    // A missing part is tolerated only when the merged model still reaches the split's declared tensor count:
-    // another file must hold what the part held. The mmproj's own tensors do not count towards that total.
-    if (!missing.empty()) {
-        std::string absent;
-        for (const std::string& p : missing)
-            absent += (absent.empty() ? "" : ", ") + p;
-        size_t merged = 0;
-        for (const TensorInfo& t : impl->tensors)
-            if (int(t.file_index) != mmproj_index)
-                ++merged;
-        if (find(parsed[0].meta, "split.tensors.count")) {
-            AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
-            if (merged < declared)
-                return make_error("{} is missing, and the other files hold {} of the {} tensors the split declares; "
-                                  "supply the part or a file that holds its tensors",
-                                  absent, merged, declared);
-            log_warn("gguf: {} is missing; the merged model has {} tensors, the split declares {}", absent, merged,
-                     declared);
-        } else {
-            log_warn("gguf: {} is missing; the split declares no tensor count, loading without it", absent);
-        }
-    }
-
-    // Like llama.cpp, a companion's declared count is only a hint (the engram file declares its model's count).
-    // A mmproj's count is its own 334, so it is not compared with the combined model.
-    for (size_t i = n_main; i < parsed.size(); ++i) {
-        if (mmproj[i])
-            continue;
-        auto declared = get_u64(parsed[i].meta, "split.tensors.count");
-        if (declared && declared.value() != impl->tensors.size())
-            log_info("gguf: {} declares split.tensors.count {}, the model has {} tensors", impl->paths[i],
-                     declared.value(), impl->tensors.size());
-    }
-
-    size_t arch_file = parsed.size();
-    for (size_t i = 0; i < parsed.size(); ++i) {
-        if (!find(parsed[i].meta, "general.architecture"))
-            continue;
-        if (arch_file < parsed.size()) {
-            // A PLE-only companion, an MTP pack or a mmproj may restate the main arch; its metadata is ignored.
-            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i]))
-                continue;
-            return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
-        }
-        arch_file = i;
-    }
-    if (arch_file == parsed.size())
-        return make_error("none of the files defines general.architecture (first: {})", impl->paths[0]);
-    impl->meta = std::move(parsed[arch_file].meta);
-    if (mmproj_index >= 0) {
-        impl->mmproj_file = mmproj_index;
-        impl->mmproj_meta = std::move(parsed[size_t(mmproj_index)].meta);
-    }
-    auto arch = get_str(impl->meta, "general.architecture");
-    if (!arch)
-        return make_error("{}: {}", impl->paths[arch_file], arch.error().message);
-    impl->arch = arch.value();
-
-    log_info("gguf: {} file(s), {} tensors, {}, {:.1f} ms", impl->paths.size(), impl->tensors.size(), impl->arch,
-             timer.elapsed_ms());
-    return GgufModel(std::move(impl));
-}
 
 std::string_view GgufModel::arch() const {
     return impl_->arch;

@@ -1,7 +1,7 @@
 # Modules are added bottom-up with automoe_module() as their tasks land (see AGENTS.md layering).
 
 automoe_module(base SOURCES base/cpu.cpp base/host_memory.cpp base/log.cpp base/parallel.cpp)
-automoe_module(gguf SOURCES gguf/gguf.cpp gguf/quant.cpp DEPS base)
+automoe_module(gguf SOURCES gguf/companion.cpp gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
   SOURCES kernels/activations.cu kernels/dflash.cu kernels/expert_cache.cu kernels/gdn.cu kernels/hc.cu kernels/matmul.cu kernels/moe_combine.cu kernels/norm.cu
@@ -28,8 +28,9 @@ automoe_module(model SOURCES
     model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
     model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_prefill.cpp
     model/qwen4/qwen4_weights.cpp
+    model/vision_image.cpp
     model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
-    model/qwen4/vision/vision_image.cpp model/qwen4/vision/vision_weights.cpp
+    model/qwen4/vision/vision_weights.cpp
   DEPS base gguf gpu kernels runtime)
 # stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
 # own warnings don't fail the build.
@@ -40,7 +41,8 @@ automoe_module(engine
     engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model)
 automoe_module(text
-  SOURCES text/chat_template.cpp text/qwen_output.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
+  SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/qwen_output.cpp text/tokenizer.cpp
+    text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.
 # nlohmann/json is in the public interface (ChatTemplate::apply); minja stays inside the module.
@@ -64,7 +66,7 @@ target_link_libraries(automoe_server PRIVATE automoe_json_schema_validator)
 find_package(Threads REQUIRED)
 target_link_libraries(automoe_server PUBLIC Threads::Threads)
 
-add_executable(automoe app/main.cpp)
+add_executable(automoe app/cli.cpp app/main.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(automoe PRIVATE automoe_server)

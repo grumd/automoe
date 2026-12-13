@@ -4,7 +4,7 @@
 #include "gguf/gguf.h"
 #include "model/vision_encoder.h"
 #include "model/qwen4/vision/vision_config.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 #include "model/qwen4/vision/vision_weights.h"
 
 #include <cstddef>

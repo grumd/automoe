@@ -1,7 +1,6 @@
 // Derived from llama.cpp src/unicode.cpp, commit c59af87cb, https://github.com/ggml-org/llama.cpp,
 // MIT licence, Copyright (c) 2023-2026 The ggml authors. Kept: UTF-8 decoding with U+FFFD replacement,
-// the category table, the GPT-2 byte alphabet and the Qwen3.5 regex split (unicode_regex_split_custom_qwen35),
-// rewritten without exceptions.
+// the category table, and the GPT-2 byte alphabet, rewritten without exceptions.
 #include "text/unicode.h"
 
 #include "text/unicode_data.h"
@@ -48,11 +47,6 @@ struct ByteAlphabet {
 const ByteAlphabet& byte_alphabet() {
     static const ByteAlphabet alphabet;
     return alphabet;
-}
-
-// Only ASCII letters lowercase to the letters the contraction rule looks for.
-uint32_t ascii_lower(uint32_t cpt) {
-    return cpt >= 'A' && cpt <= 'Z' ? cpt + 32 : cpt;
 }
 
 } // namespace
@@ -135,105 +129,6 @@ std::string_view byte_to_char(uint8_t byte) {
 int char_to_byte(uint32_t cpt) {
     const std::vector<int>& bytes = byte_alphabet().bytes;
     return cpt < bytes.size() ? bytes[cpt] : -1;
-}
-
-void split_qwen35(std::span<const uint32_t> cpts, std::vector<size_t>& lengths) {
-    constexpr uint32_t out_of_range = 0xffffffff;
-    const size_t end = cpts.size();
-    auto cpt_at = [&](size_t pos) { return pos < end ? cpts[pos] : out_of_range; };
-    auto flags_at = [&](size_t pos) { return pos < end ? flags(cpts[pos]) : Flags{}; };
-    // Neither \s, \p{L}, \p{M} nor \p{N}, and inside the text.
-    auto other = [](Flags f) { return !(f.whitespace() || f.letter() || f.mark() || f.number()) && f.bits != 0; };
-
-    size_t prev_end = 0;
-    auto add = [&](size_t token_end) {
-        const size_t len = token_end - prev_end;
-        if (len > 0)
-            lengths.push_back(len);
-        prev_end = token_end;
-        return len;
-    };
-
-    for (size_t pos = 0; pos < end;) {
-        const uint32_t cpt = cpt_at(pos);
-        const Flags f = flags_at(pos);
-
-        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
-        if (cpt == '\'' && pos + 1 < end) {
-            const uint32_t next = ascii_lower(cpt_at(pos + 1));
-            if (next == 's' || next == 't' || next == 'm' || next == 'd') {
-                pos += add(pos + 2);
-                continue;
-            }
-            if (pos + 2 < end) {
-                const uint32_t next2 = ascii_lower(cpt_at(pos + 2));
-                if ((next == 'r' && next2 == 'e') || (next == 'v' && next2 == 'e') || (next == 'l' && next2 == 'l')) {
-                    pos += add(pos + 3);
-                    continue;
-                }
-            }
-        }
-
-        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-        if (!(cpt == '\r' || cpt == '\n' || f.number())) {
-            if (f.letter() || f.mark() || flags_at(pos + 1).mark() || flags_at(pos + 1).letter()) {
-                ++pos;
-                while (flags_at(pos).letter() || flags_at(pos).mark())
-                    ++pos;
-                add(pos);
-                continue;
-            }
-        }
-
-        // \p{N}
-        if (f.number()) {
-            add(++pos);
-            continue;
-        }
-
-        // <space>?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        Flags f2 = cpt == ' ' ? flags_at(pos + 1) : f;
-        if (!(f2.whitespace() || f2.letter() || f2.mark() || f2.number()) && f.bits != 0) {
-            pos += cpt == ' ';
-            while (other(f2))
-                f2 = flags_at(++pos);
-            uint32_t c2 = cpt_at(pos);
-            while (c2 == '\r' || c2 == '\n')
-                c2 = cpt_at(++pos);
-            add(pos);
-            continue;
-        }
-
-        size_t num_whitespaces = 0;
-        size_t last_end_r_or_n = 0;
-        while (flags_at(pos + num_whitespaces).whitespace()) {
-            const uint32_t c2 = cpt_at(pos + num_whitespaces);
-            if (c2 == '\r' || c2 == '\n')
-                last_end_r_or_n = pos + num_whitespaces + 1;
-            ++num_whitespaces;
-        }
-
-        // \s*[\r\n]+
-        if (last_end_r_or_n > 0) {
-            pos = last_end_r_or_n;
-            add(pos);
-            continue;
-        }
-        // \s+(?!\S)
-        if (num_whitespaces > 1 && cpt_at(pos + num_whitespaces) != out_of_range) {
-            pos += num_whitespaces - 1;
-            add(pos);
-            continue;
-        }
-        // \s+
-        if (num_whitespaces > 0) {
-            pos += num_whitespaces;
-            add(pos);
-            continue;
-        }
-        // no match
-        add(++pos);
-    }
 }
 
 } // namespace am::unicode

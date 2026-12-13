@@ -17,7 +17,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/qwen4/qwen4.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 #include "runtime/moe.h"
 #include "runtime/kv_pool.h"
 #include "runtime/row_store.h"

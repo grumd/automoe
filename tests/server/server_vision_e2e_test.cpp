@@ -9,7 +9,7 @@
 #include "../support/test_env.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"
@@ -283,7 +283,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
     REQUIRE(engine.has_vision());
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,
-        {.host = "127.0.0.1", .port = 0, .model_id = "ref-vision", .sampling = am::sampling_defaults(model)}));
+        {.host = "127.0.0.1", .port = 0, .model_id = "ref-vision", .sampling = am::sampling_defaults(engine.sampling_defaults())}));
     std::thread runner([&] { server->run(); });
     const ServerJoiner joiner{server.get(), &runner};
     httplib::Client cli("127.0.0.1", server->port());
@@ -325,7 +325,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
 
         // The oracle prompt, tokens and positions, built through the same API path the server uses.
         Json oracle_body = image_body("/tmp/not-read.png", kQuestion);
-        const am::ChatRequest request = must(am::parse_chat_request(oracle_body, am::sampling_defaults(model), 1));
+        const am::ChatRequest request = must(am::parse_chat_request(oracle_body, am::sampling_defaults(engine.sampling_defaults()), 1));
         const am::ImagePrompt prompt =
             must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{prepared}));
         CHECK(prompt.text == slurp(dir / "prompt.txt"));
@@ -495,7 +495,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         q["max_tokens"] = 8;
         const Reply r = post(cli, q);
         REQUIRE(r.status == 200);
-        const am::ChatRequest request = must(am::parse_chat_request(q, am::sampling_defaults(model), 1));
+        const am::ChatRequest request = must(am::parse_chat_request(q, am::sampling_defaults(engine.sampling_defaults()), 1));
         const am::ImagePrompt expected =
             must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{cases[1].image}));
         CHECK(r.body["usage"]["prompt_tokens"] == int(expected.tokens.size()));
@@ -615,7 +615,7 @@ TEST_CASE("the vision API answers one image on TP=2") {
     REQUIRE(engine.has_vision());
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,
-        {.host = "127.0.0.1", .port = 0, .model_id = "ref-vision-tp2", .sampling = am::sampling_defaults(model)}));
+        {.host = "127.0.0.1", .port = 0, .model_id = "ref-vision-tp2", .sampling = am::sampling_defaults(engine.sampling_defaults())}));
     std::thread runner([&] { server->run(); });
     const ServerJoiner joiner{server.get(), &runner};
     httplib::Client cli("127.0.0.1", server->port());
@@ -639,7 +639,7 @@ TEST_CASE("the vision API answers one image on TP=2") {
     }
     CHECK(reply.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
 
-    const am::ChatRequest request = must(am::parse_chat_request(body, am::sampling_defaults(model), 1));
+    const am::ChatRequest request = must(am::parse_chat_request(body, am::sampling_defaults(engine.sampling_defaults()), 1));
     const am::vision::Image decoded = must(am::vision::load(read_bytes(source)));
     const am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
     const am::ImagePrompt expected =

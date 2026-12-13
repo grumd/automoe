@@ -2,8 +2,10 @@
 // response formats.
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
+#include "model/model.h"
 #include "server/api.h"
 #include "text/chat_template.h"
+#include "text/output_parser.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -51,13 +53,15 @@ const std::string tools = R"([{"type": "function", "function": {"name": "get_wea
 
 TEST_CASE("sampling defaults come from the GGUF, else llama.cpp's") {
     am::test::TempDir dir;
-    const am::kernels::SamplingParams plain = am::sampling_defaults(sampling_model(dir, false));
+    const am::kernels::SamplingParams plain =
+        am::sampling_defaults(am::sampling_defaults_from_gguf(sampling_model(dir, false)));
     CHECK(plain.temperature == 0.8f);
     CHECK(plain.top_k == 40);
     CHECK(plain.top_p == 0.95f);
     CHECK(plain.min_p == 0.05f);
     am::test::TempDir dir2;
-    const am::kernels::SamplingParams keyed = am::sampling_defaults(sampling_model(dir2, true));
+    const am::kernels::SamplingParams keyed =
+        am::sampling_defaults(am::sampling_defaults_from_gguf(sampling_model(dir2, true)));
     CHECK(keyed.temperature == 0.6f);
     CHECK(keyed.top_k == 10);
     CHECK(keyed.top_p == 0.5f);
@@ -310,8 +314,9 @@ TEST_CASE("invalid and unsupported requests are rejected with a JSON pointer") {
 }
 
 TEST_CASE("stop strings match across pieces and hold back only what may still match") {
+    const auto parser = am::make_output_parser("qwen4exp");
     SUBCASE("a stop string split over three pieces") {
-        am::ReplyStream s({"END"}, false, Json(), 1);
+        am::ReplyStream s(*parser, {"END"}, false, Json(), 1);
         CHECK(s.push("Hello E").content == "Hello ");
         CHECK(s.push("N").empty());
         CHECK_FALSE(s.stopped());
@@ -322,33 +327,34 @@ TEST_CASE("stop strings match across pieces and hold back only what may still ma
         CHECK(s.message().content == "Hello ");
     }
     SUBCASE("a held-back prefix that doesn't match is released") {
-        am::ReplyStream s({"END", "xyz"}, false, Json(), 1);
+        am::ReplyStream s(*parser, {"END", "xyz"}, false, Json(), 1);
         CHECK(s.push("ab E").content == "ab ");
         CHECK(s.push("Nx").content == "EN"); // "ENx" can no longer be "END"; "x" may start "xyz"
         CHECK(s.push("q").content == "xq");
         CHECK_FALSE(s.stopped());
     }
     SUBCASE("the stop string that starts first wins") {
-        am::ReplyStream s({"b", "abc"}, false, Json(), 1);
+        am::ReplyStream s(*parser, {"b", "abc"}, false, Json(), 1);
         CHECK(s.push("xxabcx").content == "xx");
         CHECK(s.stopped());
     }
     SUBCASE("at the end, the held-back text is sent") {
-        am::ReplyStream s({"END"}, false, Json(), 1);
+        am::ReplyStream s(*parser, {"END"}, false, Json(), 1);
         CHECK(s.push("ab EN").content == "ab ");
         CHECK(s.finish().content == "EN");
         CHECK(s.message().content == "ab EN");
     }
     SUBCASE("without stop strings nothing is held back") {
-        am::ReplyStream s({}, false, Json(), 1);
+        am::ReplyStream s(*parser, {}, false, Json(), 1);
         CHECK(s.push("E").content == "E");
         CHECK(s.push("ND").content == "ND");
     }
 }
 
 TEST_CASE("the reply stream sends reasoning, content and tool calls as they grow") {
+    const auto parser = am::make_output_parser("qwen4exp");
     SUBCASE("reasoning, then content") {
-        am::ReplyStream s({}, true, Json(), 1);
+        am::ReplyStream s(*parser, {}, true, Json(), 1);
         CHECK(s.push("Think").reasoning == "Think");
         const am::MessageDelta d = s.push("ing\n</think>\n\nHi");
         CHECK(d.reasoning == "ing");
@@ -358,12 +364,12 @@ TEST_CASE("the reply stream sends reasoning, content and tool calls as they grow
         CHECK(s.message().content == "Hi");
     }
     SUBCASE("a forming tag is held back") {
-        am::ReplyStream s({}, true, Json(), 1);
+        am::ReplyStream s(*parser, {}, true, Json(), 1);
         CHECK(s.push("a\n</th").reasoning == "a");
         CHECK(s.push("ink>b").content == "b");
     }
     SUBCASE("a tool call: id and name once, then argument pieces") {
-        am::ReplyStream s({}, false, Json::parse(tools), 1);
+        am::ReplyStream s(*parser, {}, false, Json::parse(tools), 1);
         CHECK(s.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nPa").calls.size() == 1);
         CHECK(s.message().tool_calls.size() == 1);
         const std::string id = s.message().tool_calls[0].id;

@@ -132,7 +132,7 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     REQUIRE(engine.memory_plan().max_seqs == kCap);
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,
-        {.host = "127.0.0.1", .port = 0, .model_id = "ref", .sampling = am::sampling_defaults(model)}));
+        {.host = "127.0.0.1", .port = 0, .model_id = "ref", .sampling = am::sampling_defaults(engine.sampling_defaults())}));
     CHECK(server->http_threads() == kCap + 4);
     std::thread runner([&] { server->run(); });
     httplib::Client cli("127.0.0.1", server->port());

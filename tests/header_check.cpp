@@ -37,7 +37,7 @@
 #include "model/qwen4/qwen4_config.h"
 #include "model/qwen4/qwen4_weights.h"
 #include "model/qwen4/vision/vision.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 #include "runtime/cpu_moe.h"
 #include "runtime/host_tier.h"
 #include "runtime/kv_pool.h"
@@ -48,6 +48,8 @@
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"
+#include "text/output_parser.h"
+#include "text/pre_tokenizer.h"
 #include "text/qwen_output.h"
 #include "text/tokenizer.h"
 

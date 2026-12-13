@@ -11,7 +11,7 @@
 #include "kernels/kernels.h"
 #include "kernels/vision.h"
 #include "model/qwen4/vision/vision.h"
-#include "model/qwen4/vision/vision_image.h"
+#include "model/vision_image.h"
 
 #include <algorithm>
 #include <cmath>

@@ -1,8 +1,7 @@
 #pragma once
 
-// UTF-8, Unicode categories, the GPT-2 byte alphabet and the pre-tokenizer splits. Internal to the text module.
+// UTF-8, Unicode categories, and the GPT-2 byte alphabet. Internal to the text module.
 #include <cstdint>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,10 +41,5 @@ size_t utf8_len(char lead);
 // GPT-2 byte-level BPE: every byte is spelled as one printable codepoint.
 std::string_view byte_to_char(uint8_t byte); // the UTF-8 of that codepoint
 int char_to_byte(uint32_t cpt);              // -1 when cpt spells no byte
-
-// Pre-tokenizer splits: append the length in codepoints of each pre-token of cpts.
-// Qwen3.5/qwen4: (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|
-// \s*[\r\n]+|\s+(?!\S)|\s+
-void split_qwen35(std::span<const uint32_t> cpts, std::vector<size_t>& lengths);
 
 } // namespace am::unicode

@@ -20,6 +20,10 @@ const MemoryPlan& Engine::memory_plan() const {
     return impl_->plan;
 }
 
+std::string_view Engine::arch() const {
+    return impl_->r0().model ? std::string_view(impl_->r0().model->spec().arch) : std::string_view{};
+}
+
 const SamplingDefaults& Engine::sampling_defaults() const {
     return impl_->sampling_defaults;
 }

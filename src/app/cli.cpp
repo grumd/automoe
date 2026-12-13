@@ -1,0 +1,268 @@
+#include "app/cli.h"
+
+#include <charconv>
+#include <optional>
+#include <string_view>
+
+namespace am {
+
+namespace {
+
+constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...] [options]
+
+  --model PATH               the GGUF model; more paths are its split parts or companion files (the engram PLE table)
+  --host HOST                address to listen on (default 127.0.0.1)
+  --port N                   port to listen on (default 8080)
+  --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
+  --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
+  --keep-free-ram-mib N      RAM to leave free (default 2048)
+  --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
+  --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
+  --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
+  --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
+  --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
+  --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
+  --draft-model PATH         DFlash2 draft GGUF; required with --spec dflash and rejected otherwise
+  --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
+  --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
+  --help                     this text
+)";
+
+// MiB counts are shifted to bytes; 16 TiB is more memory than any host or GPU has, and far from wrapping.
+constexpr uint64_t kMaxMib = uint64_t(1) << 24;
+
+template <class T>
+std::optional<T> to_number(std::string_view s) {
+    T v{};
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc() || end != s.data() + s.size())
+        return std::nullopt;
+    return v;
+}
+
+// --debug key=value,...: the one place for debug switches. Unknown keys fail.
+Status parse_debug(std::string_view list, EngineOptions& eng) {
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        const std::string_view item = list.substr(0, comma);
+        list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
+        const size_t eq = item.find('=');
+        const std::string_view key = item.substr(0, eq);
+        const std::string_view value = eq == std::string_view::npos ? std::string_view() : item.substr(eq + 1);
+        if (key == "cache-mib") {
+            const std::optional<uint64_t> mib = to_number<uint64_t>(value);
+            // The same bound as the reserves, so the byte count can't wrap.
+            if (!mib || *mib == 0 || *mib > kMaxMib)
+                return make_error("--debug cache-mib={}: expected a positive number of MiB", value);
+            eng.cache_bytes = *mib << 20;
+        } else if (key == "dump") {
+            if (value.empty())
+                return make_error("--debug dump=DIR: the directory is missing");
+            eng.dump_dir = value;
+        } else if (key == "graphs") {
+            if (value != "on" && value != "off")
+                return make_error("--debug graphs={}: expected on or off", value);
+            eng.decode_graphs = value == "on";
+        } else if (key == "logit-dump") {
+            if (value.empty())
+                return make_error("--debug logit-dump=FILE: the file is missing");
+            eng.logit_dump = value;
+        } else if (key == "pipeline") {
+            if (value != "on" && value != "off")
+                return make_error("--debug pipeline={}: expected on or off", value);
+            eng.prefill_pipeline = value == "on";
+        } else if (key == "autotune") {
+            if (value != "on" && value != "off")
+                return make_error("--debug autotune={}: expected on or off", value);
+            eng.autotune = value == "on";
+        } else if (key == "decode-share") {
+            if (value == "plain") {
+                eng.decode_fetch_share = -1.0f;
+            } else {
+                const std::optional<float> share = to_number<float>(value);
+                if (!share || *share < 0.0f || *share > 1.0f)
+                    return make_error("--debug decode-share={}: expected plain or a float in [0, 1]", value);
+                eng.decode_fetch_share = *share;
+            }
+        } else if (key == "routed-share") {
+            if (value == "gpu") {
+                eng.routed_fetch_share = -1.0f;
+            } else {
+                const std::optional<float> share = to_number<float>(value);
+                if (!share || *share < 0.0f || *share > 1.0f)
+                    return make_error("--debug routed-share={}: expected gpu or a float in [0, 1]", value);
+                eng.routed_fetch_share = *share;
+            }
+        } else if (key == "stream-cutoff") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 65536)
+                return make_error("--debug stream-cutoff={}: expected an integer in [1, 65536]", value);
+            eng.stream_cutoff = *n;
+        } else if (key == "prefix-cache") {
+            if (value != "on" && value != "off")
+                return make_error("--debug prefix-cache={}: expected on or off", value);
+            eng.prefix_cache = value == "on";
+        } else if (key == "cpu-threads") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 1024)
+                return make_error("--debug cpu-threads={}: expected a positive integer", value);
+            eng.cpu_threads = *n;
+        } else {
+            return make_error(
+                "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, pipeline=on|off, "
+                "logit-dump=FILE, autotune=on|off, decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, "
+                "cpu-threads=N, prefix-cache=on|off)",
+                key);
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+const char* cli_usage() {
+    return kUsage;
+}
+
+Result<AppConfig> parse_cli(int argc, char** argv) {
+    AppConfig cfg;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            cfg.help = true;
+            continue;
+        }
+        std::string_view value;
+        if (const size_t eq = arg.find('='); arg.starts_with("--") && eq != std::string_view::npos) {
+            value = arg.substr(eq + 1);
+            arg = arg.substr(0, eq);
+        } else if (i + 1 < argc) {
+            value = argv[++i];
+        } else {
+            return make_error("{} needs a value (see --help)", arg);
+        }
+        const auto mib = [&](Reserve& r) -> Status {
+            const std::optional<uint64_t> v = to_number<uint64_t>(value);
+            if (!v || *v > kMaxMib)
+                return make_error("{} {}: expected a number of MiB", arg, value);
+            r = {.mib = *v, .from_flag = true};
+            return {};
+        };
+        if (arg == "--model") {
+            cfg.models.emplace_back(value);
+        } else if (arg == "--host") {
+            cfg.host = value;
+        } else if (arg == "--port") {
+            const std::optional<int> port = to_number<int>(value);
+            if (!port || *port < 1 || *port > 65535)
+                return make_error("--port {}: expected a port from 1 to 65535", value);
+            cfg.port = *port;
+        } else if (arg == "--gpus") {
+            cfg.gpus.clear();
+            for (std::string_view list = value; !list.empty();) {
+                const size_t comma = list.find(',');
+                const std::optional<int> ordinal = to_number<int>(list.substr(0, comma));
+                if (!ordinal || *ordinal < 0)
+                    return make_error("--gpus {}: expected device ordinals such as 0 or 0,1", value);
+                cfg.gpus.push_back(*ordinal);
+                list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
+            }
+            if (cfg.gpus.empty())
+                return make_error("--gpus: the list is empty");
+        } else if (arg == "--keep-free-vram-mib") {
+            AM_CHECK(mib(cfg.keep_free_vram));
+        } else if (arg == "--keep-free-ram-mib") {
+            AM_CHECK(mib(cfg.keep_free_ram));
+        } else if (arg == "--max-context") {
+            if (value == "auto") {
+                cfg.engine.max_context = 0;
+            } else {
+                const std::optional<int> ctx = to_number<int>(value);
+                if (!ctx || *ctx <= 0)
+                    return make_error("--max-context {}: expected 'auto' or a positive token count", value);
+                cfg.engine.max_context = *ctx;
+            }
+        } else if (arg == "--kv-ram-offload") {
+            if (value == "auto")
+                cfg.engine.kv_ram_offload = KvRamOffload::Auto;
+            else if (value == "on")
+                cfg.engine.kv_ram_offload = KvRamOffload::On;
+            else if (value == "off")
+                cfg.engine.kv_ram_offload = KvRamOffload::Off;
+            else
+                return make_error("--kv-ram-offload {}: expected auto, on or off", value);
+        } else if (arg == "--spec") {
+            cfg.engine.spec_mtp = false;
+            cfg.engine.spec_ngram = false;
+            cfg.engine.spec_dflash = false;
+            if (value == "off")
+                continue;
+            for (size_t pos = 0; pos < value.size();) {
+                const size_t comma = value.find(',', pos);
+                const std::string_view item = value.substr(pos, comma == std::string_view::npos ? comma : comma - pos);
+                if (item == "mtp")
+                    cfg.engine.spec_mtp = true;
+                else if (item == "ngram")
+                    cfg.engine.spec_ngram = true;
+                else if (item == "dflash")
+                    cfg.engine.spec_dflash = true;
+                else
+                    return make_error("--spec {}: expected off, mtp, ngram, mtp,ngram, or dflash", value);
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+            if (cfg.engine.spec_dflash && (cfg.engine.spec_mtp || cfg.engine.spec_ngram))
+                return make_error("--spec {}: dflash cannot be combined with mtp or ngram", value);
+        } else if (arg == "--draft-model") {
+            cfg.draft_model = value;
+        } else if (arg == "--spec-dflash-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 7)
+                return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", value);
+            cfg.engine.spec_dflash_n_max = *n;
+        } else if (arg == "--spec-dflash-p-min") {
+            const std::optional<float> p = to_number<float>(value);
+            if (!p || *p < 0.0f || *p > 1.0f)
+                return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", value);
+            cfg.engine.spec_dflash_p_min = *p;
+        } else if (arg == "--spec-mtp-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 8)
+                return make_error("--spec-mtp-n-max {}: expected an integer in [1, 8]", value);
+            cfg.engine.spec_mtp_n_max = *n;
+        } else if (arg == "--spec-ngram-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 16)
+                return make_error("--spec-ngram-n-max {}: expected an integer in [1, 16]", value);
+            cfg.engine.spec_ngram_n_max = *n;
+        } else if (arg == "--spec-mtp-p-min") {
+            const std::optional<float> p = to_number<float>(value);
+            if (!p || *p < 0.0f || *p > 1.0f)
+                return make_error("--spec-mtp-p-min {}: expected a float in [0, 1]", value);
+            cfg.engine.spec_mtp_p_min = *p;
+        } else if (arg == "--debug") {
+            AM_CHECK(parse_debug(value, cfg.engine));
+        } else {
+            return make_error("unknown option {} (see --help)", arg);
+        }
+    }
+    if (!cfg.help && cfg.models.empty())
+        return make_error("--model is required (see --help)");
+    if (cfg.gpus.size() > 2)
+        return make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cfg.gpus.size());
+    if (cfg.gpus.size() == 2 && cfg.gpus[0] == cfg.gpus[1])
+        return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
+    if (cfg.engine.spec_dflash && cfg.draft_model.empty())
+        return make_error("--spec dflash needs --draft-model PATH (see --help)");
+    if (!cfg.engine.spec_dflash && !cfg.draft_model.empty())
+        return make_error("--draft-model is only valid with --spec dflash (see --help)");
+
+    cfg.engine.device = cfg.gpus.front();
+    cfg.engine.devices = cfg.gpus;
+    cfg.engine.keep_free_vram_bytes = cfg.keep_free_vram.mib << 20;
+    cfg.engine.keep_free_ram_bytes = cfg.keep_free_ram.mib << 20;
+    return cfg;
+}
+
+} // namespace am

@@ -1,5 +1,7 @@
 #include "server/api.h"
 
+#include "model/model.h"
+
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
 
@@ -280,21 +282,13 @@ void init_chat_request_schema() {
     (void)chat_request_validator();
 }
 
-kernels::SamplingParams sampling_defaults(const GgufModel& model) {
-    // llama.cpp's common_params_sampling defaults, overridden by the GGUF's general.sampling.* keys.
-    kernels::SamplingParams p{.temperature = 0.8f, .top_k = 40, .top_p = 0.95f, .min_p = 0.05f, .seed = 0, .step = 0};
-    const auto real = [&](const char* key, float& dst) {
-        if (model.has(key))
-            if (const Result<double> v = model.f64(key); v)
-                dst = float(v.value());
-    };
-    real("general.sampling.temp", p.temperature);
-    real("general.sampling.top_p", p.top_p);
-    real("general.sampling.min_p", p.min_p);
-    if (model.has("general.sampling.top_k"))
-        if (const Result<int64_t> v = model.i64("general.sampling.top_k"); v)
-            p.top_k = int32_t(v.value());
-    return p;
+kernels::SamplingParams sampling_defaults(const SamplingDefaults& defaults) {
+    return {.temperature = defaults.temperature,
+            .top_k = defaults.top_k,
+            .top_p = defaults.top_p,
+            .min_p = defaults.min_p,
+            .seed = 0,
+            .step = 0};
 }
 
 Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const kernels::SamplingParams& defaults,
@@ -492,9 +486,10 @@ Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTem
     return out;
 }
 
-ReplyStream::ReplyStream(std::vector<std::string> stop, bool reasoning_open, nlohmann::ordered_json tools,
-                         uint64_t id_seed)
-    : stop_(std::move(stop)), reasoning_open_(reasoning_open), tools_(std::move(tools)), ids_(id_seed) {}
+ReplyStream::ReplyStream(const OutputParser& parser, std::vector<std::string> stop, bool reasoning_open,
+                         nlohmann::ordered_json tools, uint64_t id_seed)
+    : parser_(&parser), stop_(std::move(stop)), reasoning_open_(reasoning_open), tools_(std::move(tools)),
+      ids_(id_seed) {}
 
 MessageDelta ReplyStream::push(std::string_view piece) {
     if (stopped_)
@@ -508,7 +503,7 @@ MessageDelta ReplyStream::push(std::string_view piece) {
     if (cut != std::string::npos) {
         text_.resize(cut);
         stopped_ = true;
-        return advance(parse_qwen_output(text_, reasoning_open_, tools_, false));
+        return advance(parser_->parse(text_, reasoning_open_, tools_, false));
     }
     // Hold back the longest tail that may still become a stop string.
     size_t held = 0;
@@ -521,11 +516,11 @@ MessageDelta ReplyStream::push(std::string_view piece) {
         }
     }
     const std::string_view visible = std::string_view(text_).substr(0, text_.size() - held);
-    return advance(parse_qwen_output(visible, reasoning_open_, tools_, false));
+    return advance(parser_->parse(visible, reasoning_open_, tools_, false));
 }
 
 MessageDelta ReplyStream::finish() {
-    const ParsedMessage final_message = parse_qwen_output(text_, reasoning_open_, tools_, true);
+    const ParsedMessage final_message = parser_->parse(text_, reasoning_open_, tools_, true);
     MessageDelta d = advance(final_message);
     // The reply is the final parse; a call that streamed but then failed to parse is not in it.
     std::vector<ToolCall> calls = final_message.tool_calls;

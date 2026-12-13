@@ -2,7 +2,7 @@
 
 #include "base/log.h"
 #include "server/api.h"
-#include "text/qwen_output.h"
+#include "text/output_parser.h"
 
 #include <atomic>
 #include <chrono>
@@ -131,6 +131,7 @@ Result<vision::Preprocessed> preprocess_image(std::string_view url) {
 struct Reply {
     std::shared_ptr<Channel> channel;
     const Tokenizer& tokenizer;
+    const OutputParser& parser;
     Detokenizer detok;
     ReplyStream stream;
     std::string id;
@@ -141,8 +142,8 @@ struct Reply {
     int cached_tokens = 0; // from the engine at admission, with the first event
     std::atomic<bool> done{false};
 
-    Reply(std::shared_ptr<Channel> ch, const Tokenizer& tok, ReplyStream s)
-        : channel(std::move(ch)), tokenizer(tok), detok(tok), stream(std::move(s)) {}
+    Reply(std::shared_ptr<Channel> ch, const Tokenizer& tok, const OutputParser& p, ReplyStream s)
+        : channel(std::move(ch)), tokenizer(tok), parser(p), detok(tok), stream(std::move(s)) {}
 
     // Reads the channel to the end of the reply, calling send(delta) once per token that adds text. Returns the
     // finish, or nothing when the client went away (send returned false or alive() did): the request is cancelled.
@@ -156,7 +157,8 @@ struct Reply {
                     break;
                 ++tokens_read;
                 // llama-server renders only the special tokens the parser reads (<think>, <tool_call>, ...).
-                const bool shown = !tokenizer.is_special(token) || is_qwen_output_tag(tokenizer.token_to_piece(token));
+                const bool shown =
+                    !tokenizer.is_special(token) || parser.is_output_tag(tokenizer.token_to_piece(token));
                 const MessageDelta d = stream.push(shown ? detok.push(token) : std::string());
                 if (stream.stopped())
                     channel->cancel();
@@ -203,6 +205,7 @@ struct Server::Impl {
     Engine& engine;
     const Tokenizer& tokenizer;
     const ChatTemplate& chat_template;
+    std::unique_ptr<OutputParser> output_parser;
     ServeOptions options;
     httplib::Server http;
     int port = 0;
@@ -213,7 +216,8 @@ struct Server::Impl {
     std::once_flag stopped;
 
     Impl(Engine& e, const Tokenizer& t, const ChatTemplate& c, ServeOptions o)
-        : engine(e), tokenizer(t), chat_template(c), options(std::move(o)) {}
+        : engine(e), tokenizer(t), chat_template(c), output_parser(make_output_parser(e.arch())),
+          options(std::move(o)) {}
 
     void chat(const httplib::Request& req, httplib::Response& res);
 };
@@ -289,10 +293,9 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
         for (const ImagePromptSpan& span : image_spans)
             request.image_spans.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens});
     }
-    // The Qwen4 generation prompt ends inside <think> when thinking is on.
-    const bool reasoning_open = prompt_text.ends_with("<think>");
-    auto reply = std::make_shared<Reply>(engine.submit(std::move(request)), tokenizer,
-                                         ReplyStream(cr.stop, reasoning_open, cr.tools, id_seed));
+    const bool reasoning_open = output_parser->reasoning_open_from_prompt(prompt_text);
+    auto reply = std::make_shared<Reply>(engine.submit(std::move(request)), tokenizer, *output_parser,
+                                         ReplyStream(*output_parser, cr.stop, reasoning_open, cr.tools, id_seed));
     reply->id = std::move(id);
     reply->model = cr.model.empty() ? options.model_id : cr.model;
     reply->created = int64_t(std::time(nullptr));
