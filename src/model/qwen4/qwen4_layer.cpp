@@ -61,7 +61,8 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
 void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc, const LayerWeights& lw, int gdn_idx,
                             int qsa_idx, const ModelRuntime& rt, const StepMeta& meta, float* residual,
                             bool have_pre_norm, const float* next_norm_gamma, cudaStream_t stream,
-                            ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) {
+                            ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out,
+                            int tier_stage_slot, int tier_stage_slots) {
     const Qwen4Config& c = config;
     const int64_t T = meta.T;
     const int64_t hc = c.hc_count;
@@ -232,8 +233,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         // Append KV + raw indexer keys, pool newly completed blocks, select top-k blocks, attend sparsely
         const KvType kv_type = rt.kv->geometry().kv_type;
         const int active_pages = rt.kv->is_tiered() ? rt.kv->active_page_limit() : 0;
-        const bool tier_stage_prefill =
-            rt.kv->is_tiered() && T > kKvTierStageMinTokens && active_pages <= rt.kv->tier_stage_capacity_pages();
+        const bool tier_stage_prefill = rt.kv->is_tiered() && T > kKvTierStageMinTokens &&
+                                        active_pages <= rt.kv->tier_stage_capacity_pages(tier_stage_slots);
         const int32_t* tier_b2s =
             (rt.kv->is_tiered() && !tier_stage_prefill) ? rt.kv->tier_block_to_slot(qsa_idx) : nullptr;
         void* tier_k = tier_b2s != nullptr ? rt.kv->tier_k_vram(qsa_idx) : nullptr;
@@ -255,14 +256,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);
         if (rt.kv->is_tiered()) {
             if (tier_stage_prefill) {
-                if (qsa_idx == 0)
+                if (qsa_idx == 0 && tier_stage_slot == 0)
                     rt.kv->tier_reset_cache(stream);
-                rt.kv->tier_stage_layer(qsa_idx, active_pages, stream);
-                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->tier_stage_k(), rt.kv->tier_stage_page_stride_bytes(),
-                                           rt.kv->tier_stage_v(), rt.kv->tier_stage_page_stride_bytes(), b.qsa_sel_pos,
-                                           b.qsa_sel_cnt, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
-                                           b.qsa_attn_out, T, n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim,
-                                           0.0f, ws, stream, kernels::AttendPath::auto_select, kv_type);
+                rt.kv->tier_stage_layer(qsa_idx, active_pages, stream, tier_stage_slot, tier_stage_slots);
+                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->tier_stage_k(tier_stage_slot, tier_stage_slots),
+                                           rt.kv->tier_stage_page_stride_bytes(),
+                                           rt.kv->tier_stage_v(tier_stage_slot, tier_stage_slots),
+                                           rt.kv->tier_stage_page_stride_bytes(), b.qsa_sel_pos, b.qsa_sel_cnt,
+                                           seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.qsa_attn_out, T,
+                                           n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream,
+                                           kernels::AttendPath::auto_select, kv_type);
             } else {
                 const int64_t cache_tokens = int64_t(rt.kv->tier_cache_blocks()) * c.index_compress_ratio;
                 const int64_t blocks_per_tok =

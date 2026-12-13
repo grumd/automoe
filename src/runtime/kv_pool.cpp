@@ -256,6 +256,18 @@ struct KvPool::Impl {
         return static_cast<std::byte*>(tier_vram->data()) + tier_layout.meta_base_off +
                size_t(layer) * tier_layout.meta_layer_bytes;
     }
+
+    size_t tier_stage_slot_bytes(int n_slots) const {
+        if (n_slots <= 1)
+            return tier_layout.kv_slab_bytes;
+        return (tier_layout.kv_slab_bytes / size_t(n_slots)) & ~size_t(255);
+    }
+
+    std::byte* tier_stage_base(int slot, int n_slots) const {
+        if (n_slots < 1 || slot < 0 || slot >= n_slots)
+            fatal("KvPool: invalid tier stage slot {}/{}", slot, n_slots);
+        return static_cast<std::byte*>(tier_vram->data()) + size_t(slot) * tier_stage_slot_bytes(n_slots);
+    }
 };
 
 KvPool::KvPool(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -546,10 +558,10 @@ int KvPool::tier_cache_blocks() const {
     return impl_->tier_cache_blocks;
 }
 
-int KvPool::tier_stage_capacity_pages() const {
-    if (!impl_->off.tiered || impl_->off.kv_layer_stride_bytes <= 0)
+int KvPool::tier_stage_capacity_pages(int n_slots) const {
+    if (!impl_->off.tiered || impl_->off.kv_layer_stride_bytes <= 0 || n_slots < 1)
         return 0;
-    return int(impl_->tier_layout.kv_slab_bytes / size_t(impl_->off.kv_layer_stride_bytes));
+    return int(impl_->tier_stage_slot_bytes(n_slots) / size_t(impl_->off.kv_layer_stride_bytes));
 }
 
 int KvPool::active_page_limit() const {
@@ -583,12 +595,12 @@ void* KvPool::tier_v_vram(int attn_layer) const {
     return impl_->tier_kv_base(attn_layer) + impl_->tier_layout.v_vram_off;
 }
 
-const void* KvPool::tier_stage_k() const {
-    return impl_->tier_vram->data();
+const void* KvPool::tier_stage_k(int slot, int n_slots) const {
+    return impl_->tier_stage_base(slot, n_slots);
 }
 
-const void* KvPool::tier_stage_v() const {
-    return static_cast<const std::byte*>(impl_->tier_vram->data()) + impl_->off.v_off_bytes;
+const void* KvPool::tier_stage_v(int slot, int n_slots) const {
+    return impl_->tier_stage_base(slot, n_slots) + impl_->off.v_off_bytes;
 }
 
 int64_t KvPool::tier_stage_page_stride_bytes() const {
@@ -629,13 +641,14 @@ void KvPool::tier_reset_cache(cudaStream_t stream) const {
     }
 }
 
-void KvPool::tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream) const {
+void KvPool::tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream, int slot, int n_slots) const {
     impl_->check_layer(attn_layer, "tier_stage_layer");
     if (n_pages <= 0)
         return;
-    if (n_pages > tier_stage_capacity_pages())
-        fatal("KvPool::tier_stage_layer: {} pages exceed staging capacity {}", n_pages, tier_stage_capacity_pages());
-    auto* stage_k = static_cast<std::byte*>(impl_->tier_vram->data());
+    const int cap = tier_stage_capacity_pages(n_slots);
+    if (n_pages > cap)
+        fatal("KvPool::tier_stage_layer: {} pages exceed staging capacity {} ({} slots)", n_pages, cap, n_slots);
+    std::byte* stage_k = impl_->tier_stage_base(slot, n_slots);
     std::byte* stage_v = stage_k + impl_->off.v_off_bytes;
     const KvGeometry& g = impl_->geometry;
     kernels::qsa_kv_tier_stage_layer(k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer),

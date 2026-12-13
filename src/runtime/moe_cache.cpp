@@ -166,6 +166,10 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, prefill_scratch_va_bytes, {device}));
         impl->prefill_scratch_vb.emplace(std::move(vb));
     }
+    if (max_prefill_tokens > 0) {
+        AM_TRY(auto se, gpu::Event::create(device, /*timing=*/false));
+        impl->serial_event.emplace(std::move(se));
+    }
     if (store.is_pinned() && max_prefill_tokens > 0 && stream_layer > 0) {
         const size_t double_bytes = checked_mul(size_t(2), stream_layer, "the streaming double buffer");
         AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, double_bytes, {device}));
@@ -180,8 +184,6 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         }
         AM_TRY(auto f, gpu::Event::create(device, /*timing=*/false));
         impl->prefill_fence.emplace(std::move(f));
-        AM_TRY(auto se, gpu::Event::create(device, /*timing=*/false));
-        impl->serial_event.emplace(std::move(se));
     }
 
     impl->max_cache_bytes = max_bytes_sum;

@@ -94,15 +94,15 @@ public:
     // KV RAM tier accessors; is_tiered() is false for plain VRAM pools.
     bool is_tiered() const;
     int tier_cache_blocks() const;
-    int tier_stage_capacity_pages() const;
+    int tier_stage_capacity_pages(int n_slots = 1) const;
     int active_page_limit() const;
     size_t tier_vram_bytes() const;
     size_t tier_host_bytes() const;
     const int32_t* tier_block_to_slot(int attn_layer) const;
     void* tier_k_vram(int attn_layer) const;
     void* tier_v_vram(int attn_layer) const;
-    const void* tier_stage_k() const;
-    const void* tier_stage_v() const;
+    const void* tier_stage_k(int slot = 0, int n_slots = 1) const;
+    const void* tier_stage_v(int slot = 0, int n_slots = 1) const;
     int64_t tier_stage_page_stride_bytes() const;
     const int32_t* tier_zero_page() const;
     void tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
@@ -110,8 +110,8 @@ public:
                       cudaStream_t stream) const;
     // Clears all layers' block-cache metadata before prefill reuses the KV data slab for staging.
     void tier_reset_cache(cudaStream_t stream) const;
-    // Stages pages [0, n_pages) of `attn_layer` from pinned host K/V into the contiguous VRAM KV slab.
-    void tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream) const;
+    // Stages pages [0, n_pages) of `attn_layer` from pinned host K/V into slot `slot` of `n_slots` in the VRAM slab.
+    void tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream, int slot = 0, int n_slots = 1) const;
     // Drops the VRAM cache entries of `pages` (their host K/V content no longer matches a cached block).
     void invalidate_pages(std::span<const int32_t> pages, cudaStream_t stream) const;
 

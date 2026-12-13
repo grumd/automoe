@@ -86,7 +86,7 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     // inside that window, at its place in the scratch.
     const int64_t tap_keep0 = tap_buf ? std::max<int64_t>(0, 2 * half - tap_window) : 0;
     const auto run_one = [&](const StepBuffers& b, const StepMeta& meta, const ModelRuntime& r, cudaStream_t st,
-                             int il, int64_t global_start) {
+                             int il, int64_t global_start, int stage_slot) {
         const int tap = tap_buf && il < int(tap_of_layer.size()) ? tap_of_layer[size_t(il)] : -1;
         if (tap >= 0) {
             const int64_t begin = std::max(tap_keep0, global_start);
@@ -97,7 +97,8 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
         if (c.layers[size_t(il)].ple)
             run_ple(b, il, ple_of[size_t(il)], r, meta, b.residual, st, nullptr);
         run_layer(b, il, c.layers[size_t(il)], w.layers[size_t(il)], gdn_of[size_t(il)], qsa_of[size_t(il)], r, meta,
-                  b.residual, have_pre_norm[size_t(il)], next_gamma[size_t(il)], st, nullptr, nullptr, nullptr);
+                  b.residual, have_pre_norm[size_t(il)], next_gamma[size_t(il)], st, nullptr, nullptr, nullptr,
+                  stage_slot, /*tier_stage_slots=*/2);
     };
 
     if (rt.moe != nullptr) {
@@ -107,15 +108,15 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
         rt.moe->begin_prefill(half, stream);
     }
     for (int il = 0; il < c.n_layer; ++il) {
-        run_one(ba, ma, ra, stream, il, 0);
+        run_one(ba, ma, ra, stream, il, 0, /*stage_slot=*/0);
         s.layer_events[size_t(il)].record(stream);
         if (il >= 1) {
             s.layer_events[size_t(il - 1)].make_wait(stream_b);
-            run_one(bb, mb, rb, stream_b, il - 1, half);
+            run_one(bb, mb, rb, stream_b, il - 1, half, /*stage_slot=*/1);
         }
     }
     s.layer_events[size_t(c.n_layer - 1)].make_wait(stream_b);
-    run_one(bb, mb, rb, stream_b, c.n_layer - 1, half);
+    run_one(bb, mb, rb, stream_b, c.n_layer - 1, half, /*stage_slot=*/1);
     if (rt.moe != nullptr)
         rt.moe->end_prefill(stream_b);
     const float* logits =

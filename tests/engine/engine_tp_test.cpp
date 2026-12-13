@@ -222,3 +222,49 @@ TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybri
     tp1.join();
     tp2.join();
 }
+
+TEST_CASE("Engine TP=2: pipelined prefill with KV RAM offload matches unpipelined") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+
+    const am::EngineOptions base{.device = 0,
+                                 .devices = {0, 1},
+                                 .max_seqs = 1,
+                                 .max_context = 2048,
+                                 .max_chunk = 1024,
+                                 .decode_graphs = false,
+                                 .prefill_pipeline = true,
+                                 .autotune = false,
+                                 .probe_min_h2d_s = 0.0,
+                                 .prefix_cache = false,
+                                 .kv_ram_offload = am::KvRamOffload::On};
+    am::EngineOptions nopipe = base;
+    nopipe.prefill_pipeline = false;
+
+    am::Engine eng_pipe = must(am::Engine::create(gguf, base));
+    am::Engine eng_nopipe = must(am::Engine::create(gguf, nopipe));
+    std::thread t_pipe([&] { eng_pipe.run(); });
+    std::thread t_nopipe([&] { eng_nopipe.run(); });
+
+    std::vector<int32_t> prompt(1024);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 7 + 3) % am::test::kForwardTinyVocab);
+    const am::kernels::SamplingParams greedy{.temperature = 0.0f};
+    const am::Request req{
+        .prompt = prompt, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {}, .stop_tokens = {}};
+    auto [tok_pipe, fin_pipe] = run_req(eng_pipe, req);
+    auto [tok_nopipe, fin_nopipe] = run_req(eng_nopipe, req);
+    CHECK(fin_pipe.reason == am::FinishReason::Length);
+    CHECK(fin_nopipe.reason == am::FinishReason::Length);
+    CHECK(tok_pipe == tok_nopipe);
+
+    eng_pipe.stop();
+    eng_nopipe.stop();
+    t_pipe.join();
+    t_nopipe.join();
+}

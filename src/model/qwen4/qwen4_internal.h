@@ -382,7 +382,7 @@ struct Qwen4::Impl {
     void run_layer(const qwen4_detail::StepBuffers& b, int il, const LayerConfig& lc, const LayerWeights& lw, int gdn_idx,
                    int qsa_idx, const ModelRuntime& rt, const qwen4_detail::StepMeta& meta, float* residual, bool have_pre_norm,
                    const float* next_norm_gamma, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper, int32_t* router_ids_out,
-                   float* router_weights_out);
+                   float* router_weights_out, int tier_stage_slot = 0, int tier_stage_slots = 1);
     const float* run_head(const qwen4_detail::StepBuffers& b, const qwen4_detail::StepMeta& meta, const float* residual, bool have_pre_norm,
                           const DenseWeight& hc_norm, const DenseWeight& hc_down, const DenseWeight& hc_up,
                           const ModelRuntime* rt, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper);

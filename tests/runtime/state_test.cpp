@@ -1141,5 +1141,20 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     gpu::copy_async(staged_k.data(), tiered.tier_stage_k(), staged_k.size(), stream);
     stream.sync();
     CHECK(staged_k == pat);
+
+    // Two-slot staging (used by the TP=2 prefill pipeline): disjoint, 256-byte aligned regions.
+    const int cap2 = tiered.tier_stage_capacity_pages(2);
+    CHECK(cap2 >= 1);
+    CHECK(cap2 <= tiered.tier_stage_capacity_pages(1));
+    const auto k0 = reinterpret_cast<uintptr_t>(tiered.tier_stage_k(0, 2));
+    const auto k1 = reinterpret_cast<uintptr_t>(tiered.tier_stage_k(1, 2));
+    CHECK(k0 % 256 == 0);
+    CHECK(k1 % 256 == 0);
+    CHECK(k1 >= k0 + size_t(cap2) * size_t(tiered.tier_stage_page_stride_bytes()));
+    tiered.tier_stage_layer(0, 1, stream.get(), /*slot=*/1, /*n_slots=*/2);
+    std::vector<uint8_t> staged_k1(pat.size(), 0);
+    gpu::copy_async(staged_k1.data(), tiered.tier_stage_k(1, 2), staged_k1.size(), stream);
+    stream.sync();
+    CHECK(staged_k1 == pat);
     tiered.release(tp);
 }
