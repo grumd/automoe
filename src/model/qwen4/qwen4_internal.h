@@ -48,9 +48,10 @@ constexpr size_t kScratchAlign = 256;
 // Prefill steps from this many tokens run gdn_prefill_recurrent (the token-serial recurrence); shorter ones keep
 // gdn_recurrent, so decode and verify shapes never change. It is the smallest chunk gdn_chunked ever served.
 constexpr int64_t kGdnPrefillTokens = 64;
-// Decode and verify steps (W <= 8) gather through the KV RAM tier's VRAM block cache; a longer prefill chunk reads
-// host K/V directly, since it would evict every cached block per chunk and gain nothing from the cache.
+// Sub-chunk cap for KV RAM tier block-cache resolution (decode/verify and medium prefills).
+// Large prefills above kKvTierStageMinTokens stage one full layer's active pages into the contiguous KV slab.
 constexpr int64_t kKvTierCachedStepMaxTokens = 16;
+constexpr int64_t kKvTierStageMinTokens = 128;
 
 inline double gib(uint64_t bytes) {
     return double(bytes) / double(1ull << 30);

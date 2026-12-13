@@ -27,12 +27,15 @@ Status qsa_init();
 
 // Writes F32 K [n_tokens, n_kv_heads, head_dim], V [n_tokens, n_kv_heads, head_dim], and optional raw indexer K
 // [n_tokens, idx_dim] cast to F16 into the paged KvPool slabs at each token's KV cell (seq_ids[t], cells[t]). When
-// seq_ids is nullptr, all tokens belong to sequence 0.
+// seq_ids is nullptr, all tokens belong to sequence 0. When tier_block_to_slot is non-null, also mirrors the cast F16
+// K/V directly from registers into any resident VRAM cache block without reading back from host RAM.
 void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
                    const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, uint16_t* k_cache,
                    int64_t k_page_stride, uint16_t* v_cache, int64_t v_page_stride, uint16_t* idx_raw_cache,
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
-                   int64_t head_dim, int64_t idx_dim, cudaStream_t stream);
+                   int64_t head_dim, int64_t idx_dim, cudaStream_t stream,
+                   const int32_t* tier_block_to_slot = nullptr, uint16_t* tier_k_vram = nullptr,
+                   uint16_t* tier_v_vram = nullptr, int64_t compress_ratio = 0);
 
 // For every token t with (cells[t] + 1) % compress_ratio == 0, averages the `compress_ratio` raw F16 keys of
 // logical block b = cells[t] / compress_ratio in fp32, applies RMS norm (k_norm_gamma, eps), applies partial IMROPE
@@ -113,16 +116,10 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
                        int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, float scale, Workspace ws,
                        cudaStream_t stream, AttendPath path = AttendPath::auto_select);
 
-// KV RAM tier: mirrors newly appended K/V rows into any resident VRAM cache block.
-void qsa_kv_tier_mirror(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
-                        const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
-                        int64_t page_table_stride, const int32_t* block_to_slot, uint16_t* k_vram, uint16_t* v_vram,
-                        int64_t n_tokens, int64_t page_tokens, int64_t compress_ratio, int64_t n_kv_heads,
-                        int64_t head_dim, cudaStream_t stream);
-
-// KV RAM tier: resolves selected KV cells into the per-layer VRAM block cache using a CLOCK
-// policy, fetches only missed 4-token blocks from mapped pinned host K/V via vectorized zero-copy, and writes
+// KV RAM tier: resolves selected KV cells into the per-layer VRAM block cache using a parallel CLOCK
+// policy, fetches only missed 4-token blocks from mapped pinned host K/V across all SMs, and writes
 // `sel_pos_cache` (flat token indices into k_vram/v_vram) for qsa_attend_sparse. CUDA-graph capturable.
+// `ctl` must hold at least 4 int32_t entries ([0]=epoch, [1]=hand, [2]=nmiss, [3]=reserved).
 void qsa_kv_tier_resolve(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
                          const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                          int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
@@ -130,6 +127,13 @@ void qsa_kv_tier_resolve(const uint16_t* k_host, int64_t k_page_stride, const ui
                          uint16_t* v_vram, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
                          int64_t page_tokens, int64_t compress_ratio, int64_t n_cache_slots, int64_t n_kv_heads,
                          int64_t head_dim, cudaStream_t stream);
+
+// KV RAM tier: stages `n_pages` of one attention layer from pinned host K/V into a contiguous VRAM staging buffer
+// (`stage_page_stride` halves between pages, K at offset 0 and V at `stage_v`) for fast prefill attention.
+void qsa_kv_tier_stage_layer(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host,
+                             int64_t v_page_stride, uint16_t* stage_k, uint16_t* stage_v, int64_t stage_page_stride,
+                             int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim,
+                             cudaStream_t stream);
 
 // KV RAM tier: drops any cached block of `page` (its host K/V no longer matches the VRAM copy). Takes the page by
 // value so callers never pass a host pointer to an async kernel.

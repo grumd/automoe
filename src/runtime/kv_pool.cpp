@@ -133,17 +133,23 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
     return o;
 }
 
+// Layout of tier_vram: all layers' K/V slabs sit contiguously at [0, kv_slab_bytes) so large prefill steps can
+// reuse that region to stage one full attention layer's active pages without touching the metadata that follows.
 struct TierCacheLayout {
-    size_t k_vram_off = 0;
-    size_t v_vram_off = 0;
-    size_t b2s_off = 0;
+    size_t v_vram_off = 0;       // offset from layer's k_vram to layer's v_vram
+    size_t kv_layer_bytes = 0;   // bytes per layer in the KV data slab (k_vram + v_vram)
+    size_t kv_slab_bytes = 0;    // total contiguous KV data slab across all attention layers
+    size_t meta_base_off = 0;    // start of per-layer metadata slabs
+    size_t b2s_off = 0;          // relative to layer's metadata base
     size_t slot_block_off = 0;
+    size_t ff_reset_bytes = 0;   // [b2s_off, b2s_off + ff_reset_bytes) resets to 0xFF (-1)
     size_t slot_stamp_off = 0;
     size_t slot_ref_off = 0;
     size_t ctl_off = 0;
+    size_t zero_reset_bytes = 0; // [slot_stamp_off, slot_stamp_off + zero_reset_bytes) resets to 0
     size_t miss_block_off = 0;
     size_t miss_slot_off = 0;
-    size_t layer_bytes = 0;
+    size_t meta_layer_bytes = 0;
     size_t zero_page_off = 0;
     size_t total_bytes = 0;
     int64_t total_blocks = 0;
@@ -158,27 +164,32 @@ TierCacheLayout compute_tier_layout(const KvGeometry& g, int max_pages, int cach
     const size_t b2s_bytes = align256(size_t(l.total_blocks) * sizeof(int32_t));
     const size_t slot_bytes = align256(size_t(cache_blocks) * sizeof(int32_t));
     const size_t ctl_bytes = align256(4 * sizeof(int32_t));
+
+    l.v_vram_off = kv_bytes;
+    l.kv_layer_bytes = 2 * kv_bytes;
+    l.kv_slab_bytes = size_t(g.n_attn_layers) * l.kv_layer_bytes;
+    l.meta_base_off = l.kv_slab_bytes;
+
     size_t off = 0;
-    l.k_vram_off = off;
-    off += kv_bytes;
-    l.v_vram_off = off;
-    off += kv_bytes;
     l.b2s_off = off;
     off += b2s_bytes;
     l.slot_block_off = off;
     off += slot_bytes;
+    l.ff_reset_bytes = off - l.b2s_off;
     l.slot_stamp_off = off;
     off += slot_bytes;
     l.slot_ref_off = off;
     off += slot_bytes;
     l.ctl_off = off;
     off += ctl_bytes;
+    l.zero_reset_bytes = off - l.slot_stamp_off;
     l.miss_block_off = off;
     off += slot_bytes;
     l.miss_slot_off = off;
     off += slot_bytes;
-    l.layer_bytes = off;
-    l.zero_page_off = size_t(g.n_attn_layers) * off;
+    l.meta_layer_bytes = off;
+
+    l.zero_page_off = l.meta_base_off + size_t(g.n_attn_layers) * l.meta_layer_bytes;
     l.total_bytes = l.zero_page_off + align256(sizeof(int32_t));
     return l;
 }
@@ -231,8 +242,13 @@ struct KvPool::Impl {
         return static_cast<uint16_t*>(kv_host->device_ptr()) + int64_t(layer) * off.kv_layer_stride;
     }
 
-    std::byte* tier_layer_base(int layer) const {
-        return static_cast<std::byte*>(tier_vram->data()) + size_t(layer) * tier_layout.layer_bytes;
+    std::byte* tier_kv_base(int layer) const {
+        return static_cast<std::byte*>(tier_vram->data()) + size_t(layer) * tier_layout.kv_layer_bytes;
+    }
+
+    std::byte* tier_meta_base(int layer) const {
+        return static_cast<std::byte*>(tier_vram->data()) + tier_layout.meta_base_off +
+               size_t(layer) * tier_layout.meta_layer_bytes;
     }
 };
 
@@ -269,11 +285,10 @@ Result<KvPool> KvPool::create_tiered(gpu::ChunkPool& pool, const KvGeometry& geo
     AM_TRY(gpu::Stream init_stream, gpu::Stream::create(pool.device()));
     gpu::set_device(pool.device());
     gpu::memset_async(tier_vram.data(), 0, tl.total_bytes, init_stream);
-    auto* base = static_cast<std::byte*>(tier_vram.data());
+    auto* meta_base = static_cast<std::byte*>(tier_vram.data()) + tl.meta_base_off;
     for (int l = 0; l < geometry.n_attn_layers; ++l) {
-        std::byte* lb = base + size_t(l) * tl.layer_bytes;
-        gpu::memset_async(lb + tl.b2s_off, 0xFF, size_t(tl.total_blocks) * sizeof(int32_t), init_stream);
-        gpu::memset_async(lb + tl.slot_block_off, 0xFF, size_t(cache_blocks_per_layer) * sizeof(int32_t), init_stream);
+        std::byte* mb = meta_base + size_t(l) * tl.meta_layer_bytes;
+        gpu::memset_async(mb + tl.b2s_off, 0xFF, tl.ff_reset_bytes, init_stream);
     }
     init_stream.sync();
 
@@ -286,15 +301,12 @@ Result<KvPool> KvPool::create_tiered(gpu::ChunkPool& pool, const KvGeometry& geo
     // Warm the tier kernels once so CUDA allocates any per-kernel launch state at startup, not on the first request.
     if (initial_pages > 0) {
         const int32_t* z = out.tier_zero_page();
-        out.tier_mirror(0, z, nullptr, z, 1, 1, init_stream.get());
-        auto* lb0 = static_cast<std::byte*>(out.impl_->tier_vram->data());
-        out.tier_resolve(0, z, nullptr, z, 1, reinterpret_cast<int32_t*>(lb0 + tl.miss_slot_off), 1, 1,
+        std::byte* mb0 = out.impl_->tier_meta_base(0);
+        out.tier_resolve(0, z, nullptr, z, 1, reinterpret_cast<int32_t*>(mb0 + tl.miss_slot_off), 1, 1,
                          init_stream.get());
-        gpu::memset_async(lb0 + tl.b2s_off, 0xFF, size_t(tl.total_blocks) * sizeof(int32_t), init_stream);
-        gpu::memset_async(lb0 + tl.slot_block_off, 0xFF, size_t(cache_blocks_per_layer) * sizeof(int32_t), init_stream);
-        gpu::memset_async(lb0 + tl.slot_stamp_off, 0, size_t(cache_blocks_per_layer) * sizeof(int32_t), init_stream);
-        gpu::memset_async(lb0 + tl.slot_ref_off, 0, size_t(cache_blocks_per_layer) * sizeof(int32_t), init_stream);
-        gpu::memset_async(lb0 + tl.ctl_off, 0, 4 * sizeof(int32_t), init_stream);
+        if (out.tier_stage_capacity_pages() > 0)
+            out.tier_stage_layer(0, 1, init_stream.get());
+        out.tier_reset_cache(init_stream.get());
         init_stream.sync();
     }
     return out;
@@ -511,11 +523,11 @@ void KvPool::invalidate_pages(std::span<const int32_t> pages, cudaStream_t strea
     const TierCacheLayout& tl = impl_->tier_layout;
     const int64_t blocks_per_page = impl_->geometry.page_tokens / impl_->geometry.compress_ratio;
     for (int l = 0; l < impl_->geometry.n_attn_layers; ++l) {
-        std::byte* lb = impl_->tier_layer_base(l);
+        std::byte* mb = impl_->tier_meta_base(l);
         for (int32_t page : pages)
             kernels::qsa_kv_tier_invalidate_page(page, blocks_per_page,
-                                                 reinterpret_cast<int32_t*>(lb + tl.b2s_off),
-                                                 reinterpret_cast<int32_t*>(lb + tl.slot_block_off), stream);
+                                                 reinterpret_cast<int32_t*>(mb + tl.b2s_off),
+                                                 reinterpret_cast<int32_t*>(mb + tl.slot_block_off), stream);
     }
 }
 
@@ -527,6 +539,21 @@ int KvPool::tier_cache_blocks() const {
     return impl_->tier_cache_blocks;
 }
 
+int KvPool::tier_stage_capacity_pages() const {
+    if (!impl_->off.tiered || impl_->off.kv_layer_stride <= 0)
+        return 0;
+    const size_t page_bytes = size_t(impl_->off.kv_layer_stride) * sizeof(uint16_t);
+    return int(impl_->tier_layout.kv_slab_bytes / page_bytes);
+}
+
+int KvPool::active_page_limit() const {
+    for (int p = impl_->n_pages - 1; p >= 0; --p) {
+        if (impl_->in_use[size_t(p)])
+            return p + 1;
+    }
+    return 0;
+}
+
 size_t KvPool::tier_vram_bytes() const {
     return impl_->tier_vram ? impl_->tier_vram->bytes() : 0;
 }
@@ -535,14 +562,31 @@ size_t KvPool::tier_host_bytes() const {
     return impl_->kv_host ? impl_->kv_host->bytes() : 0;
 }
 
-const uint16_t* KvPool::tier_k_vram(int attn_layer) const {
-    impl_->check_layer(attn_layer, "tier_k_vram");
-    return reinterpret_cast<const uint16_t*>(impl_->tier_layer_base(attn_layer) + impl_->tier_layout.k_vram_off);
+const int32_t* KvPool::tier_block_to_slot(int attn_layer) const {
+    impl_->check_layer(attn_layer, "tier_block_to_slot");
+    return reinterpret_cast<const int32_t*>(impl_->tier_meta_base(attn_layer) + impl_->tier_layout.b2s_off);
 }
 
-const uint16_t* KvPool::tier_v_vram(int attn_layer) const {
+uint16_t* KvPool::tier_k_vram(int attn_layer) const {
+    impl_->check_layer(attn_layer, "tier_k_vram");
+    return reinterpret_cast<uint16_t*>(impl_->tier_kv_base(attn_layer));
+}
+
+uint16_t* KvPool::tier_v_vram(int attn_layer) const {
     impl_->check_layer(attn_layer, "tier_v_vram");
-    return reinterpret_cast<const uint16_t*>(impl_->tier_layer_base(attn_layer) + impl_->tier_layout.v_vram_off);
+    return reinterpret_cast<uint16_t*>(impl_->tier_kv_base(attn_layer) + impl_->tier_layout.v_vram_off);
+}
+
+const uint16_t* KvPool::tier_stage_k() const {
+    return static_cast<const uint16_t*>(impl_->tier_vram->data());
+}
+
+const uint16_t* KvPool::tier_stage_v() const {
+    return static_cast<const uint16_t*>(impl_->tier_vram->data()) + impl_->off.v_off;
+}
+
+int64_t KvPool::tier_stage_page_stride() const {
+    return impl_->off.kv_layer_stride;
 }
 
 const int32_t* KvPool::tier_zero_page() const {
@@ -550,36 +594,47 @@ const int32_t* KvPool::tier_zero_page() const {
                                             impl_->tier_layout.zero_page_off);
 }
 
-void KvPool::tier_mirror(int attn_layer, const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table,
-                         int64_t page_table_stride, int64_t n_tokens, cudaStream_t stream) const {
-    impl_->check_layer(attn_layer, "tier_mirror");
-    std::byte* lb = impl_->tier_layer_base(attn_layer);
-    const TierCacheLayout& tl = impl_->tier_layout;
-    const KvGeometry& g = impl_->geometry;
-    kernels::qsa_kv_tier_mirror(k_base(attn_layer), k_page_stride(), v_base(attn_layer), v_page_stride(), cells,
-                                seq_ids, page_table, page_table_stride,
-                                reinterpret_cast<const int32_t*>(lb + tl.b2s_off),
-                                reinterpret_cast<uint16_t*>(lb + tl.k_vram_off),
-                                reinterpret_cast<uint16_t*>(lb + tl.v_vram_off), n_tokens, g.page_tokens,
-                                g.compress_ratio, g.n_kv_heads, g.head_dim, stream);
-}
-
 void KvPool::tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                           int64_t page_table_stride, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
                           cudaStream_t stream) const {
     impl_->check_layer(attn_layer, "tier_resolve");
-    std::byte* lb = impl_->tier_layer_base(attn_layer);
+    std::byte* kb = impl_->tier_kv_base(attn_layer);
+    std::byte* mb = impl_->tier_meta_base(attn_layer);
     const TierCacheLayout& tl = impl_->tier_layout;
     const KvGeometry& g = impl_->geometry;
     kernels::qsa_kv_tier_resolve(
         k_base(attn_layer), k_page_stride(), v_base(attn_layer), v_page_stride(), sel_pos, seq_ids, page_table,
-        page_table_stride, reinterpret_cast<int32_t*>(lb + tl.b2s_off),
-        reinterpret_cast<int32_t*>(lb + tl.slot_block_off), reinterpret_cast<int32_t*>(lb + tl.slot_stamp_off),
-        reinterpret_cast<int32_t*>(lb + tl.slot_ref_off), reinterpret_cast<int32_t*>(lb + tl.ctl_off),
-        reinterpret_cast<int32_t*>(lb + tl.miss_block_off), reinterpret_cast<int32_t*>(lb + tl.miss_slot_off),
-        reinterpret_cast<uint16_t*>(lb + tl.k_vram_off), reinterpret_cast<uint16_t*>(lb + tl.v_vram_off),
-        sel_pos_cache, n_tokens, n_sel_max, g.page_tokens, g.compress_ratio, impl_->tier_cache_blocks, g.n_kv_heads,
-        g.head_dim, stream);
+        page_table_stride, reinterpret_cast<int32_t*>(mb + tl.b2s_off),
+        reinterpret_cast<int32_t*>(mb + tl.slot_block_off), reinterpret_cast<int32_t*>(mb + tl.slot_stamp_off),
+        reinterpret_cast<int32_t*>(mb + tl.slot_ref_off), reinterpret_cast<int32_t*>(mb + tl.ctl_off),
+        reinterpret_cast<int32_t*>(mb + tl.miss_block_off), reinterpret_cast<int32_t*>(mb + tl.miss_slot_off),
+        reinterpret_cast<uint16_t*>(kb), reinterpret_cast<uint16_t*>(kb + tl.v_vram_off), sel_pos_cache, n_tokens,
+        n_sel_max, g.page_tokens, g.compress_ratio, impl_->tier_cache_blocks, g.n_kv_heads, g.head_dim, stream);
+}
+
+void KvPool::tier_reset_cache(cudaStream_t stream) const {
+    if (!impl_->off.tiered)
+        return;
+    const TierCacheLayout& tl = impl_->tier_layout;
+    for (int l = 0; l < impl_->geometry.n_attn_layers; ++l) {
+        std::byte* mb = impl_->tier_meta_base(l);
+        gpu::memset_async(mb + tl.b2s_off, 0xFF, tl.ff_reset_bytes, stream);
+        gpu::memset_async(mb + tl.slot_stamp_off, 0, tl.zero_reset_bytes, stream);
+    }
+}
+
+void KvPool::tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream) const {
+    impl_->check_layer(attn_layer, "tier_stage_layer");
+    if (n_pages <= 0)
+        return;
+    if (n_pages > tier_stage_capacity_pages())
+        fatal("KvPool::tier_stage_layer: {} pages exceed staging capacity {}", n_pages, tier_stage_capacity_pages());
+    auto* stage_k = static_cast<uint16_t*>(impl_->tier_vram->data());
+    uint16_t* stage_v = stage_k + impl_->off.v_off;
+    const KvGeometry& g = impl_->geometry;
+    kernels::qsa_kv_tier_stage_layer(k_base(attn_layer), k_page_stride(), v_base(attn_layer), v_page_stride(), stage_k,
+                                     stage_v, impl_->off.kv_layer_stride, n_pages, g.page_tokens, g.n_kv_heads,
+                                     g.head_dim, stream);
 }
 
 

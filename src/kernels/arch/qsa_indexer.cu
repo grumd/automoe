@@ -1,3 +1,4 @@
+#include "gpu/memory.h"
 #include "kernels/arch/qsa_internal.cuh"
 #include "kernels/arch/rope_mrope.cuh"
 
@@ -13,7 +14,8 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
                                 const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
                                 __half* k_cache, int64_t k_page_stride, __half* v_cache, int64_t v_page_stride,
                                 __half* idx_raw_cache, int64_t idx_raw_page_stride, int64_t page_tokens,
-                                int64_t kv_elems, int64_t idx_dim) {
+                                int64_t kv_elems, int64_t idx_dim, const int32_t* tier_block_to_slot,
+                                __half* tier_k_vram, __half* tier_v_vram, int64_t compress_ratio) {
     const int64_t tok = int64_t(blockIdx.x);
     const int32_t cell = cells[tok];
     if (cell < 0)
@@ -28,9 +30,27 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
     __half* k_dst = k_cache + pp * k_page_stride + off * kv_elems;
     __half* v_dst = v_cache + pp * v_page_stride + off * kv_elems;
 
+    __half* km_dst = nullptr;
+    __half* vm_dst = nullptr;
+    if (tier_block_to_slot != nullptr && compress_ratio > 0) {
+        const int64_t b = pp * (page_tokens / compress_ratio) + off / compress_ratio;
+        const int32_t slot = tier_block_to_slot[b];
+        if (slot >= 0) {
+            const int64_t tok_in_block = off % compress_ratio;
+            km_dst = tier_k_vram + (int64_t(slot) * compress_ratio + tok_in_block) * kv_elems;
+            vm_dst = tier_v_vram + (int64_t(slot) * compress_ratio + tok_in_block) * kv_elems;
+        }
+    }
+
     for (int64_t i = int64_t(threadIdx.x); i < kv_elems; i += int64_t(blockDim.x)) {
-        k_dst[i] = __float2half(k_src[i]);
-        v_dst[i] = __float2half(v_src[i]);
+        const __half kh = __float2half(k_src[i]);
+        const __half vh = __float2half(v_src[i]);
+        k_dst[i] = kh;
+        v_dst[i] = vh;
+        if (km_dst != nullptr) {
+            km_dst[i] = kh;
+            vm_dst[i] = vh;
+        }
     }
 
     if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
@@ -526,6 +546,460 @@ __global__ void k_qsa_radix_topk_expand(const float* scores, const int32_t* cell
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// 4b. Multi-CTA exact top-k for small token batches (decode/verify) at long context (> 8K tokens).
+// Splits the score scan across 32 CTAs/token using a 12-bit MSB histogram (4096 bins), filters into strictly-greater
+// and threshold-bin candidates, then runs exact 10-bit radix + tie-breaking + bitonic sort in shared memory.
+
+constexpr int kTopkBins = 4096; // 12-bit MSB of float_to_monotone(score): bits 31..20
+constexpr int kTopkShift = 20;
+constexpr int kTopkSplits = 32;
+constexpr int kTopkHistThreads = 256;
+constexpr int kTopkFinalThreads = 512;
+constexpr int kTopkMaxTokens = 8;
+constexpr int kTopkMinBlocks = 2048;
+constexpr int kTopkMaxOut = 2048;
+constexpr int kTopkMetaInts = 8; // [0]=win_bin, [1]=k_eff, [2]=k_rem_bin, [3]=gt_cnt, [4]=eq_cnt
+
+struct TopkScratchLayout {
+    size_t hist_meta_stride = 0; // per-token stride in uint32_t for [hist(4096), meta(8)]
+    size_t hist_meta_bytes = 0;  // total bytes across ct tokens (zeroed with one memset)
+    size_t gt_off = 0;
+    size_t gt_stride = 0;        // per-token stride in int32_t
+    size_t eq_blk_off = 0;
+    size_t eq_key_off = 0;
+    size_t eq_stride = 0;        // per-token stride in elements
+    size_t total_bytes = 0;
+};
+
+TopkScratchLayout compute_topk_scratch(int64_t ct, int64_t max_blocks, int64_t n_top_blocks) {
+    TopkScratchLayout l{};
+    const size_t hm_one = align_up(size_t(kTopkBins + kTopkMetaInts) * sizeof(uint32_t), kWorkspaceAlign);
+    l.hist_meta_stride = hm_one / sizeof(uint32_t);
+    l.hist_meta_bytes = size_t(ct) * hm_one;
+
+    const size_t gt_one = align_up(size_t(n_top_blocks) * sizeof(int32_t), kWorkspaceAlign);
+    l.gt_off = l.hist_meta_bytes;
+    l.gt_stride = gt_one / sizeof(int32_t);
+
+    const size_t eq_one = align_up(size_t(max_blocks) * sizeof(uint32_t), kWorkspaceAlign);
+    l.eq_blk_off = l.gt_off + size_t(ct) * gt_one;
+    l.eq_key_off = l.eq_blk_off + size_t(ct) * eq_one;
+    l.eq_stride = eq_one / sizeof(uint32_t);
+    l.total_bytes = l.eq_key_off + size_t(ct) * eq_one;
+    return l;
+}
+
+__global__ void __launch_bounds__(kTopkHistThreads)
+k_qsa_topk_hist(const float* __restrict__ scores, const int32_t* __restrict__ cells, uint32_t* __restrict__ hist_meta,
+                size_t hm_stride, int64_t max_blocks, int64_t n_top_blocks, int64_t compress_ratio) {
+    const int64_t tok = int64_t(blockIdx.y);
+    const int32_t cell = cells[tok];
+    if (cell < 0)
+        return;
+    const int64_t n_visible = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+    if (n_visible <= n_top_blocks)
+        return;
+
+    __shared__ uint32_t s_hist[kTopkBins];
+    const int tid = int(threadIdx.x);
+    for (int i = tid; i < kTopkBins; i += kTopkHistThreads)
+        s_hist[i] = 0u;
+    __syncthreads();
+
+    const int64_t split = int64_t(blockIdx.x);
+    const int64_t n_splits = int64_t(gridDim.x);
+    const int64_t b0 = (split * n_visible) / n_splits;
+    const int64_t b1 = ((split + 1) * n_visible) / n_splits;
+    const float* score_row = scores + tok * max_blocks;
+
+    for (int64_t b = b0 + tid; b < b1; b += kTopkHistThreads) {
+        const uint32_t key = float_to_monotone(score_row[b]);
+        if (key != 0u)
+            atomicAdd(&s_hist[key >> kTopkShift], 1u);
+    }
+    __syncthreads();
+
+    uint32_t* g_hist = hist_meta + size_t(tok) * hm_stride;
+    for (int i = tid; i < kTopkBins; i += kTopkHistThreads) {
+        const uint32_t c = s_hist[i];
+        if (c != 0u)
+            atomicAdd(&g_hist[i], c);
+    }
+}
+
+__global__ void __launch_bounds__(kTopkFinalThreads)
+k_qsa_topk_threshold(const int32_t* __restrict__ cells, uint32_t* __restrict__ hist_meta, size_t hm_stride,
+                     int64_t max_blocks, int64_t n_top_blocks, int64_t compress_ratio) {
+    const int64_t tok = int64_t(blockIdx.x);
+    const int32_t cell = cells[tok];
+    if (cell < 0)
+        return;
+    const int64_t n_visible = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+    if (n_visible <= n_top_blocks)
+        return;
+
+    constexpr int kWarps = kTopkFinalThreads / WARP_SIZE;
+    constexpr int kBinsPerThread = kTopkBins / kTopkFinalThreads; // 8
+    __shared__ uint32_t warp_sums[kWarps];
+    __shared__ uint32_t warp_offs[kWarps];
+    __shared__ uint32_t s_total_valid;
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    uint32_t* g_hist = hist_meta + size_t(tok) * hm_stride;
+    uint32_t* meta = g_hist + kTopkBins;
+
+    // Each thread sums kBinsPerThread contiguous bins in descending order.
+    uint32_t local[kBinsPerThread];
+    uint32_t tsum = 0u;
+    const int base_desc = tid * kBinsPerThread;
+#pragma unroll
+    for (int i = 0; i < kBinsPerThread; ++i) {
+        const uint32_t c = g_hist[(kTopkBins - 1) - (base_desc + i)];
+        local[i] = c;
+        tsum += c;
+    }
+
+    const uint32_t w_inc = warp_inclusive_scan_u32(tsum);
+    if (lane == WARP_SIZE - 1)
+        warp_sums[warp] = w_inc;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t run = 0u;
+        for (int w = 0; w < kWarps; ++w) {
+            warp_offs[w] = run;
+            run += warp_sums[w];
+        }
+        s_total_valid = run;
+        const uint32_t k_eff = min(uint32_t(n_top_blocks), run);
+        meta[0] = 0u;
+        meta[1] = k_eff;
+        meta[2] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t k_eff = min(uint32_t(n_top_blocks), s_total_valid);
+    if (k_eff == 0u)
+        return;
+
+    const uint32_t thread_above = (w_inc - tsum) + warp_offs[warp];
+    if (thread_above < k_eff && thread_above + tsum >= k_eff) {
+        uint32_t above = thread_above;
+#pragma unroll
+        for (int i = 0; i < kBinsPerThread; ++i) {
+            const uint32_t c = local[i];
+            if (above < k_eff && above + c >= k_eff) {
+                meta[0] = uint32_t((kTopkBins - 1) - (base_desc + i));
+                meta[2] = k_eff - above;
+                break;
+            }
+            above += c;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kTopkHistThreads)
+k_qsa_topk_filter(const float* __restrict__ scores, const int32_t* __restrict__ cells,
+                  uint32_t* __restrict__ hist_meta, size_t hm_stride, int32_t* __restrict__ gt_blocks,
+                  size_t gt_stride, int32_t* __restrict__ eq_blocks, uint32_t* __restrict__ eq_keys, size_t eq_stride,
+                  int64_t max_blocks, int64_t n_top_blocks, int64_t compress_ratio) {
+    const int64_t tok = int64_t(blockIdx.y);
+    const int32_t cell = cells[tok];
+    if (cell < 0)
+        return;
+    const int64_t n_visible = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+    if (n_visible <= n_top_blocks)
+        return;
+
+    uint32_t* meta = hist_meta + size_t(tok) * hm_stride + kTopkBins;
+    const uint32_t k_eff = meta[1];
+    if (k_eff == 0u)
+        return;
+    const uint32_t win_bin = meta[0];
+
+    const int64_t split = int64_t(blockIdx.x);
+    const int64_t n_splits = int64_t(gridDim.x);
+    const int64_t b0 = (split * n_visible) / n_splits;
+    const int64_t b1 = ((split + 1) * n_visible) / n_splits;
+    const float* score_row = scores + tok * max_blocks;
+    int32_t* gt_row = gt_blocks + size_t(tok) * gt_stride;
+    int32_t* eq_b_row = eq_blocks + size_t(tok) * eq_stride;
+    uint32_t* eq_k_row = eq_keys + size_t(tok) * eq_stride;
+
+    for (int64_t b = b0 + int64_t(threadIdx.x); b < b1; b += kTopkHistThreads) {
+        const uint32_t key = float_to_monotone(score_row[b]);
+        if (key == 0u)
+            continue;
+        const uint32_t bin = key >> kTopkShift;
+        if (bin > win_bin) {
+            const uint32_t idx = atomicAdd(&meta[3], 1u);
+            gt_row[idx] = int32_t(b);
+        } else if (bin == win_bin) {
+            const uint32_t idx = atomicAdd(&meta[4], 1u);
+            eq_b_row[idx] = int32_t(b);
+            eq_k_row[idx] = key;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kTopkFinalThreads)
+k_qsa_topk_finalize(const int32_t* __restrict__ cells, const uint32_t* __restrict__ hist_meta, size_t hm_stride,
+                    const int32_t* __restrict__ gt_blocks, size_t gt_stride, const int32_t* __restrict__ eq_blocks,
+                    const uint32_t* __restrict__ eq_keys, size_t eq_stride, int32_t* __restrict__ sel_pos_out,
+                    int32_t* __restrict__ sel_count_out, int64_t max_blocks, int64_t n_top_blocks,
+                    int64_t compress_ratio, int64_t n_sel_max) {
+    const int64_t tok = int64_t(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    constexpr int kWarps = kTopkFinalThreads / WARP_SIZE;
+
+    const int32_t cell = cells[tok];
+    int32_t* out_row = sel_pos_out + tok * n_sel_max;
+    if (cell < 0) {
+        for (int64_t i = tid; i < n_sel_max; i += kTopkFinalThreads)
+            out_row[i] = -1;
+        if (tid == 0)
+            sel_count_out[tok] = 0;
+        return;
+    }
+
+    const int64_t n_visible = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+    if (n_visible <= n_top_blocks) {
+        const int64_t count = min_i64(int64_t(cell) + 1, n_sel_max);
+        for (int64_t i = tid; i < n_sel_max; i += kTopkFinalThreads)
+            out_row[i] = i < count ? int32_t(i) : -1;
+        if (tid == 0)
+            sel_count_out[tok] = int32_t(count);
+        return;
+    }
+
+    __shared__ int32_t s_out[kTopkMaxOut];
+    __shared__ uint32_t s_hist[1024];
+    __shared__ uint32_t warp_sums[kWarps];
+    __shared__ uint32_t warp_offs[kWarps];
+    __shared__ uint32_t s_win_bin;
+    __shared__ uint32_t s_win_above;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_tie_cnt;
+
+    const uint32_t* meta = hist_meta + size_t(tok) * hm_stride + kTopkBins;
+    const uint32_t k_eff = meta[1];
+    const uint32_t k_rem_bin = meta[2];
+    const uint32_t gt_cnt = meta[3];
+    const uint32_t eq_cnt = meta[4];
+
+    if (k_eff > 0u) {
+        const int32_t* gt_row = gt_blocks + size_t(tok) * gt_stride;
+        for (uint32_t i = uint32_t(tid); i < gt_cnt; i += kTopkFinalThreads)
+            s_out[i] = gt_row[i];
+        if (tid == 0)
+            s_out_cnt = gt_cnt;
+        __syncthreads();
+
+        if (k_rem_bin > 0u && eq_cnt > 0u) {
+            const int32_t* eq_b_row = eq_blocks + size_t(tok) * eq_stride;
+            const uint32_t* eq_k_row = eq_keys + size_t(tok) * eq_stride;
+
+            // 2 passes of 10-bit descending radix on low 20 bits of eq_keys.
+            uint32_t eq_prefix = 0u;
+            uint32_t eq_keep = 0u;
+            uint32_t k_rem = k_rem_bin;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int shift = 10 - 10 * pass;
+                s_hist[tid] = 0u;
+                s_hist[tid + kTopkFinalThreads] = 0u;
+                __syncthreads();
+
+                for (uint32_t i = uint32_t(tid); i < eq_cnt; i += kTopkFinalThreads) {
+                    const uint32_t lo = eq_k_row[i] & 0xFFFFFu;
+                    if ((lo & eq_keep) == eq_prefix)
+                        atomicAdd(&s_hist[(lo >> shift) & 0x3FFu], 1u);
+                }
+                __syncthreads();
+
+                // Descending scan: 2 bins per thread across 512 threads = 1024 bins.
+                const int d0 = 2 * tid;
+                const uint32_t c0 = s_hist[1023 - d0];
+                const uint32_t c1 = s_hist[1022 - d0];
+                const uint32_t tsum = c0 + c1;
+                const uint32_t w_inc = warp_inclusive_scan_u32(tsum);
+                if (lane == WARP_SIZE - 1)
+                    warp_sums[warp] = w_inc;
+                __syncthreads();
+
+                if (tid == 0) {
+                    uint32_t run = 0u;
+                    for (int w = 0; w < kWarps; ++w) {
+                        warp_offs[w] = run;
+                        run += warp_sums[w];
+                    }
+                    s_win_bin = 0u;
+                    s_win_above = 0u;
+                }
+                __syncthreads();
+
+                const uint32_t tabove = (w_inc - tsum) + warp_offs[warp];
+                if (tabove < k_rem && tabove + tsum >= k_rem) {
+                    if (tabove + c0 >= k_rem) {
+                        s_win_bin = uint32_t(1023 - d0);
+                        s_win_above = tabove;
+                    } else {
+                        s_win_bin = uint32_t(1022 - d0);
+                        s_win_above = tabove + c0;
+                    }
+                }
+                __syncthreads();
+
+                eq_prefix |= (s_win_bin << shift);
+                eq_keep |= (0x3FFu << shift);
+                k_rem -= s_win_above;
+                __syncthreads();
+            }
+
+            // Count exact ties at eq_prefix; collect strictly-greater entries now.
+            if (tid == 0)
+                s_tie_cnt = 0u;
+            __syncthreads();
+
+            for (uint32_t i = uint32_t(tid); i < eq_cnt; i += kTopkFinalThreads) {
+                const uint32_t lo = eq_k_row[i] & 0xFFFFFu;
+                if (lo > eq_prefix) {
+                    const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                    if (dst < k_eff)
+                        s_out[dst] = eq_b_row[i];
+                } else if (lo == eq_prefix) {
+                    atomicAdd(&s_tie_cnt, 1u);
+                }
+            }
+            __syncthreads();
+
+            if (s_tie_cnt <= k_rem) {
+                for (uint32_t i = uint32_t(tid); i < eq_cnt; i += kTopkFinalThreads) {
+                    if ((eq_k_row[i] & 0xFFFFFu) == eq_prefix) {
+                        const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                        if (dst < k_eff)
+                            s_out[dst] = eq_b_row[i];
+                    }
+                }
+                __syncthreads();
+            } else {
+                // Rare exact-score tie at the cutoff: break ties by lowest block index via 3 passes of 8-bit ascending
+                // radix (covers up to 16M blocks).
+                uint32_t blk_prefix = 0u;
+                uint32_t blk_keep = 0u;
+                uint32_t blk_rem = k_rem;
+                for (int pass = 0; pass < 3; ++pass) {
+                    const int shift = 16 - 8 * pass;
+                    if (tid < 256)
+                        s_hist[tid] = 0u;
+                    __syncthreads();
+
+                    for (uint32_t i = uint32_t(tid); i < eq_cnt; i += kTopkFinalThreads) {
+                        if ((eq_k_row[i] & 0xFFFFFu) == eq_prefix) {
+                            const uint32_t bid = uint32_t(eq_b_row[i]);
+                            if ((bid & blk_keep) == blk_prefix)
+                                atomicAdd(&s_hist[(bid >> shift) & 0xFFu], 1u);
+                        }
+                    }
+                    __syncthreads();
+
+                    const uint32_t c = tid < 256 ? s_hist[tid] : 0u;
+                    const uint32_t w_inc = warp_inclusive_scan_u32(c);
+                    if (lane == WARP_SIZE - 1)
+                        warp_sums[warp] = w_inc;
+                    __syncthreads();
+
+                    if (tid == 0) {
+                        uint32_t run = 0u;
+                        for (int w = 0; w < kWarps; ++w) {
+                            warp_offs[w] = run;
+                            run += warp_sums[w];
+                        }
+                        s_win_bin = 0u;
+                        s_win_above = 0u;
+                    }
+                    __syncthreads();
+
+                    if (tid < 256) {
+                        const uint32_t below = (w_inc - c) + warp_offs[warp];
+                        if (below < blk_rem && below + c >= blk_rem) {
+                            s_win_bin = uint32_t(tid);
+                            s_win_above = below;
+                        }
+                    }
+                    __syncthreads();
+
+                    blk_prefix |= (s_win_bin << shift);
+                    blk_keep |= (0xFFu << shift);
+                    blk_rem -= s_win_above;
+                    __syncthreads();
+                }
+
+                for (uint32_t i = uint32_t(tid); i < eq_cnt; i += kTopkFinalThreads) {
+                    if ((eq_k_row[i] & 0xFFFFFu) == eq_prefix && uint32_t(eq_b_row[i]) <= blk_prefix) {
+                        const uint32_t dst = atomicAdd(&s_out_cnt, 1u);
+                        if (dst < k_eff)
+                            s_out[dst] = eq_b_row[i];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Bitonic sort s_out[0..k_eff-1] in ascending block order to match k_qsa_radix_topk_expand.
+        int sort_n = 1;
+        while (sort_n < int(k_eff))
+            sort_n <<= 1;
+        for (int i = int(k_eff) + tid; i < sort_n; i += kTopkFinalThreads)
+            s_out[i] = 0x7FFFFFFF;
+        __syncthreads();
+
+        for (int k = 2; k <= sort_n; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int idx = tid; idx < sort_n; idx += kTopkFinalThreads) {
+                    const int ixj = idx ^ j;
+                    if (ixj > idx) {
+                        const int32_t a = s_out[idx];
+                        const int32_t b = s_out[ixj];
+                        const bool asc = (idx & k) == 0;
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            s_out[idx] = b;
+                            s_out[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        for (uint32_t rank = uint32_t(tid); rank < k_eff; rank += kTopkFinalThreads) {
+            const int64_t dst_base = int64_t(rank) * compress_ratio;
+            const int32_t tok_base = s_out[rank] * int32_t(compress_ratio);
+            for (int64_t r = 0; r < compress_ratio; ++r)
+                out_row[dst_base + r] = tok_base + int32_t(r);
+        }
+    }
+
+    // Append incomplete causal tail and pad remaining slots with -1.
+    const int64_t n_block_toks = int64_t(k_eff) * compress_ratio;
+    const int64_t tail_start = n_visible * compress_ratio;
+    const int64_t tail_len = max_i64(0, (int64_t(cell) + 1) - tail_start);
+    const int64_t total_sel = min_i64(n_block_toks + tail_len, n_sel_max);
+
+    for (int64_t i = n_block_toks + int64_t(tid); i < n_sel_max; i += kTopkFinalThreads) {
+        if (i < total_sel)
+            out_row[i] = int32_t(tail_start + (i - n_block_toks));
+        else
+            out_row[i] = -1;
+    }
+    if (tid == 0)
+        sel_count_out[tok] = int32_t(total_sel);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // 5. qsa_attend_sparse: GQA-grouped gather + online softmax (split-K + LSE merge)
 
 
@@ -616,7 +1090,8 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
                    const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, uint16_t* k_cache,
                    int64_t k_page_stride, uint16_t* v_cache, int64_t v_page_stride, uint16_t* idx_raw_cache,
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
-                   int64_t head_dim, int64_t idx_dim, cudaStream_t stream) {
+                   int64_t head_dim, int64_t idx_dim, cudaStream_t stream, const int32_t* tier_block_to_slot,
+                   uint16_t* tier_k_vram, uint16_t* tier_v_vram, int64_t compress_ratio) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || n_kv_heads <= 0 || head_dim <= 0)
@@ -627,7 +1102,8 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
     k_qsa_append_kv<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
         k, v, idx_k_raw, cells, seq_ids, page_table, page_table_stride, reinterpret_cast<__half*>(k_cache),
         k_page_stride, reinterpret_cast<__half*>(v_cache), v_page_stride, reinterpret_cast<__half*>(idx_raw_cache),
-        idx_raw_page_stride, page_tokens, kv_elems, idx_dim);
+        idx_raw_page_stride, page_tokens, kv_elems, idx_dim, tier_block_to_slot,
+        reinterpret_cast<__half*>(tier_k_vram), reinterpret_cast<__half*>(tier_v_vram), compress_ratio);
     gpu::check_last_error("qsa_append_kv");
 }
 
@@ -696,10 +1172,18 @@ size_t qsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_
         return 0;
 
     const int64_t max_blocks = max_context / compress_ratio;
+    const int64_t n_top_blocks = top_k / compress_ratio;
     const size_t row_bytes = size_t(max_blocks) * sizeof(float);
+    size_t scores_bytes = 0;
     if (row_bytes > kMaxIndexerWorkspaceBytes / size_t(n_tokens))
-        return align_up(std::max(row_bytes, kMaxIndexerWorkspaceBytes), kWorkspaceAlign);
-    return align_up(size_t(n_tokens) * row_bytes, kWorkspaceAlign);
+        scores_bytes = align_up(std::max(row_bytes, kMaxIndexerWorkspaceBytes), kWorkspaceAlign);
+    else
+        scores_bytes = align_up(size_t(n_tokens) * row_bytes, kWorkspaceAlign);
+    if (n_tokens <= kTopkMaxTokens && max_blocks > kTopkMinBlocks && n_top_blocks <= kTopkMaxOut) {
+        const TopkScratchLayout tl = compute_topk_scratch(n_tokens, max_blocks, n_top_blocks);
+        return scores_bytes + tl.total_bytes;
+    }
+    return scores_bytes;
 }
 
 void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int64_t idx_pool_page_stride,
@@ -741,10 +1225,44 @@ void qsa_indexer_select(const float* idx_q, const uint16_t* idx_pool_cache, int6
                              page_table_stride, scores_buf, ct, max_blocks, page_tokens, n_idx_heads, idx_dim,
                              compress_ratio, n_top_blocks, stream);
 
-        k_qsa_radix_topk_expand<<<unsigned(ct), kRadixBlockSize, 0, stream>>>(
-            scores_buf, cell_chunk, sel_pos_out + t0 * n_sel_max, sel_count_out + t0, max_blocks, n_top_blocks,
-            compress_ratio, n_sel_max);
-        gpu::check_last_error("qsa_radix_topk_expand");
+        const size_t scores_bytes = align_up(size_t(ct) * row_bytes, kWorkspaceAlign);
+        const TopkScratchLayout tl =
+            (ct <= kTopkMaxTokens && max_blocks > kTopkMinBlocks && n_top_blocks <= kTopkMaxOut)
+                ? compute_topk_scratch(ct, max_blocks, n_top_blocks)
+                : TopkScratchLayout{};
+        if (tl.total_bytes > 0 && ws.bytes >= scores_bytes + tl.total_bytes) {
+            auto* scratch = static_cast<std::byte*>(ws.data) + scores_bytes;
+            auto* hist_meta = reinterpret_cast<uint32_t*>(scratch);
+            auto* gt_blocks = reinterpret_cast<int32_t*>(scratch + tl.gt_off);
+            auto* eq_blocks = reinterpret_cast<int32_t*>(scratch + tl.eq_blk_off);
+            auto* eq_keys = reinterpret_cast<uint32_t*>(scratch + tl.eq_key_off);
+
+            gpu::memset_async(hist_meta, 0, tl.hist_meta_bytes, stream);
+            const dim3 split_grid{unsigned(kTopkSplits), unsigned(ct), 1u};
+            k_qsa_topk_hist<<<split_grid, kTopkHistThreads, 0, stream>>>(
+                scores_buf, cell_chunk, hist_meta, tl.hist_meta_stride, max_blocks, n_top_blocks, compress_ratio);
+            gpu::check_last_error("qsa_topk_hist");
+
+            k_qsa_topk_threshold<<<unsigned(ct), kTopkFinalThreads, 0, stream>>>(
+                cell_chunk, hist_meta, tl.hist_meta_stride, max_blocks, n_top_blocks, compress_ratio);
+            gpu::check_last_error("qsa_topk_threshold");
+
+            k_qsa_topk_filter<<<split_grid, kTopkHistThreads, 0, stream>>>(
+                scores_buf, cell_chunk, hist_meta, tl.hist_meta_stride, gt_blocks, tl.gt_stride, eq_blocks, eq_keys,
+                tl.eq_stride, max_blocks, n_top_blocks, compress_ratio);
+            gpu::check_last_error("qsa_topk_filter");
+
+            k_qsa_topk_finalize<<<unsigned(ct), kTopkFinalThreads, 0, stream>>>(
+                cell_chunk, hist_meta, tl.hist_meta_stride, gt_blocks, tl.gt_stride, eq_blocks, eq_keys, tl.eq_stride,
+                sel_pos_out + t0 * n_sel_max, sel_count_out + t0, max_blocks, n_top_blocks, compress_ratio,
+                n_sel_max);
+            gpu::check_last_error("qsa_topk_finalize");
+        } else {
+            k_qsa_radix_topk_expand<<<unsigned(ct), kRadixBlockSize, 0, stream>>>(
+                scores_buf, cell_chunk, sel_pos_out + t0 * n_sel_max, sel_count_out + t0, max_blocks, n_top_blocks,
+                compress_ratio, n_sel_max);
+            gpu::check_last_error("qsa_radix_topk_expand");
+        }
     }
 }
 

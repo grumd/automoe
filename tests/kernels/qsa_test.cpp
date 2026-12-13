@@ -746,7 +746,7 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
 
     std::vector<int32_t> b2s(size_t(n_pages * blocks_per_page), -1);
     std::vector<int32_t> slot_block(size_t(n_slots), -1), slot_stamp(size_t(n_slots), 0), slot_ref(size_t(n_slots), 0);
-    std::vector<int32_t> ctl(2, 0), miss_block(size_t(n_slots), -1), miss_slot(size_t(n_slots), -1);
+    std::vector<int32_t> ctl(4, 0), miss_block(size_t(n_slots), -1), miss_slot(size_t(n_slots), -1);
     auto d_b2s = upload(b2s, stream);
     auto d_slot_block = upload(slot_block, stream);
     auto d_slot_stamp = upload(slot_stamp, stream);
@@ -755,22 +755,12 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     auto d_miss_block = upload(miss_block, stream);
     auto d_miss_slot = upload(miss_slot, stream);
 
-    const std::vector<int32_t> positions{0, 1, 2, 3}; // first 4 tokens of page 0, all in block 0
-    const std::vector<int32_t> page_table{0, 1};      // seq 0 uses page 0, seq 1 page 1
-    auto d_positions = upload(positions, stream);
+    const std::vector<int32_t> page_table{0, 1}; // seq 0 uses page 0, seq 1 page 1
     auto d_page_table = upload(page_table, stream);
     std::vector<int32_t> sel_pos{0, 1, 2, 3};
     auto d_sel_pos = upload(sel_pos, stream);
     auto d_sel_cache = upload(sel_pos, stream);
 
-    const auto mirror = [&] {
-        kernels::qsa_kv_tier_mirror(
-            static_cast<const uint16_t*>(d_k_host.data()), k_page_stride, static_cast<const uint16_t*>(d_v_host.data()),
-            k_page_stride, static_cast<const int32_t*>(d_positions.data()), nullptr,
-            static_cast<const int32_t*>(d_page_table.data()), 2, static_cast<const int32_t*>(d_b2s.data()),
-            static_cast<uint16_t*>(d_k_vram.data()), static_cast<uint16_t*>(d_v_vram.data()), 4, page_tokens, compress,
-            n_kv_heads, head_dim, stream.get());
-    };
     const auto resolve = [&] {
         kernels::qsa_kv_tier_resolve(
             static_cast<const uint16_t*>(d_k_host.data()), k_page_stride, static_cast<const uint16_t*>(d_v_host.data()),
@@ -783,9 +773,6 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
             static_cast<int32_t*>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots, n_kv_heads, head_dim,
             stream.get());
     };
-
-    mirror(); // no resident block yet: nothing to copy
-    CHECK(download<int32_t>(d_b2s, b2s.size(), stream)[0] == -1);
 
     resolve(); // claims a slot, fetches block 0, rewrites the selection
     const auto b2s_after = download<int32_t>(d_b2s, b2s.size(), stream);
@@ -806,6 +793,21 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
             CHECK(v_vram[size_t(b2s_after[0] * block_elems + t * tok_elems + d)] == host_v[size_t(t * tok_elems + d)]);
         }
 
+    // Stage all pages into a contiguous staging buffer and verify exact copy.
+    const int64_t stage_stride = 2 * k_page_stride;
+    auto d_stage = must(gpu::DeviceBuffer::create(0, size_t(n_pages * stage_stride) * sizeof(uint16_t)));
+    kernels::qsa_kv_tier_stage_layer(
+        static_cast<const uint16_t*>(d_k_host.data()), k_page_stride, static_cast<const uint16_t*>(d_v_host.data()),
+        k_page_stride, static_cast<uint16_t*>(d_stage.data()),
+        static_cast<uint16_t*>(d_stage.data()) + k_page_stride, stage_stride, n_pages, page_tokens, n_kv_heads,
+        head_dim, stream.get());
+    const auto staged = download<uint16_t>(d_stage, size_t(n_pages * stage_stride), stream);
+    for (int64_t p = 0; p < n_pages; ++p)
+        for (int64_t i = 0; i < k_page_stride; ++i) {
+            CHECK(staged[size_t(p * stage_stride + i)] == host_k[size_t(p * k_page_stride + i)]);
+            CHECK(staged[size_t(p * stage_stride + k_page_stride + i)] == host_v[size_t(p * k_page_stride + i)]);
+        }
+
     // Invalidating page 0 drops the mapping and frees the slot for reuse.
     for (int32_t page : {0})
         kernels::qsa_kv_tier_invalidate_page(page, blocks_per_page, static_cast<int32_t*>(d_b2s.data()),
@@ -815,4 +817,69 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     CHECK(b2s_inv[0] == -1);
     CHECK(slot_block_inv[size_t(b2s_after[0])] == -1);
     CHECK(b2s_inv[size_t(blocks_per_page)] == -1); // page 1's block 0 is untouched (never cached)
+}
+
+TEST_CASE("QSA multi-CTA top-k matches single-CTA radix on long context and exact ties") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t compress_ratio = 4;
+    constexpr int64_t idx_dim = 64;
+    constexpr int64_t n_idx_heads = 4;
+    constexpr int64_t top_k = 2048; // 512 blocks
+    constexpr int64_t n_sel_max = top_k + compress_ratio - 1;
+    constexpr int64_t n_pages = 256; // 16384 tokens = 4096 blocks (> kTopkMinBlocks)
+    constexpr int64_t ctx = n_pages * page_tokens;
+    constexpr int64_t nq = 3;
+
+    auto slabs = PagedSlabs::create(n_pages, page_tokens, 2, 64, idx_dim, compress_ratio);
+    std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+    std::iota(pt.begin(), pt.end(), 0);
+    auto d_pt = upload(pt, stream);
+
+    // Fill pooled indexer keys directly with valid positive F16 bit patterns in [0.5, 2.0).
+    const size_t pool_elems = size_t(n_pages) * size_t(slabs.idx_pool_page_stride);
+    std::vector<uint16_t> pool_h(pool_elems, 0);
+    size_t src = 0;
+    for (int64_t p = 0; p < n_pages; ++p)
+        for (int64_t i = 0; i < (page_tokens / compress_ratio) * idx_dim; ++i)
+            pool_h[size_t(p * slabs.idx_pool_page_stride + i)] = uint16_t(0x3800u + ((++src * 2654435761u) & 0x07FFu));
+    gpu::copy_async(slabs.idx_pool(), pool_h.data(), pool_elems * sizeof(uint16_t), stream);
+
+    const std::vector<int32_t> q_pos{16383, 12345, 2049};
+    auto d_q_pos = upload(q_pos, stream);
+    auto d_sel_multi = must(gpu::DeviceBuffer::create(0, size_t(nq * n_sel_max) * sizeof(int32_t)));
+    auto d_cnt_multi = must(gpu::DeviceBuffer::create(0, size_t(nq) * sizeof(int32_t)));
+    auto d_sel_single = must(gpu::DeviceBuffer::create(0, size_t(nq * n_sel_max) * sizeof(int32_t)));
+    auto d_cnt_single = must(gpu::DeviceBuffer::create(0, size_t(nq) * sizeof(int32_t)));
+
+    const size_t full_ws = kernels::qsa_indexer_workspace_bytes(nq, ctx, compress_ratio, top_k);
+    const size_t min_ws = size_t(nq) * size_t(ctx / compress_ratio) * sizeof(float);
+    REQUIRE(full_ws > min_ws);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, full_ws));
+
+    for (bool all_ties : {false, true}) {
+        const std::vector<float> q_host =
+            all_ties ? std::vector<float>(size_t(nq * n_idx_heads * idx_dim), 0.0f)
+                     : random_floats(size_t(nq * n_idx_heads * idx_dim), 92);
+        auto d_q = upload(q_host, stream);
+
+        kernels::qsa_indexer_select(as<float>(d_q.data()), slabs.idx_pool(), slabs.idx_pool_page_stride,
+                                    as<int32_t>(d_q_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_multi.data()), as<int32_t>(d_cnt_multi.data()), nq, ctx,
+                                    page_tokens, n_idx_heads, idx_dim, compress_ratio, top_k, {d_ws.data(), full_ws},
+                                    stream.get());
+        kernels::qsa_indexer_select(as<float>(d_q.data()), slabs.idx_pool(), slabs.idx_pool_page_stride,
+                                    as<int32_t>(d_q_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_single.data()), as<int32_t>(d_cnt_single.data()), nq, ctx,
+                                    page_tokens, n_idx_heads, idx_dim, compress_ratio, top_k, {d_ws.data(), min_ws},
+                                    stream.get());
+
+        CHECK(download<int32_t>(d_cnt_multi, size_t(nq), stream) ==
+              download<int32_t>(d_cnt_single, size_t(nq), stream));
+        CHECK(download<int32_t>(d_sel_multi, size_t(nq * n_sel_max), stream) ==
+              download<int32_t>(d_sel_single, size_t(nq * n_sel_max), stream));
+    }
 }

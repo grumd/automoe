@@ -469,32 +469,72 @@ __global__ void k_qsa_merge_splitk(const float* partial_out, const float* partia
     const int64_t tok = int64_t(blockIdx.x);
     const int64_t q_head = int64_t(blockIdx.y);
     const int tid = int(threadIdx.x);
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
 
-    __shared__ float smem_lse[kAttendMaxSplits];
     __shared__ float smem_w[kAttendMaxSplits];
+    __shared__ float smem_warp_max[kAttendMaxSplits / WARP_SIZE + 1];
+    __shared__ int smem_warp_any[kAttendMaxSplits / WARP_SIZE + 1];
+    __shared__ float smem_warp_sum[kAttendMaxSplits / WARP_SIZE + 1];
+    __shared__ float smem_lse_max;
     __shared__ float smem_inv_denom;
+    __shared__ int smem_any;
 
-    if (tid < num_splits) {
+    // Parallel LSE max + expf + denom reduction across the first `num_splits` (<= 64) threads.
+    const bool valid_split = tid < num_splits;
+    float lse = -1.0e38f;
+    bool has_val = false;
+    if (valid_split) {
         const int64_t slot = (int64_t(tid) * n_tokens + tok) * n_q_heads + q_head;
-        smem_lse[tid] = partial_lse[slot];
+        const float v = partial_lse[slot];
+        if (!is_neg_inf_or_nan(v)) {
+            lse = v;
+            has_val = true;
+        }
+    }
+
+    const int n_lse_warps = (num_splits + WARP_SIZE - 1) / WARP_SIZE;
+    if (warp < n_lse_warps) {
+        float wmax = lse;
+        const unsigned any_mask = __ballot_sync(0xFFFFFFFFu, has_val);
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1)
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        if (lane == 0) {
+            smem_warp_max[warp] = any_mask != 0u ? wmax : -1.0e38f;
+            smem_warp_any[warp] = any_mask != 0u ? 1 : 0;
+        }
     }
     __syncthreads();
 
     if (tid == 0) {
-        float lse_max = -1.0e38f;
-        bool any = false;
-        for (int s = 0; s < num_splits; ++s) {
-            if (!is_neg_inf_or_nan(smem_lse[s])) {
-                lse_max = any ? fmaxf(lse_max, smem_lse[s]) : smem_lse[s];
-                any = true;
+        float gmax = -1.0e38f;
+        int any = 0;
+        for (int w = 0; w < n_lse_warps; ++w) {
+            if (smem_warp_any[w] != 0) {
+                gmax = any != 0 ? fmaxf(gmax, smem_warp_max[w]) : smem_warp_max[w];
+                any = 1;
             }
         }
+        smem_lse_max = gmax;
+        smem_any = any;
+    }
+    __syncthreads();
+
+    if (warp < n_lse_warps) {
+        const float w = (has_val && smem_any != 0) ? expf(lse - smem_lse_max) : 0.0f;
+        if (valid_split)
+            smem_w[tid] = w;
+        const float wsum = warp_sum_f32(w);
+        if (lane == 0)
+            smem_warp_sum[warp] = wsum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
         float denom = 0.0f;
-        for (int s = 0; s < num_splits; ++s) {
-            const float w = (any && !is_neg_inf_or_nan(smem_lse[s])) ? expf(smem_lse[s] - lse_max) : 0.0f;
-            smem_w[s] = w;
-            denom += w;
-        }
+        for (int w = 0; w < n_lse_warps; ++w)
+            denom += smem_warp_sum[w];
         smem_inv_denom = denom > 0.0f ? (1.0f / denom) : 0.0f;
     }
     __syncthreads();
