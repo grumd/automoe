@@ -670,7 +670,7 @@ void Engine::Impl::decode_step() {
     if (batch.empty())
         return;
     // A table request runs as a plain batched decode in v1: the MTP/n-gram draft and verify plans would need the
-    // same per-cell pool table before they can be exact (0069 wires image requests end to end).
+    // same per-cell pool table before they can be exact (the image API wires image requests end to end).
     if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->prompt_positions.empty()) {
         spec_decode_single(*batch[0]);
         return;

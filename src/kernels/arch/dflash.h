@@ -34,7 +34,7 @@ inline constexpr int kDflashMaxTopK = 32;
 // order like llama.cpp's hc_stream_mean. x is the target residual [n_tokens, n_streams, n_embd] (the GGUF
 // [n_embd, hc, T] layout); only the retained tail n_keep rows are written, because the draft ring keeps the last
 // window. Requires n_keep <= n_tokens. out_stride is the float stride between written rows: n_embd for a contiguous
-// [n_keep, n_embd] result, or larger to interleave the taps of one token (0084 uses n_layers * n_embd). A
+// [n_keep, n_embd] result, or larger to interleave the taps of one token (the target taps use n_layers * n_embd). A
 // non-positive stride means n_embd.
 void dflash_tap_mean(const float* x, float* out, int64_t n_tokens, int64_t n_keep, int64_t n_streams, int64_t n_embd,
                      cudaStream_t stream, int64_t out_stride = -1);

@@ -329,7 +329,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const size_t kv_page_bytes = use_kv_tier ? idx_kv_page_bytes : full_kv_page_bytes;
     const size_t tier_vram_est = use_kv_tier ? size_t(tier_slab_est) : 0;
 
-    // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
+    // 4. Sequence cap: the default cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
     // step buffers) fits the VRAM budget.
     const int warm_kv_pages =
         std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);

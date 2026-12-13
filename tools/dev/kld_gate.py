@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Check an automoe_kld score directory against the gate.
+"""Check an automoe_kld score directory against the KLD gate (at most 1.02x llama.cpp, pooled and per part).
 
 The gate is: automoe's mean KLD against the BF16 top-K reference is at most 1.02x llama.cpp's on the same
-quant, pooled and in every corpus part. The text parts compare with the `q4-fused` run recorded in
-docs/reference/kld.md; the vision part compares with the q4-vision-<mmproj> run of the same mmproj,
+quant, pooled and in every corpus part. The text parts compare with the `q4-fused` run below;
+the vision part compares with the q4-vision-<mmproj> run of the same mmproj,
 taken from the `mmproj` path in the JSON.
 
 Usage:
-    tools/dev/kld_gate.py .temp-data/kld/scores/automoe-0047
+    tools/dev/kld_gate.py .temp-data/kld/scores/automoe-candidate
     tools/dev/kld_gate.py <dir> --parts wiki,code        # an iteration subset, pooled is then over those parts
     tools/dev/kld_gate.py <dir> --parts vision           # the vision part of one mmproj run
-    tools/dev/kld_gate.py <dir> --record                 # print the markdown table for the task Outcome
+    tools/dev/kld_gate.py <dir> --record                 # print the markdown table of the result
 
 Exit status: 0 when every present part and the pooled mean pass, 1 otherwise, 2 on a usage or format error.
 Python is a developer tool here, as AGENTS.md allows under tools/.
@@ -23,7 +23,7 @@ import json
 import pathlib
 import sys
 
-# UD-Q4_K_XL fused (llama.cpp default), from docs/reference/kld.md: the `q4-fused` part means and n.
+# UD-Q4_K_XL fused (llama.cpp default), from `tools/kld/kld.py table q4-fused`: the `q4-fused` part means and n.
 AUTOMOE_TEST_LLAMA_CPP = {
     "wiki": (0.033959, 49140),
     "code": (0.019843, 98280),
@@ -175,7 +175,7 @@ def main() -> int:
         else:
             print(f"vision: {mean:.6f} / {ref_mean:.6f} = {ratio:.4f}x ({name})")
         images = data.get("groups", {}).get("images", {})
-        # The gate is the vision part (pooled); per-image rows are recorded diagnostics, as the task asks for
+        # The gate is the vision part (pooled); per-image rows are recorded diagnostics:
         # the worst image/question, not an extra sub-part gate.
         if args.record and images:
             print("\n| image | positions | automoe | llama.cpp | ratio | |")

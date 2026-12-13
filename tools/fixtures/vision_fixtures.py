@@ -19,7 +19,7 @@ prompt.txt, manifest.txt and run.txt (format in tools/fixtures/README.md).
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_MODEL_DIR (the unsloth snapshot with the
 UD-Q4_K_XL weights, the engram and the BF16/F16 mmprojs), AUTOMOE_TEST_VISION_Q8_MMPROJ (the nokeepai Unbound Q8_0
 mmproj), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the pinned commit, built in build/ with libmtmd).
-The five images are the user's and are never copied into the repository; their paths are fixed below.
+The five images are never copied into the repository: they are read by file name from AUTOMOE_TEST_VISION_IMAGES.
 """
 import hashlib
 import os
@@ -32,7 +32,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'fixtures'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, llama_cpp, model_dir  # noqa: E402
+from dev_env import data_root, llama_cpp, model_dir, vision_images  # noqa: E402
 
 DATA = data_root()
 LLAMA = llama_cpp()
@@ -55,7 +55,7 @@ MMPROJS = [
     ('mmproj-Q8_0', Path(os.environ.get(Q8_ENV, '/nonexistent'))),
 ]
 
-# The reference images; the image tokens they must produce.
+# The reference images, by file name under AUTOMOE_TEST_VISION_IMAGES; the image tokens they must produce.
 IMAGES = [
     ('IMG_5210', 'IMG_5210.JPG', 4056),
     ('square_avatar', 'square_avatar.png', 484),
@@ -85,7 +85,8 @@ def run(cmd, env=None, **kw):
 def pairs(filters):
     out = []
     for mmproj, mmproj_path in MMPROJS:
-        for image, image_path, tokens in IMAGES:
+        for image, image_file, tokens in IMAGES:
+            image_path = vision_images() / image_file
             key = f'{mmproj}/{image}'
             if filters and not any(f in key for f in filters):
                 continue

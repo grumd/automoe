@@ -730,7 +730,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
                 int mismatches = 0;
                 for (size_t j = 0; j < from_target.tokens.size(); ++j)
                     mismatches += from_target.tokens[j] != proposal.tokens[j];
-                // Informational for 0085: the draft sees the target's own rounding here; the fixture-tap run above
+                // Informational: the draft sees the target's own rounding here; the fixture-tap run above
                 // is the exact reference. The taps are within the target's text-path error, so a few near-boundary
                 // greedy ids move.
                 MESSAGE(at, ": proposals from our target taps off ", mismatches, "/", from_target.tokens.size());

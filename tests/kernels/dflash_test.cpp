@@ -231,7 +231,7 @@ TEST_CASE("dflash_tap_mean averages the streams in ascending order and keeps the
     }
     std::printf("[dflash] tap_mean worst rel_rms=%.3e max_abs=%.3e\n", worst.rel_rms, worst.max_abs);
 
-    // 0084: an interleaved output stride writes one tap into a [rows][n_taps][n_embd] scratch and leaves the gaps.
+    // An interleaved output stride writes one tap into a [rows][n_taps][n_embd] scratch and leaves the gaps.
     {
         const Shape s{9, 9, 4, 32};
         const int64_t n_taps = 3;

@@ -1,7 +1,7 @@
 #!/bin/bash
 # One nsys session of the automoe server: profile it, wait for the HTTP server, run ONE benchmark
 # request, stop it, and export the CSVs. This is the invocation every profiled task in this repo has
-# used; see docs/reference/profiling.md.
+# used; see docs/profiling.md.
 #
 # Usage:
 #   tools/dev/nsys_run.sh OUT_PREFIX PORT {prefill|decode} SIZE [server args...]

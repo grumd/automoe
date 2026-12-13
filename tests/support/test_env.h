@@ -3,6 +3,7 @@
 // Where the tests' external inputs live. Nothing here has a machine-specific default:
 // - $AUTOMOE_TEST_MODEL_DIR: the Qwen4-35B-A3B-GGUF snapshot directory. Unset -> the test skips.
 // - $AUTOMOE_TEST_DATA: generated fixtures and records. Default: <repo>/.temp-data (git-ignored).
+// - $AUTOMOE_TEST_VISION_IMAGES: the vision reference images, by file name. Unset -> the test skips.
 // A variable that is set but does not point at what it names is an error, not a skip: a typo should fail.
 
 #include <cstdlib>
@@ -68,6 +69,16 @@ inline std::optional<fs::path> fixture_dump_dir(std::string_view split) {
 
 inline std::optional<fs::path> gguf_fixture_dir() {
     return data_dir("fixtures/gguf");
+}
+
+// The vision reference images. Unset skips; set to something that is not a directory is an error.
+inline std::optional<fs::path> vision_images() {
+    if (!env_set("AUTOMOE_TEST_VISION_IMAGES"))
+        return std::nullopt;
+    const fs::path p(std::getenv("AUTOMOE_TEST_VISION_IMAGES"));
+    if (!fs::is_directory(p))
+        FAIL("image directory not found: ", p.string(), " (check AUTOMOE_TEST_VISION_IMAGES)");
+    return p;
 }
 
 } // namespace am::test

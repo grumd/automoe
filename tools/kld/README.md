@@ -1,9 +1,9 @@
 # KLD reference
 
-The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it (K = 2048, chosen by `kcheck`), and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files. Results and command lines: `docs/reference/kld.md`.
+The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it (K = 2048, chosen by `kcheck`), and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files.
 
 - `kld.cpp`, `CMakeLists.txt`: the `kld` program, three modes (`record`, `generate`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`, with `libmtmd`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
-- The vision part: `prompts/vision-*.json` are the 20 image prompts (5 images x 4 questions), each with the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
+- The vision part: `$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-*.json` are the 20 image prompts (5 images x 4 questions), not part of the repository because they describe private images, each with the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
 - `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. Every step skips what is already done, per part or per transcript, so a stopped run resumes.
 - `sources.json`: every downloaded source with its URL, SHA-256 and licence, and how each corpus part is cut from them.
 - `prompts/*.json`: the 40 chat requests BF16 answers for the `chat` part.
@@ -31,7 +31,7 @@ python3 -I tools/kld/kld.py build                     # the kld program, into bu
 python3 -I tools/kld/kld.py corpus wiki code text long
 python3 -I tools/kld/kld.py generate                  # the chat transcripts (both GPUs, about an hour)
 python3 -I tools/kld/kld.py corpus chat
-python3 -I tools/kld/kld.py vision-generate           # the 20 BF16 image answers (prompts/vision-*.json)
+python3 -I tools/kld/kld.py vision-generate           # the 20 BF16 image answers (vision-prompts/vision-*.json)
 python3 -I tools/kld/kld.py vision-corpus             # assemble corpus/vision.json
 python3 -I tools/kld/kld.py record                    # the BF16 reference, all parts (vision included)
 python3 -I tools/kld/kld.py manifest
@@ -96,7 +96,8 @@ Reading it takes a few lines: parse the `seq` lines, seek to `offset`, read `n_t
 ## Vision
 
 20 prompts: the five images x 4 questions each (describe, count/read text, spatial, short reasoning). The
-corpus lives in \`prompts/vision-*.json\`; the images stay outside the repo and are identified by path and SHA-256.
+corpus lives in \`$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-*.json\`; neither the prompts nor the images are in the repo,
+and the images are identified by path and SHA-256.
 Each JSON is the OpenAI request (\`messages\`, \`image_path\`, \`question\`) plus the rendered template \`prompt\`
 (with one \`<__media__>\` marker), \`prompt_ids\` (image pads included), the grid, and a greedy 256-token answer
 from the BF16 main + BF16 mmproj with thinking off. \`vision-generate\` fills the answer in place; \`vision-corpus\`
@@ -146,7 +147,7 @@ Per part, per sequence, and for chat transcripts per span (`prompt`: positions p
 | `text` | 25 x 4096 | 102,400 | English prose 2, dialogue 2 (Hamlet, Plato), math as LaTeX 3, science 3, Chinese 3, Japanese 2, Russian 3, Hebrew 2, French 2, German 2, Spanish 1 |
 | `chat` | 40 | 92,707 (4,511 prompt + 88,196 generated) | `prompts/*.json` rendered with the GGUF's chat template, reasoning on, plus BF16's sampled answer |
 | `long` | 2 x 131072 | 262,144 | one prose document, one code repository |
-| `vision` | 20 | 20 x (prompt + BF16 answer) | `prompts/vision-*.json`: 5 images x 4 questions, images by path + SHA-256 |
+| `vision` | 20 | 20 x (prompt + BF16 answer) | `vision-prompts/vision-*.json` (data root): 5 images x 4 questions, images by path + SHA-256 |
 
 Each sequence starts at the start of its text and the next sequence continues where it ended. Text from Project Gutenberg is cut between its `*** START OF` and `*** END OF` lines (the licence is not included); the LaTeX book between `\mainmatter` and `\backmatter`. Line ends are LF. Text is tokenized with `llama-tokenize --no-bos --no-parse-special` (BF16's vocabulary; the vocab has no BOS), so special-token text in a source stays plain text.
 
@@ -184,7 +185,7 @@ Each sequence starts at the start of its text and the next sequence continues wh
 | text | `es-cervantes` | Cervantes, *Don Quijote* (PG #2000) | public domain |
 | long | `prose` | Melville, *Moby-Dick* (PG #2701), the first 131,072 tokens | public domain |
 | long | `code` | Lua 5.4.7, `src/*.h` then `src/*.c`, the first 131,072 tokens | MIT |
-| chat | all | `prompts/*.json`, written for this task; the answers are BF16's | this repository |
+| chat | all | `prompts/*.json`, written for this corpus; the answers are BF16's | this repository |
 
 PG = Project Gutenberg; its texts are public domain in the USA. Gutenberg has no Arabic book text, so the Arabic-or-Hebrew slot is Hebrew; Arabic appears in the chat prompts (`translate-ar-en`).
 

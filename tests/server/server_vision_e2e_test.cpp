@@ -1,7 +1,7 @@
 // The vision path end to end: an OpenAI chat request with an image goes through the template, the
 // preprocessor, the tower and the engine's embedding splice. On the reference model + BF16 mmproj it checks the
 // rendered prompt/tokens/positions against the llama.cpp fixtures for all five images, records the first-step
-// logits against result_output as a diagnostic (image quality is 0070's KLD), and checks the API error matrix, usage
+// logits against result_output as a diagnostic (image quality is the vision KLD's job), and checks the API error matrix, usage
 // and coherent 64-token greedy answers.
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
@@ -298,7 +298,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(listed["max_model_len"] == context);
     }
 
-    // The declared image-token counts from the 0063 manifests.
+    // The declared image-token counts from the fixture manifests.
     struct Case {
         const char* stem;
         int tokens;
@@ -399,10 +399,10 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
                          .url_path = source});
     }
 
-    // First-step logits for all five images against the 0063 result_output rows. This is a recorded diagnostic,
+    // First-step logits for all five images against the fixture result_output rows. This is a recorded diagnostic,
     // not a parity gate: the absolute number is dominated by the text engine's own divergence from llama.cpp
     // (bypassing the tower with the fixture image_embd still gives ~3.0e-1; a text-only current-snapshot prompt gives
-    // ~1.5e-1). Image quality is gated in 0070 by the vision KLD. Argmax equality stays a structural check.
+    // ~1.5e-1). Image quality is gated by the vision KLD. Argmax equality stays a structural check.
     double worst_rel = 0.0;
     std::string worst_stem;
     for (const Case& c : cases) {
@@ -425,9 +425,9 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
             worst_stem = c.stem;
         }
         CHECK(m.argmax == m.want_argmax);
-        CHECK(m.top5_overlap >= 4); // measured 4/5 or 5/5; 0070's KLD is the quality gate
+        CHECK(m.top5_overlap >= 4); // measured 4/5 or 5/5; the vision KLD is the quality gate
     }
-    std::printf("[vision_e2e] worst first-step logits: %s rel-rms %.3e (diagnostic; quality gate in 0070)\n",
+    std::printf("[vision_e2e] worst first-step logits: %s rel-rms %.3e (diagnostic; the vision KLD is the quality gate)\n",
                 worst_stem.c_str(), worst_rel);
 
     // A local absolute path, file://, two images in one message, and a data-URL PNG.
@@ -513,7 +513,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(r.status == 400);
         CHECK(r.body["error"]["message"].get<std::string>().find("base64") != std::string::npos);
 
-        r = post(cli, image_body("/nonexistent/0069-missing.png", "What is this?"));
+        r = post(cli, image_body("/nonexistent/missing.png", "What is this?"));
         CHECK(r.status == 400);
         CHECK(r.body["error"]["message"].get<std::string>().find("cannot open") != std::string::npos);
 
@@ -551,7 +551,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         CHECK(r.body["error"]["message"].get<std::string>().find("context") != std::string::npos);
     }
 
-    // Two questions per image, 64 greedy tokens: coherent answers, printed for the task record.
+    // Two questions per image, 64 greedy tokens: coherent answers, printed for inspection.
     for (const char* stem :
          {"IMG_5210", "square_avatar", "IMG_2986", "Screenshot_20260403_005959", "Screenshot_20251224_010306"}) {
         const auto it = std::find_if(cases.begin(), cases.end(), [&](const Case& c) { return stem == c.stem; });

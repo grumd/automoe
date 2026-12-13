@@ -163,7 +163,7 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
                                .ple_prefetched_raw = q0.ple_raw_ptr(),
                                .tp = &comm};
 
-    // 0084: the shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 over the fixed P2P slot, each rank
+    // The shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 over the fixed P2P slot, each rank
     // computes its vocab shard and rank 0 gathers them; the 1-GPU head is the reference.
     {
         constexpr int kHeadRows = 8;
@@ -348,7 +348,7 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     am::TpComm comm_b = must(am::TpComm::create(devs));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
-    // 0084 taps: two blocks and a window in (half, 2*half), so the A half keeps only its tail (a nonzero source
+    // DFlash taps: two blocks and a window in (half, 2*half), so the A half keeps only its tail (a nonzero source
     // offset) and the B half lands at a nonzero scratch row. Only rank 0 owns the scratch.
     constexpr int kTapWindow = 3 * half / 2;
     must(q0.enable_dflash_taps(std::array<int32_t, 2>{1, 3}, kTapWindow));

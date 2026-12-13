@@ -6,7 +6,7 @@ Developer scripts: GGUF inventory, reference fixture generation, plots. Python i
 
 - `gguf_dump.py <name> <model.gguf> [companion ...]`: the gguf-py summary that the `gguf_parity` test compares against (`fixtures/gguf/<name>.txt`).
 - `bench/`: the benchmarks (`decode_depth.py`, `prefill.py`, `agent_turns.py`) against any OpenAI-compatible server, and `calibrate.py` for their prompt corpus. See `bench/README.md`.
-- `dev/nsys_run.sh OUT PORT {prefill|decode} SIZE`: one profiled request of the automoe server, exported to CSV. `dev/nsys_trace.py TRACE.csv` summarizes it (phases, busy time, copies by direction, exposed vs hidden). Both are documented in `docs/reference/profiling.md`.
+- `dev/nsys_run.sh OUT PORT {prefill|decode} SIZE`: one profiled request of the automoe server, exported to CSV. `dev/nsys_trace.py TRACE.csv` summarizes it (phases, busy time, copies by direction, exposed vs hidden). Both are documented in `docs/profiling.md`.
 - `dev/kld_gate.py <scores dir>`: the per-part KLD ratio table against llama.cpp's means, exit 1 over 1.02x.
 - `vision_inventory.py <mmproj-BF16.gguf> <mmproj-F16.gguf> <mmproj-Q8_0.gguf>`: the inventory of the Qwen4-35B-A3B vision projectors in `docs/reference/qwen4-35b-a3b-vision.md` (metadata, 334 tensors, the image plan of the vision fixtures). It regenerates everything above the hand-written marker and keeps the notes below it.
 - `fixtures/generate.py [step ...]`: the llama.cpp reference fixtures of the reference model (activation dumps, tokenizer and chat template goldens), with the `llama_dump` C++ dumper. See `fixtures/README.md`.

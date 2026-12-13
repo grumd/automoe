@@ -92,8 +92,7 @@ nsys export --type sqlite -o OUT.sqlite OUT.nsys-rep
 `nsys stats` prints a `NOTICE:`/`Processing` preamble to stdout when it reuses an existing SQLite
 export; the CSV header starts at the `Start (ns)` line. `tools/dev/nsys_trace.py` already skips it.
 
-Older one-off parsers live outside the repo: `$AUTOMOE_TEST_DATA/bench/nsys/scripts/` (llama.cpp) and
-`$AUTOMOE_TEST_DATA/bench/0022/scripts/` (`prefill_top.py`, `gaps.py`, `nsys_split.py`). They assume
+Older one-off parsers live outside the repo, under `$AUTOMOE_TEST_DATA/bench/`. They assume
 specific kernel names and a fixed call count per layer; prefer `nsys_trace.py` unless you are
 reproducing one of those reports.
 

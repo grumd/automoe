@@ -1,6 +1,6 @@
 #pragma once
 
-// Tiled GEMMs of float weights for prefill-sized batches. ggml uses cuBLAS here, which doesn't allow.
+// Tiled GEMMs of float weights for prefill-sized batches. ggml uses cuBLAS here, which automoe doesn't depend on.
 
 #include "gguf/quant.h"
 

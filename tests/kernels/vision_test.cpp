@@ -602,7 +602,7 @@ TEST_CASE("vision tensor-core attention matches an fp64 reference over F16 q/k/v
     struct Case {
         int64_t n_tokens, n_heads;
     };
-    // The task's T set (one token, a short image, tile edges and the largest image) x one and all 16 heads.
+    // The T set (one token, a short image, tile edges and the largest image) x one and all 16 heads.
     for (const Case c : {Case{1, 16}, {36, 1}, {36, 16}, {64, 16}, {100, 1}, {16224, 1}, {16224, 16}}) {
         INFO("tokens ", c.n_tokens, " heads ", c.n_heads);
         constexpr int64_t kDim = 72;
@@ -693,7 +693,7 @@ TEST_CASE("vision attention: the tensor-core kernel against the fp32 kernel at t
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
         return;
     }
-    // The task's timing shape: 16,224 keys x 16 heads of 72, the per-layer cost of the 4,056-image-token encode.
+    // The timing shape: 16,224 keys x 16 heads of 72, the per-layer cost of the 4,056-image-token encode.
     constexpr int64_t kTokens = 16224, kHeads = 16, kDim = 72;
     const float scale = 1.0f / std::sqrt(float(kDim));
     const std::vector<float> q = random_floats(size_t(kTokens * kHeads * kDim), 51);

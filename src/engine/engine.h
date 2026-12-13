@@ -85,14 +85,14 @@ private:
 
 enum class KvRamOffload { Auto, On, Off };
 
-// What the CLI sets: the device, reserves, and optional --max-context. The remaining
+// What the CLI sets: the device, VRAM/RAM reserves, and optional --max-context. The remaining
 // limits default to the engine policy values; tests lower them, the CLI doesn't expose them.
 struct EngineOptions {
     int device = 0;            // single-GPU shorthand when `devices` is empty
     std::vector<int> devices = {};     // 1 or 2 CUDA device ordinals (--gpus); overrides `device` when non-empty
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
-    int max_seqs = 8;                  // the cap, lowered at startup when the states don't fit
+    int max_seqs = 8;                  // the default cap, lowered at startup when the states don't fit
     int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)
     int kv_step_tokens = 16384;        // elastic KV growth/hysteresis step (not a CLI flag)
     int max_chunk = 16384;             // solo prefill chunk ceiling (elastic workspace borrowed from ChunkPool)
@@ -133,7 +133,7 @@ struct MemoryPlan {
     uint64_t vram_total = 0;
     uint64_t vram_free = 0;        // at startup, with the CUDA context, before the engine allocated anything
     uint64_t vram_allocatable = 0; // of that, the largest allocation the driver grants (measured)
-    uint64_t context = 0;          // the CUDA context, measured with a second one (counts it in the budget)
+    uint64_t context = 0;          // the CUDA context, measured with a second one (counted in the budget)
     uint64_t budget = 0;           // min(vram_total - keep_free, context + vram_allocatable)
     uint64_t dense = 0;
     uint64_t dflash = 0;       // DFlash2 draft fixed VRAM on rank 0: weights, ring and scratch (rank 1: 0)

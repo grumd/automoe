@@ -281,7 +281,7 @@ __device__ __forceinline__ void score_fma_pair(const float4 q0, const float4 q1,
 }
 
 // sum_h relu(dot_h), heads added in order; the caller scales the sum once. The old kernel scaled each relu'd head
-// before adding: a 1-ulp difference, inside the fp32 reassociation this task accepts.
+// before adding: a 1-ulp difference, inside the accepted fp32 reassociation.
 __device__ __forceinline__ float score_total(const float4 a) {
     return fmaxf(a.x, 0.0f) + fmaxf(a.y, 0.0f) + fmaxf(a.z, 0.0f) + fmaxf(a.w, 0.0f);
 }

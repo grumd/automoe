@@ -46,7 +46,7 @@ struct Preprocessed {
     int height = 0; // the resized height
     Grid grid;
     // Normalized f32 in planar [W, H, 3] order: data[c * W * H + y * W + x], value (pixel/255 - mean[c]) / std[c].
-    // This is the ggml tensor [W, H, 3] the patch conv consumes (ne0 = x fastest), the same layout as the 0063
+    // This is the ggml tensor [W, H, 3] the patch conv consumes (ne0 = x fastest), the same layout as the reference
     // fixture's inp_raw, so the parity comparison is element for element.
     std::vector<float> data;
 

@@ -24,7 +24,7 @@ using am::vision::PreprocessConfig;
 
 struct ReferenceImage {
     const char* stem;
-    const char* path;
+    const char* file; // under $AUTOMOE_TEST_VISION_IMAGES
     int source_width;
     int source_height;
     int target_width;
@@ -34,7 +34,7 @@ struct ReferenceImage {
     int image_tokens;
 };
 
-// The fixture images, in the task's order. Preprocessing is weight-independent, so the BF16 mmproj
+// The fixture images, in the fixtures' order. Preprocessing is weight-independent, so the BF16 mmproj
 // directory is enough.
 constexpr std::array<ReferenceImage, 5> kReference{{
     {"IMG_5210", "IMG_5210.JPG", 2731, 4096, 1664, 2496, 52, 78, 4056},
@@ -104,8 +104,9 @@ struct TransformCase {
 
 TEST_CASE("the five reference images preprocess like llama.cpp") {
     const auto root = am::test::data_dir("vision/mmproj-BF16");
-    if (!root) {
-        am::test::skip("the vision fixtures are not present");
+    const auto images = am::test::vision_images();
+    if (!root || !images) {
+        am::test::skip("the vision fixtures or AUTOMOE_TEST_VISION_IMAGES are not present");
         return;
     }
 
@@ -116,13 +117,14 @@ TEST_CASE("the five reference images preprocess like llama.cpp") {
 
     for (const ReferenceImage& ref : kReference) {
         CAPTURE(ref.stem);
-        REQUIRE_MESSAGE(fs::exists(ref.path), "source image not found: ", ref.path);
+        const fs::path path = *images / ref.file;
+        REQUIRE_MESSAGE(fs::exists(path), "source image not found: ", path.string());
         const fs::path dir = *root / ref.stem;
         REQUIRE_MESSAGE(fs::is_directory(dir), "fixture directory missing: ", dir.string());
         auto dump = am::test::DumpReader::open(dir);
         REQUIRE_MESSAGE(dump.ok(), dump.error().message);
 
-        auto image = am::vision::load(read_bytes(ref.path));
+        auto image = am::vision::load(read_bytes(path));
         REQUIRE_MESSAGE(image.ok(), image.error().message);
         CHECK(image.value().width == ref.source_width);
         CHECK(image.value().height == ref.source_height);
@@ -222,7 +224,12 @@ TEST_CASE("malformed image bytes fail cleanly") {
         CHECK(r.error().message.starts_with("cannot decode image"));
     }
     SUBCASE("a truncated JPEG") {
-        const fs::path path = kReference[2].path; // IMG_2986
+        const auto images = am::test::vision_images();
+        if (!images) {
+            am::test::skip("AUTOMOE_TEST_VISION_IMAGES is not set");
+            return;
+        }
+        const fs::path path = *images / kReference[2].file; // IMG_2986
         if (!fs::exists(path)) {
             am::test::skip("source image not found: " + path.string());
             return;

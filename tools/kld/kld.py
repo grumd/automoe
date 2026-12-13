@@ -56,7 +56,7 @@ SERVER_PORT = 18094
 SEED = 20
 MAX_GEN = 4096
 SAMPLING = {'temperature': 1.0, 'top_k': 20, 'top_p': 0.95, 'min_p': 0.0}
-# BF16 on both GPUs, routed experts in RAM behind llama.cpp's GPU expert cache, 16 slots (see the task Outcome)
+# BF16 on both GPUs, routed experts in RAM behind llama.cpp's GPU expert cache, 16 slots
 GEN_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8', '-fit', 'off', '-ngl', '99', '-cmoe', '--moe-cache-mib', '26000',
             '-c', str(16 * 6144), '-np', '16']
 
@@ -81,7 +81,8 @@ RUNS = {
 }
 
 # Vision part: the 20 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
-VISION_PROMPTS = HERE / 'prompts'
+# The prompt files name the private reference images and describe them, so they live in the data root, not here.
+VISION_PROMPTS = OUT / 'vision-prompts'
 # -fitt 3000: default -fit's 1 GiB margin is smaller than the tower's graph for a 4056-row image, which then fails
 # to allocate on GPU 0; -ub 1024 keeps that graph and the text ubatch buffers small.
 VISION_RUN_FLAGS = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
@@ -426,7 +427,7 @@ def step_score(name, *parts):
 
 
 def step_kcheck():
-    """Step 2 of the task: llama.cpp's full-logit KLD of UD-Q4_K_XL against BF16 on 20 x 512 wikitext tokens, and the
+    """The K validation: llama.cpp's full-logit KLD of UD-Q4_K_XL against BF16 on 20 x 512 wikitext tokens, and the
     top-K bound of the same positions for several K, from one full-vocabulary record (K = n_vocab) cut at score
     time. The full-logit files are deleted at the end."""
     kc = OUT / 'kcheck'

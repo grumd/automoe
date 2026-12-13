@@ -68,7 +68,7 @@ size_t patch_embed_workspace_bytes(int64_t patch, int64_t n_tokens, int64_t n_ou
 void patch_embed(const float* raw, const __half* w0, const __half* w1, const float* bias, float* out, int64_t nx,
                  int64_t ny, int64_t patch, int64_t n_out, Workspace ws, cudaStream_t stream);
 
-// The tower's 2x2 spatial-merge reorder (qwen3vl's spatial-merge permute, which 0066 left to the tower), a pure row
+// The tower's 2x2 spatial-merge reorder (qwen3vl's spatial-merge permute, left to the tower), a pure row
 // permutation: dst[4*i + 2*dy + dx][:] = src[(2*ty + dy) * 2*nx + 2*tx + dx][:] for image token i = ty*nx + tx, so the
 // four rows of every merged token are the 2x2 patch block in (dy, dx) order (0,0), (0,1), (1,0), (1,1) of its token.
 // src is the [4*nx*ny, n_embd] patch grid the patch conv produces in raster order (x fastest), dst the merge order

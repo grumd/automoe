@@ -66,7 +66,7 @@ bool float_type(QuantType type) {
 
 // kernels.h: our quantized matmul takes n_in in whole 256-value MMQ K tiles. That is this engine's contract, not
 // llama.cpp's: at the pinned commit ggml's CUDA MMQ takes Q8_0 at any K (the CUDA buffer pads each quantized row to
-// MATRIX_ROW_PADDING and the q8_1 tiles use the padded width), so the 0063 Q8_0 dumps come from int8 MMQ.
+// MATRIX_ROW_PADDING and the q8_1 tiles use the padded width), so the reference Q8_0 dumps come from int8 MMQ.
 constexpr int64_t kQuantKTile = 256;
 
 // Q8_0 -> F16 for a weight our matmul cannot take, the Q8_0 projector's 1152-wide qkv/out/up rows: value = f16(d * q)

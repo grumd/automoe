@@ -35,7 +35,7 @@ using am::gpu::Stream;
 using am::test::DumpReader;
 using am::test::must;
 
-// The 0063 projector files and the per-stage bounds (rel-RMS).
+// The reference projector files and the per-stage bounds (rel-RMS).
 struct Projector {
     const char* name;
     const char* dir;
@@ -59,7 +59,7 @@ constexpr std::array<Projector, 3> kProjectors{{
 //
 // The attention is llama.cpp's own fattn-mma-f16, bit-identical to the dumps' kqv_out. What remains in
 // this envelope is not attention but the accumulation class of the rest:
-// - The F16 projector's matmuls accumulate in f16 in the reference (CUBLAS_COMPUTE_16F, 3.5e-3 per matmul per 0066's
+// - The F16 projector's matmuls accumulate in f16 in the reference (CUBLAS_COMPUTE_16F, 3.5e-3 per matmul per the kernel
 //   oracle); ours accumulate in fp32. The Q8_0 projector's 1152-wide matmuls are int8 MMQ in the reference, which
 //   quantizes its activations to q8_1, while our loader runs those weights as F16. BF16 matches ours (bf16 inputs,
 //   f32 accumulate), so its rows are the patch seed alone.

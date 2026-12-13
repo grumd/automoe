@@ -2,6 +2,7 @@
 - AUTOMOE_TEST_DATA: generated data root; default <repo>/.temp-data (git-ignored).
 - AUTOMOE_TEST_MODEL_DIR: the Qwen4-35B-A3B-GGUF snapshot directory.
 - AUTOMOE_TEST_LLAMA_CPP: a llama.cpp checkout at the pinned commit (build/ and gguf-py/ live under it).
+- AUTOMOE_TEST_VISION_IMAGES: the directory of the vision reference images (never part of the repository).
 
 No machine-specific default exists here. See .env.example.
 """
@@ -29,3 +30,7 @@ def model_dir():
 
 def llama_cpp():
     return _required('AUTOMOE_TEST_LLAMA_CPP', 'a llama.cpp checkout at the pinned commit')
+
+
+def vision_images():
+    return _required('AUTOMOE_TEST_VISION_IMAGES', 'the directory of the vision reference images')
