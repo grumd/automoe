@@ -63,7 +63,7 @@ struct MatrixShape {
 };
 
 inline MatrixShape shape_of(const kernels::BankView& b) {
-    return {b.data != nullptr, b.type, b.n_in, b.n_out, b.row_bytes, b.matrix_bytes};
+    return {b.matrix_bytes > 0, b.type, b.n_in, b.n_out, b.row_bytes, b.matrix_bytes};
 }
 
 // The matrices of one slot, in a fixed order: gate, up, gate_up, down. Absent ones have no data.
@@ -247,7 +247,8 @@ struct MoeExecutor::Impl {
     static Result<std::unique_ptr<Impl>> create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool,
                                                 gpu::ChunkPool* chunk_pool, int max_decode_tokens,
                                                 size_t max_cache_bytes, size_t initial_cache_bytes,
-                                                int max_prefill_tokens);
+                                                int max_prefill_tokens, const CpuInfo* upload_cpu = nullptr,
+                                                bool populate_vram = true);
 };
 
 } // namespace am

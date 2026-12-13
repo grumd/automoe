@@ -8,6 +8,8 @@ size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
     if (!has_moe())
         return 0;
     const MoeExecutor& moe0 = *r0().moe;
+    if (r0().store && !r0().store->is_pinned())
+        return moe0.chunks_needed_for(size_t(1) << 44) <= budget_chunks ? (size_t(1) << 44) : 0;
     if (moe0.chunks_needed_for(plan.cache_floor) > budget_chunks)
         return 0;
     const size_t cap = cache_cap_bytes > 0 ? std::min(cache_cap_bytes, moe0.max_cache_bytes()) : moe0.max_cache_bytes();
@@ -73,7 +75,8 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
         (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
     const size_t cur_cache = has_moe() ? r0().moe->mapped_cache_bytes() / chunk : 0;
     const size_t floor_chunks = has_moe() ? r0().moe->chunks_needed_for(plan.cache_floor) : 0;
-    const size_t borrowable = cur_cache > floor_chunks ? cur_cache - floor_chunks : 0;
+    const bool locked_in_vram = has_moe() && r0().store && !r0().store->is_pinned();
+    const size_t borrowable = (!locked_in_vram && cur_cache > floor_chunks) ? cur_cache - floor_chunks : 0;
     const size_t avail = cur_pf + r0().chunk_pool->free_chunks() + borrowable;
 
     const auto try_size = [&](int t, bool streamed) {

@@ -1528,3 +1528,83 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
         CHECK(slurp(engine_dump + "/" + file) == slurp(direct_dump + "/" + file));
     }
 }
+
+TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts use 0 pinned expert RAM") {
+    TinyFixture fx;
+
+    // 1. Default prefix-cache-ram-mib is 8192 MiB; VRAM-resident experts use 0 pinned RAM on this tiny MoE model.
+    {
+        am::Engine eng = fx.create({.max_seqs = 2,
+                                    .max_context = 512,
+                                    .max_chunk = 128,
+                                    .autotune = false,
+                                    .probe_min_h2d_s = 0.0,
+                                    .kv_ram_offload = am::KvRamOffload::Off});
+        const am::MemoryPlan& p = eng.memory_plan();
+        CHECK(p.ram_pinned == 0);
+        CHECK(p.ram_tier <= (uint64_t(8192) << 20));
+        CHECK(p.ram_tier <= p.ram_budget);
+    }
+
+    // 2. Explicit small cap (64 MiB) and 0 (VRAM-only prefix cache) are honored.
+    {
+        am::Engine eng_64 = fx.create({.max_seqs = 2,
+                                       .max_context = 512,
+                                       .max_chunk = 128,
+                                       .autotune = false,
+                                       .probe_min_h2d_s = 0.0,
+                                       .prefix_cache_ram_bytes = uint64_t(64) << 20,
+                                       .kv_ram_offload = am::KvRamOffload::Off});
+        CHECK(eng_64.memory_plan().ram_tier <= (uint64_t(64) << 20));
+
+        am::Engine eng_0 = fx.create({.max_seqs = 2,
+                                      .max_context = 512,
+                                      .max_chunk = 128,
+                                      .autotune = false,
+                                      .probe_min_h2d_s = 0.0,
+                                      .prefix_cache_ram_bytes = uint64_t(0),
+                                      .kv_ram_offload = am::KvRamOffload::Off});
+        CHECK(eng_0.memory_plan().ram_tier == 0);
+    }
+
+    // 3. Auto (nullopt) uses remaining RAM budget beyond 8192 MiB when available.
+    {
+        am::Engine eng_auto = fx.create({.max_seqs = 2,
+                                         .max_context = 512,
+                                         .max_chunk = 128,
+                                         .autotune = false,
+                                         .probe_min_h2d_s = 0.0,
+                                         .prefix_cache_ram_bytes = std::nullopt,
+                                         .kv_ram_offload = am::KvRamOffload::Off});
+        const am::MemoryPlan& p = eng_auto.memory_plan();
+        if (p.ram_budget > (uint64_t(12000) << 20))
+            CHECK(p.ram_tier > (uint64_t(8192) << 20));
+    }
+
+    // 4. VRAM-resident experts match RAM-backed experts (forced via decode_fetch_share = 0.0) bit-for-bit.
+    const std::vector<int32_t> prompt = prompt_of(96, 17);
+    Output out_vram;
+    {
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 512,
+                             .max_chunk = 128,
+                             .autotune = false,
+                             .probe_min_h2d_s = 0.0,
+                             .kv_ram_offload = am::KvRamOffload::Off}));
+        CHECK(r.engine.memory_plan().ram_pinned == 0);
+        out_vram = collect(*r.submit(greedy(prompt, 16)));
+    }
+    Output out_pinned;
+    {
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 512,
+                             .max_chunk = 128,
+                             .autotune = false,
+                             .decode_fetch_share = 0.0f, // forces pinned ExpertStore
+                             .probe_min_h2d_s = 0.0,
+                             .kv_ram_offload = am::KvRamOffload::Off}));
+        CHECK(r.engine.memory_plan().ram_pinned > 0);
+        out_pinned = collect(*r.submit(greedy(prompt, 16)));
+    }
+    CHECK(out_vram.tokens == out_pinned.tokens);
+}

@@ -16,6 +16,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 0)
   --keep-free-ram-mib N      RAM to leave free (default 2048)
+  --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
   --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
@@ -173,6 +174,15 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             AM_CHECK(mib(cfg.keep_free_vram));
         } else if (arg == "--keep-free-ram-mib") {
             AM_CHECK(mib(cfg.keep_free_ram));
+        } else if (arg == "--prefix-cache-ram-mib") {
+            if (value == "auto") {
+                cfg.engine.prefix_cache_ram_bytes = std::nullopt;
+            } else {
+                const std::optional<uint64_t> n = to_number<uint64_t>(value);
+                if (!n || *n > kMaxMib)
+                    return make_error("--prefix-cache-ram-mib {}: expected 'auto' or MiB in [0, {}]", value, kMaxMib);
+                cfg.engine.prefix_cache_ram_bytes = *n << 20;
+            }
         } else if (arg == "--max-context") {
             if (value == "auto") {
                 cfg.engine.max_context = 0;

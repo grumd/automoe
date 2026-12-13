@@ -6,9 +6,11 @@
 #include "gpu/memory.h"
 #include "kernels/kernels.h"
 
+#include <array>
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace am {
@@ -28,10 +30,13 @@ struct MoeLayerDesc {
     const TensorInfo* down = nullptr;
 };
 
-// Where every routed expert's bytes live: all banks in pinned host RAM (ARCHITECTURE.md section 4); the VRAM cache
-// is MoeExecutor's. Later locations (RAM saver re-reads from the GGUF) change only this class's bookkeeping.
+// Where every routed expert's bytes live: either pinned in host RAM (default when experts don't all stay in VRAM),
+// or metadata-only (describe()) for direct GGUF->VRAM upload when 100% of experts stay resident in VRAM.
 class ExpertStore {
 public:
+    // Validates `layers` and records bank layouts without allocating pinned RAM. The GGUF tensors in `layers` must
+    // stay mapped until pin() or upload_to_vram() completes.
+    static Result<ExpertStore> describe(std::span<const MoeLayerDesc> layers, int tp_rank = 0, int tp_size = 1);
     // Copies every bank of `layers` from the GGUF mmap into one pinned buffer, on one I/O thread per physical
     // core of `cpu`. Fails before allocating when the banks don't fit `ram_budget_bytes` (total RAM minus the
     // --keep-free-ram-mib reserve), capped by MemAvailable. When `tp_size > 1`, slices each expert's
@@ -42,14 +47,23 @@ public:
     ExpertStore& operator=(ExpertStore&&) noexcept;
     ~ExpertStore();
 
+    // Pins and copies a describe()-created store into host RAM. No-op if already pinned.
+    Status pin(const CpuInfo& cpu, uint64_t ram_budget_bytes);
+    // Streams all expert banks from the mmap'd GGUF directly into per-layer VRAM slot destinations using a small
+    // reusable pinned staging buffer (0 persistent host RAM). Each entry is {layer, {gate, up, gate_up, down} dsts}.
+    Status upload_to_vram(int device, std::span<const std::pair<int, std::array<void*, 4>>> layer_dsts,
+                          const CpuInfo& cpu, cudaStream_t stream) const;
+
     struct LayerBanks {
         int top_k = 0;
-        kernels::BankView gate, up, gate_up, down; // views into pinned host memory, zero-copy readable
+        kernels::BankView gate, up, gate_up, down; // views into pinned host memory (data == nullptr if not pinned)
     };
+    bool is_pinned() const;
     bool has_layer(int layer) const;
     int layer_end() const;                         // one past the highest layer index (0 when empty)
     const LayerBanks& host_banks(int layer) const; // calls fatal() for a layer that has no banks
-    size_t bytes() const;                          // the pinned buffer, alignment padding included
+    size_t bytes() const;                          // total expert bytes (alignment padding included)
+    size_t pinned_bytes() const;                   // pinned host RAM held (0 when VRAM-resident)
 
 private:
     struct Impl;
@@ -96,7 +110,8 @@ public:
     // reserves elastic VirtualBuffers for prefill scratch and the 2-layer streaming double buffer (initially 0 mapped).
     // `pool` must outlive the MoeExecutor.
     static Result<MoeExecutor> create(ExpertStore& store, gpu::ChunkPool& pool, int max_decode_tokens,
-                                      size_t max_cache_bytes, size_t initial_cache_bytes, int max_prefill_tokens = 0);
+                                      size_t max_cache_bytes, size_t initial_cache_bytes, int max_prefill_tokens = 0,
+                                      const CpuInfo* upload_cpu = nullptr, bool populate_vram = true);
     // The smallest cache_bytes that create() or resize() accepts for `store`.
     static size_t cache_floor_bytes(const ExpertStore& store);
     // The fixed DeviceBuffer bytes (tables, counters, decode scratch) for `max_decode_tokens` and `max_cache_bytes`;

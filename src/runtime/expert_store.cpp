@@ -2,7 +2,9 @@
 #include "base/log.h"
 #include "base/parallel.h"
 #include "base/time.h"
+#include "gpu/device.h"
 #include "gpu/memory.h"
+#include "gpu/stream.h"
 #include "runtime/moe.h"
 
 #include <algorithm>
@@ -27,6 +29,8 @@ double gib(uint64_t bytes) {
 enum class BankSliceKind { Full, RowShard, GateUpShard, ColShard };
 
 struct BankCopy {
+    int layer = -1;
+    int part = 0; // 0=gate, 1=up, 2=gate_up, 3=down
     const TensorInfo* src = nullptr;
     kernels::BankView* view = nullptr;
     uint64_t offset = 0;
@@ -35,42 +39,43 @@ struct BankCopy {
     int tp_size = 1;
 };
 
-void copy_bank_slice(std::byte* dst, const BankCopy& c) {
+void copy_expert_matrix(std::byte* dst, const BankCopy& c, int64_t e) {
     const auto* src = static_cast<const std::byte*>(c.src->data);
-    if (c.kind == BankSliceKind::Full) {
-        std::memcpy(dst, src, c.src->bytes);
-        return;
-    }
-    const int64_t n_exp = c.view->n_matrices;
     const uint64_t full_row_bytes = row_bytes(*quant_info(c.src->type), c.src->ne[0]);
     const uint64_t full_mat_bytes = full_row_bytes * uint64_t(c.src->ne[1]);
-
+    if (c.kind == BankSliceKind::Full) {
+        std::memcpy(dst, src + uint64_t(e) * c.view->matrix_bytes, c.view->matrix_bytes);
+        return;
+    }
     if (c.kind == BankSliceKind::RowShard) {
         const uint64_t shard_bytes = c.view->matrix_bytes;
         const uint64_t row_off = uint64_t(c.tp_rank) * shard_bytes;
-        for (int64_t e = 0; e < n_exp; ++e)
-            std::memcpy(dst + uint64_t(e) * shard_bytes, src + uint64_t(e) * full_mat_bytes + row_off, shard_bytes);
+        std::memcpy(dst, src + uint64_t(e) * full_mat_bytes + row_off, shard_bytes);
     } else if (c.kind == BankSliceKind::GateUpShard) {
         const uint64_t half_full = full_mat_bytes / 2;
         const uint64_t half_shard = c.view->matrix_bytes / 2;
         const uint64_t off = uint64_t(c.tp_rank) * half_shard;
-        for (int64_t e = 0; e < n_exp; ++e) {
-            const std::byte* s = src + uint64_t(e) * full_mat_bytes;
-            std::byte* d = dst + uint64_t(e) * c.view->matrix_bytes;
-            std::memcpy(d, s + off, half_shard);
-            std::memcpy(d + half_shard, s + half_full + off, half_shard);
-        }
+        const std::byte* s = src + uint64_t(e) * full_mat_bytes;
+        std::memcpy(dst, s + off, half_shard);
+        std::memcpy(dst + half_shard, s + half_full + off, half_shard);
     } else { // ColShard
         const int64_t n_out = c.view->n_out;
         const uint64_t local_row = c.view->row_bytes;
         const uint64_t col_off = uint64_t(c.tp_rank) * local_row;
-        for (int64_t e = 0; e < n_exp; ++e) {
-            const std::byte* s_mat = src + uint64_t(e) * full_mat_bytes;
-            std::byte* d_mat = dst + uint64_t(e) * c.view->matrix_bytes;
-            for (int64_t r = 0; r < n_out; ++r)
-                std::memcpy(d_mat + uint64_t(r) * local_row, s_mat + uint64_t(r) * full_row_bytes + col_off, local_row);
-        }
+        const std::byte* s_mat = src + uint64_t(e) * full_mat_bytes;
+        for (int64_t r = 0; r < n_out; ++r)
+            std::memcpy(dst + uint64_t(r) * local_row, s_mat + uint64_t(r) * full_row_bytes + col_off, local_row);
     }
+}
+
+void copy_bank_slice(std::byte* dst, const BankCopy& c) {
+    if (c.kind == BankSliceKind::Full) {
+        std::memcpy(dst, c.src->data, c.src->bytes);
+        return;
+    }
+    const int64_t n_exp = c.view->n_matrices;
+    for (int64_t e = 0; e < n_exp; ++e)
+        copy_expert_matrix(dst + uint64_t(e) * c.view->matrix_bytes, c, e);
 }
 
 } // namespace
@@ -78,20 +83,26 @@ void copy_bank_slice(std::byte* dst, const BankCopy& c) {
 struct ExpertStore::Impl {
     std::optional<gpu::PinnedBuffer> buffer;
     std::vector<std::optional<LayerBanks>> layers; // indexed by model layer
+    std::vector<BankCopy> copies;
+    size_t total_bytes = 0;
+    size_t n_layers = 0;
+    int tp_rank = 0;
+    int tp_size = 1;
 };
 
-Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
-                                      uint64_t ram_budget_bytes, int tp_rank, int tp_size) {
+Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, int tp_rank, int tp_size) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("ExpertStore: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     auto impl = std::make_unique<Impl>();
+    impl->n_layers = layers.size();
+    impl->tp_rank = tp_rank;
+    impl->tp_size = tp_size;
     int max_layer = -1;
     for (const MoeLayerDesc& d : layers)
         max_layer = std::max(max_layer, d.layer);
     impl->layers.resize(size_t(max_layer + 1));
 
-    // Lay the banks out back to back; the views get their data pointers once the buffer exists.
-    std::vector<BankCopy> copies;
+    // Lay the banks out back to back; the views get their data pointers if pin() is called.
     uint64_t total = 0;
     for (const MoeLayerDesc& d : layers) {
         if (d.layer < 0 || impl->layers[size_t(d.layer)])
@@ -122,13 +133,13 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
 
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
         banks.top_k = d.top_k;
-        const std::tuple<const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
-            {d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {d.gate_up, &banks.gate_up, tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
-            {d.down, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
+        const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
+            {0, d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {1, d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {2, d.gate_up, &banks.gate_up, tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
+            {3, d.down, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
         };
-        for (const auto& [t, view, kind] : parts) {
+        for (const auto& [part, t, view, kind] : parts) {
             if (t == nullptr)
                 continue;
             if (!kernels::gpu_supports_ids(t->type))
@@ -146,11 +157,18 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
             view->n_matrices = t->ne[2];
             const uint64_t shard_total = view->matrix_bytes * uint64_t(view->n_matrices);
             total = (total + kBankAlign - 1) / kBankAlign * kBankAlign;
-            copies.push_back({t, view, total, kind, tp_rank, tp_size});
+            impl->copies.push_back({d.layer, part, t, view, total, kind, tp_rank, tp_size});
             total += shard_total;
         }
     }
+    impl->total_bytes = size_t(total);
+    return ExpertStore(std::move(impl));
+}
 
+Status ExpertStore::pin(const CpuInfo& cpu, uint64_t ram_budget_bytes) {
+    if (impl_->buffer)
+        return {};
+    const uint64_t total = impl_->total_bytes;
     // Pinned pages can't be reclaimed, so the banks must fit the RAM budget, capped by what is free now.
     AM_TRY(const uint64_t available, available_ram_bytes());
     const uint64_t budget = std::min(ram_budget_bytes, available);
@@ -164,44 +182,122 @@ Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, cons
     auto buffer = gpu::PinnedBuffer::create(total);
     if (!buffer)
         return make_error("pinning {:.2f} GiB for the routed experts: {}", gib(total), buffer.error().message);
-    impl->buffer.emplace(std::move(buffer).value());
+    impl_->buffer.emplace(std::move(buffer).value());
     const double alloc_ms = alloc.elapsed_ms();
 
     // Whole banks are the work items: there are enough of them to balance the threads.
     const Stopwatch copy;
-    auto* base = static_cast<std::byte*>(impl->buffer->host());
+    auto* base = static_cast<std::byte*>(impl_->buffer->host());
     const int threads = std::max(1, int(cpu.physical_core_cpus.size()));
-    parallel_for(threads, copies.size(), [&](size_t i) { copy_bank_slice(base + copies[i].offset, copies[i]); });
-    for (const BankCopy& c : copies)
+    parallel_for(threads, impl_->copies.size(),
+                 [&](size_t i) { copy_bank_slice(base + impl_->copies[i].offset, impl_->copies[i]); });
+    for (const BankCopy& c : impl_->copies)
         c.view->data = base + c.offset;
     const double copy_ms = copy.elapsed_ms();
 
     // One line per (gate/up, down) layout: the expert cache keeps one slot pool per layout (ARCHITECTURE.md 4).
     std::map<std::string, std::pair<uint64_t, int>> layouts; // name -> bytes per expert, layers
-    for (const auto& l : impl->layers) {
+    for (const auto& l : impl_->layers) {
         if (!l)
             continue;
-        const kernels::BankView& gu = l->gate_up.data ? l->gate_up : l->gate;
+        const kernels::BankView& gu = l->gate_up.matrix_bytes > 0 ? l->gate_up : l->gate;
         const uint64_t per_expert =
             l->gate.matrix_bytes + l->up.matrix_bytes + l->gate_up.matrix_bytes + l->down.matrix_bytes;
         auto& [bytes, n] = layouts[std::format("{}/{}", quant_info(gu.type)->name, quant_info(l->down.type)->name)];
         bytes = per_expert;
         ++n;
     }
-    const std::string tp_tag = tp_size > 1 ? std::format(" [TP {}/{}]", tp_rank, tp_size) : std::string();
-    log_info("experts{}: {} layers, {:.2f} GiB pinned of {:.2f} GiB budget ({})", tp_tag, layers.size(), gib(total),
+    const std::string tp_tag =
+        impl_->tp_size > 1 ? std::format(" [TP {}/{}]", impl_->tp_rank, impl_->tp_size) : std::string();
+    log_info("experts{}: {} layers, {:.2f} GiB pinned of {:.2f} GiB budget ({})", tp_tag, impl_->n_layers, gib(total),
              gib(budget), budget < ram_budget_bytes ? "capped by available RAM" : "RAM minus reserve");
     for (const auto& [name, layout] : layouts)
         log_info("experts{}: layout {}: {} B per expert, {} layers", tp_tag, name, layout.first, layout.second);
     log_info("experts{}: pinned {:.0f} ms, copied {:.0f} ms ({:.1f} GB/s), {} I/O threads", tp_tag, alloc_ms, copy_ms,
              double(total) / (copy_ms * 1e6), threads);
-    return ExpertStore(std::move(impl));
+    return {};
+}
+
+Result<ExpertStore> ExpertStore::load(std::span<const MoeLayerDesc> layers, const CpuInfo& cpu,
+                                      uint64_t ram_budget_bytes, int tp_rank, int tp_size) {
+    AM_TRY(ExpertStore store, describe(layers, tp_rank, tp_size));
+    AM_CHECK(store.pin(cpu, ram_budget_bytes));
+    return store;
+}
+
+Status ExpertStore::upload_to_vram(int device, std::span<const std::pair<int, std::array<void*, 4>>> layer_dsts,
+                                   const CpuInfo& cpu, cudaStream_t stream) const {
+    if (impl_->copies.empty())
+        return {};
+    std::vector<std::array<void*, 4>> dst_by_layer(impl_->layers.size(), std::array<void*, 4>{});
+    for (const auto& [layer, ptrs] : layer_dsts) {
+        if (layer < 0 || size_t(layer) >= dst_by_layer.size())
+            return make_error("ExpertStore::upload_to_vram: invalid layer {}", layer);
+        dst_by_layer[size_t(layer)] = ptrs;
+    }
+    size_t max_mat_bytes = 0;
+    for (const BankCopy& c : impl_->copies)
+        max_mat_bytes = std::max(max_mat_bytes, size_t(c.view->matrix_bytes));
+    const size_t staging_bytes = std::min(impl_->total_bytes, std::max<size_t>(64ull << 20, max_mat_bytes));
+    AM_TRY(gpu::PinnedBuffer staging0, gpu::PinnedBuffer::create(staging_bytes));
+    AM_TRY(gpu::PinnedBuffer staging1, gpu::PinnedBuffer::create(staging_bytes));
+    std::array<std::byte*, 2> stage = {static_cast<std::byte*>(staging0.host()),
+                                       static_cast<std::byte*>(staging1.host())};
+    AM_TRY(gpu::Event ev0, gpu::Event::create(device, /*timing=*/false));
+    AM_TRY(gpu::Event ev1, gpu::Event::create(device, /*timing=*/false));
+    std::array<gpu::Event*, 2> done = {&ev0, &ev1};
+    std::array<bool, 2> in_flight = {false, false};
+    const int threads = std::max(1, int(cpu.physical_core_cpus.size()));
+
+    const Stopwatch sw;
+    uint64_t uploaded = 0;
+    int buf = 0;
+    gpu::set_device(device);
+    for (const BankCopy& c : impl_->copies) {
+        auto* dst = static_cast<std::byte*>(dst_by_layer[size_t(c.layer)][size_t(c.part)]);
+        if (dst == nullptr)
+            return make_error("ExpertStore::upload_to_vram: missing destination for layer {} part {}", c.layer, c.part);
+        const uint64_t mat_b = c.view->matrix_bytes;
+        const int64_t n_exp = c.view->n_matrices;
+        const int64_t batch_cap = std::max<int64_t>(1, int64_t(staging_bytes / mat_b));
+        for (int64_t e0 = 0; e0 < n_exp; e0 += batch_cap) {
+            const int64_t cnt = std::min(batch_cap, n_exp - e0);
+            if (in_flight[size_t(buf)])
+                done[size_t(buf)]->sync();
+            std::byte* cur_stage = stage[size_t(buf)];
+            // Partition into contiguous per-thread slices to preserve sequential OS readahead.
+            const size_t n_parts = std::min<size_t>(size_t(threads), size_t(cnt));
+            parallel_for(int(n_parts), n_parts, [&](size_t p) {
+                const int64_t a = (cnt * int64_t(p)) / int64_t(n_parts);
+                const int64_t b = (cnt * int64_t(p + 1)) / int64_t(n_parts);
+                for (int64_t j = a; j < b; ++j)
+                    copy_expert_matrix(cur_stage + uint64_t(j) * mat_b, c, e0 + j);
+            });
+            const size_t bytes = size_t(cnt) * size_t(mat_b);
+            gpu::copy_async(dst + uint64_t(e0) * mat_b, cur_stage, bytes, stream);
+            done[size_t(buf)]->record(stream);
+            in_flight[size_t(buf)] = true;
+            buf ^= 1;
+            uploaded += bytes;
+        }
+    }
+    gpu::sync_stream(stream);
+    const double ms = sw.elapsed_ms();
+    const std::string tp_tag =
+        impl_->tp_size > 1 ? std::format(" [TP {}/{}]", impl_->tp_rank, impl_->tp_size) : std::string();
+    log_info("experts{}: {} layers, {:.2f} GiB uploaded directly to VRAM in {:.0f} ms ({:.1f} GB/s), 0 GiB pinned RAM",
+             tp_tag, impl_->n_layers, gib(uploaded), ms, ms > 0.0 ? double(uploaded) / (ms * 1e6) : 0.0);
+    return {};
 }
 
 ExpertStore::ExpertStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 ExpertStore::ExpertStore(ExpertStore&&) noexcept = default;
 ExpertStore& ExpertStore::operator=(ExpertStore&&) noexcept = default;
 ExpertStore::~ExpertStore() = default;
+
+bool ExpertStore::is_pinned() const {
+    return impl_->buffer.has_value();
+}
 
 bool ExpertStore::has_layer(int layer) const {
     return layer >= 0 && size_t(layer) < impl_->layers.size() && impl_->layers[size_t(layer)].has_value();
@@ -218,7 +314,11 @@ const ExpertStore::LayerBanks& ExpertStore::host_banks(int layer) const {
 }
 
 size_t ExpertStore::bytes() const {
-    return impl_->buffer->bytes();
+    return impl_->total_bytes;
+}
+
+size_t ExpertStore::pinned_bytes() const {
+    return impl_->buffer ? impl_->buffer->bytes() : 0;
 }
 
 } // namespace am

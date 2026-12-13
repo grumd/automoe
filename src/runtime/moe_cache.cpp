@@ -15,7 +15,8 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                                                                      std::optional<gpu::ChunkPool> owned_pool,
                                                                      gpu::ChunkPool* chunk_pool, int max_decode_tokens,
                                                                      size_t max_cache_bytes, size_t initial_cache_bytes,
-                                                                     int max_prefill_tokens) {
+                                                                     int max_prefill_tokens, const CpuInfo* upload_cpu,
+                                                                     bool populate_vram) {
     if (max_prefill_tokens < 0)
         return make_error("MoeExecutor::create: max_prefill_tokens ({}) must be non-negative", max_prefill_tokens);
     const int device = owned_pool ? owned_pool->device() : chunk_pool->device();
@@ -61,6 +62,8 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
     impl->pools.reserve(lay.plans.size());
     size_t max_bytes_sum = 0;
     const uint64_t init_step = kernels::kPrefillUsage;
+    const bool vram_resident = !store.is_pinned();
+    std::vector<std::pair<int, std::array<void*, 4>>> upload_dsts;
     for (size_t pi = 0; pi < lay.plans.size(); ++pi) {
         const PoolPlan& plan = lay.plans[pi];
         const ScratchLayout::Pool& off = lay.pools[pi];
@@ -74,15 +77,22 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         pool.stream_offsets = plan_stream_layer(plan).first;
         max_bytes_sum += size_t(pool.max_slots) * size_t(pool.slot_bytes);
 
+        const size_t keys = size_t(pool.n_layers) * size_t(pool.n_expert);
+        if (vram_resident && populate_vram && size_t(pool.n_slots) != keys)
+            return make_error("MoeExecutor::create: VRAM-resident pool {} needs {} slots for 100% residency, got {}",
+                              pool.layout, keys, pool.n_slots);
+
         const auto m = matrices(store.host_banks(plan.layers[0]));
         std::array<void*, 4> slot_data{};
         for (size_t i = 0; i < m.size(); ++i) {
-            if (m[i]->data == nullptr)
+            if (m[i]->matrix_bytes == 0)
                 continue;
             const size_t max_mat_bytes = checked_mul(size_t(pool.max_slots), m[i]->matrix_bytes, "a slot array");
             const size_t init_mat_bytes = checked_mul(size_t(pool.n_slots), m[i]->matrix_bytes, "a slot array");
             AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, max_mat_bytes, {device}));
             AM_CHECK(vb.resize(init_mat_bytes));
+            if (vram_resident && !populate_vram)
+                gpu::memset_async(vb.data(), 0, init_mat_bytes, init);
             slot_data[i] = vb.data();
             pool.vbufs[i].emplace(std::move(vb));
             pool.slots[i] = *m[i];
@@ -90,7 +100,6 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
             pool.slots[i].n_matrices = pool.max_slots;
         }
 
-        const size_t keys = size_t(pool.n_layers) * size_t(pool.n_expert);
         pool.n_slots_dev = reinterpret_cast<int32_t*>(base + off.n_slots);
         pool.tables = {reinterpret_cast<int32_t*>(base + off.slot_of),
                        reinterpret_cast<int32_t*>(base + off.owner),
@@ -99,8 +108,21 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                        pool.n_slots_dev,
                        reinterpret_cast<uint64_t*>(base + off.last_seen_step),
                        reinterpret_cast<uint32_t*>(base + off.fetch_credit_q16)};
-        gpu::memset_async(pool.tables.slot_of, 0xff, keys * sizeof(int32_t), init);
-        gpu::memset_async(pool.tables.owner, 0xff, size_t(pool.max_slots) * sizeof(int32_t), init);
+        if (vram_resident) {
+            std::vector<int32_t> slot_of(keys);
+            for (size_t s = 0; s < keys; ++s)
+                slot_of[s] = int32_t(s % size_t(pool.n_slots));
+            std::vector<int32_t> owner(size_t(pool.n_slots));
+            std::iota(owner.begin(), owner.end(), 0);
+            std::vector<uint64_t> usage(size_t(pool.n_slots), 1);
+            gpu::copy_async(pool.tables.slot_of, slot_of.data(), keys * sizeof(int32_t), init);
+            gpu::copy_async(pool.tables.owner, owner.data(), size_t(pool.n_slots) * sizeof(int32_t), init);
+            gpu::copy_async(pool.tables.usage, usage.data(), size_t(pool.n_slots) * sizeof(uint64_t), init);
+            init.sync();
+        } else {
+            gpu::memset_async(pool.tables.slot_of, 0xff, keys * sizeof(int32_t), init);
+            gpu::memset_async(pool.tables.owner, 0xff, size_t(pool.max_slots) * sizeof(int32_t), init);
+        }
         // Initialize *step = kPrefillUsage (1) so decode steps stamp >= 2, above demoted prefill fetches.
         gpu::copy_async(pool.tables.step, &init_step, sizeof(uint64_t), init);
         static_assert(sizeof(pool.n_slots) == sizeof(int32_t));
@@ -111,13 +133,25 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
             layer.pool = int(pi);
             layer.pool_layer = int(k);
             const auto lm = matrices(store.host_banks(plan.layers[k]));
+            std::array<void*, 4> layer_dst{};
             for (size_t i = 0; i < lm.size(); ++i) {
+                if (lm[i]->matrix_bytes == 0)
+                    continue;
                 if (lm[i]->data != nullptr)
                     layer.copies[size_t(layer.n_copies++)] = {lm[i]->data, slot_data[i], lm[i]->matrix_bytes};
+                if (vram_resident && populate_vram)
+                    layer_dst[i] = static_cast<std::byte*>(slot_data[i]) +
+                                   size_t(k) * size_t(pool.n_expert) * lm[i]->matrix_bytes;
             }
+            if (vram_resident && populate_vram)
+                upload_dsts.emplace_back(plan.layers[k], layer_dst);
         }
     }
     init.sync();
+    if (vram_resident && populate_vram) {
+        const CpuInfo fallback_cpu = upload_cpu ? *upload_cpu : detect_cpu();
+        AM_CHECK(store.upload_to_vram(device, upload_dsts, fallback_cpu, init.get()));
+    }
 
     // Ordered list of MoE layers and per-layer next pointer for N+1 streamed prefetch.
     for (int l = 0; l < store.layer_end(); ++l) {
@@ -132,7 +166,7 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, prefill_scratch_va_bytes, {device}));
         impl->prefill_scratch_vb.emplace(std::move(vb));
     }
-    if (max_prefill_tokens > 0 && stream_layer > 0) {
+    if (store.is_pinned() && max_prefill_tokens > 0 && stream_layer > 0) {
         const size_t double_bytes = checked_mul(size_t(2), stream_layer, "the streaming double buffer");
         AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, double_bytes, {device}));
         impl->stream_vb.emplace(std::move(vb));
@@ -204,9 +238,10 @@ Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, int device, int max_
 }
 
 Result<MoeExecutor> MoeExecutor::create(ExpertStore& store, gpu::ChunkPool& pool, int max_decode_tokens,
-                                        size_t max_cache_bytes, size_t initial_cache_bytes, int max_prefill_tokens) {
+                                        size_t max_cache_bytes, size_t initial_cache_bytes, int max_prefill_tokens,
+                                        const CpuInfo* upload_cpu, bool populate_vram) {
     AM_TRY(auto impl, Impl::create(store, std::nullopt, &pool, max_decode_tokens, max_cache_bytes, initial_cache_bytes,
-                                   max_prefill_tokens));
+                                   max_prefill_tokens, upload_cpu, populate_vram));
     return MoeExecutor(std::move(impl));
 }
 
@@ -331,6 +366,8 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
     }
     if (!any_change)
         return {};
+    if (!impl_->store->is_pinned())
+        return make_error("MoeExecutor::resize: cannot resize VRAM-resident experts without a pinned ExpertStore");
 
     const size_t dst_chunks = chunks_for_slots(impl_->plans, new_slots, impl_->chunk_bytes);
     if (dst_chunks > cur_chunks && dst_chunks - cur_chunks > impl_->chunk_pool->free_chunks())

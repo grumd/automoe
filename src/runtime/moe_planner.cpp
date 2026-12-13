@@ -19,7 +19,7 @@ std::vector<PoolPlan> plan_pools(const ExpertStore& store) {
         const auto m = matrices(b);
         for (size_t i = 0; i < m.size(); ++i) {
             p.shapes[i] = shape_of(*m[i]);
-            if (m[i]->data == nullptr)
+            if (m[i]->matrix_bytes == 0)
                 continue;
             p.slot_bytes += m[i]->matrix_bytes;
             p.layout += std::format("{}{}", p.layout.empty() ? "" : "/", quant_info(m[i]->type)->name);
@@ -140,7 +140,7 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
                 std::max(max_routed_bytes, checked_mul(n_rows, size_t(b.down.n_out) * sizeof(float), "routed_buf"));
             max_routes = std::max(max_routes, n_rows);
             for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
-                if (v->data != nullptr)
+                if (v->matrix_bytes > 0)
                     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(
                                                       v->type, v->n_in, n_slots, plan.n_expert, max_tokens, b.top_k));
             }

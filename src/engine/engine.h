@@ -109,6 +109,9 @@ struct EngineOptions {
     int cpu_threads = 0;                                    // --debug cpu-threads=N: 0 = auto (physical cores - 1)
     double probe_min_h2d_s = 0.4; // H2D probe minimum duration (tests may pass 0.0 for fast startup)
     bool prefix_cache = true;            // --debug prefix-cache=off: no prefix matching or inserting, for A/B
+    // --prefix-cache-ram-mib N|auto: cap for cached session history in pinned RAM (default 8192 MiB; nullopt = auto,
+    // uses all remaining RAM within keep_free_ram_bytes; 0 = VRAM-only). Always clamped by keep_free_ram_bytes.
+    std::optional<uint64_t> prefix_cache_ram_bytes = uint64_t(8192) << 20;
     int older_snapshot_spacing = 8192;   // older snapshots in RAM are this many tokens apart (tests lower it)
     uint64_t max_pool_bytes = 0;         // caps the elastic VRAM pool (tests: pressure on a tiny model); 0 = no cap
     bool spec_mtp = false;     // --spec mtp: MTP draft tokens (inline nextn block); needs a checkpoint that has one

@@ -976,3 +976,58 @@ TEST_CASE("tuner: probe_host measures H2D and CPU bandwidth on the host") {
     CHECK(hp.physical_cores >= 1);
     CHECK(hp.mean_expert_bytes > 0);
 }
+
+TEST_CASE("MoeExecutor: VRAM-resident ExpertStore::describe uses 0 pinned RAM and matches pinned load bit-exact") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const CpuInfo cpu = detect_cpu();
+
+    constexpr int n_expert = 16;
+    constexpr int top_k = 4;
+    constexpr int64_t n_embd = 512;
+    constexpr int64_t n_ff = 256;
+    constexpr int max_tokens = 32;
+
+    Banks banks(12);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 300);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 310);
+    banks.fused_from(2, banks.descs[0]);
+
+    ExpertStore pinned = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget()));
+    ExpertStore vram_only = must(ExpertStore::describe(banks.descs));
+    CHECK(pinned.is_pinned());
+    CHECK(pinned.pinned_bytes() == pinned.bytes());
+    CHECK_FALSE(vram_only.is_pinned());
+    CHECK(vram_only.pinned_bytes() == 0);
+    CHECK(vram_only.bytes() == pinned.bytes());
+
+    const size_t gran = must(gpu::list_devices())[0].vram_granularity;
+    const size_t full_chunks = MoeExecutor::cache_chunks_for(vram_only, size_t(1) << 44, gran);
+    gpu::ChunkPool pool_vram = must(gpu::ChunkPool::create(0, (full_chunks + 4) * gran));
+    gpu::ChunkPool pool_pin = must(gpu::ChunkPool::create(0, (full_chunks + 4) * gran));
+
+    MoeExecutor exec_vram =
+        must(MoeExecutor::create(vram_only, pool_vram, max_tokens, size_t(1) << 44, size_t(1) << 44, 0, &cpu, true));
+    MoeExecutor exec_pin =
+        must(MoeExecutor::create(pinned, pool_pin, max_tokens, size_t(1) << 44, size_t(1) << 44, 0));
+    CHECK(exec_vram.cache_bytes() == exec_pin.cache_bytes());
+    // Shrinking a VRAM-resident cache must be rejected (no host backing store).
+    CHECK_FALSE(exec_vram.resize(MoeExecutor::cache_floor_bytes(vram_only), stream.get()).ok());
+
+    DeviceInputs in = device_inputs(max_tokens, top_k, n_embd);
+    std::mt19937 rng(77);
+    uint64_t seed = 500;
+    for (int64_t T : {int64_t(1), int64_t(8), int64_t(32)}) {
+        for (int layer : {0, 1, 2}) {
+            std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            const auto got = run(exec_vram, layer, in, T, /*shared=*/true, n_embd, stream);
+            const auto ref = run(exec_pin, layer, in, T, /*shared=*/true, n_embd, stream);
+            CHECK(same_bits(got, ref));
+        }
+    }
+    const MoeCacheStats st = exec_vram.stats(stream.get());
+    for (int layer : {0, 1, 2})
+        CHECK(st.layers[size_t(layer)].misses == 0);
+}

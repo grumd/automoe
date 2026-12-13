@@ -92,6 +92,88 @@ inline size_t state_layout_bytes(const StateLayout& layout) {
     return elems * sizeof(float);
 }
 
+// Inputs for deciding whether to place QSA K/V pages in pinned host RAM with a fixed VRAM block cache.
+struct KvTierDecisionInput {
+    KvRamOffload mode = KvRamOffload::Auto;
+    bool has_indexer = false;
+    bool auto_max_context = false;    // true when --max-context was not set explicitly
+    int64_t vram_after_dense = 0;     // per-rank VRAM left after dense weights and fixed startup buffers
+    uint64_t full_expert_bytes = 0;   // per-rank bytes to keep all experts (or capped cache) in VRAM; 0 for dense
+    uint64_t fixed_vram_reserve = 0;  // per-rank non-KV/non-expert overhead (states + workspace + graphs)
+    uint64_t full_kv_bytes = 0;       // per-rank full VRAM KV bytes for the advertised est_max_context
+    uint64_t tier_kv_vram_bytes = 0;  // per-rank VRAM bytes with KV tier (idx pages + fixed tier cache slab)
+    uint64_t tier_host_ram_bytes = 0; // total pinned host RAM for KV across all ranks at est_max_context
+    uint64_t min_kv_ram_to_beat_vram = 0; // in auto max_context, host KV RAM needed to exceed VRAM-only max_context
+    uint64_t avail_ram_bytes = 0;         // available host RAM after experts (or before experts if VRAM-resident)
+    uint64_t auto_ram_headroom = 4ull << 30;
+};
+
+// In auto mode, keep KV in VRAM only when full model (all experts + full KV at est_max_context) fits in VRAM,
+// or when tiering would not save VRAM, or when host RAM lacks headroom for the pinned KV buffer.
+inline bool should_enable_kv_tier(const KvTierDecisionInput& in) {
+    if (in.mode == KvRamOffload::On)
+        return true;
+    if (in.mode == KvRamOffload::Off || !in.has_indexer)
+        return false;
+    if (in.full_kv_bytes <= in.tier_kv_vram_bytes)
+        return false;
+    bool fits_full_in_vram = false;
+    if (in.vram_after_dense >= 0) {
+        const uint64_t avail = uint64_t(in.vram_after_dense);
+        if (in.fixed_vram_reserve <= avail && in.full_expert_bytes <= avail - in.fixed_vram_reserve &&
+            in.full_kv_bytes <= avail - in.fixed_vram_reserve - in.full_expert_bytes) {
+            fits_full_in_vram = true;
+        }
+    }
+    if (fits_full_in_vram)
+        return false;
+    if (in.avail_ram_bytes < in.auto_ram_headroom)
+        return false;
+    const uint64_t ram_for_kv = in.avail_ram_bytes - in.auto_ram_headroom;
+    if (ram_for_kv >= in.tier_host_ram_bytes)
+        return true;
+    return in.auto_max_context && in.min_kv_ram_to_beat_vram > 0 && ram_for_kv > in.min_kv_ram_to_beat_vram;
+}
+
+// Inputs for deciding whether all routed experts can live permanently in VRAM (0 GiB pinned host RAM).
+struct ExpertPlacementInput {
+    bool has_moe = false;
+    bool force_host_store = false;         // explicit CPU offload debug flags or cache/pool caps
+    int64_t vram_after_dense = 0;          // per-rank VRAM left after dense weights and fixed startup buffers
+    uint64_t full_expert_bytes = 0;        // per-rank VRAM bytes for 100% expert residency
+    uint64_t fixed_vram_reserve = 0;       // per-rank states + workspace + graphs
+    uint64_t min_prefill_vram = 0;         // per-rank workspace for a minimal routed prefill chunk
+    uint64_t kv_vram_at_max = 0;           // per-rank KV VRAM at est_max_context (full KV or tiered idx + slab)
+    uint64_t min_kv_vram = 0;              // per-rank minimal KV VRAM (1 page, plus tier slab if tiered)
+    uint64_t total_expert_ram = 0;         // total pinned host RAM for ExpertStore across all ranks
+    uint64_t avail_ram_before_experts = 0; // min(ram_budget, available_ram_bytes())
+};
+
+// Keep experts VRAM-only (0 pinned host RAM, non-evictable) when:
+// 1. 100% of experts + max-context KV + min prefill fits in VRAM (saves tens of GiB of RAM for free), OR
+// 2. Host RAM cannot pin ExpertStore, but 100% of experts + minimal KV + min prefill fits in VRAM (so auto
+//    max_context shrinks gracefully instead of failing startup).
+inline bool should_use_vram_resident_experts(const ExpertPlacementInput& in) {
+    if (!in.has_moe || in.force_host_store || in.full_expert_bytes == 0 || in.vram_after_dense < 0)
+        return false;
+    const uint64_t avail = uint64_t(in.vram_after_dense);
+    const auto fits = [&](uint64_t kv_bytes) {
+        if (in.fixed_vram_reserve > avail)
+            return false;
+        const uint64_t rem1 = avail - in.fixed_vram_reserve;
+        if (in.full_expert_bytes > rem1)
+            return false;
+        const uint64_t rem2 = rem1 - in.full_expert_bytes;
+        if (in.min_prefill_vram > rem2)
+            return false;
+        return kv_bytes <= rem2 - in.min_prefill_vram;
+    };
+    if (fits(in.kv_vram_at_max))
+        return true;
+    const bool fits_ram = in.avail_ram_before_experts >= in.total_expert_ram;
+    return !fits_ram && fits(in.min_kv_vram);
+}
+
 // Proposal candidate rows carried from the draft step into the verify kernel (both device and pinned upload staging).
 inline size_t spec_candidate_bytes(int verify_max_w) {
     if (verify_max_w <= 1)

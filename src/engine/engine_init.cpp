@@ -131,10 +131,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         m.ranks[r].model = std::move(loaded);
         const auto& moe_layers = m.ranks[r].model->spec().moe_layers;
         if (!moe_layers.empty()) {
-            AM_TRY(ExpertStore store, ExpertStore::load(moe_layers, cpu, ram_left, int(r), tp_size));
-            const uint64_t sb = store.bytes();
-            plan.ram_pinned += sb;
-            ram_left = ram_left > sb ? ram_left - sb : 0;
+            AM_TRY(ExpertStore store, ExpertStore::describe(moe_layers, int(r), tp_size));
             m.ranks[r].store.emplace(std::move(store));
         }
     }
@@ -225,37 +222,112 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (full_kv_page_bytes == 0 || (kvg.idx_dim > 0 && idx_kv_page_bytes == 0) || host_kv_page_bytes == 0)
         return make_error("Engine::create: invalid KV geometry");
     const size_t state_bytes = state_layout_bytes(sp.state);
-    plan.cache_floor = has_moe ? MoeExecutor::cache_floor_bytes(*m.r0().store) : 0;
-    const size_t floor_chunks = has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, plan.cache_floor, unit) : 0;
+    const size_t min_cache_floor = has_moe ? MoeExecutor::cache_floor_bytes(*m.r0().store) : 0;
+    const size_t min_floor_chunks = has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, min_cache_floor, unit) : 0;
     const size_t max_cache_req = o.cache_bytes > 0 ? o.cache_bytes : size_t(1) << 44;
-    if (has_moe && o.cache_bytes > 0 && o.cache_bytes < plan.cache_floor)
+    if (has_moe && o.cache_bytes > 0 && o.cache_bytes < min_cache_floor)
         return make_error("--debug cache-mib {}: below the expert cache floor ({:.0f} MiB)", o.cache_bytes >> 20,
-                          mib(int64_t(plan.cache_floor)));
-    if (floor_chunks == SIZE_MAX)
+                          mib(int64_t(min_cache_floor)));
+    if (min_floor_chunks == SIZE_MAX)
+        return make_error("Engine::create: failed to size MoeExecutor");
+    const size_t full_expert_chunks = has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, max_cache_req, unit) : 0;
+    if (full_expert_chunks == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
 
-    // Decide KV RAM tier: in auto mode, enable only when full VRAM KV cannot fit the target context
-    // (explicit --max-context, or 256k tokens in auto mode) alongside the expert cache floor and fixed overhead.
+    // Decide expert placement (VRAM-resident vs. RAM-backed) and KV RAM tier before pinning ExpertStore.
     if (m.use_dflash)
         AM_CHECK(m.init_dflash_model(o.max_seqs));
-    constexpr int kKvTierCacheBlocks = 4096; // 16,384 tokens/layer in fixed VRAM block cache
+    constexpr int kKvTierCacheBlocks = 8192; // 32,768 tokens/layer in fixed VRAM block cache (also 640 MiB prefill stage)
     const int64_t left_after_dense = engine_budget - used();
-    AM_TRY(const uint64_t avail_ram_now, available_ram_bytes());
-    const uint64_t ram_for_kv_and_prefix = std::min(ram_left, avail_ram_now);
-    const int target_vram_kv_pages = o.max_context > 0 ? est_max_pages : std::min(est_max_pages, 262144 / kPageTokens);
-    const uint64_t target_vram_kv_bytes = uint64_t(target_vram_kv_pages) * full_kv_page_bytes;
-    const uint64_t vram_kv_reserve = plan.cache_floor + uint64_t(2) * state_bytes + (512ull << 20);
-    const bool vram_tight_for_kv = int64_t(target_vram_kv_bytes + vram_kv_reserve) > left_after_dense;
+    AM_TRY(const uint64_t avail_ram_before_experts_now, available_ram_bytes());
+    const uint64_t avail_ram_before_experts = std::min(ram_left, avail_ram_before_experts_now);
+    const uint64_t full_expert_vram_bytes = has_moe ? uint64_t(full_expert_chunks) * uint64_t(unit) : 0;
+    const uint64_t total_expert_ram = has_moe ? uint64_t(m.r0().store->bytes()) * uint64_t(tp_size) : 0;
+    const uint64_t full_kv_bytes = uint64_t(est_max_pages) * full_kv_page_bytes;
+    const uint64_t tier_slab_est =
+        kvg.has_indexer() ? KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks) : 0;
+    const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * idx_kv_page_bytes + tier_slab_est;
+    const uint64_t fixed_vram_reserve = uint64_t(2) * state_bytes + (1024ull << 20);
     const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
     const uint64_t auto_ram_headroom = 4ull << 30;
-    bool use_kv_tier = false;
-    if (o.kv_ram_offload == KvRamOffload::On) {
-        use_kv_tier = true;
-    } else if (o.kv_ram_offload == KvRamOffload::Auto) {
-        use_kv_tier = vram_tight_for_kv && ram_for_kv_and_prefix >= min_tier_ram + auto_ram_headroom;
+    const int min_pf_tok = std::min({plan.max_chunk, est_max_context, 1024});
+    const size_t min_pf_model_chunks =
+        min_pf_tok > m.verify_max_w
+            ? m.r0().model->prefill_chunks_for(m.prefill_limits(min_pf_tok, est_max_context), unit)
+            : 0;
+    const size_t min_pf_moe_chunks =
+        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, m.verify_max_w, min_pf_tok, max_cache_req,
+                                                  /*need_stream_buf=*/false, unit)
+                : 0;
+    const size_t min_prefill_chunks = (min_pf_model_chunks == SIZE_MAX || min_pf_moe_chunks == SIZE_MAX)
+                                          ? 0
+                                          : min_pf_model_chunks + min_pf_moe_chunks;
+    const uint64_t min_prefill_vram = uint64_t(min_prefill_chunks) * uint64_t(unit);
+
+    const auto make_kv_tier_input = [&](uint64_t avail_ram, uint64_t expert_floor_vram) {
+        uint64_t min_ram_to_beat_vram = 0;
+        if (o.max_context == 0 && left_after_dense > 0) {
+            const uint64_t used_vram = fixed_vram_reserve + expert_floor_vram + min_prefill_vram;
+            if (uint64_t(left_after_dense) > used_vram) {
+                const uint64_t vram_only_pages = (uint64_t(left_after_dense) - used_vram) / full_kv_page_bytes;
+                min_ram_to_beat_vram = vram_only_pages * host_kv_page_bytes * uint64_t(tp_size);
+            }
+        }
+        return KvTierDecisionInput{
+            .mode = o.kv_ram_offload,
+            .has_indexer = kvg.has_indexer(),
+            .auto_max_context = (o.max_context == 0),
+            .vram_after_dense = left_after_dense,
+            .full_expert_bytes = full_expert_vram_bytes,
+            .fixed_vram_reserve = fixed_vram_reserve,
+            .full_kv_bytes = full_kv_bytes,
+            .tier_kv_vram_bytes = tier_kv_vram_bytes,
+            .tier_host_ram_bytes = min_tier_ram,
+            .min_kv_ram_to_beat_vram = min_ram_to_beat_vram,
+            .avail_ram_bytes = avail_ram,
+            .auto_ram_headroom = auto_ram_headroom,
+        };
+    };
+
+    const bool cpu_force_pool = (o.decode_fetch_share && *o.decode_fetch_share >= 0.0f) ||
+                                (o.routed_fetch_share && *o.routed_fetch_share >= 0.0f);
+    const bool force_host_store = cpu_force_pool || o.cache_bytes > 0 || o.max_pool_bytes > 0 ||
+                                  o.stream_cutoff.has_value();
+    const bool kv_tier_if_vram_experts =
+        should_enable_kv_tier(make_kv_tier_input(avail_ram_before_experts, full_expert_vram_bytes));
+    const bool vram_resident_experts = should_use_vram_resident_experts(ExpertPlacementInput{
+        .has_moe = has_moe,
+        .force_host_store = force_host_store,
+        .vram_after_dense = left_after_dense,
+        .full_expert_bytes = full_expert_vram_bytes,
+        .fixed_vram_reserve = fixed_vram_reserve,
+        .min_prefill_vram = min_prefill_vram,
+        .kv_vram_at_max = kv_tier_if_vram_experts ? tier_kv_vram_bytes : full_kv_bytes,
+        .min_kv_vram = kv_tier_if_vram_experts ? (idx_kv_page_bytes + tier_slab_est) : full_kv_page_bytes,
+        .total_expert_ram = total_expert_ram,
+        .avail_ram_before_experts = avail_ram_before_experts,
+    });
+
+    if (has_moe && !vram_resident_experts) {
+        for (size_t r = 0; r < devs.size(); ++r) {
+            AM_CHECK(m.ranks[r].store->pin(cpu, ram_left));
+            const uint64_t sb = m.ranks[r].store->pinned_bytes();
+            plan.ram_pinned += sb;
+            ram_left = ram_left > sb ? ram_left - sb : 0;
+        }
     }
+
+    AM_TRY(const uint64_t avail_ram_now, available_ram_bytes());
+    const uint64_t ram_for_kv_and_prefix = std::min(ram_left, avail_ram_now);
+    const bool use_kv_tier =
+        vram_resident_experts
+            ? kv_tier_if_vram_experts
+            : should_enable_kv_tier(make_kv_tier_input(ram_for_kv_and_prefix, uint64_t(min_floor_chunks) * unit));
+
+    plan.cache_floor = min_cache_floor;
+    const size_t floor_chunks = vram_resident_experts ? full_expert_chunks : min_floor_chunks;
     const size_t kv_page_bytes = use_kv_tier ? idx_kv_page_bytes : full_kv_page_bytes;
-    const size_t tier_vram_est = use_kv_tier ? KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks) : 0;
+    const size_t tier_vram_est = use_kv_tier ? size_t(tier_slab_est) : 0;
 
     // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
     // step buffers) fits the VRAM budget.
@@ -350,10 +422,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     // below, the pre-warmup estimate of cache_fully_resident()). TP=1 and TP=2 only - this engine rejects
     // more than two GPUs above. An explicit --debug CPU share forces creation so the A/B switches stay
     // meaningful on a fully resident config.
-    const bool cpu_has_moe = has_moe && m.r0().store && m.r0().store->layer_end() > 0;
+    const bool cpu_has_moe = has_moe && !vram_resident_experts && m.r0().store && m.r0().store->layer_end() > 0;
     const int cpu_target_context = o.max_context > 0 ? est_max_context : std::min(est_max_context, 262144);
-    const bool cpu_force_pool = (o.decode_fetch_share && *o.decode_fetch_share >= 0.0f) ||
-                                (o.routed_fetch_share && *o.routed_fetch_share >= 0.0f);
     uint64_t cpu_max_store_bytes = 0;
     for (const Rank& rk : m.ranks)
         if (rk.store)
@@ -438,8 +508,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             log_warn("engine: CPU MoE offload disabled on all ranks ({})", cpu_pool_fail);
     }
     std::string cpu_pool_off_reason;
-    if (!cpu_has_moe)
+    if (!has_moe)
         cpu_pool_off_reason = "no MoE layers";
+    else if (vram_resident_experts)
+        cpu_pool_off_reason = "experts resident in VRAM";
     else if (!cpu_unsupported.empty())
         cpu_pool_off_reason = cpu_unsupported;
     else if (!cpu_pool_fail.empty())
@@ -452,17 +524,17 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     {
         const size_t warm_st_chunks = has_state ? ceil_div(size_t(cap) * state_bytes, unit) : 0;
         int warm_prefill = std::min({plan.max_chunk, est_max_context, 1024});
-        bool warm_stream = has_moe && warm_prefill > MoeExecutor::kDefaultStreamCutoff;
-        const size_t base_temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
+        bool warm_stream = has_moe && !vram_resident_experts && warm_prefill > MoeExecutor::kDefaultStreamCutoff;
+        const size_t base_temp_chunks = min_floor_chunks + warm_st_chunks + warm_kv_chunks;
         const size_t fixed_est =
             m.r0().model->step_bytes(m.decode_limits(cap, est_max_context)) + ple_iota_extra +
-            (has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, plan.cache_floor) : 0);
+            (has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, min_cache_floor) : 0);
         const int64_t avail_warm = std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_est));
         const auto warm_extra_chunks = [&](int t, bool st) -> size_t {
             const size_t mc =
                 t > decode_max_tok ? m.r0().model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
             const size_t ec =
-                has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, t, plan.cache_floor, st, unit)
+                has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, t, min_cache_floor, st, unit)
                         : 0;
             return (mc == SIZE_MAX || ec == SIZE_MAX) ? SIZE_MAX : mc + ec;
         };
@@ -487,8 +559,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                 rk.states.emplace(std::move(temp_st));
             }
             if (has_moe) {
-                AM_TRY(MoeExecutor temp_moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok,
-                                                                 plan.cache_floor, plan.cache_floor, warm_prefill));
+                AM_TRY(MoeExecutor temp_moe,
+                       MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok, min_cache_floor, min_cache_floor,
+                                           warm_prefill, /*upload_cpu=*/nullptr, /*populate_vram=*/false));
                 rk.moe.emplace(std::move(temp_moe));
                 rk.moe->set_stream_cutoff(o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff));
                 rk.moe->set_routed_use_cpu(false);
@@ -543,7 +616,9 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             : 0;
     const size_t max_pf_moe_chunks =
         has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, m.prefill_max_tokens, max_cache_req,
-                                                  m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff, unit)
+                                                  !vram_resident_experts &&
+                                                      m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff,
+                                                  unit)
                 : 0;
     const size_t max_pf_chunks = (max_pf_model_chunks == SIZE_MAX || max_pf_moe_chunks == SIZE_MAX)
                                      ? 0
@@ -599,7 +674,11 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     plan.elastic_pool = m.r0().chunk_pool->total_chunks() * m.r0().chunk_pool->chunk_bytes();
 
     // 7. Determine max_context (auto or explicit --max-context) within the elastic pool.
-    const size_t avail_kv_chunks = pool_chunks - floor_chunks - one_state_chunks;
+    const size_t pf_reserve_chunks = (vram_resident_experts && o.max_context == 0) ? min_prefill_chunks : 0;
+    const size_t avail_kv_chunks =
+        pool_chunks > floor_chunks + one_state_chunks + pf_reserve_chunks
+            ? pool_chunks - floor_chunks - one_state_chunks - pf_reserve_chunks
+            : (pool_chunks > floor_chunks + one_state_chunks ? pool_chunks - floor_chunks - one_state_chunks : 0);
     const int max_kv_pages_by_vram = int(std::min<uint64_t>(
         (uint64_t(avail_kv_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes), uint64_t(model_max_pages)));
     int max_pages = 0;
@@ -678,7 +757,10 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
     if (o.prefix_cache) {
         AM_TRY(const uint64_t available, available_ram_bytes());
-        plan.ram_tier = std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
+        const uint64_t ram_left_for_tier =
+            std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
+        plan.ram_tier =
+            o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
         const size_t page_bytes = use_kv_tier ? (idx_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
         const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
         const size_t block = std::max<size_t>(1, ceil_div(st_b, page_bytes)) * page_bytes;
@@ -694,7 +776,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
 
     if (has_moe) {
         const size_t free_for_cache = m.r0().chunk_pool->free_chunks();
-        if (MoeExecutor::cache_chunks_for(*m.r0().store, plan.cache_floor, unit) > free_for_cache)
+        if (floor_chunks > free_for_cache)
             return make_error("too little memory for the minimum configuration: expert cache floor ({:.2f} GiB) does "
                               "not fit in the {:.2f} GiB left in the elastic pool after initial KV and 1 state slot; "
                               "lower --keep-free-vram-mib",
@@ -707,6 +789,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
             (MoeExecutor::cache_chunks_for(*m.r0().store, mid, unit) <= free_for_cache ? init_cache_lo : init_cache_hi) =
                 mid;
         }
+        if (vram_resident_experts)
+            init_cache_lo = max_cache_req;
         if (o.cache_bytes > 0) {
             if (MoeExecutor::cache_chunks_for(*m.r0().store, o.cache_bytes, unit) > free_for_cache)
                 return make_error("--debug cache-mib {}: the expert cache must be between its floor {:.0f} MiB and the "
@@ -717,7 +801,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         for (size_t r = 0; r < m.ranks.size(); ++r) {
             Rank& rk = m.ranks[r];
             AM_TRY(MoeExecutor moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok, max_cache_req,
-                                                        init_cache_lo, m.prefill_max_tokens));
+                                                        init_cache_lo, m.prefill_max_tokens, &cpu,
+                                                        /*populate_vram=*/true));
             rk.moe.emplace(std::move(moe));
             if (m.cpu_pools[r])
                 AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
@@ -905,9 +990,11 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                  "RAM, >= {} tokens apart",
                  PrefixCache::kTurnEdgeMargin, mib(int64_t(has_state ? m.r0().states->bytes_per_slot() : 0)),
                  o.older_snapshot_spacing);
-        log_info("prefix cache: RAM tier {:.2f} GiB of {:.2f} GiB budget, {:.1f} MiB blocks pinned on first use",
-                 gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)),
-                 mib(int64_t(m.r0().host_tier->block_bytes())));
+        log_info("prefix cache: RAM tier {:.2f} GiB (cap {}, {:.2f} GiB budget), {:.1f} MiB blocks pinned on first use",
+                 gib(int64_t(plan.ram_tier)),
+                 o.prefix_cache_ram_bytes ? std::format("{:.2f} GiB", gib(int64_t(*o.prefix_cache_ram_bytes)))
+                                          : std::string("auto"),
+                 gib(int64_t(plan.ram_budget)), mib(int64_t(m.r0().host_tier->block_bytes())));
     } else {
         log_info("prefix cache: off (--debug prefix-cache=off)");
     }

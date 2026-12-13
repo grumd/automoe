@@ -243,7 +243,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), sc.slot_ids,
                                    impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
                                    use_cpu ? &split : nullptr);
-    kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
+    if (l.n_copies > 0)
+        kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
 
     if (gate_up.data != nullptr) {
         gate_up_mm(gate_up, ids, sc.gate_buf);
