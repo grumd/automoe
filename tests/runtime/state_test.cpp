@@ -411,15 +411,15 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 
     // Invalid creation arguments return errors.
     CHECK(!KvPool::create(0, KvGeometry{}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, 2, 128, 4, 0}, 0).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, 2, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
-    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, 2, 128, 4, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, 2, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, KvType::F16, 128, 4, 0}, 0).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, KvType::F16, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
+    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, KvType::F16, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, KvType::F16, 128, 4, 0}, 4).ok());
 
     // Overflowing dimensions return errors rather than wrapping.
     constexpr int kMaxInt = std::numeric_limits<int>::max();
-    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, 2, 128, 1, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, 2, 128, 4, 0}, 1000000).ok());
+    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, KvType::F16, 128, 1, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, KvType::F16, 128, 4, 0}, 1000000).ok());
 
     const KvGeometry geom{
         .n_attn_layers = 2,
@@ -442,15 +442,17 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
         CHECK((reinterpret_cast<uintptr_t>(pool.v_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.idx_raw_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.idx_pool_base(l)) & 255u) == 0);
-        CHECK(pool.v_base(l) > pool.k_base(l));
-        CHECK(pool.idx_raw_base(l) > pool.v_base(l));
+        CHECK(static_cast<const std::byte*>(pool.v_base(l)) > static_cast<const std::byte*>(pool.k_base(l)));
+        CHECK(reinterpret_cast<const std::byte*>(pool.idx_raw_base(l)) >
+              static_cast<const std::byte*>(pool.v_base(l)));
         CHECK(pool.idx_pool_base(l) > pool.idx_raw_base(l));
-        CHECK(pool.k_page_stride() == pool.v_page_stride());
-        CHECK(pool.k_page_stride() == pool.idx_raw_page_stride());
-        CHECK(pool.k_page_stride() == pool.idx_pool_page_stride());
+        CHECK(pool.k_page_stride_bytes() == pool.v_page_stride_bytes());
+        CHECK(pool.k_page_stride_bytes() == pool.idx_raw_page_stride() * int64_t(sizeof(uint16_t)));
+        CHECK(pool.k_page_stride_bytes() == pool.idx_pool_page_stride() * int64_t(sizeof(uint16_t)));
     }
-    CHECK(pool.k_base(1) > pool.idx_pool_base(0));
-    CHECK(pool.k_base(0) + pool.k_page_stride() > pool.idx_pool_base(1));
+    CHECK(static_cast<const std::byte*>(pool.k_base(1)) > reinterpret_cast<const std::byte*>(pool.idx_pool_base(0)));
+    CHECK(static_cast<const std::byte*>(pool.k_base(0)) + pool.k_page_stride_bytes() >
+          reinterpret_cast<const std::byte*>(pool.idx_pool_base(1)));
 
     // Allocate until exhausted, release and re-allocate.
     std::vector<int> pages;
@@ -511,9 +513,9 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 
     kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik.data()),
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
-                           max_pages_per_seq, pool.k_base(1), pool.k_page_stride(), pool.v_base(1),
-                           pool.v_page_stride(), pool.idx_raw_base(1), pool.idx_raw_page_stride(), T, geom.page_tokens,
-                           geom.n_kv_heads, geom.head_dim, geom.idx_dim, stream.get());
+                           max_pages_per_seq, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
+                           pool.v_page_stride_bytes(), pool.idx_raw_base(1), pool.idx_raw_page_stride(), T,
+                           geom.page_tokens, geom.n_kv_heads, geom.head_dim, geom.idx_dim, stream.get());
     kernels::qsa_pool_keys(pool.idx_raw_base(1), pool.idx_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                            max_pages_per_seq, pool.idx_pool_base(1), pool.idx_pool_page_stride(), T, geom.page_tokens,
@@ -523,8 +525,8 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
                                 max_pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, 32,
                                 geom.page_tokens, 2, geom.idx_dim, geom.compress_ratio, top_k,
                                 {d_ws.data(), idx_ws_bytes}, stream.get());
-    kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(1), pool.k_page_stride(), pool.v_base(1),
-                               pool.v_page_stride(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
+    kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
+                               pool.v_page_stride_bytes(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
                                as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()), max_pages_per_seq,
                                as<float>(d_out.data()), T, n_sel_max, geom.page_tokens, 4, geom.n_kv_heads,
                                geom.head_dim, 0.0f, {d_ws.data(), att_ws_bytes}, stream.get());
@@ -647,9 +649,9 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         CHECK(kv.n_pages() == 4);
         CHECK(kv.max_pages() == 128);
         CHECK(kv.used_pages() == 0);
-        const uint16_t* k0 = kv.k_base(0);
-        const uint16_t* v1 = kv.v_base(1);
-        const int64_t stride = kv.k_page_stride();
+        const void* k0 = kv.k_base(0);
+        const void* v1 = kv.v_base(1);
+        const int64_t stride = kv.k_page_stride_bytes();
 
         // Allocate page 0, write a pattern to it.
         const int p0 = kv.allocate();
@@ -658,7 +660,8 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         std::vector<uint16_t> pat(256);
         for (size_t i = 0; i < pat.size(); ++i)
             pat[i] = uint16_t(0x1000 + i);
-        gpu::copy_async(kv.k_base(0) + int64_t(p0) * stride, pat.data(), pat.size() * sizeof(uint16_t), stream);
+        gpu::copy_async(static_cast<std::byte*>(kv.k_base(0)) + int64_t(p0) * stride, pat.data(),
+                        pat.size() * sizeof(uint16_t), stream);
         stream.sync();
 
         // Grow to 64 pages: base pointers and strides stay fixed, more chunks mapped, live data preserved.
@@ -667,7 +670,7 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         CHECK(kv.n_pages() == 64);
         CHECK(kv.k_base(0) == k0);
         CHECK(kv.v_base(1) == v1);
-        CHECK(kv.k_page_stride() == stride);
+        CHECK(kv.k_page_stride_bytes() == stride);
         CHECK(kv.mapped_bytes() > mapped_before);
 
         // Allocate up to a high page (> 4) so shrinking across it must fail without mutating.
@@ -688,7 +691,8 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
         CHECK(kv.k_base(0) == k0);
 
         std::vector<uint16_t> got(pat.size());
-        gpu::copy_async(got.data(), kv.k_base(0) + int64_t(p0) * stride, got.size() * sizeof(uint16_t), stream);
+        gpu::copy_async(got.data(), static_cast<const std::byte*>(kv.k_base(0)) + int64_t(p0) * stride,
+                        got.size() * sizeof(uint16_t), stream);
         stream.sync();
         CHECK(got == pat);
 
@@ -972,17 +976,18 @@ TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") 
     gpu::set_device(0);
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // Invalid kv_elem_bytes or mismatched compress_ratio/idx_dim fail.
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 1, 0, 0, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 2, 0, 4, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, 2, 64, 0, 0}, 4).ok());
+    // Invalid kv_type, head_dim not multiple of 32 for Q8_0, or mismatched compress_ratio/idx_dim fail.
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, static_cast<KvType>(99), 0, 0, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 48, KvType::Q8_0, 0, 0, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, KvType::F16, 0, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, KvType::F16, 64, 0, 0}, 4).ok());
 
     const KvGeometry geom{
         .n_attn_layers = 2,
         .page_tokens = 64,
         .n_kv_heads = 2,
         .head_dim = 128,
-        .kv_elem_bytes = 2,
+        .kv_type = KvType::F16,
         .idx_dim = 0,
         .compress_ratio = 0,
     };
@@ -1008,15 +1013,15 @@ TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") 
         k_pat[i] = uint16_t(0x2000 + i);
         v_pat[i] = uint16_t(0x3000 + i);
     }
-    gpu::copy_async(kv.k_base(1) + int64_t(p0) * kv.k_page_stride(), k_pat.data(), k_pat.size() * sizeof(uint16_t),
-                    stream);
-    gpu::copy_async(kv.v_base(1) + int64_t(p0) * kv.v_page_stride(), v_pat.data(), v_pat.size() * sizeof(uint16_t),
-                    stream);
+    gpu::copy_async(static_cast<std::byte*>(kv.k_base(1)) + int64_t(p0) * kv.k_page_stride_bytes(), k_pat.data(),
+                    k_pat.size() * sizeof(uint16_t), stream);
+    gpu::copy_async(static_cast<std::byte*>(kv.v_base(1)) + int64_t(p0) * kv.v_page_stride_bytes(), v_pat.data(),
+                    v_pat.size() * sizeof(uint16_t), stream);
     std::vector<uint16_t> k_got(k_pat.size()), v_got(v_pat.size());
-    gpu::copy_async(k_got.data(), kv.k_base(1) + int64_t(p0) * kv.k_page_stride(), k_got.size() * sizeof(uint16_t),
-                    stream);
-    gpu::copy_async(v_got.data(), kv.v_base(1) + int64_t(p0) * kv.v_page_stride(), v_got.size() * sizeof(uint16_t),
-                    stream);
+    gpu::copy_async(k_got.data(), static_cast<const std::byte*>(kv.k_base(1)) + int64_t(p0) * kv.k_page_stride_bytes(),
+                    k_got.size() * sizeof(uint16_t), stream);
+    gpu::copy_async(v_got.data(), static_cast<const std::byte*>(kv.v_base(1)) + int64_t(p0) * kv.v_page_stride_bytes(),
+                    v_got.size() * sizeof(uint16_t), stream);
     stream.sync();
     CHECK(k_got == k_pat);
     CHECK(v_got == v_pat);
@@ -1049,4 +1054,92 @@ TEST_CASE("StateSlots and VerifyScratch support empty StateLayout as a 0-byte no
     CHECK(slots.n_slots() == 2);
     CHECK(slots.mapped_bytes() == 0);
     stream.sync();
+}
+
+TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRAM cache") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const KvGeometry f16_geom{
+        .n_attn_layers = 2,
+        .page_tokens = 64,
+        .n_kv_heads = 2,
+        .head_dim = 256,
+        .kv_type = KvType::F16,
+        .idx_dim = 128,
+        .compress_ratio = 4,
+    };
+    KvGeometry q8_geom = f16_geom;
+    q8_geom.kv_type = KvType::Q8_0;
+
+    // Q8_0 K/V page size is ~53% of F16 (272 B vs 512 B per row), while indexer stays F16.
+    CHECK(KvPool::kv_page_stride_bytes(q8_geom) < KvPool::kv_page_stride_bytes(f16_geom));
+    CHECK(KvPool::idx_page_stride_bytes(q8_geom) == KvPool::idx_page_stride_bytes(f16_geom));
+    CHECK(KvPool::page_stride_bytes(q8_geom) < KvPool::page_stride_bytes(f16_geom));
+    CHECK(KvPool::tier_vram_bytes_for(q8_geom, 16, 64) < KvPool::tier_vram_bytes_for(f16_geom, 16, 64));
+
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    KvPool kv = must(KvPool::create(chunks, q8_geom, /*max_pages=*/32, /*initial_pages=*/4));
+    CHECK(kv.geometry() == q8_geom);
+    for (int l = 0; l < 2; ++l) {
+        CHECK((reinterpret_cast<uintptr_t>(kv.k_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(kv.v_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(kv.idx_raw_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(kv.idx_pool_base(l)) & 255u) == 0);
+    }
+    CHECK((kv.k_page_stride_bytes() & 255) == 0);
+    CHECK(kv.k_page_stride_bytes() == kv.v_page_stride_bytes());
+
+    // Resize preserves Q8_0 data, and host tier copy round-trips it cleanly.
+    const int p0 = kv.allocate();
+    REQUIRE(p0 == 0);
+    std::vector<uint8_t> pat(544);
+    for (size_t i = 0; i < pat.size(); ++i)
+        pat[i] = uint8_t((i * 37 + 11) & 0xFFu);
+    gpu::copy_async(kv.k_base(0), pat.data(), pat.size(), stream);
+    stream.sync();
+
+    must(kv.resize(16));
+    CHECK(kv.n_pages() == 16);
+    HostTier host_tier(size_t(16) << 20, size_t(2) << 20);
+    kv.attach_host(host_tier);
+    const int hp = kv.allocate_host();
+    REQUIRE(hp >= 0);
+    const int32_t vp_arr[1] = {int32_t(p0)};
+    const int32_t hp_arr[1] = {int32_t(hp)};
+    kv.copy_to_host(vp_arr, hp_arr, stream);
+    gpu::memset_async(kv.k_base(0), 0, pat.size(), stream);
+    kv.copy_to_vram(hp_arr, vp_arr, stream);
+    std::vector<uint8_t> got(pat.size());
+    gpu::copy_async(got.data(), kv.k_base(0), got.size(), stream);
+    stream.sync();
+    CHECK(got == pat);
+    kv.release_host(hp);
+    kv.release(p0);
+    must(kv.resize(0));
+
+    // Tiered Q8_0 KvPool: resolve & stage work end-to-end with Q8_0 row bytes.
+    KvPool tiered = must(KvPool::create_tiered(chunks, q8_geom, /*max_pages=*/8, /*initial_pages=*/2,
+                                               /*cache_blocks_per_layer=*/16));
+    CHECK(tiered.is_tiered());
+    CHECK(tiered.tier_stage_capacity_pages() >= 1);
+    const int tp = tiered.allocate();
+    REQUIRE(tp == 0);
+    gpu::copy_async(tiered.k_base(0), pat.data(), pat.size(), stream);
+    stream.sync();
+
+    const std::vector<int32_t> pt{0};
+    const std::vector<int32_t> sel{0, 1, 2, 3};
+    auto d_pt = upload(pt, stream);
+    auto d_sel = upload(sel, stream);
+    auto d_sel_out = must(gpu::DeviceBuffer::create(0, sel.size() * sizeof(int32_t)));
+    tiered.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                        as<int32_t>(d_sel_out.data()), 1, 4, stream.get());
+    tiered.tier_stage_layer(0, 1, stream.get());
+    std::vector<uint8_t> staged_k(pat.size());
+    gpu::copy_async(staged_k.data(), tiered.tier_stage_k(), staged_k.size(), stream);
+    stream.sync();
+    CHECK(staged_k == pat);
+    tiered.release(tp);
 }

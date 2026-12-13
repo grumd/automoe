@@ -82,9 +82,9 @@ struct Qwen4Config {
 
     int ple_n_heads() const { return (ple_ngram - 1) * ple_heads_per_ngram; }
 
-    // KV rows of the trunk's QSA layers (plus the MTP QSA layer when include_mtp && has_mtp) at F16.
+    // KV rows of the trunk's QSA layers (plus the MTP QSA layer when include_mtp && has_mtp) in `kv_type`.
     // page_tokens must be a multiple of index_compress_ratio.
-    KvGeometry kv_geometry(int page_tokens, bool include_mtp = false) const;
+    KvGeometry kv_geometry(int page_tokens, bool include_mtp = false, KvType kv_type = KvType::F16) const;
     // Recurrent state of one sequence at fp32: per GDN layer the delta-rule state and the conv history,
     // plus the PLE conv history of each PLE layer.
     static constexpr int kRegionGdnState = 0;

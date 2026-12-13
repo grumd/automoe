@@ -26,7 +26,7 @@ void copy_tiled_rows(std::byte* dst, const std::byte* src, uint64_t row_b, int64
 } // namespace
 
 Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int tp_size, bool load_mtp,
-                          int page_tokens) {
+                          int page_tokens, KvType kv_type) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("Qwen4::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     auto impl = std::make_unique<Impl>();
@@ -308,7 +308,7 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     sp.page_tokens = page_tokens;
     sp.prev_token_window = n_ple > 0 ? lc.ple_ngram - 1 : 0;
     sp.multimodal_positions = true;
-    sp.kv = lc.kv_geometry(page_tokens, impl->weights.has_mtp);
+    sp.kv = lc.kv_geometry(page_tokens, impl->weights.has_mtp, kv_type);
     sp.state = lc.state_layout();
     sp.moe_layers = impl->weights.moe;
     sp.sampling_defaults = sampling_defaults_from_gguf(model);

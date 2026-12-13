@@ -297,6 +297,7 @@ int main(int argc, char** argv) {
     int chunk_size = 4096;
     int device = 0;
     size_t cache_mib = 0;
+    am::KvType kv_type = am::KvType::F16;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -329,6 +330,16 @@ int main(int argc, char** argv) {
             device = std::stoi(need("--device"));
         } else if (a == "--cache-mib") {
             cache_mib = std::stoull(need("--cache-mib"));
+        } else if (a == "--kv-cache-type") {
+            const std::string t = need("--kv-cache-type");
+            if (t == "f16") {
+                kv_type = am::KvType::F16;
+            } else if (t == "q8_0") {
+                kv_type = am::KvType::Q8_0;
+            } else {
+                std::fprintf(stderr, "error: --kv-cache-type %s: expected f16 or q8_0\n", t.c_str());
+                return 1;
+            }
         } else {
             std::fprintf(stderr, "error: unknown flag %s\n", a.c_str());
             return 1;
@@ -423,7 +434,7 @@ int main(int argc, char** argv) {
 
     constexpr int kPageTokens = 64;
     const int n_pages = int((max_seq_len + kPageTokens - 1) / kPageTokens);
-    auto kv_r = am::KvPool::create(device, c.kv_geometry(kPageTokens), n_pages);
+    auto kv_r = am::KvPool::create(device, c.kv_geometry(kPageTokens, false, kv_type), n_pages);
     if (!kv_r) {
         std::fprintf(stderr, "error: KvPool::create: %s\n", kv_r.error().message.c_str());
         return 1;
@@ -698,6 +709,7 @@ int main(int argc, char** argv) {
             j["mmproj"] = mmproj_path;
         j["command"] = cmd;
         j["engine"] = "automoe";
+        j["kv_cache_type"] = am::kv_type_name(kv_type);
         j["expert_cache_bytes"] = cache_bytes;
 
         std::vector<const Score*> all, prompt, gen;

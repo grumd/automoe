@@ -125,7 +125,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
-    const ModelLoadOptions load_opts{.load_mtp = spec && want_mtp, .page_tokens = kPageTokens};
+    const ModelLoadOptions load_opts{.load_mtp = spec && want_mtp, .page_tokens = kPageTokens, .kv_type = o.kv_type};
     for (size_t r = 0; r < devs.size(); ++r) {
         AM_TRY(std::unique_ptr<Model> loaded, load_model(model, devs[r], int(r), tp_size, load_opts));
         m.ranks[r].model = std::move(loaded);
@@ -977,11 +977,11 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     if (plan.vision > 0)
         log_info("memory plan: vision headroom {:.0f} MiB for image embedding buffers", mib(int64_t(plan.vision)));
     log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} x {} MiB, sized after {:.0f} ms warm-up): KV {:.2f} GiB "
-             "mapped ({}/{} tokens), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
+             "mapped ({}/{} tokens, {}), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
              "mapped ({}, floor {:.2f} GiB), {} chunks free",
              gib(int64_t(plan.elastic_pool)), m.r0().chunk_pool->total_chunks(), unit >> 20, warm_ms,
-             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, gib(int64_t(plan.states)), max_slots,
-             gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
+             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, kv_type_name(sp.kv.kv_type),
+             gib(int64_t(plan.states)), max_slots, gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
              o.cache_bytes > 0 ? "capped by --debug cache-mib" : "all remaining chunks", gib(int64_t(plan.cache_floor)),
              m.r0().chunk_pool->free_chunks());
     log_info("memory plan: unaccounted {:.0f} MiB, {:.0f} MiB free", mib(plan.unaccounted), mib(plan.left));

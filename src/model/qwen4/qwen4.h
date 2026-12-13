@@ -22,7 +22,7 @@ public:
     // When `load_mtp` is true and the GGUF carries an MTP block (`nextn_predict_layers > 0`), binds and uploads it.
     // `model` must outlive the Qwen4.
     static Result<Qwen4> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1,
-                              bool load_mtp = false, int page_tokens = 64);
+                              bool load_mtp = false, int page_tokens = 64, KvType kv_type = KvType::F16);
     Qwen4(Qwen4&&) noexcept;
     Qwen4& operator=(Qwen4&&) noexcept;
     ~Qwen4() override;

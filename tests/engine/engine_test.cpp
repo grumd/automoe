@@ -1608,3 +1608,46 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
     }
     CHECK(out_vram.tokens == out_pinned.tokens);
 }
+
+TEST_CASE("Engine: Q8_0 KV cache works in VRAM, tiered KV RAM offload, and with prefix cache") {
+    TinyFixture fx;
+
+    const std::vector<int32_t> prompt = prompt_of(96, 23);
+
+    // 1. Q8_0 KV in VRAM + prefix cache reuse on a second request sharing the prefix.
+    Output out_vram;
+    {
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 512,
+                             .max_chunk = 128,
+                             .autotune = false,
+                             .probe_min_h2d_s = 0.0,
+                             .prefix_cache = true,
+                             .kv_ram_offload = am::KvRamOffload::Off,
+                             .kv_type = am::KvType::Q8_0}));
+        out_vram = collect(*r.submit(greedy(prompt, 12)));
+        REQUIRE(out_vram.finish.reason == am::FinishReason::Length);
+        REQUIRE(out_vram.tokens.size() == 12);
+
+        // Second request with the same prompt hits the prefix cache and produces identical tokens.
+        const Output out_cached = collect(*r.submit(greedy(prompt, 12)));
+        REQUIRE(out_cached.finish.reason == am::FinishReason::Length);
+        CHECK(out_cached.finish.cached_tokens > 0);
+        CHECK(out_cached.tokens == out_vram.tokens);
+    }
+
+    // 2. Q8_0 KV with tiered KV RAM offload produces the exact same tokens as VRAM Q8_0.
+    {
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 512,
+                             .max_chunk = 128,
+                             .autotune = false,
+                             .probe_min_h2d_s = 0.0,
+                             .prefix_cache = true,
+                             .kv_ram_offload = am::KvRamOffload::On,
+                             .kv_type = am::KvType::Q8_0}));
+        const Output out_tiered = collect(*r.submit(greedy(prompt, 12)));
+        REQUIRE(out_tiered.finish.reason == am::FinishReason::Length);
+        CHECK(out_tiered.tokens == out_vram.tokens);
+    }
+}

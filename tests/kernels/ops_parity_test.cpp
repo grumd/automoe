@@ -794,8 +794,9 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         // 1. Append KV + raw indexer keys into KvPool.
         kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik_raw.data()),
                                as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1, pool.k_base(0),
-                               pool.k_page_stride(), pool.v_base(0), pool.v_page_stride(), pool.idx_raw_base(0),
-                               pool.idx_raw_page_stride(), T, page_tokens, n_kv_heads, head_dim, idx_dim, stream.get());
+                               pool.k_page_stride_bytes(), pool.v_base(0), pool.v_page_stride_bytes(),
+                               pool.idx_raw_base(0), pool.idx_raw_page_stride(), T, page_tokens, n_kv_heads, head_dim,
+                               idx_dim, stream.get());
 
         // 2. Pool completed blocks -> verify against indexer_pool_k_new and indexer_k (first 13 blocks).
         kernels::qsa_pool_keys(pool.idx_raw_base(0), pool.idx_raw_page_stride(), as<float>(d_k_norm.data()), kRmsEps,
@@ -855,11 +856,11 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
                 CHECK(sel_pos[size_t(t * n_sel_max + j)] == int32_t(j));
         }
 
-        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(0), pool.k_page_stride(), pool.v_base(0),
-                                   pool.v_page_stride(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
-                                   nullptr, as<int32_t>(d_pt.data()), 1, as<float>(d_out.data()), T, n_sel_max,
-                                   page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {d_ws.data(), att_ws},
-                                   stream.get());
+        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(0), pool.k_page_stride_bytes(),
+                                   pool.v_base(0), pool.v_page_stride_bytes(), as<int32_t>(d_sel_pos.data()),
+                                   as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                                   as<float>(d_out.data()), T, n_sel_max, page_tokens, n_q_heads, n_kv_heads, head_dim,
+                                   0.0f, {d_ws.data(), att_ws}, stream.get());
         const auto got_attn = download<float>(d_out, ref_attn.size(), stream);
         const Metrics ma = compare_f32(got_attn, ref_attn);
         std::printf("[parity] L%02d qsa_attn_out    rel_rms=%.3e max_abs=%.3e\n", il, ma.rel_rms, ma.max_abs);

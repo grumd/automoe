@@ -170,27 +170,27 @@ __global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
 
 constexpr int kFetchBlockThreads = 128;
 
-// Multi-CTA vectorized H2D fetch of missed 4-token blocks across all SMs (4 CTAs/SM for high PCIe concurrency).
+// Multi-CTA vectorized H2D fetch of missed blocks across all SMs (4 CTAs/SM for high PCIe concurrency).
 __global__ void __launch_bounds__(kFetchBlockThreads) k_kv_tier_fetch(
-    const uint16_t* __restrict__ k_host, int64_t k_page_stride, const uint16_t* __restrict__ v_host,
-    int64_t v_page_stride, const int32_t* __restrict__ ctl, const int32_t* __restrict__ miss_block,
-    const int32_t* __restrict__ miss_slot, uint16_t* __restrict__ k_vram, uint16_t* __restrict__ v_vram,
-    int64_t blocks_per_page, int64_t block_elems) {
+    const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes, const uint8_t* __restrict__ v_host,
+    int64_t v_page_stride_bytes, const int32_t* __restrict__ ctl, const int32_t* __restrict__ miss_block,
+    const int32_t* __restrict__ miss_slot, uint8_t* __restrict__ k_vram, uint8_t* __restrict__ v_vram,
+    int64_t blocks_per_page, int64_t block_bytes) {
     const int32_t nmiss = ctl[2];
     if (nmiss <= 0)
         return;
-    const int64_t block_u4 = block_elems / 8;
+    const int64_t block_u4 = block_bytes / 16;
     for (int32_t m = int32_t(blockIdx.x); m < nmiss; m += int32_t(gridDim.x)) {
         const int64_t b = int64_t(miss_block[m]);
         const int64_t s = int64_t(miss_slot[m]);
         const int64_t pp = b / blocks_per_page;
         const int64_t bi = b % blocks_per_page;
-        const auto* ks4 = reinterpret_cast<const uint4*>(k_host + pp * k_page_stride + bi * block_elems);
-        const auto* vs4 = reinterpret_cast<const uint4*>(v_host + pp * v_page_stride + bi * block_elems);
-        auto* kd4 = reinterpret_cast<uint4*>(k_vram + s * block_elems);
-        auto* vd4 = reinterpret_cast<uint4*>(v_vram + s * block_elems);
+        const auto* ks4 = reinterpret_cast<const uint4*>(k_host + pp * k_page_stride_bytes + bi * block_bytes);
+        const auto* vs4 = reinterpret_cast<const uint4*>(v_host + pp * v_page_stride_bytes + bi * block_bytes);
+        auto* kd4 = reinterpret_cast<uint4*>(k_vram + s * block_bytes);
+        auto* vd4 = reinterpret_cast<uint4*>(v_vram + s * block_bytes);
         if (block_u4 == 2 * kFetchBlockThreads) {
-            // Fast unrolled path for standard 4-token x 512-half blocks (4 KiB K + 4 KiB V): 4 independent uint4 loads.
+            // Fast unrolled path for 4 KiB K + 4 KiB V blocks: 4 independent uint4 loads.
             const int64_t o0 = int64_t(threadIdx.x);
             const int64_t o1 = o0 + kFetchBlockThreads;
             const uint4 k0 = ks4[o0];
@@ -214,17 +214,17 @@ __global__ void __launch_bounds__(kFetchBlockThreads) k_kv_tier_fetch(
 
 // Multi-CTA unrolled H2D staging of `n_pages` of one layer from pinned host RAM into a contiguous VRAM staging buffer.
 __global__ void __launch_bounds__(kFetchThreads) k_kv_tier_stage_layer(
-    const uint16_t* __restrict__ k_host, int64_t k_page_stride, const uint16_t* __restrict__ v_host,
-    int64_t v_page_stride, uint16_t* __restrict__ stage_k, uint16_t* __restrict__ stage_v, int64_t stage_page_stride,
-    int64_t n_pages, int64_t page_u4, int64_t chunks_per_page) {
+    const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes, const uint8_t* __restrict__ v_host,
+    int64_t v_page_stride_bytes, uint8_t* __restrict__ stage_k, uint8_t* __restrict__ stage_v,
+    int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_u4, int64_t chunks_per_page) {
     const int64_t total_chunks = n_pages * chunks_per_page;
     for (int64_t c = int64_t(blockIdx.x); c < total_chunks; c += int64_t(gridDim.x)) {
         const int64_t p = c / chunks_per_page;
         const int64_t chunk = c % chunks_per_page;
-        const auto* ks4 = reinterpret_cast<const uint4*>(k_host + p * k_page_stride);
-        const auto* vs4 = reinterpret_cast<const uint4*>(v_host + p * v_page_stride);
-        auto* kd4 = reinterpret_cast<uint4*>(stage_k + p * stage_page_stride);
-        auto* vd4 = reinterpret_cast<uint4*>(stage_v + p * stage_page_stride);
+        const auto* ks4 = reinterpret_cast<const uint4*>(k_host + p * k_page_stride_bytes);
+        const auto* vs4 = reinterpret_cast<const uint4*>(v_host + p * v_page_stride_bytes);
+        auto* kd4 = reinterpret_cast<uint4*>(stage_k + p * stage_page_stride_bytes);
+        auto* vd4 = reinterpret_cast<uint4*>(stage_v + p * stage_page_stride_bytes);
         const int64_t w0 = chunk * kStageChunkWords + int64_t(threadIdx.x);
         uint4 kv[kStageUnroll];
         uint4 vv[kStageUnroll];
@@ -262,18 +262,19 @@ __global__ void k_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page,
 
 } // namespace
 
-void qsa_kv_tier_resolve(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host, int64_t v_page_stride,
-                         const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
-                         int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
-                         int32_t* slot_ref, int32_t* ctl, int32_t* miss_block, int32_t* miss_slot, uint16_t* k_vram,
-                         uint16_t* v_vram, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
-                         int64_t page_tokens, int64_t compress_ratio, int64_t n_cache_slots, int64_t n_kv_heads,
-                         int64_t head_dim, cudaStream_t stream) {
+void qsa_kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
+                         int64_t v_page_stride_bytes, const int32_t* sel_pos, const int32_t* seq_ids,
+                         const int32_t* page_table, int64_t page_table_stride, int32_t* block_to_slot,
+                         int32_t* slot_block, int32_t* slot_stamp, int32_t* slot_ref, int32_t* ctl,
+                         int32_t* miss_block, int32_t* miss_slot, void* k_vram, void* v_vram, int32_t* sel_pos_cache,
+                         int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens, int64_t compress_ratio,
+                         int64_t n_cache_slots, int64_t n_kv_heads, int64_t kv_row_bytes, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
-    const int64_t tok_elems = n_kv_heads * head_dim;
     const int64_t blocks_per_page = page_tokens / compress_ratio;
-    const int64_t block_elems = compress_ratio * tok_elems;
+    const int64_t block_bytes = compress_ratio * n_kv_heads * kv_row_bytes;
+    if ((block_bytes & 15) != 0)
+        fatal("qsa_kv_tier_resolve: block_bytes ({}) must be 16-byte aligned", block_bytes);
 
     k_kv_tier_plan<<<1, kPlanThreads, 0, stream>>>(sel_pos, seq_ids, page_table, page_table_stride, block_to_slot,
                                                    slot_block, slot_stamp, slot_ref, ctl, miss_block, miss_slot,
@@ -282,27 +283,31 @@ void qsa_kv_tier_resolve(const uint16_t* k_host, int64_t k_page_stride, const ui
     gpu::check_last_error("qsa_kv_tier_plan");
 
     const int n_ctas = std::max(1, gpu::current_device_info().sm_count) * 4;
-    k_kv_tier_fetch<<<unsigned(n_ctas), kFetchBlockThreads, 0, stream>>>(k_host, k_page_stride, v_host, v_page_stride,
-                                                                         ctl, miss_block, miss_slot, k_vram, v_vram,
-                                                                         blocks_per_page, block_elems);
+    k_kv_tier_fetch<<<unsigned(n_ctas), kFetchBlockThreads, 0, stream>>>(
+        static_cast<const uint8_t*>(k_host), k_page_stride_bytes, static_cast<const uint8_t*>(v_host),
+        v_page_stride_bytes, ctl, miss_block, miss_slot, static_cast<uint8_t*>(k_vram), static_cast<uint8_t*>(v_vram),
+        blocks_per_page, block_bytes);
     gpu::check_last_error("qsa_kv_tier_fetch");
 }
 
-void qsa_kv_tier_stage_layer(const uint16_t* k_host, int64_t k_page_stride, const uint16_t* v_host,
-                             int64_t v_page_stride, uint16_t* stage_k, uint16_t* stage_v, int64_t stage_page_stride,
-                             int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim,
-                             cudaStream_t stream) {
+void qsa_kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
+                             int64_t v_page_stride_bytes, void* stage_k, void* stage_v,
+                             int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads,
+                             int64_t kv_row_bytes, cudaStream_t stream) {
     if (n_pages <= 0)
         return;
-    const int64_t page_elems = page_tokens * n_kv_heads * head_dim;
-    const int64_t page_u4 = page_elems / 8;
+    const int64_t page_bytes = page_tokens * n_kv_heads * kv_row_bytes;
+    if ((page_bytes & 15) != 0)
+        fatal("qsa_kv_tier_stage_layer: page_bytes ({}) must be 16-byte aligned", page_bytes);
+    const int64_t page_u4 = page_bytes / 16;
     const int64_t chunks_per_page = (page_u4 + kStageChunkWords - 1) / kStageChunkWords;
     const int64_t total_chunks = n_pages * chunks_per_page;
     const int sm_count = std::max(1, gpu::current_device_info().sm_count);
     const unsigned n_ctas = unsigned(std::min<int64_t>(total_chunks, int64_t(sm_count) * 2));
-    k_kv_tier_stage_layer<<<n_ctas, kFetchThreads, 0, stream>>>(k_host, k_page_stride, v_host, v_page_stride, stage_k,
-                                                                stage_v, stage_page_stride, n_pages, page_u4,
-                                                                chunks_per_page);
+    k_kv_tier_stage_layer<<<n_ctas, kFetchThreads, 0, stream>>>(
+        static_cast<const uint8_t*>(k_host), k_page_stride_bytes, static_cast<const uint8_t*>(v_host),
+        v_page_stride_bytes, static_cast<uint8_t*>(stage_k), static_cast<uint8_t*>(stage_v), stage_page_stride_bytes,
+        n_pages, page_u4, chunks_per_page);
     gpu::check_last_error("qsa_kv_tier_stage_layer");
 }
 

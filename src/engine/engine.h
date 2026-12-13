@@ -123,6 +123,7 @@ struct EngineOptions {
     int spec_dflash_n_max = 7;    // --spec-dflash-n-max: DFlash2 proposals per round (verify width is this + 1)
     float spec_dflash_p_min = 0.0f; // --spec-dflash-p-min: drop a proposal whose selected probability is below this (0 = off)
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
+    KvType kv_type = KvType::F16;                     // --kv-cache-type f16|q8_0
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions

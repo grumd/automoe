@@ -230,18 +230,19 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         rope(b.qsa_idx_q, c.index_n_head, c.index_head_dim);
 
         // Append KV + raw indexer keys, pool newly completed blocks, select top-k blocks, attend sparsely
+        const KvType kv_type = rt.kv->geometry().kv_type;
         const int active_pages = rt.kv->is_tiered() ? rt.kv->active_page_limit() : 0;
         const bool tier_stage_prefill =
             rt.kv->is_tiered() && T > kKvTierStageMinTokens && active_pages <= rt.kv->tier_stage_capacity_pages();
         const int32_t* tier_b2s =
             (rt.kv->is_tiered() && !tier_stage_prefill) ? rt.kv->tier_block_to_slot(qsa_idx) : nullptr;
-        uint16_t* tier_k = tier_b2s != nullptr ? rt.kv->tier_k_vram(qsa_idx) : nullptr;
-        uint16_t* tier_v = tier_b2s != nullptr ? rt.kv->tier_v_vram(qsa_idx) : nullptr;
+        void* tier_k = tier_b2s != nullptr ? rt.kv->tier_k_vram(qsa_idx) : nullptr;
+        void* tier_v = tier_b2s != nullptr ? rt.kv->tier_v_vram(qsa_idx) : nullptr;
         kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_cells, seq_ids_arg, meta.d_page_table,
-                               meta.page_table_stride, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride(),
-                               rt.kv->v_base(qsa_idx), rt.kv->v_page_stride(), rt.kv->idx_raw_base(qsa_idx),
+                               meta.page_table_stride, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride_bytes(),
+                               rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), rt.kv->idx_raw_base(qsa_idx),
                                rt.kv->idx_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
-                               stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio);
+                               stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio, kv_type);
         kernels::qsa_pool_keys(rt.kv->idx_raw_base(qsa_idx), rt.kv->idx_raw_page_stride(), qw.index_k_norm.f32(),
                                c.rms_eps, c.rope_dims, c.rope_base, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, rt.kv->idx_pool_base(qsa_idx), rt.kv->idx_pool_page_stride(), T,
@@ -257,11 +258,11 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                 if (qsa_idx == 0)
                     rt.kv->tier_reset_cache(stream);
                 rt.kv->tier_stage_layer(qsa_idx, active_pages, stream);
-                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->tier_stage_k(), rt.kv->tier_stage_page_stride(),
-                                           rt.kv->tier_stage_v(), rt.kv->tier_stage_page_stride(), b.qsa_sel_pos,
+                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->tier_stage_k(), rt.kv->tier_stage_page_stride_bytes(),
+                                           rt.kv->tier_stage_v(), rt.kv->tier_stage_page_stride_bytes(), b.qsa_sel_pos,
                                            b.qsa_sel_cnt, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                            b.qsa_attn_out, T, n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim,
-                                           0.0f, ws, stream);
+                                           0.0f, ws, stream, kernels::AttendPath::auto_select, kv_type);
             } else {
                 const int64_t cache_tokens = int64_t(rt.kv->tier_cache_blocks()) * c.index_compress_ratio;
                 const int64_t blocks_per_tok =
@@ -278,14 +279,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                     kernels::qsa_attend_sparse(b.qsa_q + t0 * q_dim, 0, 0, rt.kv->tier_k_vram(qsa_idx), 0,
                                                rt.kv->tier_v_vram(qsa_idx), 0, sub_sel, b.qsa_sel_cnt + t0, nullptr,
                                                rt.kv->tier_zero_page(), 1, b.qsa_attn_out + t0 * q_dim, nt, n_sel_max,
-                                               cache_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream);
+                                               cache_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream,
+                                               kernels::AttendPath::auto_select, kv_type);
                 }
             }
         } else {
-            kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride(),
-                                       rt.kv->v_base(qsa_idx), rt.kv->v_page_stride(), b.qsa_sel_pos, b.qsa_sel_cnt,
-                                       seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.qsa_attn_out, T,
-                                       n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream);
+            kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride_bytes(),
+                                       rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), b.qsa_sel_pos,
+                                       b.qsa_sel_cnt, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
+                                       b.qsa_attn_out, T, n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim,
+                                       0.0f, ws, stream, kernels::AttendPath::auto_select, kv_type);
         }
 
         // Output gate (strided gate from [q | gate] per head) + output projection

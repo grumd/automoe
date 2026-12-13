@@ -270,7 +270,7 @@ Result<Qwen4Config> Qwen4Config::from_gguf(const GgufModel& m) {
     return c;
 }
 
-KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp) const {
+KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp, KvType kv_type) const {
     if (page_tokens <= 0 || (index_compress_ratio > 0 && page_tokens % index_compress_ratio != 0))
         fatal("kv_geometry: page_tokens {} is not a positive multiple of the compress ratio {}", page_tokens,
               index_compress_ratio);
@@ -282,11 +282,13 @@ KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp) const {
     g.page_tokens = page_tokens;
     g.n_kv_heads = n_head_kv;
     g.head_dim = head_dim;
+    g.kv_type = kv_type;
     g.idx_dim = index_head_dim;
     g.compress_ratio = index_compress_ratio;
     constexpr size_t f16 = 2;
-    // K and V rows, plus the indexer's raw and pooled key.
-    g.bytes_per_token = f16 * (2 * size_t(n_head_kv) * size_t(head_dim) + 2 * size_t(index_head_dim));
+    // K and V rows in kv_type, plus the indexer's raw and pooled key in F16.
+    g.bytes_per_token =
+        2 * size_t(n_head_kv) * kv_row_bytes(kv_type, head_dim) + f16 * 2 * size_t(index_head_dim);
     return g;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/result.h"
+#include "gguf/quant.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "runtime/host_tier.h"
@@ -20,7 +21,7 @@ struct KvGeometry {
     int page_tokens = 0;        // must be positive (and a multiple of compress_ratio when idx_dim > 0)
     int n_kv_heads = 0;
     int head_dim = 0;
-    int kv_elem_bytes = 2;      // 2 = F16/BF16 (validated == 2 for now)
+    KvType kv_type = KvType::F16;
     int idx_dim = 0;            // 0 = standard attention (no indexer slabs)
     int compress_ratio = 0;     // > 0 only when idx_dim > 0
     size_t bytes_per_token = 0; // informational per-layer estimate
@@ -63,13 +64,14 @@ public:
     // Shrinking invalidates the dropped pages' VRAM tier cache entries when `stream` is given.
     Status resize(int n_pages, cudaStream_t stream = nullptr);
 
-    // Per-layer base pointers (F16 elements stored as uint16_t) and page strides in F16 elements.
-    // Page p of layer l starts at *_base(l) + int64_t(p) * *_page_stride().
-    // idx_*_base() returns nullptr and idx_*_page_stride() returns 0 when geometry().idx_dim == 0.
-    uint16_t* k_base(int attn_layer) const;
-    int64_t k_page_stride() const;
-    uint16_t* v_base(int attn_layer) const;
-    int64_t v_page_stride() const;
+    // Per-layer base pointers and page strides.
+    // K/V slabs use byte pointers and byte strides (format determined by geometry().kv_type):
+    //   page p of layer l starts at static_cast<std::byte*>(*_base(l)) + int64_t(p) * *_page_stride_bytes().
+    // Indexer slabs are always F16 (uint16_t* with F16-element strides); nullptr / 0 when geometry().idx_dim == 0.
+    void* k_base(int attn_layer) const;
+    int64_t k_page_stride_bytes() const;
+    void* v_base(int attn_layer) const;
+    int64_t v_page_stride_bytes() const;
     uint16_t* idx_raw_base(int attn_layer) const;
     int64_t idx_raw_page_stride() const;
     uint16_t* idx_pool_base(int attn_layer) const;
@@ -97,11 +99,11 @@ public:
     size_t tier_vram_bytes() const;
     size_t tier_host_bytes() const;
     const int32_t* tier_block_to_slot(int attn_layer) const;
-    uint16_t* tier_k_vram(int attn_layer) const;
-    uint16_t* tier_v_vram(int attn_layer) const;
-    const uint16_t* tier_stage_k() const;
-    const uint16_t* tier_stage_v() const;
-    int64_t tier_stage_page_stride() const;
+    void* tier_k_vram(int attn_layer) const;
+    void* tier_v_vram(int attn_layer) const;
+    const void* tier_stage_k() const;
+    const void* tier_stage_v() const;
+    int64_t tier_stage_page_stride_bytes() const;
     const int32_t* tier_zero_page() const;
     void tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                       int64_t page_table_stride, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,

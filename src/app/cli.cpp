@@ -18,6 +18,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --keep-free-ram-mib N      RAM to leave free (default 2048)
   --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
+  --kv-cache-type TYPE       KV cache storage type: f16 or q8_0 (default f16)
   --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
   --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
@@ -192,6 +193,13 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
                     return make_error("--max-context {}: expected 'auto' or a positive token count", value);
                 cfg.engine.max_context = *ctx;
             }
+        } else if (arg == "--kv-cache-type") {
+            if (value == "f16")
+                cfg.engine.kv_type = KvType::F16;
+            else if (value == "q8_0")
+                cfg.engine.kv_type = KvType::Q8_0;
+            else
+                return make_error("--kv-cache-type {}: expected f16 or q8_0", value);
         } else if (arg == "--kv-ram-offload") {
             if (value == "auto")
                 cfg.engine.kv_ram_offload = KvRamOffload::Auto;

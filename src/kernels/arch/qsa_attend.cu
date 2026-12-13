@@ -185,6 +185,204 @@ __global__ void k_qsa_attend_splitk(const float* q, int64_t q_token_stride, int6
     }
 }
 
+template <int HeadDim>
+constexpr int kQ8RowBytes = (HeadDim + (HeadDim / int(kKvQ8GroupSize)) * int(sizeof(__half)) + 15) & ~15;
+
+static_assert(kQ8RowBytes<64> == int(kv_row_bytes(KvType::Q8_0, 64)));
+static_assert(kQ8RowBytes<128> == int(kv_row_bytes(KvType::Q8_0, 128)));
+static_assert(kQ8RowBytes<256> == int(kv_row_bytes(KvType::Q8_0, 256)));
+
+template <int HeadDim>
+__global__ void k_qsa_attend_splitk_q8_0(const float* q, int64_t q_token_stride, int64_t q_head_stride,
+                                         const uint8_t* k_cache, int64_t k_page_stride_bytes, const uint8_t* v_cache,
+                                         int64_t v_page_stride_bytes, const int32_t* sel_pos, const int32_t* sel_count,
+                                         const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
+                                         float* partial_out, float* partial_lse, float* out, int64_t n_tokens,
+                                         int64_t n_sel_max, int64_t page_tokens, int64_t n_q_heads, int64_t n_kv_heads,
+                                         int64_t group_size, int64_t group_blocks, float scale, int num_splits) {
+    static_assert(HeadDim % 64 == 0);
+    constexpr int kHalf2PerLane = HeadDim / 64;
+    constexpr int kRowBytes = kQ8RowBytes<HeadDim>;
+    constexpr int kVec4PerRow = kRowBytes / 16;
+
+    const int64_t tok = int64_t(blockIdx.x);
+    const int64_t kv_group = int64_t(blockIdx.y);
+    const int64_t kv_head = kv_group / group_blocks;
+    const int64_t g_block = kv_group % group_blocks;
+    const int split_id = int(blockIdx.z);
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid & (WARP_SIZE - 1);
+
+    const int64_t g_local = g_block * 8 + int64_t(warp);
+    const bool warp_active = g_local < group_size;
+    const int64_t q_head = kv_head * group_size + g_local;
+
+    float2 q_reg[kHalf2PerLane];
+    float2 acc[kHalf2PerLane];
+    if (warp_active) {
+        const float* q_ptr = q + tok * q_token_stride + q_head * q_head_stride;
+#pragma unroll
+        for (int j = 0; j < kHalf2PerLane; ++j) {
+            const int d = 2 * (lane + j * WARP_SIZE);
+            q_reg[j] = make_float2(q_ptr[d], q_ptr[d + 1]);
+            acc[j] = make_float2(0.0f, 0.0f);
+        }
+    }
+
+    const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
+    const int64_t total_sel =
+        sel_count != nullptr ? min_i64(max_i64(int64_t(sel_count[tok]), 0), n_sel_max) : n_sel_max;
+    const int64_t num_tiles = (total_sel + kAttendTileK - 1) / kAttendTileK;
+    const int64_t tile_begin = (int64_t(split_id) * num_tiles) / int64_t(num_splits);
+    const int64_t tile_end = (int64_t(split_id + 1) * num_tiles) / int64_t(num_splits);
+
+    __shared__ __align__(16) uint8_t smem_k[kAttendTileK * kRowBytes];
+    __shared__ __align__(16) uint8_t smem_v[kAttendTileK * kRowBytes];
+    __shared__ int32_t smem_pp[kAttendTileK];
+    __shared__ int32_t smem_off[kAttendTileK];
+
+    const int32_t* sel_row = sel_pos + tok * n_sel_max;
+    const int32_t* pt_row = page_table + int64_t(seq) * page_table_stride;
+
+    float m = -1.0e38f;
+    float l_sum = 0.0f;
+
+    for (int64_t tile = tile_begin; tile < tile_end; ++tile) {
+        const int64_t base_idx = tile * kAttendTileK;
+        if (tid < kAttendTileK) {
+            const int64_t idx = base_idx + int64_t(tid);
+            const int32_t pos = idx < total_sel ? sel_row[idx] : -1;
+            if (pos >= 0) {
+                smem_pp[tid] = pt_row[int64_t(pos) / page_tokens];
+                smem_off[tid] = int32_t(int64_t(pos) % page_tokens);
+            } else {
+                smem_pp[tid] = -1;
+                smem_off[tid] = 0;
+            }
+        }
+        __syncthreads();
+
+        for (int c = tid; c < kAttendTileK * kVec4PerRow; c += kAttendBlockSize) {
+            const int ki = c / kVec4PerRow;
+            const int vi = c % kVec4PerRow;
+            const int32_t pp = smem_pp[ki];
+            if (pp >= 0) {
+                const int64_t tok_head_off = (int64_t(smem_off[ki]) * n_kv_heads + kv_head) * kRowBytes;
+                const uint8_t* k_src = k_cache + int64_t(pp) * k_page_stride_bytes + tok_head_off;
+                const uint8_t* v_src = v_cache + int64_t(pp) * v_page_stride_bytes + tok_head_off;
+                reinterpret_cast<uint4*>(smem_k)[c] = reinterpret_cast<const uint4*>(k_src)[vi];
+                reinterpret_cast<uint4*>(smem_v)[c] = reinterpret_cast<const uint4*>(v_src)[vi];
+            }
+        }
+        __syncthreads();
+
+        if (warp_active) {
+            float scores[kAttendTileK];
+            float tile_max = -1.0e38f;
+            bool any_valid = false;
+
+            for (int ki = 0; ki < kAttendTileK; ++ki) {
+                if (smem_pp[ki] < 0) {
+                    scores[ki] = -1.0e38f;
+                    continue;
+                }
+                any_valid = true;
+                const uint8_t* k_row = smem_k + ki * kRowBytes;
+                const int8_t* k_qs = reinterpret_cast<const int8_t*>(k_row);
+                const __half* k_ds = reinterpret_cast<const __half*>(k_row + HeadDim);
+                float dot = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kHalf2PerLane; ++j) {
+                    const int d = 2 * (lane + j * WARP_SIZE);
+                    const float sk = __half2float(k_ds[d >> 5]);
+                    const float k0 = float(k_qs[d]);
+                    const float k1 = float(k_qs[d + 1]);
+                    dot = fmaf(sk, fmaf(q_reg[j].x, k0, q_reg[j].y * k1), dot);
+                }
+                dot = warp_sum_f32(dot);
+                const float sc = dot * scale;
+                scores[ki] = sc;
+                tile_max = fmaxf(tile_max, sc);
+            }
+
+            if (any_valid) {
+                const float m_new = l_sum > 0.0f ? fmaxf(m, tile_max) : tile_max;
+                const float alpha = l_sum > 0.0f ? expf(m - m_new) : 0.0f;
+                l_sum *= alpha;
+#pragma unroll
+                for (int j = 0; j < kHalf2PerLane; ++j) {
+                    acc[j].x *= alpha;
+                    acc[j].y *= alpha;
+                }
+                for (int ki = 0; ki < kAttendTileK; ++ki) {
+                    if (smem_pp[ki] < 0)
+                        continue;
+                    const float p = expf(scores[ki] - m_new);
+                    l_sum += p;
+                    const uint8_t* v_row = smem_v + ki * kRowBytes;
+                    const int8_t* v_qs = reinterpret_cast<const int8_t*>(v_row);
+                    const __half* v_ds = reinterpret_cast<const __half*>(v_row + HeadDim);
+#pragma unroll
+                    for (int j = 0; j < kHalf2PerLane; ++j) {
+                        const int d = 2 * (lane + j * WARP_SIZE);
+                        const float ps = p * __half2float(v_ds[d >> 5]);
+                        acc[j].x = fmaf(ps, float(v_qs[d]), acc[j].x);
+                        acc[j].y = fmaf(ps, float(v_qs[d + 1]), acc[j].y);
+                    }
+                }
+                m = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!warp_active)
+        return;
+
+    const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
+    if (num_splits == 1) {
+        float* dst = out + (tok * n_q_heads + q_head) * HeadDim;
+#pragma unroll
+        for (int j = 0; j < kHalf2PerLane; ++j) {
+            const int d = 2 * (lane + j * WARP_SIZE);
+            dst[d] = acc[j].x * inv_l;
+            dst[d + 1] = acc[j].y * inv_l;
+        }
+    } else {
+        const int64_t slot = (int64_t(split_id) * n_tokens + tok) * n_q_heads + q_head;
+        float* dst = partial_out + slot * HeadDim;
+#pragma unroll
+        for (int j = 0; j < kHalf2PerLane; ++j) {
+            const int d = 2 * (lane + j * WARP_SIZE);
+            dst[d] = acc[j].x * inv_l;
+            dst[d + 1] = acc[j].y * inv_l;
+        }
+        if (lane == 0)
+            partial_lse[slot] = l_sum > 0.0f ? (m + logf(l_sum)) : neg_inf_f32();
+    }
+}
+
+__device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2* dst) {
+    auto unpack = [d](uint32_t w, __half2& h0, __half2& h1) {
+        const int8_t b0 = int8_t(w & 0xFFu);
+        const int8_t b1 = int8_t((w >> 8) & 0xFFu);
+        const int8_t b2 = int8_t((w >> 16) & 0xFFu);
+        const int8_t b3 = int8_t((w >> 24) & 0xFFu);
+        h0 = __halves2half2(__float2half(float(b0) * d), __float2half(float(b1) * d));
+        h1 = __halves2half2(__float2half(float(b2) * d), __float2half(float(b3) * d));
+    };
+    alignas(16) __half2 h[8];
+    unpack(q.x, h[0], h[1]);
+    unpack(q.y, h[2], h[3]);
+    unpack(q.z, h[4], h[5]);
+    unpack(q.w, h[6], h[7]);
+    auto* out4 = reinterpret_cast<uint4*>(dst);
+    out4[0] = *reinterpret_cast<const uint4*>(&h[0]);
+    out4[1] = *reinterpret_cast<const uint4*>(&h[4]);
+}
+
 // Two f16 MMAs for one operand split into an f16 hi/lo pair: hi + lo carries the operand to ~2^-22 relative, the
 // standard emulated-fp32 GEMM trick. The other operand (K or V) is exactly f16 in memory, so this removes the input
 // rounding rather than trading it for a larger one. Both products accumulate into the same fp32 accumulator.
@@ -208,9 +406,9 @@ __device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
 // quant/mma.cuh take threadIdx.x as the lane, as the other MMA kernels' blocks do.
 // The two fp32 operands (Q and the softmax probabilities) are staged as f16 hi/lo pairs, so each enters the MMA to
 // ~2^-22 relative; what is left is that residue and the fp32 accumulation order.
-template <int HeadDim>
-__global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const __half* k_cache,
-                                int64_t k_page_stride, const __half* v_cache, int64_t v_page_stride,
+template <int HeadDim, KvType Type>
+__global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint8_t* k_cache,
+                                int64_t k_page_stride_bytes, const uint8_t* v_cache, int64_t v_page_stride_bytes,
                                 const int32_t* sel_pos, const int32_t* sel_count, const int32_t* seq_ids,
                                 const int32_t* page_table, int64_t page_table_stride, float* partial_out,
                                 float* partial_lse, float* out, int64_t n_tokens, int64_t n_sel_max,
@@ -220,7 +418,6 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
     constexpr int kDimTiles = HeadDim / 16; // QK^T k-steps and PV n-tiles (16 head dims each)
     constexpr int kAccTiles = (kDimTiles + kAttendWarps - 1) / kAttendWarps;
     constexpr int kHalf2PerRow = HeadDim / 2;
-    constexpr int kVec4PerRow = HeadDim / 8;
 
     const int64_t tok = int64_t(blockIdx.x);
     const int64_t kv_group = int64_t(blockIdx.y);
@@ -301,21 +498,53 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
 
         // Cooperative 16-byte vectorized gather of K and V rows; unselected cells are zeroed so that no stale
         // bytes (possibly NaN) can reach the MMAs.
-        for (int c = tid; c < kAttendTileK * kVec4PerRow; c += kAttendBlockSize) {
-            const int ki = c / kVec4PerRow;
-            const int vi = c % kVec4PerRow;
-            const int32_t pp = s_pp[ki];
-            uint4 kx = make_uint4(0u, 0u, 0u, 0u);
-            uint4 vx = kx;
-            if (pp >= 0) {
-                const int64_t tok_head_off = (int64_t(s_off[ki]) * n_kv_heads + kv_head) * HeadDim;
-                const __half* k_src = k_cache + int64_t(pp) * k_page_stride + tok_head_off;
-                const __half* v_src = v_cache + int64_t(pp) * v_page_stride + tok_head_off;
-                kx = reinterpret_cast<const uint4*>(k_src)[vi];
-                vx = reinterpret_cast<const uint4*>(v_src)[vi];
+        if constexpr (Type == KvType::F16) {
+            constexpr int kVec4PerRow = HeadDim / 8;
+            constexpr int64_t kRowBytes = int64_t(HeadDim) * sizeof(__half);
+            for (int c = tid; c < kAttendTileK * kVec4PerRow; c += kAttendBlockSize) {
+                const int ki = c / kVec4PerRow;
+                const int vi = c % kVec4PerRow;
+                const int32_t pp = s_pp[ki];
+                uint4 kx = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vx = kx;
+                if (pp >= 0) {
+                    const int64_t tok_head_off = (int64_t(s_off[ki]) * n_kv_heads + kv_head) * kRowBytes;
+                    const uint8_t* k_src = k_cache + int64_t(pp) * k_page_stride_bytes + tok_head_off;
+                    const uint8_t* v_src = v_cache + int64_t(pp) * v_page_stride_bytes + tok_head_off;
+                    kx = reinterpret_cast<const uint4*>(k_src)[vi];
+                    vx = reinterpret_cast<const uint4*>(v_src)[vi];
+                }
+                reinterpret_cast<uint4*>(s_k)[c] = kx;
+                reinterpret_cast<uint4*>(s_v)[c] = vx;
             }
-            reinterpret_cast<uint4*>(s_k)[c] = kx;
-            reinterpret_cast<uint4*>(s_v)[c] = vx;
+        } else {
+            static_assert(Type == KvType::Q8_0);
+            constexpr int kChunksPerRow = HeadDim / 16;
+            constexpr int64_t kRowBytes = int64_t(kQ8RowBytes<HeadDim>);
+            for (int c = tid; c < kAttendTileK * kChunksPerRow; c += kAttendBlockSize) {
+                const int ki = c / kChunksPerRow;
+                const int vi = c % kChunksPerRow;
+                const int32_t pp = s_pp[ki];
+                __half2* sk2 = reinterpret_cast<__half2*>(s_k[ki] + vi * 16);
+                __half2* sv2 = reinterpret_cast<__half2*>(s_v[ki] + vi * 16);
+                if (pp >= 0) {
+                    const int64_t tok_head_off = (int64_t(s_off[ki]) * n_kv_heads + kv_head) * kRowBytes;
+                    const uint8_t* k_src = k_cache + int64_t(pp) * k_page_stride_bytes + tok_head_off;
+                    const uint8_t* v_src = v_cache + int64_t(pp) * v_page_stride_bytes + tok_head_off;
+                    const uint4 kq = reinterpret_cast<const uint4*>(k_src)[vi];
+                    const uint4 vq = reinterpret_cast<const uint4*>(v_src)[vi];
+                    const float kd = __half2float(reinterpret_cast<const __half*>(k_src + HeadDim)[vi >> 1]);
+                    const float vd = __half2float(reinterpret_cast<const __half*>(v_src + HeadDim)[vi >> 1]);
+                    dequant_q8_u4_to_half(kq, kd, sk2);
+                    dequant_q8_u4_to_half(vq, vd, sv2);
+                } else {
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sk2)[0] = z;
+                    reinterpret_cast<uint4*>(sk2)[1] = z;
+                    reinterpret_cast<uint4*>(sv2)[0] = z;
+                    reinterpret_cast<uint4*>(sv2)[1] = z;
+                }
+            }
         }
         __syncthreads();
 
@@ -583,19 +812,22 @@ size_t qsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n
     return partial_out_bytes + partial_lse_bytes;
 }
 
-void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint16_t* k_cache,
-                       int64_t k_page_stride, const uint16_t* v_cache, int64_t v_page_stride, const int32_t* sel_pos,
-                       const int32_t* sel_count, const int32_t* seq_ids, const int32_t* page_table,
-                       int64_t page_table_stride, float* out, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
-                       int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim, float scale, Workspace ws,
-                       cudaStream_t stream, AttendPath path) {
+void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_stride, const void* k_cache,
+                       int64_t k_page_stride_bytes, const void* v_cache, int64_t v_page_stride_bytes,
+                       const int32_t* sel_pos, const int32_t* sel_count, const int32_t* seq_ids,
+                       const int32_t* page_table, int64_t page_table_stride, float* out, int64_t n_tokens,
+                       int64_t n_sel_max, int64_t page_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
+                       float scale, Workspace ws, cudaStream_t stream, AttendPath path, KvType kv_type) {
     if (n_tokens <= 0)
         return;
     if (n_sel_max <= 0 || page_tokens <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || n_q_heads % n_kv_heads != 0)
         fatal("qsa_attend_sparse: invalid geometry");
     if (head_dim != 64 && head_dim != 128 && head_dim != 256)
         fatal("qsa_attend_sparse: unsupported head_dim {} (supported: 64, 128, 256)", head_dim);
-    if (((uintptr_t(k_cache) | uintptr_t(v_cache)) & 15u) != 0 || (k_page_stride & 7) != 0 || (v_page_stride & 7) != 0)
+    if (kv_type != KvType::F16 && kv_type != KvType::Q8_0)
+        fatal("qsa_attend_sparse: unsupported kv_type {}", int(kv_type));
+    if (((uintptr_t(k_cache) | uintptr_t(v_cache)) & 15u) != 0 || (k_page_stride_bytes & 15) != 0 ||
+        (v_page_stride_bytes & 15) != 0)
         fatal("qsa_attend_sparse: k_cache/v_cache base and page strides must be 16-byte aligned");
 
     if (q_head_stride == 0)
@@ -623,36 +855,46 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
 
     const dim3 grid(unsigned(n_tokens), unsigned(n_kv_heads * group_blocks), unsigned(num_splits));
     const dim3 tc_block(unsigned(WARP_SIZE), unsigned(kAttendWarps));
-    const auto* kh = reinterpret_cast<const __half*>(k_cache);
-    const auto* vh = reinterpret_cast<const __half*>(v_cache);
+    const auto* kb = static_cast<const uint8_t*>(k_cache);
+    const auto* vb = static_cast<const uint8_t*>(v_cache);
     const bool want_tc =
         path == AttendPath::tensor_core || (path == AttendPath::auto_select && n_tokens >= kQsaAttendTcMinTokens);
     // Forcing the tensor-core path on a pre-Ampere device still runs the SIMT kernel: there is no f16 MMA there.
     const bool use_tc = want_tc && qsa_attend_tensor_core_supported();
 
     if (use_tc) {
-        switch (head_dim) {
-        case 64:
-            k_qsa_attend_tc<64><<<grid, tc_block, 0, stream>>>(
-                q, q_token_stride, q_head_stride, kh, k_page_stride, vh, v_page_stride, sel_pos, sel_count, seq_ids,
-                page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
-                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
-            break;
-        case 128:
-            k_qsa_attend_tc<128><<<grid, tc_block, 0, stream>>>(
-                q, q_token_stride, q_head_stride, kh, k_page_stride, vh, v_page_stride, sel_pos, sel_count, seq_ids,
-                page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
-                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
-            break;
-        case 256:
-            k_qsa_attend_tc<256><<<grid, tc_block, 0, stream>>>(
-                q, q_token_stride, q_head_stride, kh, k_page_stride, vh, v_page_stride, sel_pos, sel_count, seq_ids,
-                page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
-                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
-            break;
-        }
+        auto launch_tc = [&]<KvType Type>() {
+            switch (head_dim) {
+            case 64:
+                k_qsa_attend_tc<64, Type><<<grid, tc_block, 0, stream>>>(
+                    q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos,
+                    sel_count, seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens,
+                    n_sel_max, page_tokens, n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+                break;
+            case 128:
+                k_qsa_attend_tc<128, Type><<<grid, tc_block, 0, stream>>>(
+                    q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos,
+                    sel_count, seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens,
+                    n_sel_max, page_tokens, n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+                break;
+            case 256:
+                k_qsa_attend_tc<256, Type><<<grid, tc_block, 0, stream>>>(
+                    q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos,
+                    sel_count, seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens,
+                    n_sel_max, page_tokens, n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+                break;
+            }
+        };
+        if (kv_type == KvType::F16)
+            launch_tc.template operator()<KvType::F16>();
+        else
+            launch_tc.template operator()<KvType::Q8_0>();
         gpu::check_last_error("qsa_attend_tc");
-    } else {
+    } else if (kv_type == KvType::F16) {
+        const auto* kh = static_cast<const __half*>(k_cache);
+        const auto* vh = static_cast<const __half*>(v_cache);
+        const int64_t k_page_stride = k_page_stride_bytes / int64_t(sizeof(__half));
+        const int64_t v_page_stride = v_page_stride_bytes / int64_t(sizeof(__half));
         switch (head_dim) {
         case 64:
             k_qsa_attend_splitk<64><<<grid, kAttendBlockSize, 0, stream>>>(
@@ -674,6 +916,28 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
             break;
         }
         gpu::check_last_error("qsa_attend_splitk");
+    } else {
+        switch (head_dim) {
+        case 64:
+            k_qsa_attend_splitk_q8_0<64><<<grid, kAttendBlockSize, 0, stream>>>(
+                q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos, sel_count,
+                seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
+                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+            break;
+        case 128:
+            k_qsa_attend_splitk_q8_0<128><<<grid, kAttendBlockSize, 0, stream>>>(
+                q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos, sel_count,
+                seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
+                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+            break;
+        case 256:
+            k_qsa_attend_splitk_q8_0<256><<<grid, kAttendBlockSize, 0, stream>>>(
+                q, q_token_stride, q_head_stride, kb, k_page_stride_bytes, vb, v_page_stride_bytes, sel_pos, sel_count,
+                seq_ids, page_table, page_table_stride, partial_out, partial_lse, out, n_tokens, n_sel_max, page_tokens,
+                n_q_heads, n_kv_heads, group_size, group_blocks, scale, num_splits);
+            break;
+        }
+        gpu::check_last_error("qsa_attend_splitk_q8_0");
     }
 
     if (num_splits > 1) {

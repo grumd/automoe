@@ -89,4 +89,31 @@ inline uint64_t row_bytes(const QuantInfo& q, int64_t n) {
     return uint64_t(n) / q.block_elems * q.block_bytes;
 }
 
+// KV cache storage format for attention K/V slabs.
+// Q8_0 packs each (token, kv_head) row as 16-byte-aligned:
+//   [int8_t qs[head_dim] | half d[head_dim / 32] | pad_to_16B]
+enum class KvType : uint8_t { F16, Q8_0 };
+
+inline constexpr int64_t kKvQ8GroupSize = 32;
+
+constexpr size_t kv_row_bytes(KvType type, int64_t head_dim) {
+    switch (type) {
+    case KvType::F16:
+        return size_t(head_dim) * sizeof(uint16_t);
+    case KvType::Q8_0:
+        return (size_t(head_dim) + size_t(head_dim / kKvQ8GroupSize) * sizeof(uint16_t) + 15u) & ~size_t(15u);
+    }
+    return 0;
+}
+
+constexpr const char* kv_type_name(KvType type) {
+    switch (type) {
+    case KvType::F16:
+        return "f16";
+    case KvType::Q8_0:
+        return "q8_0";
+    }
+    return "unknown";
+}
+
 } // namespace am

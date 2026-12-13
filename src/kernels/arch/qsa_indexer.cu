@@ -61,6 +61,104 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
     }
 }
 
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    return v;
+}
+
+__global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
+                                     const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
+                                     uint8_t* k_cache, int64_t k_page_stride_bytes, uint8_t* v_cache,
+                                     int64_t v_page_stride_bytes, __half* idx_raw_cache, int64_t idx_raw_page_stride,
+                                     int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim, int64_t row_bytes,
+                                     int64_t idx_dim, const int32_t* tier_block_to_slot, uint8_t* tier_k_vram,
+                                     uint8_t* tier_v_vram, int64_t compress_ratio) {
+    const int64_t tok = int64_t(blockIdx.x);
+    const int32_t cell = cells[tok];
+    if (cell < 0)
+        return;
+    const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
+    const int64_t lp = int64_t(cell) / page_tokens;
+    const int64_t off = int64_t(cell) % page_tokens;
+    const int64_t pp = int64_t(page_table[int64_t(seq) * page_table_stride + lp]);
+
+    const int64_t kv_elems = n_kv_heads * head_dim;
+    const int64_t tok_bytes = n_kv_heads * row_bytes;
+    const float* k_src = k + tok * kv_elems;
+    const float* v_src = v + tok * kv_elems;
+    uint8_t* k_tok_dst = k_cache + pp * k_page_stride_bytes + off * tok_bytes;
+    uint8_t* v_tok_dst = v_cache + pp * v_page_stride_bytes + off * tok_bytes;
+
+    uint8_t* km_tok_dst = nullptr;
+    uint8_t* vm_tok_dst = nullptr;
+    if (tier_block_to_slot != nullptr && compress_ratio > 0) {
+        const int64_t b = pp * (page_tokens / compress_ratio) + off / compress_ratio;
+        const int32_t slot = tier_block_to_slot[b];
+        if (slot >= 0) {
+            const int64_t tok_in_block = off % compress_ratio;
+            km_tok_dst = tier_k_vram + (int64_t(slot) * compress_ratio + tok_in_block) * tok_bytes;
+            vm_tok_dst = tier_v_vram + (int64_t(slot) * compress_ratio + tok_in_block) * tok_bytes;
+        }
+    }
+
+    const int warp = int(threadIdx.x) / WARP_SIZE;
+    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
+    const int n_warps = int(blockDim.x) / WARP_SIZE;
+    const int64_t groups_per_head = head_dim / kKvQ8GroupSize;
+    const int64_t total_groups = n_kv_heads * groups_per_head;
+
+    for (int64_t g = int64_t(warp); g < total_groups; g += int64_t(n_warps)) {
+        const int64_t h = g / groups_per_head;
+        const int64_t gh = g % groups_per_head;
+
+        constexpr float kHalfMax = 65504.0f;
+        const float kv = k_src[g * kKvQ8GroupSize + lane];
+        const float k_amax = warp_max_f32(fabsf(kv));
+        const __half k_dh = __float2half(fminf(k_amax / 127.0f, kHalfMax));
+        const float k_df = __half2float(k_dh);
+        const float k_inv = k_df != 0.0f ? (1.0f / k_df) : 0.0f;
+        const int8_t kq = int8_t(max(-127, min(127, __float2int_rn(kv * k_inv))));
+
+        uint8_t* k_row = k_tok_dst + h * row_bytes;
+        reinterpret_cast<int8_t*>(k_row)[gh * kKvQ8GroupSize + lane] = kq;
+        if (lane == 0)
+            reinterpret_cast<__half*>(k_row + head_dim)[gh] = k_dh;
+        if (km_tok_dst != nullptr) {
+            uint8_t* km_row = km_tok_dst + h * row_bytes;
+            reinterpret_cast<int8_t*>(km_row)[gh * kKvQ8GroupSize + lane] = kq;
+            if (lane == 0)
+                reinterpret_cast<__half*>(km_row + head_dim)[gh] = k_dh;
+        }
+
+        const float vv = v_src[g * kKvQ8GroupSize + lane];
+        const float v_amax = warp_max_f32(fabsf(vv));
+        const __half v_dh = __float2half(fminf(v_amax / 127.0f, kHalfMax));
+        const float v_df = __half2float(v_dh);
+        const float v_inv = v_df != 0.0f ? (1.0f / v_df) : 0.0f;
+        const int8_t vq = int8_t(max(-127, min(127, __float2int_rn(vv * v_inv))));
+
+        uint8_t* v_row = v_tok_dst + h * row_bytes;
+        reinterpret_cast<int8_t*>(v_row)[gh * kKvQ8GroupSize + lane] = vq;
+        if (lane == 0)
+            reinterpret_cast<__half*>(v_row + head_dim)[gh] = v_dh;
+        if (vm_tok_dst != nullptr) {
+            uint8_t* vm_row = vm_tok_dst + h * row_bytes;
+            reinterpret_cast<int8_t*>(vm_row)[gh * kKvQ8GroupSize + lane] = vq;
+            if (lane == 0)
+                reinterpret_cast<__half*>(vm_row + head_dim)[gh] = v_dh;
+        }
+    }
+
+    if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
+        const float* idx_src = idx_k_raw + tok * idx_dim;
+        __half* idx_dst = idx_raw_cache + pp * idx_raw_page_stride + off * idx_dim;
+        for (int64_t i = int64_t(threadIdx.x); i < idx_dim; i += int64_t(blockDim.x))
+            idx_dst[i] = __float2half(idx_src[i]);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // 2. qsa_pool_keys
 
@@ -1087,23 +1185,40 @@ Status qsa_init() {
 }
 
 void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
-                   const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, uint16_t* k_cache,
-                   int64_t k_page_stride, uint16_t* v_cache, int64_t v_page_stride, uint16_t* idx_raw_cache,
+                   const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride, void* k_cache,
+                   int64_t k_page_stride_bytes, void* v_cache, int64_t v_page_stride_bytes, uint16_t* idx_raw_cache,
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
                    int64_t head_dim, int64_t idx_dim, cudaStream_t stream, const int32_t* tier_block_to_slot,
-                   uint16_t* tier_k_vram, uint16_t* tier_v_vram, int64_t compress_ratio) {
+                   void* tier_k_vram, void* tier_v_vram, int64_t compress_ratio, KvType kv_type) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || n_kv_heads <= 0 || head_dim <= 0)
         fatal("qsa_append_kv: invalid geometry (page_tokens={}, n_kv_heads={}, head_dim={})", page_tokens, n_kv_heads,
               head_dim);
 
-    const int64_t kv_elems = n_kv_heads * head_dim;
-    k_qsa_append_kv<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
-        k, v, idx_k_raw, cells, seq_ids, page_table, page_table_stride, reinterpret_cast<__half*>(k_cache),
-        k_page_stride, reinterpret_cast<__half*>(v_cache), v_page_stride, reinterpret_cast<__half*>(idx_raw_cache),
-        idx_raw_page_stride, page_tokens, kv_elems, idx_dim, tier_block_to_slot,
-        reinterpret_cast<__half*>(tier_k_vram), reinterpret_cast<__half*>(tier_v_vram), compress_ratio);
+    if (kv_type == KvType::F16) {
+        if ((k_page_stride_bytes & 1) != 0 || (v_page_stride_bytes & 1) != 0)
+            fatal("qsa_append_kv: F16 page strides must be 2-byte aligned");
+        const int64_t kv_elems = n_kv_heads * head_dim;
+        k_qsa_append_kv<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
+            k, v, idx_k_raw, cells, seq_ids, page_table, page_table_stride, static_cast<__half*>(k_cache),
+            k_page_stride_bytes / int64_t(sizeof(__half)), static_cast<__half*>(v_cache),
+            v_page_stride_bytes / int64_t(sizeof(__half)), reinterpret_cast<__half*>(idx_raw_cache),
+            idx_raw_page_stride, page_tokens, kv_elems, idx_dim, tier_block_to_slot, static_cast<__half*>(tier_k_vram),
+            static_cast<__half*>(tier_v_vram), compress_ratio);
+    } else if (kv_type == KvType::Q8_0) {
+        if (head_dim % kKvQ8GroupSize != 0)
+            fatal("qsa_append_kv: Q8_0 requires head_dim ({}) to be a multiple of {}", head_dim, kKvQ8GroupSize);
+        const int64_t row_bytes = int64_t(kv_row_bytes(KvType::Q8_0, head_dim));
+        k_qsa_append_kv_q8_0<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
+            k, v, idx_k_raw, cells, seq_ids, page_table, page_table_stride, static_cast<uint8_t*>(k_cache),
+            k_page_stride_bytes, static_cast<uint8_t*>(v_cache), v_page_stride_bytes,
+            reinterpret_cast<__half*>(idx_raw_cache), idx_raw_page_stride, page_tokens, n_kv_heads, head_dim, row_bytes,
+            idx_dim, tier_block_to_slot, static_cast<uint8_t*>(tier_k_vram), static_cast<uint8_t*>(tier_v_vram),
+            compress_ratio);
+    } else {
+        fatal("qsa_append_kv: unsupported kv_type {}", int(kv_type));
+    }
     gpu::check_last_error("qsa_append_kv");
 }
 

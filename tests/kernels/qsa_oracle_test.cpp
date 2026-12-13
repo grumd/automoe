@@ -275,10 +275,11 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
         auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(nq) * sizeof(int32_t)));
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(nq * n_q_heads * head_dim) * sizeof(float)));
 
+        const int64_t k_page_stride_bytes = k_page_stride * int64_t(sizeof(uint16_t));
         kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), nullptr, as<int32_t>(d_all_pos.data()),
-                               nullptr, as<int32_t>(d_pt.data()), n_pages, as<uint16_t>(d_k_cache.data()),
-                               k_page_stride, as<uint16_t>(d_v_cache.data()), k_page_stride, nullptr, 0, ctx,
-                               page_tokens, n_kv_heads, head_dim, 0, stream.get());
+                               nullptr, as<int32_t>(d_pt.data()), n_pages, d_k_cache.data(), k_page_stride_bytes,
+                               d_v_cache.data(), k_page_stride_bytes, nullptr, 0, ctx, page_tokens, n_kv_heads,
+                               head_dim, 0, stream.get());
 
         // Fast-path selection (ctx <= 2051 -> 0 workspace).
         CHECK(kernels::qsa_indexer_workspace_bytes(nq, ctx, compress_ratio, top_k) == 0);
@@ -289,8 +290,8 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
         const size_t att_ws = kernels::qsa_attend_workspace_bytes(nq, n_q_heads, n_kv_heads, head_dim, n_sel_max);
         auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(att_ws, 256)));
         auto run_attend = [&](kernels::AttendPath path) {
-            kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
-                                       as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
+            kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, d_k_cache.data(), k_page_stride_bytes,
+                                       d_v_cache.data(), k_page_stride_bytes, as<int32_t>(d_sel_pos.data()),
                                        as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
                                        as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads,
                                        head_dim, 0.0f, {d_ws.data(), att_ws}, stream.get(), path);
@@ -376,11 +377,11 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
     auto d_idx_raw = must(gpu::DeviceBuffer::create(0, size_t(n_pages * idx_raw_page_stride) * sizeof(uint16_t)));
     auto d_idx_pool = must(gpu::DeviceBuffer::create(0, size_t(n_pages * idx_pool_page_stride) * sizeof(uint16_t)));
 
+    constexpr int64_t k_page_stride_bytes = k_page_stride * int64_t(sizeof(uint16_t));
     kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik.data()),
-                           as<int32_t>(d_all_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
-                           as<uint16_t>(d_k_cache.data()), k_page_stride, as<uint16_t>(d_v_cache.data()), k_page_stride,
-                           as<uint16_t>(d_idx_raw.data()), idx_raw_page_stride, ctx, page_tokens, n_kv_heads, head_dim,
-                           idx_dim, stream.get());
+                           as<int32_t>(d_all_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages, d_k_cache.data(),
+                           k_page_stride_bytes, d_v_cache.data(), k_page_stride_bytes, as<uint16_t>(d_idx_raw.data()),
+                           idx_raw_page_stride, ctx, page_tokens, n_kv_heads, head_dim, idx_dim, stream.get());
     kernels::qsa_pool_keys(as<uint16_t>(d_idx_raw.data()), idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
                            as<int32_t>(d_all_pos.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
                            as<uint16_t>(d_idx_pool.data()), idx_pool_page_stride, ctx, page_tokens, idx_dim,
@@ -422,11 +423,11 @@ TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> to
                                 n_idx_heads, idx_dim, compress_ratio, top_k, {d_ws.data(), idx_ws}, stream.get());
 
     auto run_attend = [&](kernels::AttendPath path) {
-        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, as<uint16_t>(d_k_cache.data()), k_page_stride,
-                                   as<uint16_t>(d_v_cache.data()), k_page_stride, as<int32_t>(d_sel_pos.data()),
-                                   as<int32_t>(d_sel_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
-                                   as<float>(d_out.data()), nq, n_sel_max, page_tokens, n_q_heads, n_kv_heads, head_dim,
-                                   0.0f, {d_ws.data(), att_ws}, stream.get(), path);
+        kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, d_k_cache.data(), k_page_stride_bytes, d_v_cache.data(),
+                                   k_page_stride_bytes, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
+                                   nullptr, as<int32_t>(d_pt.data()), n_pages, as<float>(d_out.data()), nq, n_sel_max,
+                                   page_tokens, n_q_heads, n_kv_heads, head_dim, 0.0f, {d_ws.data(), att_ws},
+                                   stream.get(), path);
         return download<float>(d_out, size_t(nq * n_q_heads * head_dim), stream);
     };
 

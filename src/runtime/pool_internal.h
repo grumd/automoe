@@ -17,8 +17,17 @@ namespace am::runtime_detail {
 
 // Align every sub-buffer to 256 bytes (64 floats or 128 F16 values) so every slot, page, and layer base is
 // 256-byte aligned.
+inline constexpr int64_t kAlignBytes = 256;
 inline constexpr int64_t kAlignFloats = 64;
 inline constexpr int64_t kAlignHalves = 128;
+
+inline bool checked_align_bytes(int64_t n, int64_t& out) {
+    int64_t padded = 0;
+    if (__builtin_add_overflow(n, kAlignBytes - 1, &padded))
+        return false;
+    out = (padded / kAlignBytes) * kAlignBytes;
+    return true;
+}
 
 inline bool checked_align_floats(int64_t n, int64_t& out) {
     int64_t padded = 0;

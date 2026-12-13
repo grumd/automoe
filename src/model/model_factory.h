@@ -11,6 +11,7 @@ namespace am {
 struct ModelLoadOptions {
     bool load_mtp = false;
     int page_tokens = 64;
+    KvType kv_type = KvType::F16;
 };
 
 // Dispatches on `general.architecture` in `model` and returns the loaded Model instance for `device` / TP shard.
