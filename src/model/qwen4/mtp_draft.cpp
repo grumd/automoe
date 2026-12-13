@@ -107,16 +107,19 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
         return make_error("MtpDraft::run_step: {} runtimes for {} ranks", rts.size(), ranks_.size());
     if (h_in.size() != ranks_.size())
         return make_error("MtpDraft::run_step: {} h inputs for {} ranks", h_in.size(), ranks_.size());
+    const bool need_moe = !ranks_[0].rank.model->spec().moe_layers.empty();
     for (const ModelRuntime& rt : rts)
-        if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
-            return make_error("MtpDraft::run_step: a runtime has no moe, kv or states");
+        if ((need_moe && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
+            return make_error("MtpDraft::run_step: a runtime has no kv, states or (for MoE) moe");
     if (sample != nullptr && (sample->params == nullptr || sample->cand_ids == nullptr || sample->cand_q == nullptr))
         return make_error("MtpDraft::run_step: a sample target is missing params or candidate buffers");
     auto launch = [&](size_t r) -> Status {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
-        rts[r].moe->set_decode_use_cpu(false);
-        rts[r].moe->set_prefill_streamed(false);
+        if (rts[r].moe != nullptr) {
+            rts[r].moe->set_decode_use_cpu(false);
+            rts[r].moe->set_prefill_streamed(false);
+        }
         float* h_out = write_draft_h ? static_cast<float*>(rk.draft_h.data()) : nullptr;
         AM_TRY(const float* logits,
                rk.rank.model->mtp_forward(plan, h_in[r], rts[r], rk.rank.stream->get(), need_logits, h_out));

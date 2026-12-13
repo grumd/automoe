@@ -100,10 +100,12 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
                   b.residual, have_pre_norm[size_t(il)], next_gamma[size_t(il)], st, nullptr, nullptr, nullptr);
     };
 
-    rt.moe->set_prefill_pipeline(true);
-    // begin/end_prefill are no-ops while the pipeline is active (force_routed, no streaming double buffer), but call
-    // them so the executor's per-pass contract is the same as the eager path.
-    rt.moe->begin_prefill(half, stream);
+    if (rt.moe != nullptr) {
+        rt.moe->set_prefill_pipeline(true);
+        // begin/end_prefill are no-ops while the pipeline is active (force_routed, no streaming double buffer), but
+        // call them so the executor's per-pass contract is the same as the eager path.
+        rt.moe->begin_prefill(half, stream);
+    }
     for (int il = 0; il < c.n_layer; ++il) {
         run_one(ba, ma, ra, stream, il, 0);
         s.layer_events[size_t(il)].record(stream);
@@ -114,14 +116,16 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     }
     s.layer_events[size_t(c.n_layer - 1)].make_wait(stream_b);
     run_one(bb, mb, rb, stream_b, c.n_layer - 1, half);
-    rt.moe->end_prefill(stream_b);
+    if (rt.moe != nullptr)
+        rt.moe->end_prefill(stream_b);
     const float* logits =
         run_head(bb, mb, bb.residual, /*have_pre_norm=*/true, w.global.output_hc_norm, w.global.output_hc_down,
                  w.global.output_hc_up, &rb, stream_b, nullptr);
     s.pipeline_done->record(stream_b);
     s.pipeline_done->make_wait(stream);
     ++s.pipelined_steps;
-    rt.moe->set_prefill_pipeline(false);
+    if (rt.moe != nullptr)
+        rt.moe->set_prefill_pipeline(false);
     // residual_ptr() stays the chunk-wide start (A's half) so MTP's after_prefill reads the whole chunk.
     last_residual_dev = ba.residual;
     return logits;

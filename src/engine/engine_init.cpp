@@ -1,0 +1,937 @@
+#include "engine/engine_internal.h"
+
+#include "base/cpu.h"
+#include "base/host_memory.h"
+#include "model/model_factory.h"
+
+#include <algorithm>
+#include <format>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace am {
+
+using namespace engine_detail;
+
+Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options, const GgufModel* dflash_gguf) {
+    const EngineOptions& o = options;
+    if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
+        o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
+        return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
+                          o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
+    if (o.spec_dflash && dflash_gguf == nullptr)
+        return make_error("--spec dflash needs --draft-model PATH");
+    if (!o.spec_dflash && dflash_gguf != nullptr)
+        return make_error("--draft-model is only valid with --spec dflash");
+    if (o.spec_dflash && (o.spec_mtp || o.spec_ngram))
+        return make_error("--spec dflash cannot be combined with mtp or ngram");
+    if (o.spec_dflash_n_max < 1 || o.spec_dflash_n_max > 7)
+        return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", o.spec_dflash_n_max);
+    if (o.spec_dflash_p_min < 0.0f || o.spec_dflash_p_min > 1.0f)
+        return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", o.spec_dflash_p_min);
+    AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
+    const std::vector<int> devs = o.devices.empty() ? std::vector<int>{o.device} : o.devices;
+    if (devs.empty() || devs.size() > 2)
+        return make_error("Engine::create: expected 1 or 2 GPUs, got {}", devs.size());
+    if (devs.size() == 2 && devs[0] == devs[1])
+        return make_error("Engine::create: duplicate device ordinal {}", devs[0]);
+    for (int d : devs) {
+        if (d < 0 || d >= int(devices.size()))
+            return make_error("Engine::create: device {} doesn't exist ({} visible)", d, devices.size());
+        gpu::set_device(d);
+        AM_CHECK(kernels::init());
+    }
+    const int tp_size = int(devs.size());
+    const size_t unit = devices[size_t(devs[0])].vram_granularity;
+    for (int d : devs) {
+        if (devices[size_t(d)].vram_granularity != unit)
+            return make_error("Engine::create: GPU {} has VMM granularity {} != GPU {}'s {}", d,
+                              devices[size_t(d)].vram_granularity, devs[0], unit);
+    }
+
+    auto impl = std::make_unique<Impl>();
+    Impl& m = *impl;
+    using Rank = Impl::Rank;
+    MemoryPlan& plan = m.plan;
+    m.device = devs[0];
+    m.dump_dir = o.dump_dir;
+    m.cache_cap_bytes = o.cache_bytes;
+    m.kv_step_pages = std::max(1, (o.kv_step_tokens + kPageTokens - 1) / kPageTokens);
+    m.ranks.resize(devs.size());
+    for (size_t r = 0; r < devs.size(); ++r)
+        m.ranks[r].device = devs[r];
+
+    // 1. Budgets. Measure each GPU and take the symmetric minimum so both ranks stay in lockstep.
+    std::vector<uint64_t> vram_free_init(devs.size());
+    int64_t engine_budget = std::numeric_limits<int64_t>::max();
+    for (size_t r = 0; r < devs.size(); ++r) {
+        const int d = devs[r];
+        const uint64_t d_total = devices[size_t(d)].vram_total;
+        const uint64_t d_free = gpu::vram_free(d);
+        const uint64_t d_ctx = gpu::context_bytes(d);
+        const uint64_t d_alloc = gpu::vram_allocatable(d);
+        vram_free_init[r] = d_free;
+        if (o.keep_free_vram_bytes >= d_total)
+            return make_error("too little memory for the minimum configuration: --keep-free-vram-mib {} keeps all of "
+                              "device {}'s {:.0f} MiB free",
+                              o.keep_free_vram_bytes >> 20, d, mib(int64_t(d_total)));
+        const uint64_t vram_by_reserve = d_total - o.keep_free_vram_bytes;
+        const uint64_t vram_by_free = d_ctx + d_alloc;
+        const uint64_t d_budget = std::min(vram_by_reserve, vram_by_free);
+        const int64_t d_eng = int64_t(d_budget) - int64_t(d_ctx);
+        if (r == 0 || d_eng < engine_budget) {
+            plan.vram_total = d_total;
+            plan.vram_free = d_free;
+            plan.context = d_ctx;
+            plan.vram_allocatable = d_alloc;
+            plan.budget = d_budget;
+            engine_budget = d_eng;
+        }
+        log_info("memory plan: VRAM {:.2f} GiB (device {}), reserve {:.2f} GiB, budget {:.2f} GiB; context {:.2f} "
+                 "GiB, driver grants {:.2f} GiB; {}",
+                 gib(int64_t(d_total)), d, gib(int64_t(o.keep_free_vram_bytes)), gib(int64_t(d_budget)),
+                 gib(int64_t(d_ctx)), gib(int64_t(d_alloc)),
+                 vram_by_reserve <= vram_by_free ? "reserve bounds it"
+                                                 : std::format("free VRAM bounds it ({:.2f} GiB short)",
+                                                               gib(int64_t(vram_by_reserve - vram_by_free))));
+    }
+    const auto used = [&] {
+        int64_t mx = 0;
+        for (size_t r = 0; r < devs.size(); ++r)
+            mx = std::max(mx, int64_t(vram_free_init[r]) - int64_t(gpu::vram_free(devs[r])));
+        return mx;
+    };
+
+    AM_TRY(const uint64_t ram_total, total_ram_bytes());
+    if (o.keep_free_ram_bytes >= ram_total)
+        return make_error("too little memory for the minimum configuration: --keep-free-ram-mib {} keeps all of the "
+                          "{:.0f} MiB of RAM free",
+                          o.keep_free_ram_bytes >> 20, mib(int64_t(ram_total)));
+    const uint64_t ram_budget = ram_total - o.keep_free_ram_bytes;
+    plan.ram_budget = ram_budget;
+    log_info("memory plan: RAM {:.2f} GiB, reserve {:.2f} GiB, budget {:.2f} GiB", gib(int64_t(ram_total)),
+             gib(int64_t(o.keep_free_ram_bytes)), gib(int64_t(ram_budget)));
+
+    // 2. The model, its experts in pinned RAM and the PLE rows on disk.
+    // Speculation is opt-in (--spec). Dumps are per-step, so they disable it; warn rather than surprise.
+    const bool want_mtp = o.spec_mtp;
+    const bool want_ngram = o.spec_ngram;
+    const bool want_dflash = o.spec_dflash;
+    if (!o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash))
+        log_warn("speculative decoding is disabled while --debug dump is on (dumps are per-step)");
+    const bool spec = o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash);
+    const CpuInfo cpu = detect_cpu();
+    uint64_t ram_left = ram_budget;
+    plan.ram_pinned = 0;
+    const ModelLoadOptions load_opts{.load_mtp = spec && want_mtp, .page_tokens = kPageTokens};
+    for (size_t r = 0; r < devs.size(); ++r) {
+        AM_TRY(std::unique_ptr<Model> loaded, load_model(model, devs[r], int(r), tp_size, load_opts));
+        m.ranks[r].model = std::move(loaded);
+        const auto& moe_layers = m.ranks[r].model->spec().moe_layers;
+        if (!moe_layers.empty()) {
+            AM_TRY(ExpertStore store, ExpertStore::load(moe_layers, cpu, ram_left, int(r), tp_size));
+            const uint64_t sb = store.bytes();
+            plan.ram_pinned += sb;
+            ram_left = ram_left > sb ? ram_left - sb : 0;
+            m.ranks[r].store.emplace(std::move(store));
+        }
+    }
+    const ModelSpec& sp = m.r0().model->spec();
+    const bool has_moe = !sp.moe_layers.empty();
+    const bool has_state = !sp.state.empty();
+    m.sampling_defaults = sp.sampling_defaults;
+    m.n_vocab = sp.n_vocab;
+    m.n_prev = sp.prev_token_window;
+    if (has_moe) {
+        m.n_expert = sp.moe_layers[0].n_expert;
+        m.n_expert_used = sp.moe_layers[0].top_k;
+    }
+    m.use_mtp = m.r0().model->has_mtp();
+    m.use_ngram = spec && want_ngram;
+    m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
+    m.mtp_p_min = o.spec_mtp_p_min;
+    m.ngram_k = m.use_ngram ? std::clamp(o.spec_ngram_n_max, 1, kMaxNgramDraft) : 0;
+    if (spec && want_dflash)
+        AM_CHECK(m.init_dflash_draft(model, *dflash_gguf, o));
+    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
+                               m.use_dflash ? m.dflash_k + 1 : 1});
+    m.draft_policy = DraftPolicy(m.verify_max_w);
+    if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
+        return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
+    plan.dense = m.r0().model->dense_bytes();
+    // 3. Validate KV geometry and explicit --max-context against model limits.
+    if (sp.kv.compress_ratio > 0 && kPageTokens % sp.kv.compress_ratio != 0)
+        return make_error("Engine::create: KV pages of {} tokens are not a multiple of the compress ratio {}",
+                          kPageTokens, sp.kv.compress_ratio);
+    const int model_max_pages =
+        int(std::min<int64_t>(sp.n_ctx_train, std::numeric_limits<int>::max() - kPageTokens) / kPageTokens);
+    if (model_max_pages < 1)
+        return make_error("Engine::create: model context length {} is smaller than one KV page ({})", sp.n_ctx_train,
+                          kPageTokens);
+    if (o.max_context > 0) {
+        if (o.max_context < kPageTokens)
+            return make_error("--max-context {}: must be at least one KV page ({} tokens)", o.max_context, kPageTokens);
+        if (int64_t(o.max_context) > sp.n_ctx_train)
+            return make_error("--max-context {}: exceeds the model's context length ({} tokens)", o.max_context,
+                              sp.n_ctx_train);
+    }
+    const int est_max_pages = o.max_context > 0 ? o.max_context / kPageTokens : model_max_pages;
+    const int est_max_context = est_max_pages * kPageTokens;
+
+    plan.max_chunk = o.max_chunk;
+    m.concurrent_max_chunk = std::min(o.concurrent_max_chunk, o.max_chunk);
+    m.prefill_max_tokens = std::min(o.max_chunk, est_max_context);
+    // Plan-derived profitability floor for the two-chunk prefill pipeline: the largest chunk the scheduler
+    // can hand over, gated by the chunk length at which the fill/drain layer is paid for by the hidden reduces.
+    if (tp_size == 2) {
+        m.pipeline_min_tokens =
+            plan.max_chunk >= kPrefillPipelineMinTokens ? kPrefillPipelineMinTokens : plan.max_chunk + 1;
+        // The first communicator serves every TP prefill reduce; the second only half chunks. Create it when any even
+        // chunk at or above the floor fits the plan (the scheduler trims an odd prompt chunk to the even size).
+        const int split_chunk = m.prefill_max_tokens % 2 == 0 ? m.prefill_max_tokens : m.prefill_max_tokens - 1;
+        const bool split = m.r0().model->pipeline_capable(split_chunk, m.pipeline_min_tokens);
+        log_info("engine: prefill pipeline from {} tokens (max chunk {}, context {}): {}", m.pipeline_min_tokens,
+                 plan.max_chunk, est_max_context, split ? "enabled" : "never engages");
+        // One stage slot holds a whole reduced tensor (one per parity slot), so the model's consumer can fold the
+        // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
+        // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
+        const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(sp.n_embd);
+        // The draft head's fixed rank 0 -> rank 1 hidden slot is 8 x n_embd; only rank 0 runs the draft block.
+        const int64_t hidden_elems = m.use_dflash ? int64_t(m.dflash_block_size) * int64_t(sp.n_embd) : 0;
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, hidden_elems));
+        m.tp.emplace(std::move(comm));
+        if (split) {
+            AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
+            m.tp_b.emplace(std::move(comm_b));
+        }
+    }
+    if (const TensorInfo* table = m.r0().model->ple_table_tensor()) {
+        for (int d : devs)
+            AM_CHECK(gpu::probe_memops(d));
+        AM_TRY(gpu::Doorbell db, gpu::Doorbell::create());
+        m.ple_ready.emplace(std::move(db));
+        const int io_threads = std::max(1, int(cpu.physical_core_cpus.size()));
+        AM_TRY(RowStore rows, RowStore::open(*table, model.files()[size_t(table->file_index)], io_threads));
+        m.ple_rows.emplace(std::move(rows));
+        log_info("engine: PLE rows: {} I/O threads", io_threads);
+    }
+
+    const KvGeometry kvg = sp.kv;
+    const size_t full_kv_page_bytes = KvPool::page_stride_bytes(kvg);
+    const size_t idx_kv_page_bytes = KvPool::idx_page_stride_bytes(kvg);
+    const size_t host_kv_page_bytes = KvPool::kv_page_stride_bytes(kvg);
+    if (full_kv_page_bytes == 0 || (kvg.idx_dim > 0 && idx_kv_page_bytes == 0) || host_kv_page_bytes == 0)
+        return make_error("Engine::create: invalid KV geometry");
+    const size_t state_bytes = state_layout_bytes(sp.state);
+    plan.cache_floor = has_moe ? MoeExecutor::cache_floor_bytes(*m.r0().store) : 0;
+    const size_t floor_chunks = has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, plan.cache_floor, unit) : 0;
+    const size_t max_cache_req = o.cache_bytes > 0 ? o.cache_bytes : size_t(1) << 44;
+    if (has_moe && o.cache_bytes > 0 && o.cache_bytes < plan.cache_floor)
+        return make_error("--debug cache-mib {}: below the expert cache floor ({:.0f} MiB)", o.cache_bytes >> 20,
+                          mib(int64_t(plan.cache_floor)));
+    if (floor_chunks == SIZE_MAX)
+        return make_error("Engine::create: failed to size MoeExecutor");
+
+    // Decide KV RAM tier: in auto mode, enable only when full VRAM KV cannot fit the target context
+    // (explicit --max-context, or 256k tokens in auto mode) alongside the expert cache floor and fixed overhead.
+    if (m.use_dflash)
+        AM_CHECK(m.init_dflash_model(o.max_seqs));
+    constexpr int kKvTierCacheBlocks = 4096; // 16,384 tokens/layer in fixed VRAM block cache
+    const int64_t left_after_dense = engine_budget - used();
+    AM_TRY(const uint64_t avail_ram_now, available_ram_bytes());
+    const uint64_t ram_for_kv_and_prefix = std::min(ram_left, avail_ram_now);
+    const int target_vram_kv_pages = o.max_context > 0 ? est_max_pages : std::min(est_max_pages, 262144 / kPageTokens);
+    const uint64_t target_vram_kv_bytes = uint64_t(target_vram_kv_pages) * full_kv_page_bytes;
+    const uint64_t vram_kv_reserve = plan.cache_floor + uint64_t(2) * state_bytes + (512ull << 20);
+    const bool vram_tight_for_kv = int64_t(target_vram_kv_bytes + vram_kv_reserve) > left_after_dense;
+    const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
+    const uint64_t auto_ram_headroom = 4ull << 30;
+    bool use_kv_tier = false;
+    if (o.kv_ram_offload == KvRamOffload::On) {
+        use_kv_tier = true;
+    } else if (o.kv_ram_offload == KvRamOffload::Auto) {
+        use_kv_tier = vram_tight_for_kv && ram_for_kv_and_prefix >= min_tier_ram + auto_ram_headroom;
+    }
+    const size_t kv_page_bytes = use_kv_tier ? idx_kv_page_bytes : full_kv_page_bytes;
+    const size_t tier_vram_est = use_kv_tier ? KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks) : 0;
+
+    // 4. Sequence cap: the cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
+    // step buffers) fits the VRAM budget.
+    const int warm_kv_pages =
+        std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
+    const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * full_kv_page_bytes, unit);
+    const size_t ple_iota_extra =
+        m.r0().model->has_ple()
+            ? align_up(size_t(m.prefill_max_tokens) * size_t(m.r0().model->ple_n_heads()) * sizeof(int32_t))
+            : 0;
+    const size_t verify_scratch_bytes = (m.verify_max_w > 1 && has_state) ? size_t(m.verify_max_w) * state_bytes : 0;
+    // Free VRAM kept for the per-request image embedding buffers: each admitted sequence may hold the largest image's
+    // rows. They are allocated outside the elastic pool, so the plan must not map this headroom.
+    const bool has_vision = m.r0().model->vision() != nullptr;
+    const size_t vision_max_tokens = m.r0().model->vision_max_image_tokens();
+    const auto image_reserve_bytes = [&](int n) {
+        return has_vision ? size_t(n) * vision_max_tokens * size_t(sp.n_embd) * sizeof(float) : 0;
+    };
+    const auto min_needed_for_seqs = [&](int n) -> int64_t {
+        const int dec_tok = std::max(n, m.verify_max_w);
+        const size_t steps = m.r0().model->step_bytes(m.decode_limits(n, est_max_context));
+        const size_t ms = has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, dec_tok, max_cache_req) : 0;
+        const size_t st_chunks = has_state ? ceil_div(size_t(n) * state_bytes, unit) : 0;
+        const size_t elastic_min = (floor_chunks + st_chunks + warm_kv_chunks) * unit;
+        size_t total = 0;
+        if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, ple_iota_extra, &total) ||
+            __builtin_add_overflow(total, sampler_bytes(n, m.verify_max_w, m.n_vocab), &total) ||
+            __builtin_add_overflow(total, verify_scratch_bytes, &total) ||
+            __builtin_add_overflow(total, image_reserve_bytes(n), &total) ||
+            __builtin_add_overflow(total, ms, &total) || __builtin_add_overflow(total, elastic_min, &total) ||
+            total > size_t(std::numeric_limits<int64_t>::max()))
+            return std::numeric_limits<int64_t>::max();
+        return int64_t(total);
+    };
+    int cap = o.max_seqs;
+    while (cap >= 1 && min_needed_for_seqs(cap) > left_after_dense)
+        --cap;
+    if (cap < 1)
+        return make_error("too little memory for the minimum configuration: one sequence needs {:.0f} MiB of VRAM "
+                          "for its step buffers, state, minimal KV and expert cache floor, but {:.0f} MiB of the "
+                          "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
+                          mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
+    plan.max_seqs = cap;
+    m.free_dflash_slots.resize(size_t(cap));
+    for (int i = 0; i < cap; ++i)
+        m.free_dflash_slots[size_t(i)] = cap - 1 - i; // pop_back hands out 0, 1, ...
+    const int decode_max_tok = std::max(cap, m.verify_max_w);
+    // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
+    const int seq_slots = has_state ? (o.prefix_cache ? 2 : 1) : 0;
+    const size_t moe_scratch = has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, max_cache_req) : 0;
+    if (moe_scratch == SIZE_MAX)
+        return make_error("Engine::create: failed to size MoeExecutor");
+
+    // 5. Reserve fixed decode buffers (sampler on rank 0, streams on all ranks) and run warm-up on a temporary minimal
+    // ChunkPool so kernel local memory and decode graph memory are reserved and measured before sizing the elastic
+    // pool.
+    AM_CHECK(m.carve_sampler(cap));
+    for (size_t r = 0; r < m.ranks.size(); ++r) {
+        Rank& rk = m.ranks[r];
+        AM_TRY(gpu::Stream stream, gpu::Stream::create(rk.device));
+        rk.stream.emplace(std::move(stream));
+        if (m.ranks.size() == 2) {
+            AM_TRY(gpu::Stream stream_b, gpu::Stream::create(rk.device));
+            rk.stream_b.emplace(std::move(stream_b));
+        }
+        AM_TRY(gpu::Event done, gpu::Event::create(rk.device, /*timing=*/false));
+        rk.step_done.emplace(std::move(done));
+        if (m.verify_max_w > 1 && has_state) {
+            AM_TRY(VerifyScratch vs, VerifyScratch::create(rk.device, sp.state, /*max_seqs=*/1, m.verify_max_w));
+            rk.verify_scratch.emplace(std::move(vs));
+            if (r > 0) {
+                AM_TRY(gpu::DeviceBuffer sc, gpu::DeviceBuffer::create(rk.device, 2 * sizeof(int32_t)));
+                rk.spec_commit.emplace(std::move(sc));
+            }
+        }
+    }
+    if (m.use_mtp)
+        AM_CHECK(m.init_mtp_drafter(cap, decode_max_tok));
+    m.running.reserve(size_t(cap));
+    m.step_batch.reserve(size_t(cap));
+    m.step_tokens.reserve(size_t(decode_max_tok));
+    m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
+    m.step_params.reserve(size_t(cap));
+    m.use_graphs = o.decode_graphs && o.dump_dir.empty();
+    m.pipeline_enabled = o.prefill_pipeline;
+    m.logit_dump = o.logit_dump;
+    m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
+    m.routed_use_cpu = o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
+
+    // CPU expert offload is sized by residency, not topology: one pool per rank over that rank's
+    // sliced store, created only when the experts cannot fit at the target context (the conservative bound
+    // below, the pre-warmup estimate of cache_fully_resident()). TP=1 and TP=2 only - this engine rejects
+    // more than two GPUs above. An explicit --debug CPU share forces creation so the A/B switches stay
+    // meaningful on a fully resident config.
+    const bool cpu_has_moe = has_moe && m.r0().store && m.r0().store->layer_end() > 0;
+    const int cpu_target_context = o.max_context > 0 ? est_max_context : std::min(est_max_context, 262144);
+    const bool cpu_force_pool = (o.decode_fetch_share && *o.decode_fetch_share >= 0.0f) ||
+                                (o.routed_fetch_share && *o.routed_fetch_share >= 0.0f);
+    uint64_t cpu_max_store_bytes = 0;
+    for (const Rank& rk : m.ranks)
+        if (rk.store)
+            cpu_max_store_bytes = std::max(cpu_max_store_bytes, rk.store->bytes());
+    int64_t cpu_cache_bound = 0;
+    {
+        const size_t step_est = m.r0().model->step_bytes(m.decode_limits(cap, est_max_context));
+        if (step_est != SIZE_MAX && moe_scratch != SIZE_MAX) {
+            const uint64_t target_kv_bytes = uint64_t(cpu_target_context / kPageTokens) * uint64_t(kv_page_bytes);
+            const uint64_t state_bytes_total = uint64_t(cap) * uint64_t(seq_slots) * uint64_t(state_bytes);
+            int64_t b = engine_budget - used() - int64_t(step_est) - int64_t(ple_iota_extra) - int64_t(moe_scratch) -
+                        int64_t(target_kv_bytes) - int64_t(state_bytes_total) - int64_t(kEstSplitGraphReserveBytes);
+            if (target_kv_bytes > uint64_t(std::numeric_limits<int64_t>::max()) ||
+                state_bytes_total > uint64_t(std::numeric_limits<int64_t>::max()))
+                b = -1;
+            if (o.cache_bytes > 0)
+                b = std::min(b, int64_t(o.cache_bytes));
+            if (o.max_pool_bytes > 0)
+                b = std::min(b, int64_t(o.max_pool_bytes));
+            cpu_cache_bound = std::max<int64_t>(0, b);
+        }
+    }
+    const bool cpu_experts_fit = cpu_max_store_bytes <= uint64_t(cpu_cache_bound);
+    // Every rank's banks must have CPU kernels; one unsupported rank disables the CPU path on all ranks
+    // (lockstep symmetry), logged per rank below.
+    std::string cpu_unsupported;
+    for (size_t r = 0; r < m.ranks.size() && cpu_unsupported.empty() && cpu_has_moe; ++r) {
+        const ExpertStore& store = *m.ranks[r].store;
+        for (int l = 0; l < store.layer_end() && cpu_unsupported.empty(); ++l) {
+            if (!store.has_layer(l))
+                continue;
+            const ExpertStore::LayerBanks& b = store.host_banks(l);
+            const auto unsupported = [&](const char* what, QuantType t) {
+                const QuantInfo* q = quant_info(t);
+                cpu_unsupported = std::format("rank {} layer {} {} type {} has no CPU kernel", r, l, what,
+                                              q != nullptr ? std::string(q->name) : std::string("unknown"));
+            };
+            if (b.gate_up.data != nullptr) {
+                if (!kernels::cpu_supports(b.gate_up.type))
+                    unsupported("gate_up", b.gate_up.type);
+            } else if (!kernels::cpu_supports(b.gate.type)) {
+                unsupported("gate", b.gate.type);
+            } else if (!kernels::cpu_supports(b.up.type)) {
+                unsupported("up", b.up.type);
+            }
+            if (cpu_unsupported.empty() && !kernels::cpu_supports(b.down.type))
+                unsupported("down", b.down.type);
+        }
+    }
+    // Core partition: physical core 0 (the first entry) stays with the engine thread; the
+    // remaining physical cores split evenly across ranks, leftovers unassigned. Symmetric lanes only.
+    std::vector<std::vector<int>> cpu_lanes;
+    cpu_lanes.resize(size_t(tp_size));
+    {
+        const int phys = int(cpu.physical_core_cpus.size());
+        if (phys >= 2) {
+            const int per_rank = std::max(1, (phys - 1) / tp_size);
+            for (int r = 0; r < tp_size; ++r) {
+                const int begin = 1 + r * per_rank;
+                if (begin < phys) {
+                    const int end = std::min(phys, begin + per_rank);
+                    cpu_lanes[size_t(r)].assign(cpu.physical_core_cpus.begin() + begin,
+                                                cpu.physical_core_cpus.begin() + end);
+                }
+            }
+        }
+    }
+    m.cpu_pools.resize(size_t(tp_size));
+    std::string cpu_pool_fail;
+    if (cpu_has_moe && cpu_unsupported.empty() && (!cpu_experts_fit || cpu_force_pool)) {
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            auto pool = CpuMoePool::create(*m.ranks[r].store, cpu, o.cpu_threads, decode_max_tok, cpu_lanes[r]);
+            if (!pool) {
+                cpu_pool_fail = std::format("rank {}: {}", r, pool.error().message);
+                for (auto& p : m.cpu_pools)
+                    p.reset();
+                break;
+            }
+            m.cpu_pools[r].emplace(std::move(pool).value());
+        }
+        if (!cpu_pool_fail.empty())
+            log_warn("engine: CPU MoE offload disabled on all ranks ({})", cpu_pool_fail);
+    }
+    std::string cpu_pool_off_reason;
+    if (!cpu_has_moe)
+        cpu_pool_off_reason = "no MoE layers";
+    else if (!cpu_unsupported.empty())
+        cpu_pool_off_reason = cpu_unsupported;
+    else if (!cpu_pool_fail.empty())
+        cpu_pool_off_reason = cpu_pool_fail;
+    else if (cpu_experts_fit && !cpu_force_pool)
+        cpu_pool_off_reason = "experts fit at the target context";
+
+    const Stopwatch warm;
+    int64_t graph_reserve = 0;
+    {
+        const size_t warm_st_chunks = has_state ? ceil_div(size_t(cap) * state_bytes, unit) : 0;
+        int warm_prefill = std::min({plan.max_chunk, est_max_context, 1024});
+        bool warm_stream = has_moe && warm_prefill > MoeExecutor::kDefaultStreamCutoff;
+        const size_t base_temp_chunks = floor_chunks + warm_st_chunks + warm_kv_chunks;
+        const size_t fixed_est =
+            m.r0().model->step_bytes(m.decode_limits(cap, est_max_context)) + ple_iota_extra +
+            (has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, plan.cache_floor) : 0);
+        const int64_t avail_warm = std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_est));
+        const auto warm_extra_chunks = [&](int t, bool st) -> size_t {
+            const size_t mc =
+                t > decode_max_tok ? m.r0().model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
+            const size_t ec =
+                has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, t, plan.cache_floor, st, unit)
+                        : 0;
+            return (mc == SIZE_MAX || ec == SIZE_MAX) ? SIZE_MAX : mc + ec;
+        };
+        size_t extra = warm_extra_chunks(warm_prefill, warm_stream);
+        if (extra == SIZE_MAX || (base_temp_chunks + extra) * unit > size_t(avail_warm)) {
+            warm_stream = false;
+            warm_prefill = std::min(warm_prefill, decode_max_tok);
+            extra = 0;
+        }
+        const size_t temp_chunks = base_temp_chunks + extra;
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            Rank& rk = m.ranks[r];
+            AM_TRY(gpu::ChunkPool temp_pool, gpu::ChunkPool::create(rk.device, temp_chunks * unit));
+            rk.chunk_pool.emplace(std::move(temp_pool));
+            AM_CHECK(
+                rk.model->reserve_elastic(*rk.chunk_pool, m.decode_limits(cap, est_max_context),
+                                          m.prefill_limits(std::max(warm_prefill, decode_max_tok), est_max_context)));
+            AM_TRY(KvPool temp_kv, KvPool::create(*rk.chunk_pool, kvg, est_max_pages, warm_kv_pages));
+            rk.kv.emplace(std::move(temp_kv));
+            if (has_state) {
+                AM_TRY(StateSlots temp_st, StateSlots::create(*rk.chunk_pool, sp.state, cap, cap));
+                rk.states.emplace(std::move(temp_st));
+            }
+            if (has_moe) {
+                AM_TRY(MoeExecutor temp_moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok,
+                                                                 plan.cache_floor, plan.cache_floor, warm_prefill));
+                rk.moe.emplace(std::move(temp_moe));
+                rk.moe->set_stream_cutoff(o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff));
+                rk.moe->set_routed_use_cpu(false);
+                if (m.cpu_pools[r])
+                    AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
+            }
+        }
+        if (m.tp)
+            m.tp->set_rank0_logits(m.r0().model->logits_ptr());
+        if (m.tp_b)
+            m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
+        AM_CHECK(m.warm_up(est_max_context, warm_prefill, warm_stream));
+        std::vector<int64_t> free_with_graphs(devs.size());
+        for (size_t r = 0; r < devs.size(); ++r) {
+            free_with_graphs[r] = int64_t(gpu::vram_free(devs[r]));
+            m.ranks[r].decode_graphs.clear();
+            m.ranks[r].decode_split_graphs.clear();
+            m.ranks[r].verify_graphs.clear();
+            m.ranks[r].verify_split_graphs.clear();
+        }
+        for (size_t r = 0; r < devs.size(); ++r)
+            graph_reserve = std::max<int64_t>(
+                graph_reserve, std::max<int64_t>(0, int64_t(gpu::vram_free(devs[r])) - free_with_graphs[r]));
+        for (Rank& rk : m.ranks) {
+            rk.model->release_elastic();
+            rk.moe.reset();
+            rk.states.reset();
+            rk.kv.reset();
+            rk.chunk_pool.reset();
+        }
+    }
+    const double warm_ms = warm.elapsed_ms();
+
+    // 6. Create the single elastic ChunkPool per GPU covering all remaining VRAM in the symmetric budget.
+    // Tiered KV adds 20 graph nodes per decode/verify graph beyond the non-tiered warm-up graphs.
+    const size_t tier_graph_pad = use_kv_tier ? (64ull << 20) : 0;
+    const size_t image_reserve = image_reserve_bytes(cap);
+    plan.vision = image_reserve;
+    const size_t fixed_reserve =
+        ceil_div(moe_scratch + ple_iota_extra + tier_vram_est + tier_graph_pad + image_reserve, unit) * unit;
+    const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
+    const int64_t avail_for_pool =
+        std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));
+    // When the plan can split, the mapped prefill workspace is the shared residual plus two half sets, not one full
+    // set; bound the pool by that (the reserve below uses the same split size).
+    const int even_chunk = m.prefill_max_tokens % 2 == 0 ? m.prefill_max_tokens : m.prefill_max_tokens - 1;
+    const bool can_split = m.r0().model->pipeline_capable(even_chunk, m.pipeline_min_tokens);
+    const int bound_chunk = can_split ? even_chunk : m.prefill_max_tokens;
+    const size_t max_pf_model_chunks =
+        m.prefill_max_tokens > decode_max_tok
+            ? m.r0().model->prefill_chunks_for(m.prefill_limits(bound_chunk, est_max_context), unit, can_split)
+            : 0;
+    const size_t max_pf_moe_chunks =
+        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, m.prefill_max_tokens, max_cache_req,
+                                                  m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff, unit)
+                : 0;
+    const size_t max_pf_chunks = (max_pf_model_chunks == SIZE_MAX || max_pf_moe_chunks == SIZE_MAX)
+                                     ? 0
+                                     : max_pf_model_chunks + max_pf_moe_chunks;
+    const size_t max_useful_chunks =
+        ceil_div(size_t(est_max_pages) * kv_page_bytes, unit) +
+        (has_state ? ceil_div(size_t(cap * seq_slots) * state_bytes, unit) : 0) +
+        (has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, max_cache_req, unit) : 0) + max_pf_chunks;
+    size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
+    if (o.max_pool_bytes > 0)
+        pool_chunks = std::min(pool_chunks, size_t(o.max_pool_bytes / unit));
+    const size_t one_state_chunks = has_state ? ceil_div(size_t(seq_slots) * state_bytes, unit) : 0;
+    const size_t min_kv_chunks = ceil_div(kv_page_bytes, unit);
+    const size_t min_pool_chunks = floor_chunks + one_state_chunks + min_kv_chunks;
+    if (pool_chunks < min_pool_chunks)
+        return make_error("too little memory for the minimum configuration: the elastic pool needs at least {:.0f} MiB "
+                          "(expert cache floor + {} state slots + 1 KV page), but {:.0f} MiB of the {:.0f} MiB budget "
+                          "is left after dense weights, step buffers and warm-up; lower --keep-free-vram-mib",
+                          mib(int64_t(min_pool_chunks * unit)), seq_slots, mib(int64_t(pool_chunks * unit)),
+                          mib(int64_t(plan.budget)));
+
+    for (;;) {
+        bool all_ok = true;
+        std::string fail_msg;
+        for (Rank& rk : m.ranks) {
+            auto res = gpu::ChunkPool::create(rk.device, pool_chunks * unit);
+            if (!res) {
+                all_ok = false;
+                fail_msg = res.error().message;
+                break;
+            }
+            rk.chunk_pool.emplace(std::move(res).value());
+        }
+        if (all_ok) {
+            const int64_t rem = engine_budget - used();
+            if (rem >= int64_t(fixed_reserve + graph_reserve_aligned) || pool_chunks <= min_pool_chunks)
+                break;
+            const size_t over = ceil_div(size_t(int64_t(fixed_reserve + graph_reserve_aligned) - rem), unit);
+            for (Rank& rk : m.ranks)
+                rk.chunk_pool.reset();
+            pool_chunks = pool_chunks > min_pool_chunks + over ? pool_chunks - over : min_pool_chunks;
+            continue;
+        }
+        for (Rank& rk : m.ranks)
+            rk.chunk_pool.reset();
+        if (pool_chunks <= min_pool_chunks)
+            return make_error("too little memory for the minimum configuration: elastic pool allocation ({:.0f} MiB) "
+                              "failed: {}; lower --keep-free-vram-mib",
+                              mib(int64_t(pool_chunks * unit)), fail_msg);
+        const size_t step = std::max<size_t>(1, std::min<size_t>(16, pool_chunks - min_pool_chunks));
+        pool_chunks -= step;
+    }
+    plan.elastic_pool = m.r0().chunk_pool->total_chunks() * m.r0().chunk_pool->chunk_bytes();
+
+    // 7. Determine max_context (auto or explicit --max-context) within the elastic pool.
+    const size_t avail_kv_chunks = pool_chunks - floor_chunks - one_state_chunks;
+    const int max_kv_pages_by_vram = int(std::min<uint64_t>(
+        (uint64_t(avail_kv_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes), uint64_t(model_max_pages)));
+    int max_pages = 0;
+    if (o.max_context > 0) {
+        const int req_pages = o.max_context / kPageTokens;
+        const size_t req_kv_chunks = ceil_div(size_t(req_pages) * kv_page_bytes, unit);
+        if (floor_chunks + one_state_chunks + req_kv_chunks > pool_chunks)
+            return make_error("--max-context {} ({} pages, {:.2f} GiB KV) does not fit in the {:.2f} GiB elastic "
+                              "VRAM pool alongside the {:.2f} GiB expert cache floor and {} state slots (max fitting "
+                              "context: {} tokens); lower --max-context or --keep-free-vram-mib",
+                              o.max_context, req_pages, gib(int64_t(req_kv_chunks * unit)),
+                              gib(int64_t(plan.elastic_pool)), gib(int64_t(floor_chunks * unit)), seq_slots,
+                              max_kv_pages_by_vram * kPageTokens);
+        max_pages = req_pages;
+    } else {
+        if (max_kv_pages_by_vram < 1)
+            return make_error("too little memory for the minimum configuration: no KV page fits in the {:.2f} GiB "
+                              "elastic pool alongside the expert cache floor; lower --keep-free-vram-mib",
+                              gib(int64_t(plan.elastic_pool)));
+        max_pages = max_kv_pages_by_vram;
+        if (use_kv_tier) {
+            const uint64_t kv_ram_cap =
+                (o.kv_ram_offload == KvRamOffload::Auto && ram_for_kv_and_prefix > auto_ram_headroom)
+                    ? (ram_for_kv_and_prefix - auto_ram_headroom)
+                    : ram_for_kv_and_prefix;
+            const int max_kv_pages_by_ram = int(std::min<uint64_t>(
+                kv_ram_cap / (uint64_t(host_kv_page_bytes) * uint64_t(tp_size)), uint64_t(model_max_pages)));
+            max_pages = std::min(max_pages, max_kv_pages_by_ram);
+            if (max_pages < 1)
+                return make_error("too little RAM for --kv-ram-offload: available RAM after pinning experts ({:.2f} "
+                                  "GiB) cannot hold 1 KV page; lower --keep-free-ram-mib or pass --kv-ram-offload off",
+                                  gib(int64_t(ram_for_kv_and_prefix)));
+        }
+    }
+    if (use_kv_tier && o.max_context > 0) {
+        const uint64_t need_ram = uint64_t(max_pages) * uint64_t(host_kv_page_bytes) * uint64_t(tp_size);
+        if (need_ram > ram_for_kv_and_prefix)
+            return make_error("--max-context {} with --kv-ram-offload needs {:.2f} GiB of pinned RAM, but only {:.2f} "
+                              "GiB is available after experts; lower --max-context or --keep-free-ram-mib",
+                              o.max_context, gib(int64_t(need_ram)), gib(int64_t(ram_for_kv_and_prefix)));
+    }
+    plan.max_context = max_pages * kPageTokens;
+    m.prefill_max_tokens = std::min(plan.max_chunk, plan.max_context);
+    m.initial_kv_pages = std::min(m.kv_step_pages, max_pages);
+    plan.initial_kv_tokens = m.initial_kv_pages * kPageTokens;
+
+    // 8. Reserve fixed decode + elastic prefill buffers on the permanent ChunkPool, plus elastic KvPool, StateSlots,
+    // and MoeExecutor on every rank.
+    const int max_slots =
+        !has_state
+            ? 0
+            : (o.prefix_cache
+                   ? std::max(cap * seq_slots, int(std::min<size_t>(pool_chunks * unit / state_bytes, 1 << 20)))
+                   : cap);
+    for (Rank& rk : m.ranks) {
+        AM_CHECK(rk.model->reserve_elastic(
+            *rk.chunk_pool, m.decode_limits(cap, plan.max_context),
+            m.prefill_limits(std::max(m.prefill_max_tokens, decode_max_tok), plan.max_context)));
+        if (use_kv_tier) {
+            AM_TRY(KvPool kv,
+                   KvPool::create_tiered(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages, kKvTierCacheBlocks));
+            plan.ram_pinned += kv.tier_host_bytes();
+            rk.kv.emplace(std::move(kv));
+        } else {
+            AM_TRY(KvPool kv, KvPool::create(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages));
+            rk.kv.emplace(std::move(kv));
+        }
+        if (has_state) {
+            AM_TRY(StateSlots states, StateSlots::create(*rk.chunk_pool, sp.state, max_slots, /*initial_slots=*/1));
+            rk.states.emplace(std::move(states));
+        }
+    }
+    if (m.tp)
+        m.tp->set_rank0_logits(m.r0().model->logits_ptr());
+    if (m.tp_b)
+        m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
+    if (o.prefix_cache) {
+        AM_TRY(const uint64_t available, available_ram_bytes());
+        plan.ram_tier = std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
+        const size_t page_bytes = use_kv_tier ? (idx_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
+        const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
+        const size_t block = std::max<size_t>(1, ceil_div(st_b, page_bytes)) * page_bytes;
+        const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
+        for (Rank& rk : m.ranks) {
+            rk.host_tier.emplace(per_rank_ram, block);
+            rk.kv->attach_host(*rk.host_tier);
+            if (rk.states)
+                rk.states->attach_host(*rk.host_tier);
+        }
+        m.cache.emplace(kPageTokens, o.older_snapshot_spacing);
+    }
+
+    if (has_moe) {
+        const size_t free_for_cache = m.r0().chunk_pool->free_chunks();
+        if (MoeExecutor::cache_chunks_for(*m.r0().store, plan.cache_floor, unit) > free_for_cache)
+            return make_error("too little memory for the minimum configuration: expert cache floor ({:.2f} GiB) does "
+                              "not fit in the {:.2f} GiB left in the elastic pool after initial KV and 1 state slot; "
+                              "lower --keep-free-vram-mib",
+                              gib(int64_t(floor_chunks * unit)), gib(int64_t(free_for_cache * unit)));
+
+        size_t init_cache_lo = plan.cache_floor;
+        size_t init_cache_hi = std::max(init_cache_lo, plan.elastic_pool * 2) + 1;
+        while (init_cache_hi - init_cache_lo > 1) {
+            const size_t mid = init_cache_lo + (init_cache_hi - init_cache_lo) / 2;
+            (MoeExecutor::cache_chunks_for(*m.r0().store, mid, unit) <= free_for_cache ? init_cache_lo : init_cache_hi) =
+                mid;
+        }
+        if (o.cache_bytes > 0) {
+            if (MoeExecutor::cache_chunks_for(*m.r0().store, o.cache_bytes, unit) > free_for_cache)
+                return make_error("--debug cache-mib {}: the expert cache must be between its floor {:.0f} MiB and the "
+                                  "{:.0f} MiB that fit the elastic pool",
+                                  o.cache_bytes >> 20, mib(int64_t(plan.cache_floor)), mib(int64_t(init_cache_lo)));
+            init_cache_lo = o.cache_bytes;
+        }
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            Rank& rk = m.ranks[r];
+            AM_TRY(MoeExecutor moe, MoeExecutor::create(*rk.store, *rk.chunk_pool, decode_max_tok, max_cache_req,
+                                                        init_cache_lo, m.prefill_max_tokens));
+            rk.moe.emplace(std::move(moe));
+            if (m.cpu_pools[r])
+                AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
+        }
+    }
+    if (m.use_dflash)
+        AM_CHECK(m.init_dflash_head());
+
+    // One line per rank: store, cache bound at the target context, residency, pool and why, cores.
+    for (size_t r = 0; r < m.ranks.size() && has_moe; ++r) {
+        const Rank& rk = m.ranks[r];
+        const double residency =
+            rk.store->bytes() > 0 ? double(rk.moe->cache_bytes()) / double(rk.store->bytes()) : 1.0;
+        std::string pool_state;
+        if (m.cpu_pools[r]) {
+            pool_state = std::format("on ({} workers{})", m.cpu_pools[r]->n_threads(),
+                                     cpu_force_pool && cpu_experts_fit ? ", --debug" : ", store > cache bound");
+        } else {
+            pool_state = std::format("off ({})", cpu_pool_off_reason);
+        }
+        log_info("cpu offload rank {}/{}: {:.2f} GiB store, {:.2f} GiB cache bound at {} tokens, {:.0f}% residency, "
+                 "pool {}",
+                 r, m.ranks.size(), gib(int64_t(rk.store->bytes())), gib(cpu_cache_bound), cpu_target_context,
+                 residency * 100.0, pool_state);
+    }
+
+    // Startup HostProfile probe and initial TunedParams derivation (ARCHITECTURE.md section 6).
+    // The probe runs on rank 0's pool only (host symmetric), so cpu_workers/cpu_us reflect the
+    // per-rank worker count; the derived share is then applied to every rank below.
+    const bool run_probe = has_moe && m.has_cpu_pools() && o.autotune && o.dump_dir.empty();
+    TunedParams tp_params{
+        .cpu_workers = m.has_cpu_pools() ? m.cpu_pools[0]->n_threads() : 0,
+        .decode_share = std::nullopt,
+        .routed_share = 0.35f,
+        .stream_cutoff = MoeExecutor::kDefaultStreamCutoff,
+    };
+    const double init_residency = (has_moe && m.r0().store->bytes() > 0)
+                                      ? double(m.r0().moe->cache_bytes()) / double(m.r0().store->bytes())
+                                      : 1.0;
+    if (run_probe) {
+        if (auto prof = probe_host(*m.r0().store, *m.cpu_pools[0], m.device, cpu, o.probe_min_h2d_s)) {
+            const HostProfile& hp = prof.value();
+            m.host_profile.emplace(hp);
+            tp_params = derive_initial_params(hp, init_residency, m.n_expert, m.n_expert_used);
+            log_info("host profile: PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, {:.1f} GB/s "
+                     "({:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",
+                     hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa), hp.cpu_workers,
+                     hp.cpu_gb_s, hp.cpu_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s, hp.concurrent_cpu_gb_s);
+        } else {
+            log_warn("autotune: host probe skipped ({})", prof.error().message);
+        }
+    }
+
+    if (has_moe) {
+        // Apply each knob: explicit --debug override locks that knob; otherwise autotune owns it.
+        if (o.decode_fetch_share.has_value()) {
+            m.tune_decode.store(false, std::memory_order_release);
+            m.decode_share_cfg.store(*o.decode_fetch_share, std::memory_order_release);
+            if (m.has_cpu_pools() && *o.decode_fetch_share >= 0.0f) {
+                for (Rank& rk : m.ranks) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_decode_fetch_share(*o.decode_fetch_share, rk.stream->get());
+                }
+                m.applied_decode_share = *o.decode_fetch_share;
+            }
+        } else if (run_probe && m.host_profile) {
+            m.decode_seed_index = ShareTuner::snap(tp_params.decode_share);
+            m.tune_decode.store(true, std::memory_order_release);
+            if (tp_params.decode_share) {
+                for (Rank& rk : m.ranks) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_decode_fetch_share(*tp_params.decode_share, rk.stream->get());
+                }
+                m.applied_decode_share = *tp_params.decode_share;
+            }
+        }
+
+        if (o.routed_fetch_share.has_value()) {
+            m.tune_routed = false;
+            m.routed_use_cpu = m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
+            for (Rank& rk : m.ranks)
+                rk.moe->set_routed_use_cpu(m.routed_use_cpu);
+            if (m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f) {
+                for (Rank& rk : m.ranks) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_routed_fetch_share(*o.routed_fetch_share, rk.stream->get());
+                }
+            }
+        } else if (run_probe && m.host_profile) {
+            m.tune_routed = true;
+            m.routed_use_cpu = tp_params.routed_share.has_value();
+            for (Rank& rk : m.ranks)
+                rk.moe->set_routed_use_cpu(m.routed_use_cpu);
+            if (tp_params.routed_share) {
+                for (Rank& rk : m.ranks) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_routed_fetch_share(*tp_params.routed_share, rk.stream->get());
+                }
+            }
+        } else {
+            m.routed_use_cpu = false;
+            for (Rank& rk : m.ranks)
+                rk.moe->set_routed_use_cpu(false);
+        }
+
+        const int init_cutoff = o.stream_cutoff.value_or(tp_params.stream_cutoff);
+        for (Rank& rk : m.ranks)
+            rk.moe->set_stream_cutoff(init_cutoff);
+        if (!o.stream_cutoff.has_value() && o.autotune && o.dump_dir.empty() &&
+            (tp_size > 1 || (run_probe && m.host_profile))) {
+            m.tune_cutoff = true;
+            m.cutoff_tuner.emplace(init_cutoff, 512, 4096);
+        }
+        m.last_tuned_cache_bytes = m.r0().moe->cache_bytes();
+        m.sync_all_streams();
+
+        log_info(
+            "autotune: decode {}, routed prefill {}, cutoff {} tokens ({}), cache residency {:.0f}%",
+            o.decode_fetch_share
+                ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug)")
+                                                : std::format("split {:.2f} (--debug)", *o.decode_fetch_share))
+                : (m.tune_decode.load()
+                       ? (tp_params.decode_share ? std::format("split {:.2f} (online)", *tp_params.decode_share)
+                                                 : std::string("plain (online)"))
+                       : (m.has_cpu_pools() ? std::string("plain (autotune off)")
+                                            : std::string("plain (no CPU pool)"))),
+            o.routed_fetch_share
+                ? (*o.routed_fetch_share < 0.0f ? std::string("GPU-only (--debug)")
+                                                : std::format("hybrid {:.2f} (--debug)", *o.routed_fetch_share))
+                : (!run_probe || !m.host_profile
+                       ? (m.has_cpu_pools() ? std::string("GPU-only (autotune off)")
+                                            : std::string("GPU-only (no CPU pool)"))
+                       : (m.routed_use_cpu ? std::format("hybrid {:.2f} (probe)", *tp_params.routed_share)
+                                           : std::string("GPU-only (high residency)"))),
+            init_cutoff, o.stream_cutoff ? "--debug" : (m.tune_cutoff ? "online" : "default"), init_residency * 100.0);
+    }
+
+    // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.
+    const Stopwatch capture;
+    if (m.use_graphs)
+        AM_CHECK(m.capture_decode_graphs(plan.max_context));
+    const double capture_ms = capture.elapsed_ms();
+
+    // 10. Finalize and log the memory plan (per GPU when TP=2).
+    plan.kv = m.r0().kv->mapped_bytes();
+    plan.states = has_state ? m.r0().states->mapped_bytes() : 0;
+    const size_t p2p_bytes = (m.tp ? m.tp->device_bytes() : 0) + (m.tp_b ? m.tp_b->device_bytes() : 0);
+    plan.workspace = m.r0().model->fixed_step_bytes() + (has_moe ? m.r0().moe->scratch_bytes() : 0) +
+                     m.sampler_dev->bytes() + p2p_bytes + verify_scratch_bytes + m.r0().kv->tier_vram_bytes();
+    plan.cache = has_moe ? m.r0().moe->cache_bytes() : 0;
+    plan.cache_mapped = has_moe ? m.r0().moe->mapped_cache_bytes() : 0;
+    const int64_t used_final = used();
+    plan.unaccounted =
+        used_final - int64_t(plan.dense + plan.dflash + plan.elastic_pool + plan.workspace + plan.graphs);
+    plan.left = engine_budget - used_final;
+    m.record_snapshot();
+
+    log_info("engine: {} GPU{}, {} sequences{}, context {} ({}), prefill chunk {} solo / {} concurrent", tp_size,
+             tp_size == 1 ? "" : "s", cap,
+             cap == o.max_seqs ? std::string() : std::format(" (lowered from {})", o.max_seqs), plan.max_context,
+             o.max_context > 0 ? "from --max-context" : "auto", m.prefill_max_tokens, m.concurrent_max_chunk);
+    if (m.use_graphs)
+        log_info("engine: decode graphs 1..{} sequences x {} bucket{}, {:.0f} ms capture, {}; prefill eager", cap,
+                 m.graph_buckets.size(), m.graph_buckets.size() == 1 ? "" : "s", capture_ms,
+                 m.has_cpu_pools() ? "plain + CPU-split" : "plain");
+    else
+        log_info("engine: decode eager ({})", o.decode_graphs ? "dump syncs in-step" : "--debug graphs=off");
+    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, dflash {:.2f} GiB (rank 0), workspace {:.0f} "
+             "MiB, graphs {:.0f} MiB",
+             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), gib(int64_t(plan.dflash)),
+             mib(int64_t(plan.workspace)), mib(int64_t(plan.graphs)));
+    if (plan.vision > 0)
+        log_info("memory plan: vision headroom {:.0f} MiB for image embedding buffers", mib(int64_t(plan.vision)));
+    log_info("memory plan: elastic pool {:.2f} GiB/GPU ({} x {} MiB, sized after {:.0f} ms warm-up): KV {:.2f} GiB "
+             "mapped ({}/{} tokens), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
+             "mapped ({}, floor {:.2f} GiB), {} chunks free",
+             gib(int64_t(plan.elastic_pool)), m.r0().chunk_pool->total_chunks(), unit >> 20, warm_ms,
+             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, gib(int64_t(plan.states)), max_slots,
+             gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
+             o.cache_bytes > 0 ? "capped by --debug cache-mib" : "all remaining chunks", gib(int64_t(plan.cache_floor)),
+             m.r0().chunk_pool->free_chunks());
+    log_info("memory plan: unaccounted {:.0f} MiB, {:.0f} MiB free", mib(plan.unaccounted), mib(plan.left));
+    if (m.cache) {
+        log_info("prefix cache: snapshot per request at turn edge (>= {} tokens), {:.1f} MiB/GPU; older snapshots in "
+                 "RAM, >= {} tokens apart",
+                 PrefixCache::kTurnEdgeMargin, mib(int64_t(has_state ? m.r0().states->bytes_per_slot() : 0)),
+                 o.older_snapshot_spacing);
+        log_info("prefix cache: RAM tier {:.2f} GiB of {:.2f} GiB budget, {:.1f} MiB blocks pinned on first use",
+                 gib(int64_t(plan.ram_tier)), gib(int64_t(plan.ram_budget)),
+                 mib(int64_t(m.r0().host_tier->block_bytes())));
+    } else {
+        log_info("prefix cache: off (--debug prefix-cache=off)");
+    }
+    if (m.verify_max_w > 1) {
+        log_info("speculative decoding: MTP {}, n-gram {}, dflash {}, W={}, scratch {:.0f} MiB/GPU",
+                 m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
+                 m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"),
+                 m.use_dflash ? std::format("on (k={}, p_min={:.2f}, rank 0)", m.dflash_k, m.dflash_p_min)
+                              : std::string("off"),
+                 m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
+    } else {
+        log_info("speculative decoding: off (--spec not set)");
+    }
+    if (use_kv_tier) {
+        log_info(
+            "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
+            o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
+            gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())), kKvTierCacheBlocks,
+            sp.kv.compress_ratio);
+    } else {
+        log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
+    }
+    return Engine(std::move(impl));
+}
+
+
+} // namespace am

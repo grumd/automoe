@@ -34,7 +34,11 @@ automoe_module(model SOURCES
 # stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
 # own warnings don't fail the build.
 target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
-automoe_module(engine SOURCES engine/channel.cpp engine/engine.cpp engine/prefix_cache.cpp engine/spec.cpp DEPS base gguf gpu kernels runtime model)
+automoe_module(engine
+  SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
+    engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp engine/spec_controller.cpp
+    engine/step_runner.cpp
+  DEPS base gguf gpu kernels runtime model)
 automoe_module(text
   SOURCES text/chat_template.cpp text/qwen_output.cpp text/tokenizer.cpp text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)

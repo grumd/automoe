@@ -30,29 +30,32 @@ public:
     const ModelSpec& spec() const override;
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
-    bool has_mtp() const;
+    int n_layers() const override;
+    bool has_mtp() const override;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const override;       // this rank's text arena plus vision projector, padding included
     bool has_vision() const;                   // the mmproj is loaded on this rank (rank 0 only in TP=2)
     vision::Model* vision() override;          // nullptr without an mmproj
     const vision::Model* vision() const override;
+    size_t vision_max_image_tokens() const override;
     // Encodes one preprocessed image through the vision tower and returns its device embeddings
     // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
     Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
     // Encodes one image, copies its [image_tokens, n_embd] block to `dst`, and waits for the copy. The tower has one
     // pinned staging buffer (vision.h), so consecutive encodes on a stream must go through this call.
-    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream);
+    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst,
+                                           cudaStream_t stream) override;
     float* logits_ptr() const override;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
 
     // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call
     // it before reserve() (the scratch is part of dflash_bytes(), which the memory plan counts). Each step writes the
     // fp32 hc-stream mean entering every tapped block for its retained rows, immediately before the block's PLE.
-    Status enable_dflash_taps(std::span<const int32_t> layers, int window);
+    Status enable_dflash_taps(std::span<const int32_t> layers, int window) override;
     // [window][layers.size()][n_embd] fp32, rank 0 only; null on rank 1. A step of T tokens packs its last
     // n = min(T, window) rows at rows [0, n): feed them with after_step(pos0 = step_start + T - n, n, first_row = 0).
     // Rows past n are stale and must never be injected.
-    const float* dflash_taps() const;
-    size_t dflash_bytes() const;      // this rank's tap scratch (0 on rank 1), counted in the dense memory plan
+    const float* dflash_taps() const override;
+    size_t dflash_bytes() const override; // this rank's tap scratch (0 on rank 1), counted in the dense memory plan
     // Full token-embedding table (never TP-sharded): out[t] = token_embd[ids_dev[t]], fp32 [n_tokens, n_embd].
     void embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaStream_t stream) const;
     // The shared LM head on an arbitrary hidden [n_tokens, n_embd], raw logits before logit_scale or a softcap. Reuses
@@ -61,7 +64,12 @@ public:
     // rank 0's (which peer-copies the hidden rows and records the exchange event) must be enqueued before rank 1's.
     // Both are stream-ordered; the caller syncs rank 0's stream after driving rank 1, when it needs the rows on host.
     Result<const float*> project_logits(const float* h, int n_tokens, const ModelRuntime& rt, cudaStream_t stream);
-    void* ple_raw_ptr() const;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
+    void* ple_raw_ptr() const override;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
+    const TensorInfo* ple_table_tensor() const override;
+    int64_t ple_n_heads() const override;
+    bool has_ple() const override;
+    Status ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
+                           std::span<int64_t> row_ids) const override;
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)
     uint64_t pipelined_steps_for_test() const; // steps served by the two-chunk prefill pipeline

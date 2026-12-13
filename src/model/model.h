@@ -173,6 +173,36 @@ public:
     virtual void fence_staging(cudaStream_t stream) = 0;
     virtual Result<const float*> forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                          const char* dump_dir = nullptr) = 0;
+
+    // Optional model capability hooks (default no-ops for models that do not use them).
+    virtual int n_layers() const { return 0; }
+    virtual void* ple_raw_ptr() const { return nullptr; }
+    virtual const TensorInfo* ple_table_tensor() const { return nullptr; }
+    virtual int64_t ple_n_heads() const { return 0; }
+    virtual bool has_ple() const { return false; }
+    virtual Status ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
+                                   std::span<int64_t> row_ids) const {
+        (void)tokens;
+        (void)prev;
+        (void)row_ids;
+        return make_error("model does not support PLE");
+    }
+    virtual size_t vision_max_image_tokens() const { return 0; }
+    virtual Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst,
+                                                   cudaStream_t stream) {
+        (void)image;
+        (void)dst;
+        (void)stream;
+        return make_error("model has no vision encoder");
+    }
+    virtual bool has_mtp() const { return false; }
+    virtual Status enable_dflash_taps(std::span<const int32_t> layers, int window) {
+        (void)layers;
+        (void)window;
+        return make_error("model does not support DFlash taps");
+    }
+    virtual const float* dflash_taps() const { return nullptr; }
+    virtual size_t dflash_bytes() const { return 0; }
 };
 
 } // namespace am

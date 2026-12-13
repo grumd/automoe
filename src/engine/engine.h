@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
+#include "model/model.h"
 #include "model/qwen4/vision/vision_image.h"
 
 #include <array>
@@ -196,6 +197,8 @@ public:
     void stop();
 
     const MemoryPlan& memory_plan() const;
+    // Default sampling parameters advertised by the loaded model.
+    const SamplingDefaults& sampling_defaults() const;
     // Whether rank 0 loaded a vision projector (an image request without one is rejected by the server).
     bool has_vision() const;
     ElasticSnapshot elastic_snapshot() const;

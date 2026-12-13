@@ -122,10 +122,11 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     void* ple_raw = sbuf != nullptr ? sbuf->ple_raw : scratch.b.ple_raw;
 
     const bool has_ple = !skip_ple && std::ranges::any_of(c.layers, &LayerConfig::ple);
+    const bool need_moe = !weights.moe.empty();
     if (rt != nullptr) {
-        if (rt->moe == nullptr || rt->kv == nullptr || rt->states == nullptr)
-            return make_error("Qwen4::forward: ModelRuntime requires non-null moe, kv, and states");
-        if (T > rt->moe->max_tokens())
+        if ((need_moe && rt->moe == nullptr) || rt->kv == nullptr || rt->states == nullptr)
+            return make_error("Qwen4::forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
+        if (need_moe && T > rt->moe->max_tokens())
             return make_error("Qwen4::forward: n_tokens ({}) exceeds MoeExecutor::max_tokens ({})", T,
                               rt->moe->max_tokens());
 
@@ -222,7 +223,7 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             const auto tok_span = plan.tokens.subspan(size_t(sl.first_token), size_t(sl.n_tokens));
             const auto row_span =
                 std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
-            AM_CHECK(ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
+            AM_CHECK(am::ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
         }
         if (rt->ple_ready != nullptr) {
             AM_CHECK(rt->ple_rows->start_async(scratch.ple_row_ids, ple_raw, rt->ple_ready, rt->ple_wait_seq));
@@ -311,6 +312,10 @@ const Qwen4Weights& Qwen4::weights() const {
     return impl_->weights;
 }
 
+int Qwen4::n_layers() const {
+    return impl_->config.n_layer;
+}
+
 bool Qwen4::has_mtp() const {
     return impl_->weights.has_mtp;
 }
@@ -333,6 +338,10 @@ vision::Model* Qwen4::vision() {
 
 const vision::Model* Qwen4::vision() const {
     return impl_->vision ? &*impl_->vision : nullptr;
+}
+
+size_t Qwen4::vision_max_image_tokens() const {
+    return impl_->vision ? size_t(vision::kMaxImageTokens) : 0;
 }
 
 Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cudaStream_t stream) {
@@ -454,6 +463,32 @@ void* Qwen4::ple_raw_ptr() const {
     return impl_->scratch.b.ple_raw;
 }
 
+const TensorInfo* Qwen4::ple_table_tensor() const {
+    return impl_->weights.global.ple_table;
+}
+
+int64_t Qwen4::ple_n_heads() const {
+    return impl_->config.ple_n_heads();
+}
+
+bool Qwen4::has_ple() const {
+    return std::ranges::any_of(impl_->config.layers, &LayerConfig::ple);
+}
+
+Status Qwen4::ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
+                              std::span<int64_t> row_ids) const {
+    const Qwen4Config& c = impl_->config;
+    const PleHashConfig hcfg{
+        .ngram_size = c.ple_ngram,
+        .heads_per_ngram = c.ple_heads_per_ngram,
+        .eos_token_id = c.ple_eos_token,
+        .multipliers = c.ple_multipliers,
+        .head_vocab_sizes = c.ple_head_vocab,
+        .head_offsets = c.ple_head_offsets,
+    };
+    return am::ple_hash_tokens(hcfg, tokens, prev, row_ids);
+}
+
 const float* Qwen4::residual_ptr() const {
     return impl_->last_residual_dev;
 }
@@ -482,8 +517,9 @@ Result<StepShape> Qwen4::prepare(const StepPlan& plan, const ModelRuntime& rt) {
 Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
                                     const char* dump_dir) {
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, /*need_logits=*/true));
-    if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
-        return make_error("Qwen4::forward: ModelRuntime requires non-null moe, kv, and states");
+    const bool need_moe = !impl_->weights.moe.empty();
+    if ((need_moe && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
+        return make_error("Qwen4::forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
     gpu::set_device(impl_->device);
     if (s_ptr == nullptr) {
         // The full two-half pipeline shape: only the two-stream path can serve it.
@@ -535,7 +571,8 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         dump_ptr->write_f32("hc_init", s.residual, {c.n_embd, c.hc_count, meta.T, 1}, stream);
 
     // 2. Trunk layers 0 .. n_layer - 1 (start N+1 MoE layer prefetch for streamed prefills before layer 0)
-    rt.moe->begin_prefill(meta.T, stream);
+    if (rt.moe != nullptr)
+        rt.moe->begin_prefill(meta.T, stream);
     const int64_t tap_keep = impl_->tap_buf ? std::min<int64_t>(meta.T, impl_->tap_window) : 0;
     bool have_pre_norm = false;
     int gdn_idx = 0;
@@ -576,7 +613,8 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         else
             ++qsa_idx;
     }
-    rt.moe->end_prefill(stream);
+    if (rt.moe != nullptr)
+        rt.moe->end_prefill(stream);
     impl_->last_residual_dev = s.residual;
 
     // 3. Final HC mix + LM head
@@ -598,8 +636,8 @@ Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev
         return make_error("Qwen4::mtp_forward: model was not loaded with MTP weights");
     if (h_dev == nullptr)
         return make_error("Qwen4::mtp_forward: h_dev is null");
-    if (rt.moe == nullptr || rt.kv == nullptr || rt.states == nullptr)
-        return make_error("Qwen4::mtp_forward: ModelRuntime requires non-null moe, kv, and states");
+    if ((!impl_->weights.moe.empty() && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
+        return make_error("Qwen4::mtp_forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
 
     AM_TRY(const StepShape shape, impl_->stage(plan, &rt, need_logits, /*skip_ple=*/true));
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, need_logits));
