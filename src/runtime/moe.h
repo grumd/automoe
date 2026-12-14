@@ -166,8 +166,9 @@ public:
     // Selects whether decode steps (n_tokens <= max_decode_tokens) enqueue the CPU-split arm or plain arm.
     void set_decode_use_cpu(bool use_cpu);
     // Prepares the CPU mailbox(es) for a step (`step_seq` >= 1) and wakes the CPU pool if `use_cpu` is true.
+    // Routed-prefill CPU offload only activates while this bracket is open with `use_cpu == true`.
     void begin_decode_step(uint64_t step_seq, bool use_cpu);
-    // Disarms the CPU pool watchdog once the step finishes.
+    // Disarms the CPU pool watchdog and closes the active CPU-offload step bracket.
     void end_decode_step();
 
     // Optional forward-pass brackets for double-buffered streamed prefill: begin_prefill fences the copy stream behind

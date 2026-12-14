@@ -64,6 +64,7 @@ Status MoeExecutor::attach_cpu_pool(CpuMoePool* pool) {
     if (pool == nullptr) {
         impl_->decode_use_cpu = false;
         impl_->routed_use_cpu = false;
+        impl_->step_cpu_active = false;
         return {};
     }
 
@@ -139,15 +140,17 @@ void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
 
 void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
     impl_->decode_step_seq = step_seq;
+    impl_->step_cpu_active = use_cpu && impl_->cpu_pool != nullptr;
     if (impl_->mailbox != nullptr)
         impl_->mailbox->step_seq = step_seq;
     if (impl_->prefill_mailbox != nullptr)
         impl_->prefill_mailbox->step_seq = step_seq;
-    if (use_cpu && impl_->cpu_pool != nullptr)
+    if (impl_->step_cpu_active)
         impl_->cpu_pool->begin_step(step_seq);
 }
 
 void MoeExecutor::end_decode_step() {
+    impl_->step_cpu_active = false;
     if (impl_->cpu_pool != nullptr)
         impl_->cpu_pool->end_step();
 }
@@ -211,7 +214,10 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                         impl_->done_dbs[size_t(layer)].has_value();
     const bool decode_cpu =
         !demote && impl_->decode_use_cpu && has_db && n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr;
-    const bool routed_cpu = demote && impl_->routed_use_cpu && has_db;
+    // Routed CPU offload requires an active begin_decode_step(..., true) bracket so CpuMoePool and its watchdog are
+    // armed, and a single pass per layer (not the two-half prefill pipeline, which runs each layer twice per step_seq).
+    const bool routed_cpu =
+        demote && impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial && has_db;
     const bool use_cpu = decode_cpu || routed_cpu;
     kernels::ExpertCpuMailbox* active_mb = nullptr;
     if (decode_cpu) {

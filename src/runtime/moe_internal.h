@@ -208,6 +208,7 @@ struct MoeExecutor::Impl {
     uint32_t* routed_fetch_share_q16 = nullptr;
     bool decode_use_cpu = false;
     bool routed_use_cpu = true;
+    bool step_cpu_active = false; // true only between begin_decode_step(seq, true) and end_decode_step()
     uint64_t decode_step_seq = 1;
 
     ~Impl() {

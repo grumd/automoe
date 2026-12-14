@@ -292,8 +292,8 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
     const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
-    const bool prefill_routed_cpu =
-        !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr && !cur_prefill_streamed;
+    const bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
+                                    !cur_prefill_streamed && !cur_prefill_split;
     if (has_moe()) {
         for (Rank& rk : ranks)
             rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);

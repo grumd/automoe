@@ -18,6 +18,7 @@
 #include "runtime/tuner.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace am;
@@ -862,6 +864,26 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
     upload_inputs(in, {0, 1, 2, 3}, 2, top_k, n_embd, ++seed, stream);
     (void)run(exec, 0, in, 2, true, n_embd, stream);
     CHECK(misses(exec.stats(stream.get())) == misses_before_check);
+
+    // Regression: a routed-prefill call outside begin_decode_step(seq, true) .. end_decode_step() (e.g. MTP
+    // after_prefill after CpuMoePool's 50 ms hot window expires) must stay on GPU instead of waiting on a doorbell
+    // that no awake CPU worker will ever ring.
+    exec.set_routed_fetch_share(0.0f, stream.get());
+    exec.set_routed_use_cpu(true);
+    stream.sync();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    constexpr int64_t kUnbracketedT = 32;
+    std::vector<int32_t> unbracketed_ids(size_t(kUnbracketedT * top_k));
+    std::uniform_int_distribution<int> uncached_dist(4, n_expert - 1);
+    for (int32_t& id : unbracketed_ids)
+        id = uncached_dist(rng);
+    for (int64_t t = 0; t < kUnbracketedT; ++t)
+        if (unbracketed_ids[size_t(t * 2)] == unbracketed_ids[size_t(t * 2 + 1)])
+            unbracketed_ids[size_t(t * 2 + 1)] = 4 + ((unbracketed_ids[size_t(t * 2)] - 4 + 1) % (n_expert - 4));
+    upload_inputs(in, unbracketed_ids, kUnbracketedT, top_k, n_embd, ++seed, stream);
+    const auto got_unbracketed = run(exec, 0, in, kUnbracketedT, true, n_embd, stream);
+    const auto ref_unbracketed = oracle(store.host_banks(0), in, kUnbracketedT, true, stream);
+    CHECK(rel_rms(got_unbracketed, ref_unbracketed) <= 0.08);
 }
 
 TEST_CASE("two TP-sliced stores + two pools: each pool reads its own shard") {
