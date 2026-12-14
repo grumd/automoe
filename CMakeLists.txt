@@ -1,8 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
-# Before project(): enabling CUDA sets this to the compiler's default architecture when it's still undefined.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86)
+  set(CMAKE_CUDA_ARCHITECTURES native)
 endif()
 
 project(automoe VERSION 0.0.1 LANGUAGES CXX CUDA)

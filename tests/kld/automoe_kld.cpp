@@ -3,10 +3,13 @@
 //
 // Usage:
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --ref <prefix> --out <file.json> [--chunk N] [--device D]
-//               [--cache-mib N]
+//               [--cache-mib N] [--kv-cache-type f16|q8_0]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> [--parts p1,p2,...] [--chunk
-//   N] [--device D] [--cache-mib N]
+//   N] [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
+//   automoe_kld --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] [--chunk N]
+//               [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
 // --cache-mib sets the VRAM expert cache; the default is the cache floor.
+// --corpus records an automoe-kld 1 reference: one `.ids` sequence per line, `label first gen id ...`.
 
 #include "../support/ram_budget.h"
 #include "base/cpu.h"
@@ -38,6 +41,7 @@
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -252,6 +256,36 @@ std::vector<std::string> split_csv(const std::string& s) {
     return out;
 }
 
+// One sequence per line: `label first gen id ...`, the corpus format used by tools/kld.
+bool read_ids_corpus(const std::string& path, std::vector<Sequence>& seqs) {
+    std::ifstream in(path);
+    if (!in) {
+        std::fprintf(stderr, "error: cannot open %s\n", path.c_str());
+        return false;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty())
+            continue;
+        std::istringstream ss(line);
+        Sequence s;
+        ss >> s.label >> s.first >> s.gen;
+        for (int32_t t = 0; ss >> t;)
+            s.tokens.push_back(t);
+        if (!ss.eof() || s.tokens.size() < 2 || s.first < 0 || s.gen < 0 ||
+            s.gen > int64_t(s.tokens.size()) || s.first > int64_t(s.tokens.size()) - 2) {
+            std::fprintf(stderr, "error: %s: bad line for sequence %s\n", path.c_str(), s.label.c_str());
+            return false;
+        }
+        seqs.push_back(std::move(s));
+    }
+    if (seqs.empty()) {
+        std::fprintf(stderr, "error: %s: no sequences\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
 void parallel_for_tid(int n_threads, int64_t n, const std::function<void(int, int64_t)>& fn) {
     if (n <= 0)
         return;
@@ -293,8 +327,10 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::string data_dir;
     std::string out_dir;
+    std::string corpus_path;
     std::string parts_csv = "wiki,code,text,chat,long";
     int chunk_size = 4096;
+    int record_k = 2048;
     int device = 0;
     size_t cache_mib = 0;
     am::KvType kv_type = am::KvType::F16;
@@ -324,6 +360,10 @@ int main(int argc, char** argv) {
             out_dir = need("--out-dir");
         } else if (a == "--parts") {
             parts_csv = need("--parts");
+        } else if (a == "--corpus") {
+            corpus_path = need("--corpus");
+        } else if (a == "--k") {
+            record_k = std::stoi(need("--k"));
         } else if (a == "--chunk") {
             chunk_size = std::stoi(need("--chunk"));
         } else if (a == "--device") {
@@ -351,29 +391,47 @@ int main(int argc, char** argv) {
                      "usage: %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out "
                      "<file.json> [--chunk N]\n"
                      "       %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --data-dir <kld_dir> "
-                     "--out-dir <dir> [--parts p1,p2,...] [--chunk N] [--cache-mib N]\n",
-                     argv[0], argv[0]);
+                     "--out-dir <dir> [--parts p1,p2,...] [--chunk N] [--cache-mib N]\n"
+                     "       %s --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] "
+                     "[--chunk N] [--cache-mib N]\n"
+                     "       all score/record modes accept [--kv-cache-type f16|q8_0] [--device D]\n",
+                     argv[0], argv[0], argv[0]);
         return 1;
     }
 
+    const bool record_mode = !corpus_path.empty();
     std::vector<PartJob> jobs;
-    if (!ref_prefix.empty() && !out_path.empty()) {
+    std::vector<Sequence> record_seqs;
+    if (record_mode) {
+        if (out_path.empty() || record_k < 1) {
+            std::fprintf(stderr, "error: --corpus needs --out PREFIX and --k in [1, n_vocab]\n");
+            return 1;
+        }
+        if (!read_ids_corpus(corpus_path, record_seqs))
+            return 1;
+    } else if (!ref_prefix.empty() && !out_path.empty()) {
         jobs.push_back({ref_prefix, out_path, {}});
     } else if (!data_dir.empty() && !out_dir.empty()) {
         for (const std::string& p : split_csv(parts_csv)) {
             jobs.push_back({data_dir + "/ref/" + p, out_dir + "/" + p + ".json", {}});
         }
     } else {
-        std::fprintf(stderr, "error: specify either (--ref and --out) or (--data-dir and --out-dir)\n");
+        std::fprintf(stderr, "error: specify either (--ref and --out), (--data-dir and --out-dir) or (--corpus and "
+                             "--out)\n");
         return 1;
     }
 
     int64_t max_seq_len = 0;
-    for (PartJob& job : jobs) {
-        if (!read_reference(job.ref_prefix, job.ref))
-            return 1;
-        for (const Sequence& s : job.ref.seqs)
+    if (record_mode) {
+        for (const Sequence& s : record_seqs)
             max_seq_len = std::max<int64_t>(max_seq_len, int64_t(s.tokens.size()));
+    } else {
+        for (PartJob& job : jobs) {
+            if (!read_reference(job.ref_prefix, job.ref))
+                return 1;
+            for (const Sequence& s : job.ref.seqs)
+                max_seq_len = std::max<int64_t>(max_seq_len, int64_t(s.tokens.size()));
+        }
     }
 
     std::vector<std::string> model_paths{model_path};
@@ -403,15 +461,31 @@ int main(int argc, char** argv) {
     am::Qwen4 q = std::move(q_r).value();
     const am::Qwen4Config& c = q.config();
 
-    for (const PartJob& job : jobs) {
-        if (job.ref.n_vocab != c.n_vocab) {
-            std::fprintf(stderr, "error: ref n_vocab (%d) != model n_vocab (%d)\n", job.ref.n_vocab, c.n_vocab);
+    if (record_mode) {
+        if (record_k > c.n_vocab) {
+            std::fprintf(stderr, "error: --k %d exceeds model n_vocab %d\n", record_k, c.n_vocab);
             return 1;
         }
-        for (const Sequence& s : job.ref.seqs) {
-            if (s.media && !q.has_vision()) {
-                std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
+        for (const Sequence& s : record_seqs) {
+            for (int32_t t : s.tokens) {
+                if (t < 0 || t >= c.n_vocab) {
+                    std::fprintf(stderr, "error: %s: token %d is outside the vocabulary\n", s.label.c_str(), t);
+                    return 1;
+                }
+            }
+        }
+    } else {
+        for (const PartJob& job : jobs) {
+            if (job.ref.n_vocab != c.n_vocab) {
+                std::fprintf(stderr, "error: ref n_vocab (%d) != model n_vocab (%d)\n", job.ref.n_vocab, c.n_vocab);
                 return 1;
+            }
+            for (const Sequence& s : job.ref.seqs) {
+                if (s.media && !q.has_vision()) {
+                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n",
+                                 s.label.c_str());
+                    return 1;
+                }
             }
         }
     }
@@ -493,6 +567,158 @@ int main(int argc, char** argv) {
     std::vector<std::vector<uint8_t>> mark(size_t(n_threads), std::vector<uint8_t>(size_t(c.n_vocab), 0));
     std::vector<float> host_logits(size_t(chunk_size) * size_t(c.n_vocab));
     const std::string cmd = join_args(argc, argv);
+
+    if (record_mode) {
+        const size_t rec_bytes = 8 + 8 * size_t(record_k);
+        std::string part = corpus_path.substr(corpus_path.find_last_of('/') + 1);
+        if (const size_t dot = part.find_last_of('.'); dot != std::string::npos)
+            part.resize(dot);
+        std::error_code ec;
+        const auto parent = std::filesystem::path(out_path).parent_path();
+        if (!parent.empty())
+            std::filesystem::create_directories(parent, ec);
+        const std::string bin_tmp = out_path + ".bin.tmp";
+        std::FILE* bin = std::fopen(bin_tmp.c_str(), "wb");
+        if (!bin) {
+            std::fprintf(stderr, "error: cannot open %s\n", bin_tmp.c_str());
+            return 1;
+        }
+        std::vector<std::vector<int32_t>> idx{size_t(n_threads)};
+        std::vector<uint8_t> recs;
+        uint64_t offset = 0;
+        std::atomic<bool> bad_logits = false;
+        const auto t_record_start = std::chrono::steady_clock::now();
+        for (Sequence& s : record_seqs) {
+            const auto t_seq_start = std::chrono::steady_clock::now();
+            s.offset = offset;
+            const int64_t n = int64_t(s.tokens.size());
+            if (std::fwrite(s.tokens.data(), sizeof(int32_t), s.tokens.size(), bin) != s.tokens.size()) {
+                std::fprintf(stderr, "error: cannot write tokens of %s\n", s.label.c_str());
+                std::fclose(bin);
+                return 1;
+            }
+            offset += 4 * uint64_t(n);
+            states.reset(slot, stream);
+            const int prev_k = c.ple_ngram > 1 ? c.ple_ngram - 1 : 0;
+            int64_t scored = 0;
+            for (int64_t b = 0; b < n; b += chunk_size) {
+                const int64_t m = std::min<int64_t>(chunk_size, n - b);
+                const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
+                const int64_t prev_start = std::max<int64_t>(0, b - prev_k);
+                am::StepPlan plan;
+                plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
+                plan.seqs = {{
+                    .state_slot = slot,
+                    .first_token = 0,
+                    .n_tokens = int(m),
+                    .start_pos = b,
+                    .start_tok = b,
+                    .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
+                    .ple_prev_tokens = b > 0 ? std::span(s.tokens).subspan(size_t(prev_start), size_t(b - prev_start))
+                                             : std::span<const int32_t>{},
+                }};
+                plan.all_logits = b + m > s.first;
+                auto d_logits_r = q.forward(plan, rt, stream.get());
+                if (!d_logits_r) {
+                    std::fprintf(stderr, "error: forward failed on %s pos %lld: %s\n", s.label.c_str(),
+                                 static_cast<long long>(b), d_logits_r.error().message.c_str());
+                    std::fclose(bin);
+                    return 1;
+                }
+                const int64_t p_begin = std::max(b, s.first);
+                const int64_t p_end = std::min(b + m, n - 1);
+                if (p_begin >= p_end) {
+                    stream.sync();
+                    continue;
+                }
+                const int64_t n_score = p_end - p_begin;
+                const float* d_src = d_logits_r.value() + (p_begin - b) * int64_t(c.n_vocab);
+                am::gpu::copy_async(host_logits.data(), d_src, size_t(n_score) * size_t(c.n_vocab) * sizeof(float),
+                                    stream);
+                stream.sync();
+                recs.assign(size_t(n_score) * rec_bytes, 0);
+                parallel_for_tid(n_threads, n_score, [&](int tid, int64_t i) {
+                    const float* l = host_logits.data() + i * int64_t(c.n_vocab);
+                    if (!all_finite(l, c.n_vocab)) {
+                        bad_logits = true;
+                        return;
+                    }
+                    const int64_t pos = p_begin + i;
+                    float mx = l[0];
+                    for (int j = 1; j < c.n_vocab; ++j)
+                        mx = std::max(mx, l[j]);
+                    double sum = 0.0;
+                    for (int j = 0; j < c.n_vocab; ++j)
+                        sum += std::exp(double(l[j] - mx));
+                    std::vector<int32_t>& ix = idx[size_t(tid)];
+                    ix.resize(size_t(c.n_vocab));
+                    std::iota(ix.begin(), ix.end(), 0);
+                    const auto before = [l](int32_t a, int32_t b2) { return l[a] > l[b2] || (l[a] == l[b2] && a < b2); };
+                    if (record_k < c.n_vocab)
+                        std::nth_element(ix.begin(), ix.begin() + record_k, ix.end(), before);
+                    std::sort(ix.begin(), ix.begin() + record_k, before);
+                    double rest = 0.0;
+                    for (int j = record_k; j < c.n_vocab; ++j)
+                        rest += std::exp(double(l[ix[size_t(j)]] - mx));
+                    const double lse = double(mx) + std::log(sum);
+                    const int32_t next = s.tokens[size_t(pos + 1)];
+                    uint8_t* r = recs.data() + size_t(i) * rec_bytes;
+                    std::memcpy(r, &next, 4);
+                    std::memcpy(r + 4, ix.data(), 4 * size_t(record_k));
+                    auto* lp = reinterpret_cast<float*>(r + 4 + 4 * size_t(record_k));
+                    for (int j = 0; j < record_k; ++j)
+                        lp[j] = float(double(l[ix[size_t(j)]]) - lse);
+                    lp[record_k] = rest > 0 ? float(std::log(rest / sum))
+                                            : -std::numeric_limits<float>::infinity();
+                });
+                if (bad_logits) {
+                    std::fprintf(stderr, "error: %s: non-finite logits at pos %lld\n", s.label.c_str(),
+                                 static_cast<long long>(b));
+                    std::fclose(bin);
+                    return 1;
+                }
+                if (std::fwrite(recs.data(), 1, recs.size(), bin) != recs.size()) {
+                    std::fprintf(stderr, "error: cannot write records of %s\n", s.label.c_str());
+                    std::fclose(bin);
+                    return 1;
+                }
+                offset += uint64_t(recs.size());
+                scored += n_score;
+            }
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_seq_start).count();
+            std::printf("[record] %s: %lld tok in %.1f s (%.0f tok/s), %lld records\n", s.label.c_str(),
+                        static_cast<long long>(n), sec, double(n) / sec, static_cast<long long>(scored));
+            std::fflush(stdout);
+        }
+        if (std::fclose(bin) != 0) {
+            std::fprintf(stderr, "error: cannot close %s\n", bin_tmp.c_str());
+            return 1;
+        }
+        if (std::rename(bin_tmp.c_str(), (out_path + ".bin").c_str()) != 0) {
+            std::fprintf(stderr, "error: cannot rename %s\n", bin_tmp.c_str());
+            return 1;
+        }
+        std::ostringstream h;
+        h << "automoe-kld 1\n"
+          << "part " << part << "\n"
+          << "n_vocab " << c.n_vocab << "\n"
+          << "k " << record_k << "\n"
+          << "record_bytes " << rec_bytes << "\n"
+          << "n_seq " << record_seqs.size() << "\n"
+          << "model " << model_path << "\n"
+          << "command " << cmd << "\n"
+          << "engine automoe\n"
+          << "kv_cache_type " << am::kv_type_name(kv_type) << "\n";
+        for (const Sequence& s : record_seqs)
+            h << "seq " << s.label << " " << s.tokens.size() << " " << s.first << " " << s.gen << " " << s.offset
+              << "\n";
+        if (!write_file(out_path + ".txt", h.str()))
+            return 1;
+        const double sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_record_start).count();
+        std::printf("recorded %s (%s KV) in %.1f s\n", out_path.c_str(), am::kv_type_name(kv_type), sec);
+        return 0;
+    }
 
     double pooled_kld_sum = 0.0;
     int64_t pooled_positions = 0;
@@ -606,7 +832,7 @@ int main(int argc, char** argv) {
                                              : std::span<const int32_t>{},
                     .images = images,
                 }};
-                plan.all_logits = true;
+                plan.all_logits = b + m > s.first;
 
                 auto d_logits_r = q.forward(plan, rt, stream.get());
                 if (!d_logits_r) {

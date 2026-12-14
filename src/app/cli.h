@@ -20,7 +20,7 @@ struct AppConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::vector<int> gpus = {0};
-    Reserve keep_free_vram{.mib = 0, .from_flag = false};
+    Reserve keep_free_vram{.mib = 512, .from_flag = false};
     Reserve keep_free_ram{.mib = 2048, .from_flag = false};
     EngineOptions engine;
     bool help = false;
