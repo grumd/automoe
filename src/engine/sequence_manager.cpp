@@ -140,9 +140,9 @@ kernels::SamplingParams Engine::Impl::sampling_of(const Sequence& s) const {
     return p;
 }
 
-// Encodes every image of a request once on rank 0, copies the blocks into one persistent per-rank buffer, and
-// records the prompt spans. Nothing here runs per decode step; the buffers stay alive until the last prefill chunk
-// is enqueued. Called on the engine thread between steps.
+// Encodes every image of a request once across all TP ranks into persistent per-rank buffers, and records the prompt
+// spans. Nothing here runs per decode step; the buffers stay alive until the last prefill chunk is enqueued. Called on
+// the engine thread between steps.
 Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     out = {};
     if (request.images.empty())
@@ -165,35 +165,42 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
         return make_error("image embeddings of {} rows x {} columns overflow a byte count", rows, n_embd);
     const size_t bytes = floats * sizeof(float);
 
+    out.buffers.reserve(ranks.size());
+    for (Rank& rk : ranks) {
+        gpu::set_device(rk.device);
+        AM_TRY(gpu::DeviceBuffer buf, gpu::DeviceBuffer::create(rk.device, bytes));
+        out.buffers.push_back(std::move(buf));
+    }
     gpu::set_device(device);
-    AM_TRY(gpu::Event encode_start, gpu::Event::create(device, /*timing=*/true));
-    encode_start.record(*ranks[0].stream);
-    AM_TRY(gpu::DeviceBuffer rank0, gpu::DeviceBuffer::create(device, bytes));
-    auto* dst = static_cast<float*>(rank0.data());
-    size_t at = 0;
+
     out.slices.reserve(request.images.size());
+    size_t at = 0;
     for (size_t i = 0; i < request.images.size(); ++i) {
         const ImageSpan& span = request.image_spans[i];
-        AM_TRY(const float* copied, r0().model->encode_image_copy(request.images[i], dst + at, ranks[0].stream->get()));
-        (void)copied;
-        out.slices.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens, .embeddings = {}});
-        out.slices.back().embeddings[0] = dst + at;
+        ImageSlice slice{.first_token = span.first_token, .n_tokens = span.n_tokens, .embeddings = {}};
+        for (size_t r = 0; r < ranks.size(); ++r)
+            slice.embeddings[r] = static_cast<const float*>(out.buffers[r].data()) + at;
+        out.slices.push_back(slice);
         at += size_t(span.n_tokens) * size_t(n_embd);
     }
-    out.buffers.push_back(std::move(rank0));
-    if (ranks.size() > 1) {
-        gpu::set_device(ranks[1].device);
-        AM_TRY(gpu::DeviceBuffer rank1, gpu::DeviceBuffer::create(ranks[1].device, bytes));
-        gpu::copy_peer_async(rank1.data(), ranks[1].device, out.buffers[0].data(), device, bytes, *ranks[0].stream);
-        AM_TRY(gpu::Event ready, gpu::Event::create(device, /*timing=*/false));
-        ready.record(*ranks[0].stream);
-        ready.make_wait(*ranks[1].stream);
-        for (ImageSlice& slice : out.slices)
-            slice.embeddings[1] = static_cast<const float*>(rank1.data()) +
-                                  (slice.embeddings[0] - static_cast<const float*>(out.buffers[0].data()));
-        out.buffers.push_back(std::move(rank1));
-        gpu::set_device(device);
-    }
+
+    AM_TRY(gpu::Event encode_start, gpu::Event::create(device, /*timing=*/true));
+    encode_start.record(*ranks[0].stream);
+
+    const TpComm* comm = tp ? &*tp : nullptr;
+    AM_CHECK(run_on_ranks([&](size_t r) -> Status {
+        Rank& rk = ranks[r];
+        auto* dst = static_cast<float*>(out.buffers[r].data());
+        size_t off = 0;
+        for (size_t i = 0; i < request.images.size(); ++i) {
+            AM_TRY(const float* copied,
+                   rk.model->encode_image_copy(request.images[i], dst + off, rk.stream->get(), comm));
+            (void)copied;
+            off += size_t(request.image_spans[i].n_tokens) * size_t(n_embd);
+        }
+        return {};
+    }));
+
     AM_TRY(gpu::Event encode_end, gpu::Event::create(device, /*timing=*/true));
     encode_end.record(*ranks[0].stream);
     out.encode_start = std::move(encode_start);

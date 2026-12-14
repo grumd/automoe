@@ -4,8 +4,10 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/activations.h"
 #include "kernels/p2p.h"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -126,6 +128,14 @@ const float* TpComm::reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_
     kernels::p2p_stage_barrier(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
                                static_cast<uint2*>(peer.stage_flag->data()), stream);
     return my_stage;
+}
+
+void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const {
+    for (int64_t off = 0; off < n_elems; off += impl_->stage_elems) {
+        const int64_t chunk = std::min(impl_->stage_elems, n_elems - off);
+        if (const float* peer = reduce_f32(rank, x + off, chunk, stream))
+            kernels::add_inplace(x + off, peer, chunk, stream);
+    }
 }
 
 void TpComm::set_rank0_logits(float* ptr) {

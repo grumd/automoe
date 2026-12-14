@@ -661,29 +661,32 @@ struct Engine::Impl {
             pick(r).launch(*rk.stream, seq);
         }
     }
-    // Eager enqueue on every rank. With two ranks they launch concurrently: 40 eager layers exceed one GPU's command
-    // pushbuffer (~1024 kernels), so launching rank 0 first would stall at its first P2P all-reduce.
-    template <class Enqueue>
-    Status launch_eager_ranks(const StepShape& shape, bool use_cpu, Enqueue&& enqueue) {
+    // Runs `fn(rank)` on every rank with its CUDA device selected. With two ranks they launch concurrently: many eager
+    // layers exceed one GPU's command pushbuffer (~1024 kernels), so launching rank 0 first would stall at its first
+    // P2P all-reduce.
+    template <class Fn>
+    Status run_on_ranks(Fn&& fn) {
         if (ranks.size() == 2) {
             Status r1_st;
             std::thread t1([&] {
                 gpu::set_device(ranks[1].device);
-                if (ranks[1].moe)
-                    ranks[1].moe->set_decode_use_cpu(use_cpu);
-                r1_st = enqueue(1, shape);
+                r1_st = fn(1);
             });
             gpu::set_device(ranks[0].device);
-            if (ranks[0].moe)
-                ranks[0].moe->set_decode_use_cpu(use_cpu);
-            Status st = enqueue(0, shape);
+            Status st = fn(0);
             t1.join();
             return st.ok() && !r1_st.ok() ? std::move(r1_st) : std::move(st);
         }
         gpu::set_device(ranks[0].device);
-        if (ranks[0].moe)
-            ranks[0].moe->set_decode_use_cpu(use_cpu);
-        return enqueue(0, shape);
+        return fn(0);
+    }
+    template <class Enqueue>
+    Status launch_eager_ranks(const StepShape& shape, bool use_cpu, Enqueue&& enqueue) {
+        return run_on_ranks([&](size_t r) {
+            if (ranks[r].moe)
+                ranks[r].moe->set_decode_use_cpu(use_cpu);
+            return enqueue(r, shape);
+        });
     }
     // Fence the step's staging and record its done event on every rank; sync_step_done waits for them and closes the
     // MoeExecutor step. Split so run_step can start the next PLE read-ahead while the GPU finishes.

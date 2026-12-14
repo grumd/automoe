@@ -180,3 +180,49 @@ TEST_CASE("TpComm: LL all-reduce and logits gather inside CUDA graphs") {
         }
     }
 }
+
+TEST_CASE("TpComm::all_reduce_f32 chunks across stage_elems boundaries") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    constexpr int64_t stage_elems = 100000; // > kLlSlotLines so every chunk uses the staged path
+    constexpr int64_t n_elems = 350000;     // 4 chunks -> exercises 2-slot parity wraparound
+    const std::array<int, 2> devs = {0, 1};
+    auto comm_res = am::TpComm::create(devs, stage_elems);
+    REQUIRE(comm_res.ok());
+    am::TpComm& comm = comm_res.value();
+
+    auto s0 = am::gpu::Stream::create(0).value();
+    auto s1 = am::gpu::Stream::create(1).value();
+    auto d0 = am::gpu::DeviceBuffer::create(0, size_t(n_elems) * sizeof(float)).value();
+    auto d1 = am::gpu::DeviceBuffer::create(1, size_t(n_elems) * sizeof(float)).value();
+
+    std::vector<float> h0(static_cast<size_t>(n_elems));
+    std::vector<float> h1(static_cast<size_t>(n_elems));
+    for (int64_t i = 0; i < n_elems; ++i) {
+        h0[size_t(i)] = float((i % 97) - 48) * 0.25f;
+        h1[size_t(i)] = float((i % 89) - 44) * 0.5f;
+    }
+    am::gpu::copy_async(d0.data(), h0.data(), h0.size() * sizeof(float), s0);
+    am::gpu::copy_async(d1.data(), h1.data(), h1.size() * sizeof(float), s1);
+    s0.sync();
+    s1.sync();
+
+    am::gpu::set_device(0);
+    comm.all_reduce_f32(0, static_cast<float*>(d0.data()), n_elems, s0.get());
+    am::gpu::set_device(1);
+    comm.all_reduce_f32(1, static_cast<float*>(d1.data()), n_elems, s1.get());
+
+    std::vector<float> out0(static_cast<size_t>(n_elems));
+    std::vector<float> out1(static_cast<size_t>(n_elems));
+    am::gpu::copy_async(out0.data(), d0.data(), out0.size() * sizeof(float), s0);
+    am::gpu::copy_async(out1.data(), d1.data(), out1.size() * sizeof(float), s1);
+    s0.sync();
+    s1.sync();
+
+    for (int64_t i = 0; i < n_elems; ++i) {
+        const float want = h0[size_t(i)] + h1[size_t(i)];
+        REQUIRE(out0[size_t(i)] == want);
+        REQUIRE(out1[size_t(i)] == want);
+    }
+}

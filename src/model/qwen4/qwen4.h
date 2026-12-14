@@ -34,17 +34,18 @@ public:
     bool has_mtp() const override;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const override;       // this rank's text arena plus vision projector, padding included
-    bool has_vision() const;                   // the mmproj is loaded on this rank (rank 0 only in TP=2)
+    bool has_vision() const;                   // the mmproj is loaded on this rank
     vision::Model* vision() override;          // nullptr without an mmproj
     const vision::Model* vision() const override;
     size_t vision_max_image_tokens() const override;
     // Encodes one preprocessed image through the vision tower and returns its device embeddings
     // [image_tokens, n_embd], valid until the next encode. Fails on a rank without the projector.
-    Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream);
+    Result<const float*> encode_image(const vision::Preprocessed& image, cudaStream_t stream,
+                                      const TpComm* tp = nullptr);
     // Encodes one image, copies its [image_tokens, n_embd] block to `dst`, and waits for the copy. The tower has one
     // pinned staging buffer (vision.h), so consecutive encodes on a stream must go through this call.
-    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst,
-                                           cudaStream_t stream) override;
+    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
+                                           const TpComm* tp = nullptr) override;
     float* logits_ptr() const override;        // fixed DeviceBuffer logits address (for TpComm::set_rank0_logits)
 
     // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call

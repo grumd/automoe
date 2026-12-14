@@ -36,11 +36,12 @@ struct EncodeCapture {
     float* ffn_down = nullptr;               // merger mm.2, before its bias
 };
 
-// The loaded vision projector: config, weights in one device arena and the fixed tower workspace. The tower runs and
-// loads on rank 0 only in TP=2; its weights and workspace are counted in the memory plan.
+// The loaded vision projector: config, weights in one device arena and the fixed tower workspace. In TP=2,
+// QKV/attn_out, FFN up/down and merger mm.0/mm.2 are tensor-sharded across ranks; patch conv, norms and residual
+// buffers are replicated.
 class Model : public VisionEncoder {
 public:
-    static Result<Model> load(const GgufModel& model, int device);
+    static Result<Model> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1);
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
     ~Model() override;
@@ -50,9 +51,11 @@ public:
     // is synchronized; the workspace and every buffer are fixed at load, so a steady-state encode allocates nothing.
     // The image data is staged through the tower's pinned buffer, so a second encode must not be enqueued before the
     // first one's copy has completed (serialize encodes, as the engine does).
-    Result<const float*> encode(const Preprocessed& image, cudaStream_t stream, EncodeCapture* capture = nullptr);
-    Result<const float*> encode_preprocessed(const Preprocessed& image, cudaStream_t stream) override {
-        return encode(image, stream, nullptr);
+    Result<const float*> encode(const Preprocessed& image, cudaStream_t stream, EncodeCapture* capture = nullptr,
+                                const TpComm* tp = nullptr);
+    Result<const float*> encode_preprocessed(const Preprocessed& image, cudaStream_t stream,
+                                             const TpComm* tp = nullptr) override {
+        return encode(image, stream, nullptr, tp);
     }
 
     const Config& config() const;

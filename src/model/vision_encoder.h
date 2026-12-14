@@ -9,6 +9,8 @@
 
 namespace am {
 
+class TpComm;
+
 namespace vision {
 struct Preprocessed;
 } // namespace vision
@@ -19,7 +21,8 @@ public:
     virtual ~VisionEncoder() = default;
 
     // Encodes one preprocessed image on `stream` and returns its device embeddings [image_tokens, projection_dim] F32.
-    virtual Result<const float*> encode_preprocessed(const vision::Preprocessed& image, cudaStream_t stream) = 0;
+    virtual Result<const float*> encode_preprocessed(const vision::Preprocessed& image, cudaStream_t stream,
+                                                     const TpComm* tp = nullptr) = 0;
 
     virtual const std::string& path() const = 0;
     virtual uint64_t weight_bytes() const = 0;

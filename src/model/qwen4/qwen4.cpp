@@ -344,16 +344,17 @@ size_t Qwen4::vision_max_image_tokens() const {
     return impl_->vision ? size_t(vision::kMaxImageTokens) : 0;
 }
 
-Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cudaStream_t stream) {
+Result<const float*> Qwen4::encode_image(const vision::Preprocessed& image, cudaStream_t stream, const TpComm* tp) {
     if (!impl_->vision)
         return make_error("encode_image: no vision projector is loaded on this rank");
-    return impl_->vision->encode(image, stream);
+    return impl_->vision->encode(image, stream, nullptr, tp);
 }
 
-Result<const float*> Qwen4::encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream) {
+Result<const float*> Qwen4::encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
+                                              const TpComm* tp) {
     if (image.image_tokens() <= 0)
         return make_error("encode_image_copy: image has an empty token grid");
-    AM_TRY(const float* embeddings, encode_image(image, stream));
+    AM_TRY(const float* embeddings, encode_image(image, stream, tp));
     const size_t n = size_t(image.image_tokens()) * size_t(impl_->config.n_embd);
     gpu::copy_async(dst, embeddings, n * sizeof(float), stream);
     // The next encode overwrites the tower's single pinned image/position staging buffer; wait until this step's

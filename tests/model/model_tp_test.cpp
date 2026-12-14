@@ -6,6 +6,8 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "model/qwen4/qwen4.h"
+#include "model/qwen4/vision/vision.h"
+#include "model/vision_image.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
 #include "runtime/kv_pool.h"
@@ -18,10 +20,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <doctest.h>
+#include <filesystem>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 using am::test::as;
@@ -567,4 +572,137 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
 
     q0.release_elastic();
     q1.release_elastic();
+}
+
+TEST_CASE("vision::Model TP=2 matches 1-GPU on real mmproj") {
+    if (!have_two_p2p_gpus())
+        return;
+    const char* model_dir_env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
+    if (model_dir_env == nullptr || *model_dir_env == '\0')
+        return;
+
+    namespace fs = std::filesystem;
+    const fs::path dir(model_dir_env);
+    std::vector<std::string> base_shards;
+    const fs::path q4_dir = dir / "UD-Q4_K_XL";
+    if (!fs::is_directory(q4_dir))
+        return;
+    for (const auto& entry : fs::directory_iterator(q4_dir)) {
+        if (entry.path().extension() == ".gguf")
+            base_shards.push_back(entry.path().string());
+    }
+    std::ranges::sort(base_shards);
+    if (base_shards.empty())
+        return;
+
+    const std::array<const char*, 2> mmprojs = {"mmproj-BF16.gguf", "mmproj-F16.gguf"};
+    for (const char* name : mmprojs) {
+        const fs::path mmproj_path = dir / name;
+        if (!fs::is_regular_file(mmproj_path))
+            continue;
+
+        std::vector<std::string> files = base_shards;
+        files.push_back(mmproj_path.string());
+        const am::GgufModel gguf = must(am::GgufModel::open(files));
+
+        // 32x32 image tokens = 1024 image tokens = 4096 patches (4096 * 1152 = 4.7M floats > kStageElems = 2M,
+        // so this also exercises chunked TpComm::all_reduce_f32).
+        constexpr int nx = 32;
+        constexpr int ny = 32;
+        constexpr int side = 32;
+        am::vision::Preprocessed img;
+        img.grid = {.nx = nx, .ny = ny};
+        img.width = nx * side;
+        img.height = ny * side;
+        img.data.resize(size_t(img.width) * size_t(img.height) * 3);
+        for (size_t i = 0; i < img.data.size(); ++i)
+            img.data[i] = std::sin(float(i % 4093) * 0.013f);
+
+        am::gpu::set_device(0);
+        am::gpu::Stream s0 = must(am::gpu::Stream::create(0));
+        am::gpu::Stream s1 = must(am::gpu::Stream::create(1));
+
+        // TP=1 reference on GPU 0.
+        std::vector<float> ref, ref_l0;
+        size_t tp1_vram = 0;
+        float tp1_ms = 0.0f;
+        {
+            am::vision::Model tower1 = must(am::vision::Model::load(gguf, 0, 0, 1));
+            tp1_vram = tower1.vram_bytes();
+            const size_t n_embd = size_t(img.image_tokens()) * size_t(tower1.config().projection_dim);
+            const size_t n_patch_elems =
+                size_t(img.image_tokens()) * 4 * size_t(tower1.config().hidden);
+            am::gpu::DeviceBuffer l0_buf = must(am::gpu::DeviceBuffer::create(0, n_patch_elems * sizeof(float)));
+            std::vector<float*> layer_ptrs(size_t(tower1.config().block_count), nullptr);
+            layer_ptrs[0] = static_cast<float*>(l0_buf.data());
+            am::vision::EncodeCapture cap{.layer_out = layer_ptrs.data()};
+            am::gpu::Event e0 = must(am::gpu::Event::create(0, true));
+            am::gpu::Event e1 = must(am::gpu::Event::create(0, true));
+            e0.record(s0);
+            const float* out = must(tower1.encode(img, s0.get(), &cap));
+            e1.record(s0);
+            ref.resize(n_embd);
+            ref_l0.resize(n_patch_elems);
+            am::gpu::copy_async(ref.data(), out, n_embd * sizeof(float), s0);
+            am::gpu::copy_async(ref_l0.data(), l0_buf.data(), n_patch_elems * sizeof(float), s0);
+            s0.sync();
+            tp1_ms = e1.elapsed_ms_since(e0);
+        }
+
+        // TP=2 on GPU 0 + GPU 1.
+        const std::array<int, 2> devs = {0, 1};
+        am::TpComm comm = must(am::TpComm::create(devs));
+        am::gpu::set_device(0);
+        am::vision::Model tower_r0 = must(am::vision::Model::load(gguf, 0, 0, 2));
+        am::gpu::set_device(1);
+        am::vision::Model tower_r1 = must(am::vision::Model::load(gguf, 1, 1, 2));
+
+        CHECK(tower_r0.vram_bytes() < tp1_vram);
+        CHECK(tower_r1.vram_bytes() < tp1_vram);
+
+        const size_t n_embd = ref.size();
+        const size_t n_patch_elems = ref_l0.size();
+        std::vector<float> got0(n_embd), got1(n_embd), got_l0(n_patch_elems);
+        am::Status r1_st;
+        am::gpu::set_device(0);
+        am::gpu::DeviceBuffer l0_buf = must(am::gpu::DeviceBuffer::create(0, n_patch_elems * sizeof(float)));
+        std::vector<float*> layer_ptrs(size_t(tower_r0.config().block_count), nullptr);
+        layer_ptrs[0] = static_cast<float*>(l0_buf.data());
+        am::vision::EncodeCapture cap0{.layer_out = layer_ptrs.data()};
+        am::gpu::Event t0 = must(am::gpu::Event::create(0, true));
+        am::gpu::Event t1 = must(am::gpu::Event::create(0, true));
+        t0.record(s0);
+        std::thread worker([&] {
+            am::gpu::set_device(1);
+            auto res = tower_r1.encode(img, s1.get(), nullptr, &comm);
+            if (!res) {
+                r1_st = res.error();
+                return;
+            }
+            am::gpu::copy_async(got1.data(), res.value(), n_embd * sizeof(float), s1);
+            s1.sync();
+        });
+        const float* out0 = must(tower_r0.encode(img, s0.get(), &cap0, &comm));
+        t1.record(s0);
+        am::gpu::copy_async(got0.data(), out0, n_embd * sizeof(float), s0);
+        am::gpu::copy_async(got_l0.data(), l0_buf.data(), n_patch_elems * sizeof(float), s0);
+        s0.sync();
+        worker.join();
+        REQUIRE(r1_st.ok());
+        const float tp2_ms = t1.elapsed_ms_since(t0);
+
+        const double l0_rms = rel_rms(got_l0, ref_l0);
+        const double l0_max = max_abs_diff(got_l0, ref_l0);
+        const double rms = rel_rms(got0, ref);
+        const double max_abs = max_abs_diff(got0, ref);
+        const bool ranks_identical = std::memcmp(got0.data(), got1.data(), n_embd * sizeof(float)) == 0;
+        std::printf("vision TP=2 (%s, %dx%d): TP=1 %.1f ms (%.2f GiB) -> TP=2 %.1f ms (%.2f GiB/GPU), "
+                    "blk0 rel-RMS %.3e (max %.3e), embd rel-RMS %.3e (max %.3e), r0==r1 %s\n",
+                    name, nx, ny, tp1_ms, double(tp1_vram) / double(1 << 30), tp2_ms,
+                    double(tower_r0.vram_bytes()) / double(1 << 30), l0_rms, l0_max, rms, max_abs,
+                    ranks_identical ? "yes" : "no");
+        CHECK(ranks_identical);
+        CHECK(l0_rms < 1e-4);
+        CHECK(rms < 2.5e-2);
+    }
 }

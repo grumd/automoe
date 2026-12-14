@@ -278,9 +278,8 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     stream.sync();
     const double upload_ms = upload.elapsed_ms();
 
-    // The tower runs on rank 0 only; rank 1's VRAM stays with the expert cache.
-    if (model.has_mmproj() && tp_rank == 0) {
-        AM_TRY(vision::Model projector, vision::Model::load(model, device));
+    if (model.has_mmproj()) {
+        AM_TRY(vision::Model projector, vision::Model::load(model, device, tp_rank, tp_size));
         impl->vision.emplace(std::move(projector));
     }
 

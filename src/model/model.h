@@ -47,7 +47,7 @@ inline SamplingDefaults sampling_defaults_from_gguf(const GgufModel& model) {
 
 // One image's embeddings in a prompt: prompt cells [first_token, first_token + n_tokens) receive rows
 // [0, n_tokens) of embeddings[rank], row-major [n_tokens, n_embd]. A prefill chunk that splits the image copies only
-// the rows it contains. The engine encodes on rank 0 and peer-copies the block to rank 1 in TP=2.
+// the rows it contains. In TP=2, the engine encodes across both ranks so each rank holds its own local copy.
 struct ImageSlice {
     int64_t first_token = 0;
     int n_tokens = 0;
@@ -188,11 +188,12 @@ public:
         return make_error("model does not support PLE");
     }
     virtual size_t vision_max_image_tokens() const { return 0; }
-    virtual Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst,
-                                                   cudaStream_t stream) {
+    virtual Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
+                                                   const TpComm* tp = nullptr) {
         (void)image;
         (void)dst;
         (void)stream;
+        (void)tp;
         return make_error("model has no vision encoder");
     }
     virtual bool has_mtp() const { return false; }
