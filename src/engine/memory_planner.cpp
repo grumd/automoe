@@ -275,6 +275,8 @@ void Engine::Impl::record_snapshot() {
                     if (tp_p.routed_share)
                         rk.moe->set_routed_fetch_share(*tp_p.routed_share, rk.stream->get());
                 }
+                if (tp_p.routed_share)
+                    applied_routed_share = *tp_p.routed_share;
             }
         }
     }

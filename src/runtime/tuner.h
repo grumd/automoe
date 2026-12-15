@@ -50,6 +50,12 @@ struct TunedParams {
 // Derives initial TunedParams from HostProfile and current expert cache residency (cache_bytes / store_bytes).
 TunedParams derive_initial_params(const HostProfile& profile, double cache_residency, int n_expert, int top_k);
 
+// Derives the routed-prefill GPU fetch share for a chunk of `n_tokens` tokens (nullopt = GPU-only, skip CPU offload).
+// Disables hybrid CPU offload when the activation PCIe round-trip (x D2H + cpu_out H2D) would exceed the expert weight
+// H2D bytes saved by offloading misses to CPU.
+std::optional<float> derive_routed_share(const HostProfile& profile, double cache_residency, int n_tokens,
+                                         int n_expert, int top_k, int n_embd);
+
 // Online A/B hill-climber for decode fetch share over {0.06, 0.12, 0.25, 0.50, plain} (Lowtide ShareTuner).
 // Compares current arm against neighbours and plain in interleaved ABBA blocks of 8 steps (median per block),
 // fast-failing any candidate > 1.2x slower on its first block, and re-checks after 1024 steps (backing off to 8x).
@@ -113,6 +119,7 @@ private:
     struct Point {
         int tokens = 0;
         double ms = 0.0;
+        std::deque<double> samples;
     };
     struct Line {
         double intercept = 0.0;
@@ -121,6 +128,8 @@ private:
 
     std::vector<Point> recent_points(bool routed) const;
     std::optional<Line> fit_line(bool routed) const;
+    bool has_point_near(bool routed, int tokens) const;
+    const Point* nearest_point(bool routed, int tokens) const;
 
     int cutoff_ = 512;
     int lo_ = 512;
@@ -128,8 +137,6 @@ private:
     std::deque<Point> routed_pts_;
     std::deque<Point> streamed_pts_;
     bool warm_routed_ = false;
-    bool warm_streamed_ = false;
-    bool flip_ = true;
 };
 
 } // namespace am

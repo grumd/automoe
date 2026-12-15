@@ -491,6 +491,7 @@ struct Engine::Impl {
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
     std::atomic<bool> tune_decode{false};       // true while decode share is tuned online by ShareTuner
     float applied_decode_share = -1.0f;         // last share uploaded to device (engine thread only)
+    float applied_routed_share = -1.0f;         // last routed prefill share uploaded to device (engine thread only)
     bool routed_use_cpu = true;                 // whether routed prefill splits least-routed misses to CPU
     bool tune_routed = false;                   // true while routed prefill share follows cache residency
     bool tune_cutoff = false;                   // true while prefill stream cutoff is tuned online by CutoffTuner

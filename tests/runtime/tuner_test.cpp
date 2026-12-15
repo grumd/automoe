@@ -151,15 +151,14 @@ TEST_CASE("tuner: CutoffTuner converges to linear crossover and respects warmup 
 
     am::CutoffTuner tuner(512, 256, 4096);
 
-    // First observation on each path is warmup and must not change cutoff.
+    // First routed observation is cold-cache warmup and must not change cutoff.
     CHECK(!tuner.observe_chunk(256, true, 999.0));
-    CHECK(!tuner.observe_chunk(2048, false, 999.0));
     CHECK(tuner.cutoff() == 512);
 
-    // Feed points spanning >= 1.5x width on both paths.
+    // Feed routed points spanning >= 1.5x width.
     tuner.observe_chunk(256, true, routed_ms(256));
     tuner.observe_chunk(512, true, routed_ms(512));
-    // First post-warmup streamed point uses flat streamed estimate and steps by at most 1.5x (512 -> 768).
+    // First streamed point uses flat streamed estimate and steps by at most 1.5x (512 -> 768).
     const bool moved1 = tuner.observe_chunk(1024, false, streamed_ms(1024));
     CHECK(moved1);
     CHECK(tuner.cutoff() == 768);
@@ -174,11 +173,96 @@ TEST_CASE("tuner: CutoffTuner converges to linear crossover and respects warmup 
 
     // Large streamed chunks (> hi_, e.g. 16384) must be accepted for fitting while cutoff stays clamped to [lo, hi].
     am::CutoffTuner large(2048, 512, 4096);
-    CHECK(!large.observe_chunk(16384, false, streamed_ms(16384))); // warmup
     large.observe_chunk(4096, false, streamed_ms(4096));
     large.observe_chunk(16384, false, streamed_ms(16384));
-    // With a fitted streamed line, use_routed(1536) no longer needs to probe streamed below cutoff.
-    CHECK(large.use_routed(1536));
+    // Below cutoff_/2 is always routed (never probes streamed).
+    CHECK(large.use_routed(573));
+}
+
+TEST_CASE("tuner: CutoffTuner does not oscillate on repeated same-size prompts and probes large chunks") {
+    am::CutoffTuner tuner(4992, 512, 16384);
+
+    // Repeated 512-class prompts (well below cutoff/2) always stay routed with zero streamed probes.
+    for (int i = 0; i < 6; ++i) {
+        CHECK(tuner.use_routed(573));
+        tuner.observe_chunk(573, true, 480.0);
+    }
+
+    // 4k-class prompts (in (cutoff/2, cutoff]): probes streamed once, then locks routed once routed wins.
+    CHECK(!tuner.use_routed(4158)); // 1st 4k: probes streamed once
+    tuner.observe_chunk(4158, false, 1900.0);
+    CHECK(tuner.use_routed(4158)); // 2nd 4k: runs routed
+    tuner.observe_chunk(4158, true, 1300.0);
+    CHECK(tuner.cutoff() >= 4992);
+    // A single positive OS jitter spike (2500 ms) must not poison the 4k routed estimate or flip cutoff below 4158.
+    tuner.observe_chunk(4156, true, 2500.0);
+    CHECK(tuner.cutoff() >= 4992);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(tuner.use_routed(4158)); // never flips back to streamed
+        tuner.observe_chunk(4158, true, 1300.0);
+    }
+
+    // 16k chunks (> cutoff_): first runs streamed, second probes routed once; routed wins -> promotes cutoff to 16384.
+    CHECK(!tuner.use_routed(16384));
+    tuner.observe_chunk(16384, false, 4800.0);
+    CHECK(tuner.use_routed(16384));
+    const bool promoted = tuner.observe_chunk(16384, true, 4400.0);
+    CHECK(promoted);
+    CHECK(tuner.cutoff() == 16384);
+    for (int i = 0; i < 4; ++i)
+        CHECK(tuner.use_routed(16384));
+
+    // Conversely, when streamed beats routed at 16k on a low-residency machine, cutoff settles without limit-cycling.
+    am::CutoffTuner low_res(2688, 512, 16384);
+    low_res.observe_chunk(573, true, 500.0); // cold warmup
+    low_res.observe_chunk(573, true, 300.0);
+    low_res.observe_chunk(4158, false, 1900.0);
+    low_res.observe_chunk(4158, true, 1300.0);
+    CHECK(!low_res.use_routed(16384));
+    low_res.observe_chunk(16384, false, 4700.0);
+    CHECK(low_res.use_routed(16384)); // probes routed once
+    low_res.observe_chunk(16384, true, 5500.0);
+    // Repeated 16k streamed + small tail observations must converge and stay stable (zero churn).
+    for (int i = 0; i < 6; ++i) {
+        low_res.observe_chunk(16384, false, 4700.0);
+        low_res.observe_chunk(62, true, 200.0);
+    }
+    const int settled = low_res.cutoff();
+    CHECK(settled >= 4158);
+    CHECK(settled < 16384);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(!low_res.observe_chunk(16384, false, 4700.0));
+        CHECK(!low_res.use_routed(16384));
+    }
+    CHECK(low_res.cutoff() == settled);
+}
+
+TEST_CASE("tuner: derive_routed_share disables CPU offload when activation PCIe traffic exceeds weight savings") {
+    const am::HostProfile host{
+        .h2d_gb_s = 13.4,
+        .fetch_us = 193.0,
+        .cpu_gb_s = 36.0,
+        .cpu_us = 70.0,
+        .cpu_token_us = 7.5,
+        .concurrent_h2d_gb_s = 13.2,
+        .concurrent_cpu_gb_s = 35.0,
+        .mean_expert_bytes = 2'580'480,
+        .physical_cores = 8,
+        .cpu_workers = 7,
+        .cpu_isa = am::CpuIsa::Avx512,
+        .pcie = {.gen = 4, .width = 8},
+    };
+
+    // 59% residency, Qwen4-35B-A3B shape (256 experts, top 8, n_embd=2048).
+    const auto s512 = am::derive_routed_share(host, 0.59, 573, 256, 8, 2048);
+    const auto s4k = am::derive_routed_share(host, 0.59, 4158, 256, 8, 2048);
+    const auto s16k = am::derive_routed_share(host, 0.59, 16384, 256, 8, 2048);
+    REQUIRE(s512.has_value());
+    REQUIRE(s4k.has_value());
+    CHECK(*s512 >= 0.15f);
+    CHECK(*s512 <= 0.50f);
+    CHECK(*s4k == doctest::Approx(*s512));
+    CHECK(!s16k.has_value()); // 268 MB activation round-trip > ~198 MB saved expert weight H2D -> GPU-only
 }
 
 TEST_CASE("tuner: ShareTuner RECHECK backoff doubles up to 8x when settled") {

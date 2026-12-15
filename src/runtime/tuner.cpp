@@ -135,20 +135,26 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     std::vector<int32_t> ids(size_t(many) * size_t(top_k), 0);
 
     int cursor = 0;
-    auto measure_cpu_us = [&](int tokens) {
-        double best = std::numeric_limits<double>::infinity();
-        for (int rep = 0; rep < 3; ++rep) {
-            for (int t = 0; t < tokens; ++t) {
-                for (int j = 0; j < top_k; ++j)
-                    ids[size_t(t * top_k + j)] = (cursor + j) % n_expert;
-            }
-            cursor = (cursor + top_k) % n_expert;
-            const Stopwatch sw;
-            cpu_pool.run_layer_sync(layer, x.data(), ids.data(), w.data(), tokens, y.data());
-            const double us_per_exp = sw.elapsed_ms() * 1000.0 / double(top_k);
-            best = std::min(best, us_per_exp);
+    auto run_cpu_rep = [&](int tokens) {
+        for (int t = 0; t < tokens; ++t) {
+            for (int j = 0; j < top_k; ++j)
+                ids[size_t(t * top_k + j)] = (cursor + j) % n_expert;
         }
-        return best;
+        cursor = (cursor + top_k) % n_expert;
+        const Stopwatch sw;
+        cpu_pool.run_layer_sync(layer, x.data(), ids.data(), w.data(), tokens, y.data());
+        return sw.elapsed_ms() * 1000.0 / double(top_k);
+    };
+    // Warm worker threads and CPU boost clocks before timing so restarts do not capture cold-wake variance.
+    for (int w_rep = 0; w_rep < 2; ++w_rep)
+        (void)run_cpu_rep(1);
+
+    auto measure_cpu_us = [&](int tokens) {
+        std::vector<double> samples;
+        samples.reserve(5);
+        for (int rep = 0; rep < 5; ++rep)
+            samples.push_back(run_cpu_rep(tokens));
+        return median_of(std::move(samples));
     };
 
     const double one_us = measure_cpu_us(1);
@@ -185,7 +191,7 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     return prof;
 }
 
-TunedParams derive_initial_params(const HostProfile& profile, double cache_residency, int n_expert, int top_k) {
+TunedParams derive_initial_params(const HostProfile& profile, double cache_residency, int /*n_expert*/, int /*top_k*/) {
     TunedParams out;
     out.cpu_workers = profile.cpu_workers;
     const double denom = profile.cpu_us + profile.fetch_us;
@@ -199,7 +205,7 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
     if (cache_residency >= 0.85 || profile.cpu_workers <= 0 || profile.cpu_gb_s <= 0.0 || profile.cpu_us <= 0.0) {
         out.decode_share = std::nullopt;
         out.routed_share = std::nullopt;
-        out.stream_cutoff = 2048;
+        out.stream_cutoff = 4096;
     } else {
         const int idx = ShareTuner::snap(float(balanced));
         out.decode_share =
@@ -207,15 +213,37 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
         const double rshare = std::clamp(balanced, 0.15, 0.65);
         out.routed_share = float(rshare);
 
-        // Lowtide Probe::cutoff(): tokens where CPU's share of misses matches fetching every miss.
-        const double tokens_per_exp =
-            (profile.fetch_us / std::max(1.0 - rshare, 0.05) - profile.cpu_us + profile.cpu_token_us) /
-            std::max(profile.cpu_token_us, 1e-3);
-        const double raw_cutoff = std::max(tokens_per_exp, 1.0) * double(n_expert) / double(std::max(top_k, 1));
-        const int clamped = int(std::clamp(raw_cutoff, 512.0, 2048.0));
-        out.stream_cutoff = std::max(512, (clamped / 128) * 128);
+        // Streamed prefill copies every expert per layer (cached D2D + missed H2D) and borrows the 2-layer staging
+        // buffer from the expert cache, so its crossover rises with cache residency. CutoffTuner refines this online.
+        const double miss_frac = std::max(1.0 - std::clamp(cache_residency, 0.0, 1.0), 0.25);
+        const double raw_cutoff = 2048.0 / miss_frac;
+        const int clamped = int(std::clamp(raw_cutoff, 2048.0, 8192.0));
+        out.stream_cutoff = std::max(2048, (clamped / 128) * 128);
     }
     return out;
+}
+
+std::optional<float> derive_routed_share(const HostProfile& profile, double cache_residency, int n_tokens,
+                                         int n_expert, int top_k, int n_embd) {
+    if (cache_residency >= 0.85 || profile.cpu_workers <= 0 || profile.cpu_gb_s <= 0.0 || profile.cpu_us <= 0.0 ||
+        profile.fetch_us <= 0.0 || n_tokens <= 0 || n_expert <= 0 || top_k <= 0)
+        return std::nullopt;
+
+    const double balanced = profile.cpu_us / (profile.cpu_us + profile.fetch_us);
+    const double rshare = std::clamp(balanced, 0.15, 0.65);
+
+    if (n_embd > 0 && profile.mean_expert_bytes > 0) {
+        const double routes = double(n_tokens) * double(top_k);
+        const double active = double(n_expert) * (1.0 - std::exp(-routes / double(n_expert)));
+        const double miss = std::max(1.0, active * (1.0 - std::clamp(cache_residency, 0.0, 1.0)));
+        const double saved_weight_bytes = (1.0 - rshare) * miss * double(profile.mean_expert_bytes);
+        const double act_bytes = 2.0 * double(n_tokens) * double(n_embd) * double(sizeof(float));
+        // Activation transfer (single-CTA x D2H + cpu_out H2D) must stay well below saved expert weight H2D,
+        // otherwise CPU offload is net-negative on PCIe traffic and CPU compute bottlenecks large chunks.
+        if (saved_weight_bytes <= 2.0 * act_bytes)
+            return std::nullopt;
+    }
+    return float(rshare);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -353,8 +381,11 @@ CutoffTuner::CutoffTuner(int initial_cutoff, int lo, int hi)
 std::vector<CutoffTuner::Point> CutoffTuner::recent_points(bool routed) const {
     const auto& dq = routed ? routed_pts_ : streamed_pts_;
     std::vector<Point> out;
+    // Filter against fixed lo_/2 (not mutable cutoff_/4) so moving cutoff_ cannot toggle points in/out of the fit
+    // and induce a limit cycle.
+    const double min_tokens = double(lo_) / 2.0;
     for (const Point& p : dq) {
-        if (double(p.tokens) >= double(cutoff_) / 4.0)
+        if (double(p.tokens) >= min_tokens)
             out.push_back(p);
     }
     return out;
@@ -391,27 +422,78 @@ std::optional<CutoffTuner::Line> CutoffTuner::fit_line(bool routed) const {
     return Line{.intercept = mm - slope * mt, .slope = slope};
 }
 
+const CutoffTuner::Point* CutoffTuner::nearest_point(bool routed, int tokens) const {
+    const auto& dq = routed ? routed_pts_ : streamed_pts_;
+    const Point* best = nullptr;
+    double best_ratio = std::numeric_limits<double>::infinity();
+    for (const Point& p : dq) {
+        const int lo = std::min(p.tokens, tokens);
+        const int hi = std::max(p.tokens, tokens);
+        const double ratio = double(hi) / double(std::max(lo, 1));
+        if (ratio <= 1.5 && ratio < best_ratio) {
+            best_ratio = ratio;
+            best = &p;
+        }
+    }
+    return best;
+}
+
+bool CutoffTuner::has_point_near(bool routed, int tokens) const {
+    return nearest_point(routed, tokens) != nullptr;
+}
+
 bool CutoffTuner::use_routed(int tokens) {
-    if (tokens > cutoff_)
-        return !fit_line(true).has_value() && double(tokens) <= double(cutoff_) * 1.5;
-    if (fit_line(false).has_value() || double(tokens) <= double(cutoff_) / 2.0)
+    if (tokens <= 0)
         return true;
-    flip_ = !flip_;
-    return flip_;
+    if (tokens <= cutoff_) {
+        // Never probe streamed on small chunks or before routed has warmed the expert cache once.
+        if (!warm_routed_ || double(tokens) <= double(cutoff_) / 2.0)
+            return true;
+        // Probe streamed at most once in an unmeasured size band (no endless flip oscillation).
+        if (!has_point_near(false, tokens))
+            return false;
+        return true;
+    }
+    // Above cutoff: follow streamed by default, but probe routed once per unmeasured size band (up to hi_) once we
+    // have a streamed baseline near this size so large chunks (e.g. 4k/16k) can promote cutoff_ if routed wins.
+    if (tokens <= hi_ && has_point_near(false, tokens) && !has_point_near(true, tokens))
+        return true;
+    return false;
 }
 
 bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
     if (tokens <= 0)
         return false;
-    bool& warm = routed ? warm_routed_ : warm_streamed_;
-    if (!warm) {
-        warm = true;
+    // Discard the very first routed observation to absorb cold-cache fill on startup; streamed does not populate the
+    // expert cache and kernels are already warmed up at engine init.
+    if (routed && !warm_routed_) {
+        warm_routed_ = true;
         return false;
     }
     auto& dq = routed ? routed_pts_ : streamed_pts_;
-    dq.push_back({tokens, ms});
-    if (dq.size() > kWindow)
-        dq.pop_front();
+    auto robust_ms = [](const std::deque<double>& s) {
+        if (s.size() == 1)
+            return s[0];
+        if (s.size() == 2)
+            return std::min(s[0], s[1]); // reject a single positive OS/scheduling jitter spike
+        return median_of(std::vector<double>(s.begin(), s.end()));
+    };
+    auto existing = std::find_if(dq.begin(), dq.end(), [&](const Point& p) {
+        const int lo = std::min(p.tokens, tokens);
+        const int hi = std::max(p.tokens, tokens);
+        return double(hi) <= 1.05 * double(lo);
+    });
+    if (existing != dq.end()) {
+        existing->tokens = tokens;
+        existing->samples.push_back(ms);
+        if (existing->samples.size() > 5)
+            existing->samples.pop_front();
+        existing->ms = robust_ms(existing->samples);
+    } else {
+        dq.push_back(Point{.tokens = tokens, .ms = ms, .samples = {ms}});
+        if (dq.size() > kWindow)
+            dq.pop_front();
+    }
 
     auto r = fit_line(true);
     auto s = fit_line(false);
@@ -430,6 +512,12 @@ bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
         for (const Point& p : s_pts) {
             if (p.tokens <= 2 * cutoff_ && (nearest == nullptr || p.tokens < nearest->tokens))
                 nearest = &p;
+        }
+        if (nearest == nullptr && !s_pts.empty()) {
+            for (const Point& p : s_pts) {
+                if (nearest == nullptr || p.tokens < nearest->tokens)
+                    nearest = &p;
+            }
         }
         if (nearest != nullptr)
             s = Line{.intercept = nearest->ms, .slope = 0.0};
@@ -454,7 +542,22 @@ bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
     if (target > double(cutoff_))
         target = std::min(target, std::max(double(cutoff_), 2.0 * double(top_r)));
 
-    const double stepped = std::clamp(target, double(cutoff_) / kMaxStep, double(cutoff_) * kMaxStep);
+    double step_lo = double(cutoff_) / kMaxStep;
+    double step_hi = double(cutoff_) * kMaxStep;
+    // Direct head-to-head measurement near `tokens`: allow cutoff_ to cross `tokens` immediately instead of crawling
+    // in 1.5x steps (which would keep re-running the losing path at `tokens`).
+    const Point* r_near = nearest_point(true, tokens);
+    const Point* s_near = nearest_point(false, tokens);
+    if (r_near != nullptr && s_near != nullptr) {
+        const double r_rate = r_near->ms / double(r_near->tokens);
+        const double s_rate = s_near->ms / double(s_near->tokens);
+        if (r_rate * 1.05 < s_rate && tokens > cutoff_)
+            step_hi = std::max(step_hi, double(tokens));
+        else if (s_rate * 1.05 < r_rate && tokens <= cutoff_)
+            step_lo = std::min(step_lo, double(std::max(lo_, tokens - 128)));
+    }
+
+    const double stepped = std::clamp(target, step_lo, step_hi);
     const int next = int(std::lround(std::clamp(stepped, double(lo_), double(hi_)) / 128.0)) * 128;
     const int bounded = std::clamp(next, lo_, hi_);
     if (std::abs(bounded - cutoff_) < 0.05 * double(cutoff_))

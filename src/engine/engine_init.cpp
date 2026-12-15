@@ -901,6 +901,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
                     gpu::set_device(rk.device);
                     rk.moe->set_routed_fetch_share(*tp_params.routed_share, rk.stream->get());
                 }
+                m.applied_routed_share = *tp_params.routed_share;
             }
         } else {
             m.routed_use_cpu = false;
@@ -914,7 +915,8 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         if (!o.stream_cutoff.has_value() && o.autotune && o.dump_dir.empty() &&
             (tp_size > 1 || (run_probe && m.host_profile))) {
             m.tune_cutoff = true;
-            m.cutoff_tuner.emplace(init_cutoff, 512, 4096);
+            const int cutoff_hi = std::max(4096, std::min(plan.max_chunk, m.prefill_max_tokens));
+            m.cutoff_tuner.emplace(init_cutoff, 512, cutoff_hi);
         }
         m.last_tuned_cache_bytes = m.r0().moe->cache_bytes();
         m.sync_all_streams();

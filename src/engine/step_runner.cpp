@@ -292,8 +292,16 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
     const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
-    const bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
-                                    !cur_prefill_streamed && !cur_prefill_split;
+    bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
+                              !cur_prefill_streamed && !cur_prefill_split;
+    std::optional<float> chunk_routed_share;
+    if (!decode && has_moe() && has_cpu_pools() && tune_routed && host_profile && dump == nullptr &&
+        !cur_prefill_streamed && !cur_prefill_split && r0().store && r0().store->bytes() > 0) {
+        const double res = double(r0().moe->cache_bytes()) / double(r0().store->bytes());
+        chunk_routed_share = derive_routed_share(*host_profile, res, int(step.tokens.size()), n_expert, n_expert_used,
+                                                 int(r0().model->spec().n_embd));
+        prefill_routed_cpu = chunk_routed_share.has_value();
+    }
     if (has_moe()) {
         for (Rank& rk : ranks)
             rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);
@@ -303,6 +311,17 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
                 rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
             }
             applied_decode_share = chosen_share;
+        }
+        if (!decode && tune_routed && !cur_prefill_streamed && !cur_prefill_split && dump == nullptr) {
+            for (Rank& rk : ranks) {
+                rk.moe->set_routed_use_cpu(prefill_routed_cpu);
+                if (chunk_routed_share && *chunk_routed_share != applied_routed_share) {
+                    gpu::set_device(rk.device);
+                    rk.moe->set_routed_fetch_share(*chunk_routed_share, rk.stream->get());
+                }
+            }
+            if (chunk_routed_share)
+                applied_routed_share = *chunk_routed_share;
         }
         for (Rank& rk : ranks)
             rk.moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
