@@ -21,8 +21,9 @@ namespace am::kernels {
 // ids_dst[c].
 struct MmqArgs {
     QuantType type;
-    const char* x;                 // weights, matrix 0 of the bank with ids
-    const int* y;                  // activations
+    const char* x;                      // weights, matrix 0 of the bank with ids
+    const int64_t* x_offsets = nullptr; // optional device array [n_matrices] of byte offsets from x (ids only)
+    const int* y;                       // activations
     const int32_t* ids_dst;        // nullptr for a plain matmul
     const MmidTileSpec* tile_spec; // ids only
     float* dst;
@@ -165,10 +166,11 @@ mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int
 
 template <QuantType type, int J, bool fallback>
 __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(type, J, fallback).occupancy) __global__
-    void mul_mat_q(const char* __restrict__ x, const int* __restrict__ y, const int32_t* __restrict__ ids_dst,
-                   const MmidTileSpec* __restrict__ tile_spec, float* __restrict__ dst, float* __restrict__ tmp_fixup,
-                   const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x,
-                   const int ncols_y, const int stride_col_dst, const int stride_channel_x, const uint3 ntj) {
+    void mul_mat_q(const char* __restrict__ x, const int64_t* __restrict__ x_offsets, const int* __restrict__ y,
+                   const int32_t* __restrict__ ids_dst, const MmidTileSpec* __restrict__ tile_spec,
+                   float* __restrict__ dst, float* __restrict__ tmp_fixup, const uint3 blocks_per_ne00,
+                   const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y,
+                   const int stride_col_dst, const int stride_channel_x, const uint3 ntj) {
     // Skip configs this architecture doesn't use, for faster compilation.
     if constexpr (mmq_get_config(type, J, fallback).J == 0) {
         NO_DEVICE_CODE;
@@ -235,11 +237,12 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             offset_dst += it * I;
 
             const int tile_x_i_max = nrows_x - it * I - 1;
-            const int offset_x = zt * stride_channel_x + it * I * stride_row_x;
+            const int64_t x_byte_off = (ids_dst && x_offsets) ? x_offsets[zt] : 0;
+            const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
             mul_mat_q_process_tile<type, J, fallback, false>(
-                x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
-                stride_col_dst, tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
+                x + x_byte_off, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x,
+                ncols_y, stride_col_dst, tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
             return;
         }
 
@@ -301,12 +304,13 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             offset_dst += it * I;
 
             const int tile_x_i_max = nrows_x - it * I - 1;
-            const int offset_x = zt * stride_channel_x + it * I * stride_row_x;
+            const int64_t x_byte_off = (ids_dst && x_offsets) ? x_offsets[zt] : 0;
+            const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
             // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
             mul_mat_q_process_tile<type, J, fallback, false>(
-                x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
-                stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+                x + x_byte_off, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x,
+                ncols_y, stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
 
             kbc += blocks_per_ne00.z;
             kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -359,12 +363,14 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
         offset_dst += it * I;
 
         const int tile_x_i_max = nrows_x - it * I - 1;
-        const int offset_x = zt * stride_channel_x + it * I * stride_row_x;
+        const int64_t x_byte_off = (ids_dst && x_offsets) ? x_offsets[zt] : 0;
+        const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
         // The last index writes its data to the fixup buffer to avoid data races with other blocks.
-        mul_mat_q_process_tile<type, J, fallback, true>(x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst,
-                                                        tmp_fixup, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max,
-                                                        col_high - col_low, kb0_start, kb0_stop);
+        mul_mat_q_process_tile<type, J, fallback, true>(x + x_byte_off, offset_x, y + offset_y, ids_dst_shared,
+                                                        dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+                                                        stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start,
+                                                        kb0_stop);
     }
 }
 
@@ -532,9 +538,9 @@ void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
         if (nti > 65535)
             fatal("mul_mat_q: {} row tiles exceed the grid's y limit", nti);
         mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>(
-            args.x, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr, blocks_per_ne00_fd, int(args.nrows_x),
-            int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y), int(args.stride_col_dst),
-            int(args.stride_channel_x), ntj_fd);
+            args.x, args.x_offsets, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr, blocks_per_ne00_fd,
+            int(args.nrows_x), int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y),
+            int(args.stride_col_dst), int(args.stride_channel_x), ntj_fd);
         return;
     }
 
@@ -554,8 +560,8 @@ void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
     const bool fixup_needed = ntiles_dst % nblocks_stream_k != 0;
 
     mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>(
-        args.x, args.y, args.ids_dst, args.tile_spec, args.dst, args.tmp_fixup, blocks_per_ne00_fd, int(args.nrows_x),
-        int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y), int(args.stride_col_dst),
+        args.x, args.x_offsets, args.y, args.ids_dst, args.tile_spec, args.dst, args.tmp_fixup, blocks_per_ne00_fd,
+        int(args.nrows_x), int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y), int(args.stride_col_dst),
         int(args.stride_channel_x), ntj_fd);
 
     if (!fixup_needed) {

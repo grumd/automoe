@@ -26,6 +26,7 @@ namespace am::kernels {
 struct MmvfArgs {
     QuantType type; // F32, F16 or BF16
     const void* x;
+    const int64_t* x_offsets = nullptr; // optional device array [n_matrices] of byte offsets from x (ids only)
     const float* y;
     const int32_t* ids; // nullptr for a plain matmul
     float* dst;

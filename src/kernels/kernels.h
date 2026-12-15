@@ -31,7 +31,8 @@ struct WeightView {
 };
 
 // n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
-// data + i * matrix_bytes.
+// static_cast<const char*>(data) + offsets[i] when offsets != nullptr, else data + i * matrix_bytes.
+// Using byte offsets off `data` preserves global __restrict__ provenance so NVCC keeps LDG.E weight loads.
 struct BankView {
     const void* data = nullptr;
     QuantType type = QuantType::F32;
@@ -40,6 +41,7 @@ struct BankView {
     uint64_t row_bytes = 0;
     uint64_t matrix_bytes = 0;
     int64_t n_matrices = 0;
+    const int64_t* offsets = nullptr; // optional device array [n_matrices] of signed byte offsets from `data`
 };
 
 struct Workspace {

@@ -171,7 +171,8 @@ Path routed_path(const BankView& b, int64_t n_tokens) {
     const int mmvq_max = mmvq_max_tokens_routed(b.type);
     if (n_tokens <= mmvq_max)
         return Path::mmvq;
-    if (few_row_device() && size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
+    if (b.offsets == nullptr && few_row_device() &&
+        size_t(2 * b.n_matrices + 1) * sizeof(int) <= gpu::current_device_info().smem_per_block &&
         mmq_few_fits(b.type, b.n_in, b.n_out, n_tokens, true, b.data, b.row_bytes, b.matrix_bytes))
         return Path::few;
     if (!gpu_has_mmq(b.type))
@@ -654,6 +655,7 @@ void matmul_ids_float(const BankView& bank, const float* x, const int32_t* ids, 
     MmvfArgs a{};
     a.type = bank.type;
     a.x = bank.data;
+    a.x_offsets = bank.offsets;
     a.y = x;
     a.ids = ids;
     a.dst = y;
@@ -701,6 +703,7 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         MmvqArgs a{};
         a.type = bank.type;
         a.x = bank.data;
+        a.x_offsets = bank.offsets;
         a.y = qy;
         a.ids = ids;
         a.dst = y;
@@ -753,6 +756,7 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
     MmqArgs a{};
     a.type = bank.type;
     a.x = static_cast<const char*>(bank.data);
+    a.x_offsets = bank.offsets;
     a.y = static_cast<const int*>(parts.y);
     a.ids_dst = parts.ids_dst;
     a.tile_spec = parts.tile_spec;

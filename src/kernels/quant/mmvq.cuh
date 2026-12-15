@@ -18,8 +18,9 @@ namespace am::kernels {
 // t * stride_col_dst + j * stride_channel_dst; routes with a negative id are skipped.
 struct MmvqArgs {
     QuantType type;
-    const void* x;      // weights, matrix 0 of the bank with ids
-    const void* y;      // q8_1 activations
+    const void* x;                      // weights, matrix 0 of the bank with ids
+    const int64_t* x_offsets = nullptr; // optional device array [n_matrices] of byte offsets from x (ids only)
+    const void* y;                      // q8_1 activations
     const int32_t* ids; // nullptr for a plain matmul
     float* dst;
     int ncols_x;        // n_in

@@ -275,20 +275,21 @@ constexpr int kMultiMinCols = min_multi_cols();
 // chunked to its limit; the pointer offsets a column reads are all computed here.
 template <typename T, int block_size>
 __launch_bounds__(block_size, 1) __global__
-    void mul_mat_vec_f_ids_kernel(const T* __restrict__ x, const float* __restrict__ y, const int32_t* __restrict__ ids,
-                                  float* __restrict__ dst, const int ncols2, const int64_t stride_row,
-                                  const int64_t stride_channel_x, const int nrows, const int n_routes,
-                                  const int64_t col0) {
+    void mul_mat_vec_f_ids_kernel(const T* __restrict__ x, const int64_t* __restrict__ x_offsets,
+                                  const float* __restrict__ y, const int32_t* __restrict__ ids, float* __restrict__ dst,
+                                  const int ncols2, const int64_t stride_row, const int64_t stride_channel_x,
+                                  const int nrows, const int n_routes, const int64_t col0) {
     const int col = int(col0) + int(blockIdx.y);
     const int e = ids[col];
     if (e < 0)
         return;
     const int token = col / n_routes;
+    const T* xe = x_offsets ? reinterpret_cast<const T*>(reinterpret_cast<const char*>(x) + x_offsets[e])
+                            : x + int64_t(e) * stride_channel_x;
     // ncols_total = blockIdx.y + 1 keeps the body's chunk arithmetic at this one column (it advances y and dst by
     // blockIdx.y * stride_col_y2 / stride_col_dst, both passed as 0).
-    mul_mat_vec_f_body<T, 1, block_size, kMultiRows>(x + int64_t(e) * stride_channel_x, y + int64_t(token) * 2 * ncols2,
-                                                     dst + int64_t(col) * nrows, ncols2, stride_row, 0, 0, nrows,
-                                                     int(blockIdx.y) + 1);
+    mul_mat_vec_f_body<T, 1, block_size, kMultiRows>(xe, y + int64_t(token) * 2 * ncols2, dst + int64_t(col) * nrows,
+                                                     ncols2, stride_row, 0, 0, nrows, int(blockIdx.y) + 1);
 }
 
 template <typename T>
@@ -305,8 +306,8 @@ void launch_ids(const MmvfArgs& a, cudaStream_t stream) {
             const int cols = int(std::min(kMaxCols, n_cols - c0));
             const dim3 block_nums(unsigned((a.nrows_x + kMultiRows - 1) / kMultiRows), unsigned(cols), 1);
             mul_mat_vec_f_ids_kernel<T, block_size><<<block_nums, unsigned(block_size_best), nbytes_shared, stream>>>(
-                x, a.y, a.ids, a.dst, int(a.ncols_x / 2), a.stride_row_x, a.stride_channel_x, int(a.nrows_x),
-                int(a.ids_stride), c0);
+                x, a.x_offsets, a.y, a.ids, a.dst, int(a.ncols_x / 2), a.stride_row_x, a.stride_channel_x,
+                int(a.nrows_x), int(a.ids_stride), c0);
         }
     };
     switch (block_size_best) {
