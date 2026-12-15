@@ -64,11 +64,15 @@ void gdn_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t
                    int64_t stash_max_width, int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads, int64_t n_k_heads,
                    int64_t head_dim, cudaStream_t stream);
 
-// Token-serial prefill gated delta rule (the same recurrence as gdn_recurrent, bit for bit) for n_seqs equal-length
-// sequences of any n_seq_tokens >= 1. One block per (16-value-column block, key head, sequence), the state in
-// registers; q, k, v, g and beta are staged kPrefillStage tokens ahead. Same tensor layouts and tiled head order as
-// gdn_recurrent; it needs n_v_heads == 2 * n_k_heads, head_dim a multiple of 16, and q/k/v 16-byte aligned with token
-// strides a multiple of 4.
+// Workspace bytes for the Ampere+ Chunked WY GDN prefill path (capped so long prefills super-chunk in bounded VRAM).
+// Returns 0 when the sequence is too short or the device/head_dim falls back to the workspace-free recurrent kernel.
+size_t gdn_prefill_workspace_bytes(int64_t n_seqs, int64_t n_seq_tokens, int64_t n_v_heads, int64_t head_dim);
+
+// Prefill gated delta rule for n_seqs equal-length sequences of any n_seq_tokens >= 1.
+// Uses Ampere+ F16 tensor-core Chunked WY (C=64) when `ws` is supplied and `n_seq_tokens >= 64` on head_dim 64/128;
+// otherwise runs the workspace-free token-serial register-state kernel (bit-identical to gdn_recurrent).
+// Same tensor layouts and tiled head order as gdn_recurrent; needs n_v_heads == 2 * n_k_heads, head_dim a multiple
+// of 16, and q/k/v 16-byte aligned with token strides a multiple of 4.
 // - Updates state[slot_ids[seq]] in place after all n_seq_tokens tokens.
 // - Optional snapshot: when snapshot_pos is in (0, n_seq_tokens] and snapshot_state_out != nullptr, writes the state
 //   after token (snapshot_pos - 1) for each seq into snapshot_state_out + seq * snapshot_slot_stride, at any position.
@@ -78,7 +82,7 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
                            int64_t state_slot_stride, const int32_t* slot_ids, float* out, int64_t snapshot_pos,
                            float* snapshot_state_out, int64_t snapshot_slot_stride, int64_t n_seqs,
                            int64_t n_seq_tokens, int64_t n_v_heads, int64_t n_k_heads, int64_t head_dim,
-                           cudaStream_t stream);
+                           cudaStream_t stream, Workspace ws = {});
 
 // Logs once per process, from the first kernels::init() call: the GDN prefill kernel's occupancy and block shape,
 // queried on that call's device.

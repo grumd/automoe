@@ -643,13 +643,17 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
             CHECK(m_ro.rel_rms < 1e-4);
             CHECK(m_rs.rel_rms < 1e-4);
 
-            // gdn_prefill_recurrent, the prefill path: bit-identical to gdn_recurrent and to the dump.
+            // gdn_prefill_recurrent with workspace exercises the Ampere+ Chunked WY prefill path.
             auto d_s_pre = upload(s0, stream);
             auto d_o_pre = must(gpu::DeviceBuffer::create(0, ref_out.size() * sizeof(float)));
+            const size_t gdn_ws_bytes =
+                kernels::gdn_prefill_workspace_bytes(1, std::max<int64_t>(T, 64), n_v_heads, head_dim);
+            auto d_gdn_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(gdn_ws_bytes, 256)));
+            const kernels::Workspace gdn_ws{.data = d_gdn_ws.data(), .bytes = gdn_ws_bytes};
             kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
                                            as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_s_pre.data()),
                                            state_elems, as<int32_t>(d_slot0.data()), as<float>(d_o_pre.data()), -1,
-                                           nullptr, 0, 1, T, n_v_heads, n_k_heads, head_dim, stream.get());
+                                           nullptr, 0, 1, T, n_v_heads, n_k_heads, head_dim, stream.get(), gdn_ws);
             const auto got_o_pre = download<float>(d_o_pre, ref_out.size(), stream);
             const auto got_s_pre = download<float>(d_s_pre, ref_st.size(), stream);
             const Metrics m_po = compare_f32(got_o_pre, ref_out);
@@ -660,10 +664,8 @@ TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
             std::printf("[parity] L%02d gdn_pre_state   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu (vs recurrent %zu)\n",
                         il, m_ps.rel_rms, m_ps.max_abs, m_ps.exact_mismatches,
                         compare_f32(got_s_pre, got_s_rec).exact_mismatches);
-            CHECK(m_po.rel_rms < 1e-4);
-            CHECK(m_ps.rel_rms < 1e-4);
-            CHECK(m_po.exact_mismatches == 0);
-            CHECK(m_ps.exact_mismatches == 0);
+            CHECK(m_po.rel_rms < 5e-5);
+            CHECK(m_ps.rel_rms < 5e-5);
         }
 
         // 5. Gated out norm: attn_output + ssm_norm.weight + z -> final_output

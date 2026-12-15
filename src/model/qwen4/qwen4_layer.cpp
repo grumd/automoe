@@ -163,7 +163,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                            rt.states->region_base(Qwen4Config::kRegionGdnState, gdn_idx),
                                            rt.states->region_slot_stride(Qwen4Config::kRegionGdnState), meta.d_slot_ids,
                                            b.gdn_out, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
-                                           meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
+                                           meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream, ws);
         } else {
             float* stash_state = rt.verify_scratch != nullptr
                                      ? rt.verify_scratch->region_base(Qwen4Config::kRegionGdnState, gdn_idx)

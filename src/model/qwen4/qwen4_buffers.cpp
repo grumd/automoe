@@ -91,6 +91,10 @@ size_t compute_step_ws(const Qwen4Config& c, const Qwen4Weights& w, const StepLi
         ws = std::max(ws, kernels::qsa_indexer_workspace_bytes(L.max_tokens, L.max_context, c.index_compress_ratio,
                                                                c.index_top_k));
     }
+    const bool has_gdn = std::ranges::any_of(c.layers, [](const LayerConfig& l) { return l.mixer == MixerKind::Gdn; });
+    if (has_gdn) {
+        ws = std::max(ws, kernels::gdn_prefill_workspace_bytes(1, L.max_tokens, c.ssm_n_v_head, c.ssm_state));
+    }
     return align_up(std::max(ws, kScratchAlign), kScratchAlign);
 }
 
