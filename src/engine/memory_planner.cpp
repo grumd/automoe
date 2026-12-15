@@ -42,6 +42,17 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, b
     return mc + ec;
 }
 
+size_t Engine::Impl::prefill_avail_chunks() const {
+    const size_t chunk = r0().chunk_pool->chunk_bytes();
+    const size_t cur_pf =
+        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
+    const size_t cur_cache = has_moe() ? r0().moe->mapped_cache_bytes() / chunk : 0;
+    const size_t floor_chunks = has_moe() ? r0().moe->chunks_needed_for(plan.cache_floor) : 0;
+    const bool locked_in_vram = has_moe() && r0().store && !r0().store->is_pinned();
+    const size_t borrowable = (!locked_in_vram && cur_cache > floor_chunks) ? cur_cache - floor_chunks : 0;
+    return cur_pf + r0().chunk_pool->free_chunks() + borrowable;
+}
+
 // The pipeline needs both ranks, the next-chunk schedule, and an eager run (activation dumps run unpipelined).
 bool Engine::Impl::prefill_pipeline_available() const {
     return ranks.size() == 2 && dump_dir.empty() && pipeline_enabled;
@@ -59,29 +70,26 @@ bool Engine::Impl::want_prefill_split(int chunk_tokens) const {
 
 // Chooses the largest prefill chunk of [start, end) up to min(remaining, cap) that fits free chunks plus borrowable
 // expert cache chunks above the cache floor. Picks exact `remaining` when it fits so we never over-borrow.
-int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
-                                       bool allow_probe) {
+Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding,
+                                                               bool allow_split, bool allow_probe) {
     const int64_t remaining = end - start;
     const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
     int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
     // Two equal halves need an even chunk. Trim one token only when this chunk would actually split, so the A/B arms
     // see the same boundary; the leftover token runs as the next (tiny) chunk in both.
-    if (prefill_pipeline_available() && want > 1 && want % 2 != 0 &&
+    if (allow_split && prefill_pipeline_available() && want > 1 && want % 2 != 0 &&
         r0().model->pipeline_capable(want - 1, pipeline_min_tokens))
         --want;
 
-    const size_t chunk = r0().chunk_pool->chunk_bytes();
-    const size_t cur_pf =
-        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
-    const size_t cur_cache = has_moe() ? r0().moe->mapped_cache_bytes() / chunk : 0;
-    const size_t floor_chunks = has_moe() ? r0().moe->chunks_needed_for(plan.cache_floor) : 0;
-    const bool locked_in_vram = has_moe() && r0().store && !r0().store->is_pinned();
-    const size_t borrowable = (!locked_in_vram && cur_cache > floor_chunks) ? cur_cache - floor_chunks : 0;
-    const size_t avail = cur_pf + r0().chunk_pool->free_chunks() + borrowable;
-
-    const auto try_size = [&](int t, bool streamed) {
-        const bool split = want_prefill_split(t);
-        return prefill_workspace_chunks(t, streamed && !split, split) <= avail;
+    const size_t avail = prefill_avail_chunks();
+    const auto make_choice = [&](int t, bool streamed) -> PrefillChoice {
+        const bool split = allow_split && want_prefill_split(t);
+        // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
+        // mapping it would only waste chunks and would mislabel the timed path as streamed.
+        return {.tokens = t, .streamed = streamed && !split, .split = split};
+    };
+    const auto fits = [&](const PrefillChoice& c) {
+        return prefill_workspace_chunks(c.tokens, c.streamed, c.split) <= avail;
     };
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
@@ -92,13 +100,12 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
         full_cache ? true
                    : ((allow_probe && tune_cutoff && cutoff_tuner) ? cutoff_tuner->use_routed(want) : (want <= cutoff));
     // Exact remaining tokens (or cap) first.
-    if (!want_routed && try_size(want, true)) {
-        out_streamed = true;
-        return want;
-    }
-    if (want_routed && try_size(want, false)) {
-        out_streamed = false;
-        return want;
+    if (!want_routed) {
+        if (const PrefillChoice c = make_choice(want, true); fits(c))
+            return c;
+    } else {
+        if (const PrefillChoice c = make_choice(want, false); fits(c))
+            return c;
     }
 
     // Step down through power-of-two candidates: streamed above cutoff, routed at/below cutoff.
@@ -107,19 +114,42 @@ int Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_d
         if (c >= want)
             continue;
         const bool streamed = !full_cache && c > cutoff;
-        if (try_size(c, streamed)) {
-            out_streamed = streamed;
-            return c;
-        }
+        if (const PrefillChoice ch = make_choice(c, streamed); fits(ch))
+            return ch;
     }
     // If double-buffered streaming didn't fit, try routed without double buffer up to want.
-    if (want > cutoff && try_size(want, false)) {
-        out_streamed = false;
-        return want;
+    if (want > cutoff) {
+        if (const PrefillChoice c = make_choice(want, false); fits(c))
+            return c;
     }
     // Fallback: fixed decode buffers (0 elastic chunks).
-    out_streamed = false;
-    return std::min(want, plan.max_seqs);
+    return make_choice(std::min(want, plan.max_seqs), false);
+}
+
+// Acquires durable resources (KV pages and snapshot slot) before sizing and mapping the ephemeral prefill workspace.
+// Durable-before-ephemeral guarantees the chosen chunk fits the post-growth ChunkPool in a single pass.
+Result<Engine::Impl::PrefillStepPlan> Engine::Impl::prepare_prefill_step(Sequence& s, bool others_decoding) {
+    const int64_t start = s.n_done;
+    const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    const int64_t end_cap = std::min<int64_t>(s.n_prompt, start + std::max(1, cap));
+
+    if (!grow_pages(s, end_cap))
+        return PrefillStepPlan{.out_of_context = true};
+
+    // The chunk covering tip T writes the snapshot there; reserve the durable slot before the ephemeral prefill
+    // workspace borrows from the expert cache or measures remaining free chunks.
+    const bool tip_in_cap = cache && s.cache_this_request && !s.tip_written && s.tip > start && s.tip <= end_cap;
+    if (tip_in_cap && s.tip_slot < 0)
+        s.tip_slot = take_slot();
+
+    // A position table is prefill-only and cannot be split across the two pipeline halves (each half would need its
+    // own cell and position slices). Image-like requests always run the unpipelined eager path.
+    const bool allow_split = s.prompt_positions.empty();
+    const PrefillChoice c = choose_prefill_chunk(start, end_cap, others_decoding, allow_split, /*allow_probe=*/true);
+    AM_CHECK(prepare_prefill_workspace(c.tokens, c.streamed, c.split));
+
+    const bool hook = tip_in_cap && s.tip <= start + c.tokens && s.tip_slot >= 0;
+    return PrefillStepPlan{.tokens = c.tokens, .hook_tip = hook};
 }
 
 // Maps elastic prefill workspace for (chunk_tokens, streamed), borrowing from expert cache (down to floor) if needed.
@@ -353,6 +383,27 @@ bool Engine::Impl::make_room(int pages, int slots) {
            (ensure_elastic_capacity(stepped, need_slots) || ensure_elastic_capacity(need_pages, need_slots)) && fits();
 }
 
+// Reserves elastic VRAM for admitting a prompt with `prompt_tokens` tokens (`cached_vram_pages` already in VRAM),
+// accounting for unallocated prompt pages of currently running sequences plus one live state slot.
+bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages) {
+    int pages = pages_for(prompt_tokens) - cached_vram_pages;
+    for (const Sequence& s : running)
+        if (!s.done)
+            pages += std::max(0, pages_for(s.n_prompt) - int(s.pages.size()));
+    return make_room(pages, 1);
+}
+
+bool Engine::Impl::grow_pages(Sequence& s, int64_t end_tok) {
+    if (end_tok > plan.max_context)
+        return false;
+    const int need = pages_for(end_tok) - int(s.pages.size());
+    if (need > 0 && !make_room(need, 0))
+        return false;
+    while (int64_t(s.pages.size()) * kPageTokens < end_tok)
+        s.pages.push_back(alloc_kv_page());
+    return true;
+}
+
 // Moves the least recently used unlocked tip to RAM (its snapshot and the VRAM pages only it needs), dropping the
 // least recently used RAM entries while the tier is full; drops the tip itself when even that can't make room.
 // False when nothing was freed.
@@ -433,6 +484,56 @@ bool Engine::Impl::take_ram(int pages, int slots, std::vector<int32_t>& host_pag
     host_pages.clear();
     host_slot = -1;
     return false;
+}
+
+// Moves a locked VRAM snapshot into the RAM tier, dropping LRU RAM entries if needed. Returns the host slot id, or -1
+// when the RAM tier cannot hold a snapshot.
+int Engine::Impl::retire_snapshot_to_ram(int vram_slot) {
+    if (!cache || !has_state() || vram_slot < 0)
+        return -1;
+    std::vector<int32_t> none;
+    int host_slot = -1;
+    while (!take_ram(0, 1, none, host_slot)) {
+        if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty())
+            give_back(f);
+        else
+            return -1;
+    }
+    for (Rank& rk : ranks) {
+        gpu::set_device(rk.device);
+        rk.states->copy_to_host(vram_slot, host_slot, *rk.stream);
+    }
+    return host_slot;
+}
+
+// Restores a prefix-cache hit's RAM-tier KV pages and snapshot into VRAM (reserve_for_admission already ensured
+// sufficient free VRAM pages for `hit.host_pages`).
+void Engine::Impl::restore_cached_prefix(PrefixCache::Match& hit, int live_slot) {
+    if (!hit.host_pages.empty()) {
+        std::vector<int32_t> pages;
+        pages.reserve(hit.host_pages.size());
+        for (size_t i = 0; i < hit.host_pages.size(); ++i) {
+            pages.push_back(alloc_kv_page());
+            if (pages.back() < 0)
+                fatal("Engine: no free KV page to restore a cached prefix into");
+        }
+        for (Rank& rk : ranks) {
+            gpu::set_device(rk.device);
+            rk.kv->copy_to_vram(hit.host_pages, pages, *rk.stream);
+        }
+        give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
+        hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
+    }
+    if (has_state()) {
+        if (hit.snapshot_at == PageLocation::Host) {
+            for (Rank& rk : ranks) {
+                gpu::set_device(rk.device);
+                rk.states->copy_to_vram(hit.snapshot_slot, live_slot, *rk.stream);
+            }
+        } else {
+            copy_state_slot(live_slot, hit.snapshot_slot);
+        }
+    }
 }
 
 // Running sequences' slots move down to the lowest free ids (a device copy each), then StateSlots shrink to just above

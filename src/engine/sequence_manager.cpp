@@ -20,17 +20,6 @@ std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t s
     return {out, size_t(n_prev)};
 }
 
-bool Engine::Impl::grow_pages(Sequence& s, int64_t end_tok) {
-    if (end_tok > plan.max_context)
-        return false;
-    const int need = pages_for(end_tok) - int(s.pages.size());
-    if (need > 0 && !make_room(need, 0))
-        return false;
-    while (int64_t(s.pages.size()) * kPageTokens < end_tok)
-        s.pages.push_back(alloc_kv_page());
-    return true;
-}
-
 // Stop, Length and Cancelled give the cache the request's tip, if prefill wrote it: its tokens and pages up
 // to T and the snapshot there, as a VRAM tip. The tip the request resumed from becomes an older snapshot: into RAM
 // when it is far enough past the previous one, else discarded. Then everything the cache didn't take is freed.
@@ -81,22 +70,8 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         own_from = n_tip;
         if (cache->keeps(s.resumed)) {
             const PrefixCache::Snapshot old = cache->snapshot(s.resumed);
-            int host_slot = -1;
-            if (has_state() && old.at == PageLocation::Vram && old.slot >= 0) {
-                // The node is on this sequence's locked path, so dropping RAM entries for room never touches it.
-                std::vector<int32_t> none;
-                while (!take_ram(0, 1, none, host_slot))
-                    if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty())
-                        give_back(f);
-                    else
-                        break;
-                if (host_slot >= 0) {
-                    for (Rank& rk : ranks) {
-                        gpu::set_device(rk.device);
-                        rk.states->copy_to_host(old.slot, host_slot, *rk.stream);
-                    }
-                }
-            }
+            // The node is on this sequence's locked path, so dropping RAM entries for room never touches it.
+            const int host_slot = (old.at == PageLocation::Vram) ? retire_snapshot_to_ram(old.slot) : -1;
             give_back(cache->retire(s.resumed, host_slot));
         } else if (cache->snapshot(s.resumed).tip) {
             give_back(cache->retire(s.resumed, -1));
@@ -223,9 +198,43 @@ void Engine::Impl::release_images(Sequence& s) {
     s.request.images.clear();
 }
 
+// Matches the prefix cache, reserves durable elastic VRAM, encodes images, and admits the request. Leaves `cand`
+// untouched only when returning Deferred (concurrent sequences fill VRAM; caller re-queues it).
+Engine::Impl::AdmitResult Engine::Impl::try_admit(Pending& cand) {
+    // Prefix-cache v1: the key is token ids only, so two images of the same size would collide.
+    // Image-like requests skip matching (and finish() skips the tip insertion), leaving cached_tokens 0.
+    PrefixCache::Match hit =
+        cache && cand.request.prompt_positions.empty() ? cache->match(cand.request.prompt) : PrefixCache::Match{};
+    // The hit stays locked while room is made, so it can't be evicted for it.
+    if (!reserve_for_admission(int64_t(cand.request.prompt.size()), int(hit.pages.size()))) {
+        if (cache)
+            cache->release(hit.lock);
+        if (running.empty()) {
+            cand.channel->finish({.reason = FinishReason::Error,
+                                  .error = "prompt does not fit in elastic VRAM",
+                                  .prompt_tokens = int(cand.request.prompt.size()),
+                                  .completion_tokens = 0});
+            return AdmitResult::Rejected;
+        }
+        return AdmitResult::Deferred;
+    }
+    EncodedImages images;
+    if (Status st = encode_images(cand.request, images); !st) {
+        if (cache)
+            cache->release(hit.lock);
+        cand.channel->finish({.reason = FinishReason::Error,
+                              .error = st.error().message,
+                              .prompt_tokens = int(cand.request.prompt.size()),
+                              .completion_tokens = 0});
+        return AdmitResult::Rejected;
+    }
+    admit(std::move(cand), std::move(hit), std::move(images));
+    return AdmitResult::Admitted;
+}
+
 // A hit restores the cached snapshot into the live slot with a copy and starts the page table with the cached pages,
-// so prefill starts at P (ARCHITECTURE.md 4). Pages and a snapshot in RAM are copied back first (make_room made room
-// for the pages).
+// so prefill starts at P (ARCHITECTURE.md 4). Pages and a snapshot in RAM are copied back first (reserve_for_admission
+// made room for the pages).
 void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images) {
     Sequence s;
     s.id = ++next_seq_id;
@@ -245,34 +254,10 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     s.slot = alloc_state_slot();
     if (has_state() && s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
-    if (hit.tokens > 0) {
-        if (!hit.host_pages.empty()) {
-            std::vector<int32_t> pages;
-            for (size_t i = 0; i < hit.host_pages.size(); ++i) {
-                pages.push_back(alloc_kv_page());
-                if (pages.back() < 0)
-                    fatal("Engine: no free KV page to restore a cached prefix into");
-            }
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                rk.kv->copy_to_vram(hit.host_pages, pages, *rk.stream);
-            }
-            give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
-            hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
-        }
-        if (has_state()) {
-            if (hit.snapshot_at == PageLocation::Host) {
-                for (Rank& rk : ranks) {
-                    gpu::set_device(rk.device);
-                    rk.states->copy_to_vram(hit.snapshot_slot, s.slot, *rk.stream);
-                }
-            } else {
-                copy_state_slot(s.slot, hit.snapshot_slot);
-            }
-        }
-    } else if (has_state()) {
+    if (hit.tokens > 0)
+        restore_cached_prefix(hit, s.slot);
+    else if (has_state())
         reset_state_slot(s.slot);
-    }
     s.pages = std::move(hit.pages);
     s.n_done = hit.tokens;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];

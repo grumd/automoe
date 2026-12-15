@@ -951,6 +951,75 @@ TEST_CASE("engine prefix cache: tips move to RAM under pressure, and a warm cach
     CHECK(am::gpu::Graph::capture_count() == captures);
 }
 
+TEST_CASE("engine: prefill steps down cleanly when durable KV/state growth exhausts free chunks at cache floor") {
+    TinyFixture fx;
+    const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
+    const am::MemoryPlan probe = fx.create({.max_seqs = 8}).memory_plan();
+    const uint64_t floor = probe.cache_floor;
+    const size_t floor_chunks = fx.create({.max_seqs = 8, .cache_bytes = floor}).memory_plan().cache_mapped / unit;
+    const int one_kv_chunk_ctx = fx.create(tight_pool(fx, 1)).memory_plan().max_context;
+    REQUIRE(one_kv_chunk_ctx >= 2048);
+
+    // Measure the exact elastic chunk count needed for a 128-token prefill workspace (no hardcoded constants).
+    am::EngineOptions pf_probe;
+    pf_probe.max_seqs = 2;
+    pf_probe.max_context = one_kv_chunk_ctx;
+    pf_probe.kv_step_tokens = one_kv_chunk_ctx;
+    pf_probe.max_chunk = 128;
+    pf_probe.cache_bytes = floor;
+    pf_probe.prefix_cache = false;
+    const size_t pf128_chunks = fx.create(pf_probe).elastic_snapshot().free_chunks;
+    REQUIRE(pf128_chunks >= 1);
+
+    // Pin expert cache at floor (0 borrowable chunks) and hold 1 full KV chunk, leaving exactly `pf128_chunks` free
+    // chunks in the elastic pool (just enough for a 128-token prefill workspace before StateSlots grows). On
+    // TinyFixture, 1 StateSlots chunk (2 MiB) holds 8 slots: admitting 8 concurrent sequences locks all 8 slots in
+    // chunk 1 (leaving `pf128_chunks` free chunks), so the first sequence's take_slot() for its prefix-cache tip
+    // allocates slot 9 and crosses into chunk 2 during prefill, dropping free_chunks to `pf128_chunks - 1`. Prefill
+    // must step down cleanly instead of failing with "cannot borrow ... without breaching cache floor".
+    am::EngineOptions tight;
+    tight.max_seqs = 8;
+    tight.max_context = one_kv_chunk_ctx;
+    tight.kv_step_tokens = one_kv_chunk_ctx;
+    tight.max_chunk = 128;
+    tight.concurrent_max_chunk = 128;
+    tight.cache_bytes = floor;
+    tight.max_pool_bytes = uint64_t(floor_chunks + 1 + 1 + pf128_chunks) * unit;
+    tight.prefix_cache = true;
+    Running r(fx.create(tight));
+
+    const am::ElasticSnapshot init = r.engine.elastic_snapshot();
+    REQUIRE(init.free_chunks == pf128_chunks);
+    REQUIRE(init.mapped_state_bytes == unit);
+
+    // Reference engine with ample elastic pool to verify token-exact parity under step-down.
+    am::EngineOptions ref_opts = tight;
+    ref_opts.max_pool_bytes = 0;
+    Running ref(fx.create(ref_opts));
+
+    std::vector<std::shared_ptr<am::Channel>> tight_chs;
+    std::vector<std::shared_ptr<am::Channel>> ref_chs;
+    for (int i = 0; i < 8; ++i) {
+        const std::vector<int32_t> p = prompt_of(128, 70 + i);
+        tight_chs.push_back(r.submit(greedy(p, 4)));
+        ref_chs.push_back(ref.submit(greedy(p, 4)));
+    }
+    bool saw_state_grow = false;
+    for (int i = 0; i < 8; ++i) {
+        CAPTURE(i);
+        const Output out = collect(*tight_chs[size_t(i)]);
+        const Output expected = collect(*ref_chs[size_t(i)]);
+        if (r.engine.elastic_snapshot().mapped_state_bytes > init.mapped_state_bytes)
+            saw_state_grow = true;
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.finish.error.empty());
+        CHECK(out.tokens == expected.tokens);
+    }
+    const am::ElasticSnapshot after =
+        wait_snapshot(r.engine, [](const am::ElasticSnapshot& e) { return e.mapped_prefill_bytes == 0; });
+    CHECK((saw_state_grow || after.mapped_state_bytes > init.mapped_state_bytes));
+}
+
 TEST_CASE("engine prefix cache: a full RAM tier drops its least recently used entries") {
     TinyFixture fx;
     const am::EngineOptions o = tight_pool(fx, 1);

@@ -507,8 +507,6 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
     return {};
 }
 
-// Largest target_cache_bytes <= cache cap whose chunk count fits within `budget_chunks`, or 0 if floor doesn't fit.
-
 void Engine::Impl::prefill_step(Sequence& s) {
     const Stopwatch chunk_sw;
     const int64_t start = s.n_done;
@@ -519,31 +517,19 @@ void Engine::Impl::prefill_step(Sequence& s) {
             break;
         }
     }
-    bool streamed = false;
-    const int n = choose_prefill_chunk(start, s.n_prompt, others_decoding, streamed, /*allow_probe=*/true);
-    if (!grow_pages(s, start + n)) {
+    auto prep = prepare_prefill_step(s, others_decoding);
+    if (!prep) {
+        log_error("engine: prefill workspace resize failed: {}", prep.error().message);
+        finish(s, FinishReason::Error, prep.error().message);
+        return;
+    }
+    if (prep.value().out_of_context) {
         finish(s, FinishReason::Length);
         return;
     }
-    // A position table is prefill-only and cannot be split across the two pipeline halves (each half would need its
-    // own cell and position slices). Image-like requests always run the unpipelined eager path.
+    const int n = prep.value().tokens;
+    const bool hook = prep.value().hook_tip;
     const bool table = !s.prompt_positions.empty();
-    const bool split = !table && want_prefill_split(n);
-    // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
-    // mapping it would only waste chunks and would mislabel the timed path as streamed.
-    if (split)
-        streamed = false;
-    // The chunk that contains the tip T writes the snapshot there, into a slot taken now (before the
-    // prefill workspace borrows from the expert cache).
-    const bool tip_here = cache && s.cache_this_request && !s.tip_written && s.tip > start && s.tip <= start + n;
-    if (tip_here && s.tip_slot < 0)
-        s.tip_slot = take_slot();
-    const bool hook = tip_here && s.tip_slot >= 0;
-    if (Status st = prepare_prefill_workspace(n, streamed, split); !st) {
-        log_error("engine: prefill workspace resize failed: {}", st.error().message);
-        finish(s, FinishReason::Error, st.error().message);
-        return;
-    }
 
     const void* prefetched_raw = nullptr;
     int used_ahead_buf = -1;
@@ -566,12 +552,12 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const NextPleAhead* next_ahead_ptr = nullptr;
     const int64_t end_pos = start + n;
     if (ple_rows && end_pos < s.n_prompt) {
-        bool next_streamed = false;
-        const int next_n = choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, next_streamed);
-        if (next_n > 0) {
+        const PrefillChoice next =
+            choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, /*allow_split=*/!table);
+        if (next.tokens > 0) {
             next_ahead = {.seq = &s,
                           .start_tok = end_pos,
-                          .n_tokens = next_n,
+                          .n_tokens = next.tokens,
                           .buf_idx = used_ahead_buf >= 0 ? (1 - used_ahead_buf) : 0};
             next_ahead_ptr = &next_ahead;
         }

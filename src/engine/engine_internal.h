@@ -743,19 +743,37 @@ struct Engine::Impl {
     void release_dflash_slot(engine_detail::Sequence& s);
 
     // memory_planner.cpp
+    struct PrefillChoice {
+        int tokens = 0;
+        bool streamed = false;
+        bool split = false;
+    };
+    struct PrefillStepPlan {
+        int tokens = 0;
+        bool hook_tip = false;
+        bool out_of_context = false;
+    };
+    enum class AdmitResult { Admitted, Deferred, Rejected };
+
     size_t cache_target_for_chunks(size_t budget_chunks) const;
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
+    size_t prefill_avail_chunks() const;
     bool prefill_pipeline_available() const;
     bool want_prefill_split(int chunk_tokens) const;
-    int choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool& out_streamed,
-                             bool allow_probe = false);
+    PrefillChoice choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool allow_split,
+                                       bool allow_probe = false);
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split);
+    Result<PrefillStepPlan> prepare_prefill_step(engine_detail::Sequence& s, bool others_decoding);
     void return_prefill_workspace();
     void record_snapshot();
     bool ensure_elastic_capacity(int needed_pages, int needed_slots);
     bool make_room(int pages, int slots);
+    bool reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages);
+    bool grow_pages(engine_detail::Sequence& s, int64_t end_tok);
     bool spill_one();
     bool take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot);
+    int retire_snapshot_to_ram(int vram_slot);
+    void restore_cached_prefix(PrefixCache::Match& hit, int live_slot);
     void shrink_states_to_held();
     int take_slot();
     void give_back(const PrefixCache::Freed& f);
@@ -763,12 +781,12 @@ struct Engine::Impl {
 
     // sequence_manager.cpp
     std::span<const int32_t> predecessors(const engine_detail::Sequence& s, int64_t start_cell, int32_t* out) const;
-    bool grow_pages(engine_detail::Sequence& s, int64_t end_tok);
     void finish(engine_detail::Sequence& s, FinishReason reason, std::string error = {});
     void take_token(engine_detail::Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const engine_detail::Sequence& s) const;
     Status encode_images(const Request& request, engine_detail::EncodedImages& out);
     void release_images(engine_detail::Sequence& s);
+    AdmitResult try_admit(engine_detail::Pending& cand);
     void admit(engine_detail::Pending p, PrefixCache::Match hit, engine_detail::EncodedImages images);
     void finish_all(const std::string& error);
 };

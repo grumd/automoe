@@ -167,44 +167,12 @@ void Engine::run() {
                                       .completion_tokens = 0});
                 continue;
             }
-            // KV for the prompt past the cached prefix and for the running prompts' pages not allocated yet, and the
-            // live state slot. The hit stays locked while room is made, so it can't be evicted for it.
-            // Prefix-cache v1: the key is token ids only, so two images of the same size would collide.
-            // Image-like requests skip matching (and finish() skips the tip insertion), leaving cached_tokens 0.
-            PrefixCache::Match hit = m.cache && cand.request.prompt_positions.empty()
-                                         ? m.cache->match(cand.request.prompt)
-                                         : PrefixCache::Match{};
-            // A hit's pages in RAM come back into VRAM pages.
-            int pages = pages_for(int64_t(cand.request.prompt.size())) - int(hit.pages.size());
-            for (const Sequence& s : m.running)
-                if (!s.done)
-                    pages += std::max(0, pages_for(s.n_prompt) - int(s.pages.size()));
-            if (!m.make_room(pages, 1)) {
-                if (m.cache)
-                    m.cache->release(hit.lock);
-                if (m.running.empty()) {
-                    cand.channel->finish({.reason = FinishReason::Error,
-                                          .error = "prompt does not fit in elastic VRAM",
-                                          .prompt_tokens = int(cand.request.prompt.size()),
-                                          .completion_tokens = 0});
-                    continue;
-                }
+            if (m.try_admit(cand) == Impl::AdmitResult::Deferred) {
                 // Concurrent sequences exceed elastic VRAM: defer admission until a running sequence finishes.
                 std::lock_guard lock(m.mu);
                 m.queue.push_front(std::move(cand));
                 break;
             }
-            EncodedImages images;
-            if (Status st = m.encode_images(cand.request, images); !st) {
-                if (m.cache)
-                    m.cache->release(hit.lock);
-                cand.channel->finish({.reason = FinishReason::Error,
-                                      .error = st.error().message,
-                                      .prompt_tokens = int(cand.request.prompt.size()),
-                                      .completion_tokens = 0});
-                continue;
-            }
-            m.admit(std::move(cand), std::move(hit), std::move(images));
         }
 
         for (Sequence& s : m.running)
