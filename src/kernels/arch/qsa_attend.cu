@@ -399,25 +399,65 @@ __device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
     lo = __float2half(v - __half2float(hi));
 }
 
-// Tensor-core prompt attention: the same 16-cell tile walk, selection and split-K contract as
-// k_qsa_attend_splitk, but the tile's scores (8 Q heads x 16 cells) and the PV product run as m16n8k16 f16 MMAs
-// with fp32 accumulation. The 8 Q heads of a KV group share the token's selected cells, so one MMA n-tile covers
-// them; no cell outside the selection contributes. Launched with a (32, kAttendWarps) block: the ldmatrix loaders in
-// quant/mma.cuh take threadIdx.x as the lane, as the other MMA kernels' blocks do.
-// The two fp32 operands (Q and the softmax probabilities) are staged as f16 hi/lo pairs, so each enters the MMA to
-// ~2^-22 relative; what is left is that residue and the fp32 accumulation order.
+// Ampere+ cp.async 16-byte copy with hardware zero-fill when valid == false (never dereferences src when invalid).
+#ifdef CP_ASYNC_AVAILABLE
+__device__ __forceinline__ void qsa_cp_async_16(void* dst, const void* src, bool valid) {
+    const unsigned int d = unsigned(__cvta_generic_to_shared(dst));
+    const int src_bytes = valid ? 16 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" : : "r"(d), "l"(src), "r"(src_bytes));
+}
+__device__ __forceinline__ void qsa_cp_async_commit() {
+    asm volatile("cp.async.commit_group;");
+}
+template <int kPending>
+__device__ __forceinline__ void qsa_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" : : "n"(kPending));
+}
+#else
+__device__ __forceinline__ void qsa_cp_async_16(void* dst, const void* src, bool valid) {
+    *static_cast<uint4*>(dst) = valid ? *static_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+}
+__device__ __forceinline__ void qsa_cp_async_commit() {}
+template <int kPending>
+__device__ __forceinline__ void qsa_cp_async_wait() {}
+#endif
+
+__device__ __forceinline__ float qsa_warp_max_f32(float v) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    return v;
+}
+
+// Tensor-core prompt attention: 32-cell tile walk, 4 active warps (128 threads/CTA), Q hi/lo held in registers across
+// the entire loop, +8-half bank-conflict-free shared memory, and cp.async double-buffering overlapping V[tile] with
+// QK^T+Softmax and K[tile+1] with PV. Both fp32 operands (Q and softmax probabilities P) are split into f16 hi/lo
+// pairs (~2^-22 relative) so precision matches fp64 within < 2e-6 rel-RMS.
 template <int HeadDim, KvType Type>
-__global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint8_t* k_cache,
-                                int64_t k_page_stride_bytes, const uint8_t* v_cache, int64_t v_page_stride_bytes,
-                                const int32_t* sel_pos, const int32_t* sel_count, const int32_t* seq_ids,
-                                const int32_t* page_table, int64_t page_table_stride, float* partial_out,
-                                float* partial_lse, float* out, int64_t n_tokens, int64_t n_sel_max,
-                                int64_t page_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t group_size,
-                                int64_t group_blocks, float scale, int num_splits) {
-    static_assert(HeadDim % 16 == 0);
-    constexpr int kDimTiles = HeadDim / 16; // QK^T k-steps and PV n-tiles (16 head dims each)
-    constexpr int kAccTiles = (kDimTiles + kAttendWarps - 1) / kAttendWarps;
-    constexpr int kHalf2PerRow = HeadDim / 2;
+__global__ void __launch_bounds__(kTcBlockSize, 2)
+    k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t q_head_stride, const uint8_t* k_cache,
+                    int64_t k_page_stride_bytes, const uint8_t* v_cache, int64_t v_page_stride_bytes,
+                    const int32_t* sel_pos, const int32_t* sel_count, const int32_t* seq_ids, const int32_t* page_table,
+                    int64_t page_table_stride, float* partial_out, float* partial_lse, float* out, int64_t n_tokens,
+                    int64_t n_sel_max, int64_t page_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t group_size,
+                    int64_t group_blocks, float scale, int num_splits) {
+#if __CUDA_ARCH__ < CC_AMPERE
+    (void)q, (void)q_token_stride, (void)q_head_stride, (void)k_cache, (void)k_page_stride_bytes, (void)v_cache,
+        (void)v_page_stride_bytes, (void)sel_pos, (void)sel_count, (void)seq_ids, (void)page_table,
+        (void)page_table_stride, (void)partial_out, (void)partial_lse, (void)out, (void)n_tokens, (void)n_sel_max,
+        (void)page_tokens, (void)n_q_heads, (void)n_kv_heads, (void)group_size, (void)group_blocks, (void)scale,
+        (void)num_splits;
+    NO_DEVICE_CODE;
+#else
+    static_assert(HeadDim % 64 == 0);
+    constexpr int kDimTiles = HeadDim / 16;          // 4, 8, or 16
+    constexpr int kHalfDimTiles = kDimTiles / 2;     // 2, 4, or 8 (Q tiles held in registers per warp)
+    constexpr int kAccTiles = kDimTiles / kTcWarps;  // 1, 2, or 4 (output tiles per warp)
+    constexpr int kDStr = HeadDim + 8;               // +8 halfs -> 16B aligned, 0 ldmatrix bank conflicts
+    constexpr int kDH2 = kDStr / 2;
+    constexpr int kPStr = kTcTileK + 8;              // 40 halfs -> 16B aligned, 0 ldmatrix bank conflicts
+    constexpr int kPH2 = kPStr / 2;
+    constexpr int kQkStr = kTcMmaHeads + 4;          // 12 floats -> 0 bank conflicts
 
     const int64_t tok = int64_t(blockIdx.x);
     const int64_t kv_group = int64_t(blockIdx.y);
@@ -429,230 +469,235 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
     const int lane = int(threadIdx.x);
     const int warp = int(threadIdx.y);
     const int tid = warp * WARP_SIZE + lane;
-    const int gid = lane / 4;
-    const int tig = lane % 4;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int qk_cell_half = warp >> 1; // 0: cells 0..15, 1: cells 16..31
+    const int qk_dim_half = warp & 1;   // 0: dims 0..D/2-1, 1: dims D/2..D-1
 
-    // K tile rows are cells, so Q^T (dims x heads) is read from s_k/s_q as the MMA's column-major B operand.
-    // Q arrives fp32, so it is staged as an f16 hi/lo pair and both halves go through QK^T: f16 alone would round
-    // every score by ~5e-4 relative, which the softmax turns into a weight error.
-    __shared__ __align__(16) __half s_q_hi[kTcMmaHeads][HeadDim];
-    __shared__ __align__(16) __half s_q_lo[kTcMmaHeads][HeadDim];
-    __shared__ __align__(16) __half s_k[kAttendTileK][HeadDim];
-    __shared__ __align__(16) __half s_v[kAttendTileK][HeadDim];
-    __shared__ float s_qk[kTcQkWarps][kAttendTileK][kTcMmaHeads]; // per-warp partial scores, cells x heads
-    __shared__ __half s_p_hi[kTcMmaHeads][kAttendTileK];          // probabilities, heads x cells (PV's B operand)
-    __shared__ __half s_p_lo[kTcMmaHeads][kAttendTileK];
-    __shared__ int32_t s_pp[kAttendTileK];
-    __shared__ int32_t s_off[kAttendTileK];
-    __shared__ float s_m[kTcMmaHeads];
+    // Double-buffered KV shared memory (reused to stage Q hi/lo once at kernel start before entering the tile loop).
+    __shared__ __align__(16) __half s_kv[2][kTcTileK][kDStr];
+    __shared__ __align__(16) float s_qk[2][kTcTileK][kQkStr];
+    __shared__ __align__(16) __half s_p_hi[kTcMmaHeads][kPStr];
+    __shared__ __align__(16) __half s_p_lo[kTcMmaHeads][kPStr];
+    __shared__ int32_t s_pp[2][kTcTileK];
+    __shared__ int32_t s_off[2][kTcTileK];
     __shared__ float s_alpha[kTcMmaHeads];
+    __shared__ float s_m[kTcMmaHeads];
     __shared__ float s_l[kTcMmaHeads];
 
-    for (int i = tid; i < kTcMmaHeads * HeadDim; i += kAttendBlockSize) {
+    // Stage Q hi/lo in s_kv[0][0..7] and s_kv[0][8..15], then load this warp's half of Q permanently into registers.
+    for (int i = tid; i < kTcMmaHeads * HeadDim; i += kTcBlockSize) {
         const int g = i / HeadDim;
         const int d = i % HeadDim;
         float v = 0.0f;
         if (g0 + g < group_size)
             v = q[tok * q_token_stride + (kv_head * group_size + g0 + g) * q_head_stride + d];
-        split_half(v, s_q_hi[g][d], s_q_lo[g][d]);
+        split_half(v, s_kv[0][g][d], s_kv[0][kTcMmaHeads + g][d]);
     }
-    if (tid < kTcMmaHeads) {
-        s_m[tid] = -1.0e38f;
-        s_alpha[tid] = 0.0f;
-        s_l[tid] = 0.0f;
+    __syncthreads();
+
+    const auto* kh2 = reinterpret_cast<const __half2*>(s_kv[0]);
+    const auto* vh2 = reinterpret_cast<const __half2*>(s_kv[1]);
+    const auto* ph2 = reinterpret_cast<const __half2*>(s_p_hi);
+    const auto* pl2 = reinterpret_cast<const __half2*>(s_p_lo);
+
+    mma::tile<8, 8, __half2> q_hi_reg[kHalfDimTiles];
+    mma::tile<8, 8, __half2> q_lo_reg[kHalfDimTiles];
+    const int k_tile_off = qk_dim_half * kHalfDimTiles;
+#pragma unroll
+    for (int kk = 0; kk < kHalfDimTiles; ++kk) {
+        mma::load_ldmatrix(q_hi_reg[kk], kh2 + (k_tile_off + kk) * 8, kDH2);
+        mma::load_ldmatrix(q_lo_reg[kk], kh2 + kTcMmaHeads * kDH2 + (k_tile_off + kk) * 8, kDH2);
     }
+    __syncthreads();
 
     const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
     const int64_t total_sel =
         sel_count != nullptr ? min_i64(max_i64(int64_t(sel_count[tok]), 0), n_sel_max) : n_sel_max;
-    const int64_t num_tiles = (total_sel + kAttendTileK - 1) / kAttendTileK;
+    const int64_t num_tiles = (total_sel + kTcTileK - 1) / kTcTileK;
     const int64_t tile_begin = (int64_t(split_id) * num_tiles) / int64_t(num_splits);
     const int64_t tile_end = (int64_t(split_id + 1) * num_tiles) / int64_t(num_splits);
 
     const int32_t* sel_row = sel_pos + tok * n_sel_max;
     const int32_t* pt_row = page_table + int64_t(seq) * page_table_stride;
-    const auto* kh2 = reinterpret_cast<const __half2*>(s_k);
-    const auto* vh2 = reinterpret_cast<const __half2*>(s_v);
-    const auto* qh2 = reinterpret_cast<const __half2*>(s_q_hi);
-    const auto* ql2 = reinterpret_cast<const __half2*>(s_q_lo);
-    const auto* ph2 = reinterpret_cast<const __half2*>(s_p_hi);
-    const auto* pl2 = reinterpret_cast<const __half2*>(s_p_lo);
 
-    mma::tile<16, 8, float> acc[kAccTiles];
-    __syncthreads();
-
-    for (int64_t tile = tile_begin; tile < tile_end; ++tile) {
-        const int64_t base_idx = tile * kAttendTileK;
-        if (tid < kAttendTileK) {
-            const int64_t idx = base_idx + int64_t(tid);
+    auto resolve_meta = [&](int slot, int64_t tile_idx) {
+        if (tid < kTcTileK) {
+            const int64_t idx = tile_idx * kTcTileK + int64_t(tid);
             const int32_t pos = idx < total_sel ? sel_row[idx] : -1;
             if (pos >= 0) {
-                s_pp[tid] = pt_row[int64_t(pos) / page_tokens];
-                s_off[tid] = int32_t(int64_t(pos) % page_tokens);
+                s_pp[slot][tid] = pt_row[int64_t(pos) / page_tokens];
+                s_off[slot][tid] = int32_t(int64_t(pos) % page_tokens);
             } else {
-                s_pp[tid] = -1;
-                s_off[tid] = 0;
+                s_pp[slot][tid] = -1;
+                s_off[slot][tid] = 0;
             }
         }
-        __syncthreads();
+    };
 
-        // Cooperative 16-byte vectorized gather of K and V rows; unselected cells are zeroed so that no stale
-        // bytes (possibly NaN) can reach the MMAs.
+    auto issue_kv_load = [&](int buf, int meta_slot, const uint8_t* cache, int64_t page_stride_bytes) {
         if constexpr (Type == KvType::F16) {
             constexpr int kVec4PerRow = HeadDim / 8;
             constexpr int64_t kRowBytes = int64_t(HeadDim) * sizeof(__half);
-            for (int c = tid; c < kAttendTileK * kVec4PerRow; c += kAttendBlockSize) {
+            for (int c = tid; c < kTcTileK * kVec4PerRow; c += kTcBlockSize) {
                 const int ki = c / kVec4PerRow;
                 const int vi = c % kVec4PerRow;
-                const int32_t pp = s_pp[ki];
-                uint4 kx = make_uint4(0u, 0u, 0u, 0u);
-                uint4 vx = kx;
-                if (pp >= 0) {
-                    const int64_t tok_head_off = (int64_t(s_off[ki]) * n_kv_heads + kv_head) * kRowBytes;
-                    const uint8_t* k_src = k_cache + int64_t(pp) * k_page_stride_bytes + tok_head_off;
-                    const uint8_t* v_src = v_cache + int64_t(pp) * v_page_stride_bytes + tok_head_off;
-                    kx = reinterpret_cast<const uint4*>(k_src)[vi];
-                    vx = reinterpret_cast<const uint4*>(v_src)[vi];
+                const int32_t pp = s_pp[meta_slot][ki];
+                const bool valid = pp >= 0;
+                const uint8_t* src = nullptr;
+                if (valid) {
+                    const int64_t tok_head_off = (int64_t(s_off[meta_slot][ki]) * n_kv_heads + kv_head) * kRowBytes;
+                    src = cache + int64_t(pp) * page_stride_bytes + tok_head_off + int64_t(vi) * 16;
                 }
-                reinterpret_cast<uint4*>(s_k)[c] = kx;
-                reinterpret_cast<uint4*>(s_v)[c] = vx;
+                qsa_cp_async_16(&s_kv[buf][ki][vi * 8], src, valid);
             }
+            qsa_cp_async_commit();
         } else {
             static_assert(Type == KvType::Q8_0);
             constexpr int kChunksPerRow = HeadDim / 16;
             constexpr int64_t kRowBytes = int64_t(kQ8RowBytes<HeadDim>);
-            for (int c = tid; c < kAttendTileK * kChunksPerRow; c += kAttendBlockSize) {
+            for (int c = tid; c < kTcTileK * kChunksPerRow; c += kTcBlockSize) {
                 const int ki = c / kChunksPerRow;
                 const int vi = c % kChunksPerRow;
-                const int32_t pp = s_pp[ki];
-                __half2* sk2 = reinterpret_cast<__half2*>(s_k[ki] + vi * 16);
-                __half2* sv2 = reinterpret_cast<__half2*>(s_v[ki] + vi * 16);
+                const int32_t pp = s_pp[meta_slot][ki];
+                __half2* dst2 = reinterpret_cast<__half2*>(s_kv[buf][ki] + vi * 16);
                 if (pp >= 0) {
-                    const int64_t tok_head_off = (int64_t(s_off[ki]) * n_kv_heads + kv_head) * kRowBytes;
-                    const uint8_t* k_src = k_cache + int64_t(pp) * k_page_stride_bytes + tok_head_off;
-                    const uint8_t* v_src = v_cache + int64_t(pp) * v_page_stride_bytes + tok_head_off;
-                    const uint4 kq = reinterpret_cast<const uint4*>(k_src)[vi];
-                    const uint4 vq = reinterpret_cast<const uint4*>(v_src)[vi];
-                    const float kd = __half2float(reinterpret_cast<const __half*>(k_src + HeadDim)[vi >> 1]);
-                    const float vd = __half2float(reinterpret_cast<const __half*>(v_src + HeadDim)[vi >> 1]);
-                    dequant_q8_u4_to_half(kq, kd, sk2);
-                    dequant_q8_u4_to_half(vq, vd, sv2);
+                    const int64_t tok_head_off = (int64_t(s_off[meta_slot][ki]) * n_kv_heads + kv_head) * kRowBytes;
+                    const uint8_t* src = cache + int64_t(pp) * page_stride_bytes + tok_head_off;
+                    const uint4 qv = reinterpret_cast<const uint4*>(src)[vi];
+                    const float d = __half2float(reinterpret_cast<const __half*>(src + HeadDim)[vi >> 1]);
+                    dequant_q8_u4_to_half(qv, d, dst2);
                 } else {
                     const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                    reinterpret_cast<uint4*>(sk2)[0] = z;
-                    reinterpret_cast<uint4*>(sk2)[1] = z;
-                    reinterpret_cast<uint4*>(sv2)[0] = z;
-                    reinterpret_cast<uint4*>(sv2)[1] = z;
+                    reinterpret_cast<uint4*>(dst2)[0] = z;
+                    reinterpret_cast<uint4*>(dst2)[1] = z;
                 }
             }
         }
-        __syncthreads();
+    };
 
-        // QK^T: S(16 cells x 8 heads) = K_tile(16 x HeadDim) * Q^T, head dims split across kTcQkWarps warps.
-        if (warp < kTcQkWarps) {
+    mma::tile<16, 8, float> acc[kAccTiles];
+    float m_reg[2] = {-1.0e38f, -1.0e38f};
+    float l_reg[2] = {0.0f, 0.0f};
+
+    if (tile_begin < tile_end) {
+        resolve_meta(0, tile_begin);
+        __syncthreads();
+        issue_kv_load(0, 0, k_cache, k_page_stride_bytes);
+    }
+
+    for (int64_t tile = tile_begin; tile < tile_end; ++tile) {
+        const int cur = int((tile - tile_begin) & 1);
+        const int nxt = cur ^ 1;
+
+        // Overlap V[tile] gather (into s_kv[1]) with QK^T + Softmax (on s_kv[0]).
+        if constexpr (Type == KvType::F16) {
+            issue_kv_load(1, cur, v_cache, v_page_stride_bytes);
+            if (tile + 1 < tile_end)
+                resolve_meta(nxt, tile + 1);
+            qsa_cp_async_wait<1>();
+            __syncthreads();
+        } else {
+            if (tile + 1 < tile_end)
+                resolve_meta(nxt, tile + 1);
+            __syncthreads();
+        }
+
+        // QK^T: all 4 warps active (2 cell halves x 2 head-dim halves), Q already in registers.
+        {
             mma::tile<16, 8, float> part;
-            for (int kk = warp; kk < kDimTiles; kk += kTcQkWarps) {
+            const __half2* k_base = kh2 + qk_cell_half * 16 * kDH2 + k_tile_off * 8;
+#pragma unroll
+            for (int kk = 0; kk < kHalfDimTiles; ++kk) {
                 mma::tile<16, 8, __half2> a;
-                mma::tile<8, 8, __half2> b_hi;
-                mma::tile<8, 8, __half2> b_lo;
-                mma::load_ldmatrix(a, kh2 + kk * 8, kHalf2PerRow);
-                mma::load_ldmatrix(b_hi, qh2 + kk * 8, kHalf2PerRow);
-                mma::load_ldmatrix(b_lo, ql2 + kk * 8, kHalf2PerRow);
-                mma_split_b(part, a, b_hi, b_lo);
+                mma::load_ldmatrix(a, k_base + kk * 8, kDH2);
+                mma_split_b(part, a, q_hi_reg[kk], q_lo_reg[kk]);
             }
-            float* dst = &s_qk[warp][0][0];
-            dst[gid * kTcMmaHeads + 2 * tig] = part.x[0];
-            dst[gid * kTcMmaHeads + 2 * tig + 1] = part.x[1];
-            dst[(gid + 8) * kTcMmaHeads + 2 * tig] = part.x[2];
-            dst[(gid + 8) * kTcMmaHeads + 2 * tig + 1] = part.x[3];
+            const int c0 = qk_cell_half * 16 + gid;
+            s_qk[qk_dim_half][c0][2 * tig] = part.x[0];
+            s_qk[qk_dim_half][c0][2 * tig + 1] = part.x[1];
+            s_qk[qk_dim_half][c0 + 8][2 * tig] = part.x[2];
+            s_qk[qk_dim_half][c0 + 8][2 * tig + 1] = part.x[3];
         }
         __syncthreads();
 
-        // Online softmax in fp32 over the tile's selected cells: warp 0 holds head h = lane % 8 for cells
-        // lane / 8 + {0, 4, 8, 12}, so the 4 lanes of a head reduce 16 cells with two shuffles.
-        if (warp == 0) {
-            const int h = lane & (kTcMmaHeads - 1);
-            const int cg = lane / kTcMmaHeads;
-            const bool head_used = g0 + h < group_size;
-            float sc[4];
-            float mx = -1.0e38f;
+        // Online softmax in fp32: all 4 warps active (2 heads/warp, 1 lane/cell across all 32 cells -> warp-only).
+        {
+            const bool cell_valid = s_pp[cur][lane] >= 0;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = cg + 4 * j;
-                float s = 0.0f;
-#pragma unroll
-                for (int p = 0; p < kTcQkWarps; ++p)
-                    s += s_qk[p][c][h];
-                sc[j] = s * scale;
-                if (s_pp[c] >= 0)
-                    mx = fmaxf(mx, sc[j]);
-            }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
-
-            // m and l are per head: lane h (cg == 0) loads them and broadcasts, so the read and the write of the same
-            // address never come from different lanes. That keeps racecheck clean without a warp barrier.
-            float m_old = 0.0f;
-            float l_old = 0.0f;
-            if (cg == 0) {
-                m_old = s_m[h];
-                l_old = s_l[h];
-            }
-            m_old = __shfl_sync(0xffffffffu, m_old, h);
-            l_old = __shfl_sync(0xffffffffu, l_old, h);
-            if (mx <= -1.0e37f) { // no selected cell in this tile
-                if (cg == 0)      // the head's 4 lanes hold the same value; one store keeps racecheck clean
-                    s_alpha[h] = 1.0f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s_p_hi[h][cg + 4 * j] = __float2half(0.0f);
-                    s_p_lo[h][cg + 4 * j] = __float2half(0.0f);
-                }
-            } else {
-                const float m_new = l_old > 0.0f ? fmaxf(m_old, mx) : mx;
-                const float alpha = l_old > 0.0f ? expf(m_old - m_new) : 0.0f;
-                float sum = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int c = cg + 4 * j;
-                    const float p = (s_pp[c] >= 0 && head_used) ? expf(sc[j] - m_new) : 0.0f;
-                    sum += p;
-                    split_half(p, s_p_hi[h][c], s_p_lo[h][c]);
-                }
-                sum += __shfl_xor_sync(0xffffffffu, sum, 8);
-                sum += __shfl_xor_sync(0xffffffffu, sum, 16);
-                if (cg == 0) { // the head's 4 lanes reduced to the same value; one store keeps racecheck clean
-                    s_m[h] = m_new;
-                    s_alpha[h] = alpha;
-                    s_l[h] = l_old * alpha + sum;
+            for (int hi = 0; hi < 2; ++hi) {
+                const int h = warp * 2 + hi;
+                const bool head_used = g0 + h < group_size;
+                const float sc = (s_qk[0][lane][h] + s_qk[1][lane][h]) * scale;
+                const float mx = qsa_warp_max_f32(cell_valid ? sc : -1.0e38f);
+                if (mx <= -1.0e37f) {
+                    if (lane == 0)
+                        s_alpha[h] = 1.0f;
+                    s_p_hi[h][lane] = __float2half(0.0f);
+                    s_p_lo[h][lane] = __float2half(0.0f);
+                } else {
+                    const float m_old = m_reg[hi];
+                    const float l_old = l_reg[hi];
+                    const float m_new = l_old > 0.0f ? fmaxf(m_old, mx) : mx;
+                    const float alpha = l_old > 0.0f ? expf(m_old - m_new) : 0.0f;
+                    const float p = (cell_valid && head_used) ? expf(sc - m_new) : 0.0f;
+                    const float sum = warp_sum_f32(p);
+                    split_half(p, s_p_hi[h][lane], s_p_lo[h][lane]);
+                    m_reg[hi] = m_new;
+                    l_reg[hi] = l_old * alpha + sum;
+                    if (lane == 0)
+                        s_alpha[h] = alpha;
                 }
             }
         }
-        __syncthreads();
 
-        // PV: out(16 dims x 8 heads) += V^T * P, one n-tile of 16 output dims per warp in each round. P is the fp32
-        // softmax result, split into f16 hi/lo so the rounding does not reach the output; V is exactly f16.
+        // Make V[tile] and softmax outputs visible, then overlap K[tile + 1] gather (into s_kv[0]) with PV.
+        if constexpr (Type == KvType::F16) {
+            qsa_cp_async_wait<0>();
+            __syncthreads();
+            if (tile + 1 < tile_end)
+                issue_kv_load(0, nxt, k_cache, k_page_stride_bytes);
+        } else {
+            issue_kv_load(1, cur, v_cache, v_page_stride_bytes);
+            __syncthreads();
+        }
+
+        // PV: all 4 warps active, rescale once per 32 cells, accumulate both 16-cell halves of V^T * P.
         const float a0 = s_alpha[2 * tig];
         const float a1 = s_alpha[2 * tig + 1];
-        mma::tile<8, 8, __half2> pb_hi;
-        mma::tile<8, 8, __half2> pb_lo;
-        mma::load_ldmatrix(pb_hi, ph2, kTcMmaHeads);
-        mma::load_ldmatrix(pb_lo, pl2, kTcMmaHeads);
+        mma::tile<8, 8, __half2> pb_hi0, pb_lo0, pb_hi1, pb_lo1;
+        mma::load_ldmatrix(pb_hi0, ph2, kPH2);
+        mma::load_ldmatrix(pb_lo0, pl2, kPH2);
+        mma::load_ldmatrix(pb_hi1, ph2 + 8, kPH2);
+        mma::load_ldmatrix(pb_lo1, pl2 + 8, kPH2);
 #pragma unroll
         for (int s = 0; s < kAccTiles; ++s) {
-            const int t = warp + s * kAttendWarps;
-            if (t >= kDimTiles)
-                continue;
+            const int t = warp + s * kTcWarps;
             acc[s].x[0] *= a0;
             acc[s].x[1] *= a1;
             acc[s].x[2] *= a0;
             acc[s].x[3] *= a1;
-            mma::tile<16, 8, __half2> va;
-            mma::load_ldmatrix_trans(va, vh2 + t * 8, kHalf2PerRow);
-            mma_split_b(acc[s], va, pb_hi, pb_lo);
+            mma::tile<16, 8, __half2> va0;
+            mma::tile<16, 8, __half2> va1;
+            mma::load_ldmatrix_trans(va0, vh2 + t * 8, kDH2);
+            mma_split_b(acc[s], va0, pb_hi0, pb_lo0);
+            mma::load_ldmatrix_trans(va1, vh2 + 16 * kDH2 + t * 8, kDH2);
+            mma_split_b(acc[s], va1, pb_hi1, pb_lo1);
         }
         __syncthreads();
+        if constexpr (Type != KvType::F16) {
+            if (tile + 1 < tile_end)
+                issue_kv_load(0, nxt, k_cache, k_page_stride_bytes);
+        }
     }
+
+    if (lane == 0) {
+        s_m[warp * 2] = m_reg[0];
+        s_l[warp * 2] = l_reg[0];
+        s_m[warp * 2 + 1] = m_reg[1];
+        s_l[warp * 2 + 1] = l_reg[1];
+    }
+    __syncthreads();
 
     const bool n0_used = g0 + 2 * tig < group_size;
     const bool n1_used = g0 + 2 * tig + 1 < group_size;
@@ -664,9 +709,7 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
     const int64_t qh1 = qh0 + 1;
 #pragma unroll
     for (int s = 0; s < kAccTiles; ++s) {
-        const int t = warp + s * kAttendWarps;
-        if (t >= kDimTiles)
-            continue;
+        const int t = warp + s * kTcWarps;
         const int d0 = t * 16;
         float* dst0;
         float* dst1;
@@ -691,6 +734,7 @@ __global__ void k_qsa_attend_tc(const float* q, int64_t q_token_stride, int64_t 
         const int64_t slot = (int64_t(split_id) * n_tokens + tok) * n_q_heads + kv_head * group_size + g0 + tid;
         partial_lse[slot] = s_l[tid] > 0.0f ? (s_m[tid] + logf(s_l[tid])) : neg_inf_f32();
     }
+#endif
 }
 
 __global__ void k_qsa_merge_splitk(const float* partial_out, const float* partial_lse, float* out, int64_t n_tokens,
@@ -854,7 +898,7 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
     }
 
     const dim3 grid(unsigned(n_tokens), unsigned(n_kv_heads * group_blocks), unsigned(num_splits));
-    const dim3 tc_block(unsigned(WARP_SIZE), unsigned(kAttendWarps));
+    const dim3 tc_block(unsigned(WARP_SIZE), unsigned(kTcWarps));
     const auto* kb = static_cast<const uint8_t*>(k_cache);
     const auto* vb = static_cast<const uint8_t*>(v_cache);
     const bool want_tc =

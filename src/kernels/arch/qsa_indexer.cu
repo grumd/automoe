@@ -1,6 +1,7 @@
 #include "gpu/memory.h"
 #include "kernels/arch/qsa_internal.cuh"
 #include "kernels/arch/rope_mrope.cuh"
+#include "kernels/quant/mma.cuh"
 
 #include <mutex>
 
@@ -467,6 +468,237 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3b. Ampere+ F16 tensor-core indexer score (IdxDim == 128, n_idx_heads <= 4, uniform seq_ids == nullptr)
+
+constexpr int kTcScoreTokens = 16; // 16 tokens x 4 heads = 64 Q-rows (4 tokens / 16 rows per warp)
+constexpr int kTcScoreBlocks = 64; // 64 pooled K-blocks per tile
+constexpr int kTcScoreWarps = 4;
+constexpr int kTcScoreBlockSize = kTcScoreWarps * WARP_SIZE;
+
+#ifdef CP_ASYNC_AVAILABLE
+__device__ __forceinline__ void idx_cp_async_16(void* dst, const void* src) {
+    const unsigned int d = unsigned(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(d), "l"(src));
+}
+__device__ __forceinline__ void idx_cp_async_commit() {
+    asm volatile("cp.async.commit_group;");
+}
+template <int kPending>
+__device__ __forceinline__ void idx_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" : : "n"(kPending));
+}
+#else
+__device__ __forceinline__ void idx_cp_async_16(void* dst, const void* src) {
+    *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
+}
+__device__ __forceinline__ void idx_cp_async_commit() {}
+template <int kPending>
+__device__ __forceinline__ void idx_cp_async_wait() {}
+#endif
+
+__global__ void __launch_bounds__(kTcScoreBlockSize, 2)
+    k_qsa_indexer_score_tc(const float* __restrict__ idx_q, const __half* __restrict__ idx_pool_cache,
+                           int64_t idx_pool_page_stride, const int32_t* __restrict__ cells,
+                           const int32_t* __restrict__ page_table, float* __restrict__ scores_out, int64_t n_tokens,
+                           int64_t max_blocks, int64_t blocks_per_page, int64_t compress_ratio, int64_t n_idx_heads,
+                           float scale, int64_t skip_if_le_blocks) {
+#if __CUDA_ARCH__ < CC_AMPERE
+    (void)idx_q, (void)idx_pool_cache, (void)idx_pool_page_stride, (void)cells, (void)page_table, (void)scores_out,
+        (void)n_tokens, (void)max_blocks, (void)blocks_per_page, (void)compress_ratio, (void)n_idx_heads, (void)scale,
+        (void)skip_if_le_blocks;
+    NO_DEVICE_CODE;
+#else
+    constexpr int kDim = 128;
+    constexpr int kDTiles = kDim / 16;   // 8
+    constexpr int kDStr = kDim + 8;      // 136 halfs -> 16B aligned, 0 ldmatrix bank conflicts
+    constexpr int kDH2 = kDStr / 2;      // 68 half2
+    constexpr int kVec4D = kDim / 4;     // 32 float4s per Q row
+
+    // Double-buffered K [2][64][136] (34 KiB); reused once per token tile to stage Q_hi (buf 0) and Q_lo (buf 1).
+    __shared__ __align__(16) __half s_k[2][kTcScoreBlocks][kDStr];
+    __shared__ int32_t s_nv[kTcScoreTokens];
+
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int n_heads = int(n_idx_heads);
+
+    const auto* k0h2 = reinterpret_cast<const __half2*>(s_k[0]);
+    const auto* k1h2 = reinterpret_cast<const __half2*>(s_k[1]);
+
+    const int64_t token_tile_step = int64_t(gridDim.x);
+    const int64_t block_tile_step = int64_t(gridDim.y);
+    const int64_t n_token_tiles = (n_tokens + kTcScoreTokens - 1) / kTcScoreTokens;
+
+    for (int64_t ti = int64_t(blockIdx.x); ti < n_token_tiles; ti += token_tile_step) {
+        const int64_t t0 = ti * kTcScoreTokens;
+
+        if (tid < kTcScoreTokens) {
+            const int64_t t = t0 + tid;
+            int64_t nv = -1;
+            if (t < n_tokens) {
+                const int32_t cell = __ldg(&cells[t]);
+                if (cell >= 0)
+                    nv = min_i64((int64_t(cell) + 1) / compress_ratio, max_blocks);
+                if (nv <= skip_if_le_blocks)
+                    nv = -1;
+            }
+            s_nv[tid] = int32_t(nv);
+        }
+        __syncthreads();
+
+        int32_t max_nv = -1;
+#pragma unroll
+        for (int i = 0; i < kTcScoreTokens; ++i)
+            max_nv = max_nv > s_nv[i] ? max_nv : s_nv[i];
+        if (max_nv <= 0) {
+            __syncthreads();
+            continue;
+        }
+        const int64_t n_block_tiles = (int64_t(max_nv) + kTcScoreBlocks - 1) / kTcScoreBlocks;
+        if (int64_t(blockIdx.y) >= n_block_tiles) {
+            __syncthreads();
+            continue;
+        }
+
+        // Stage Q_hi (s_k[0]) and Q_lo (s_k[1]) for all 16 tokens x 4 heads = 64 rows, then load into warp registers.
+        for (int idx = tid; idx < kTcScoreTokens * kScoreHeads * kVec4D; idx += kTcScoreBlockSize) {
+            const int r = idx / kVec4D;
+            const int d4 = idx % kVec4D;
+            const int tl = r >> 2;
+            const int h = r & 3;
+            const int64_t t = t0 + tl;
+            float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t < n_tokens && h < n_heads && s_nv[tl] > 0)
+                qv = reinterpret_cast<const float4*>(idx_q + (t * n_heads + h) * kDim)[d4];
+            __half h0 = __float2half(qv.x), l0 = __float2half(qv.x - __half2float(h0));
+            __half h1 = __float2half(qv.y), l1 = __float2half(qv.y - __half2float(h1));
+            __half h2 = __float2half(qv.z), l2 = __float2half(qv.z - __half2float(h2));
+            __half h3 = __float2half(qv.w), l3 = __float2half(qv.w - __half2float(h3));
+            auto* dst_hi = reinterpret_cast<__half2*>(&s_k[0][r][d4 * 4]);
+            auto* dst_lo = reinterpret_cast<__half2*>(&s_k[1][r][d4 * 4]);
+            dst_hi[0] = __halves2half2(h0, h1);
+            dst_hi[1] = __halves2half2(h2, h3);
+            dst_lo[0] = __halves2half2(l0, l1);
+            dst_lo[1] = __halves2half2(l2, l3);
+        }
+        __syncthreads();
+
+        mma::tile<16, 8, __half2> q_hi[kDTiles];
+        mma::tile<16, 8, __half2> q_lo[kDTiles];
+        const int m0 = warp * 16;
+#pragma unroll
+        for (int kk = 0; kk < kDTiles; ++kk) {
+            mma::load_ldmatrix(q_hi[kk], k0h2 + m0 * kDH2 + kk * 8, kDH2);
+            mma::load_ldmatrix(q_lo[kk], k1h2 + m0 * kDH2 + kk * 8, kDH2);
+        }
+        __syncthreads();
+
+        int32_t warp_max_nv = -1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int32_t v = s_nv[warp * 4 + i];
+            warp_max_nv = warp_max_nv > v ? warp_max_nv : v;
+        }
+        const int tl_lo = warp * 4 + (gid >> 2);
+        const int tl_hi = tl_lo + 2;
+        const int32_t nv_lo = s_nv[tl_lo];
+        const int32_t nv_hi = s_nv[tl_hi];
+        const int64_t t_lo = t0 + tl_lo;
+        const int64_t t_hi = t0 + tl_hi;
+
+        auto stage_k = [&](int buf, int64_t base) {
+            // 2 threads per K-row (128 threads -> 64 rows), 8 x 16B cp.async each; 1 page lookup per thread.
+            const int sr = tid >> 1;
+            const int sq = tid & 1;
+            const int64_t b = min_i64(base + sr, int64_t(max_nv) - 1);
+            const int64_t lp = b / blocks_per_page;
+            const int64_t pp = int64_t(page_table[lp]);
+            const __half* src = idx_pool_cache + pp * idx_pool_page_stride + (b - lp * blocks_per_page) * kDim + sq * 64;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                idx_cp_async_16(&s_k[buf][sr][sq * 64 + j * 8], src + j * 8);
+            idx_cp_async_commit();
+        };
+
+        int buf = 0;
+        stage_k(0, int64_t(blockIdx.y) * kTcScoreBlocks);
+
+        for (int64_t bj = int64_t(blockIdx.y); bj < n_block_tiles; bj += block_tile_step) {
+            const int64_t base = bj * kTcScoreBlocks;
+            const int64_t next_bj = bj + block_tile_step;
+            const bool has_next = next_bj < n_block_tiles;
+            if (has_next) {
+                stage_k(buf ^ 1, next_bj * kTcScoreBlocks);
+                idx_cp_async_wait<1>();
+            } else {
+                idx_cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            if (warp_max_nv > base) {
+                const __half2* kh2 = buf == 0 ? k0h2 : k1h2;
+                for (int nb = 0; nb < 4; ++nb) {
+                    const int64_t b0 = base + nb * 16;
+                    if (b0 >= warp_max_nv)
+                        break;
+                    mma::tile<16, 16, float> acc;
+#pragma unroll
+                    for (int kk = 0; kk < kDTiles; ++kk) {
+                        mma::tile<16, 8, __half2> bk;
+                        mma::load_ldmatrix(bk, kh2 + (nb * 16) * kDH2 + kk * 8, kDH2);
+                        mma::mma(acc, q_hi[kk], bk);
+                        mma::mma(acc, q_lo[kk], bk);
+                    }
+                    // The 4 heads of each (token, block) sit at lanes lane ^ 4 and lane ^ 8: two XOR shuffles reduce
+                    // sum_h relu(dot_h) with zero shared memory.
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        float r = fmaxf(acc.x[e], 0.0f);
+                        r += __shfl_xor_sync(0xffffffffu, r, 4);
+                        r += __shfl_xor_sync(0xffffffffu, r, 8);
+                        acc.x[e] = r * scale;
+                    }
+                    if ((gid & 3) == 0) {
+                        const int64_t c0 = b0 + 2 * tig;
+                        const int64_t c1 = c0 + 1;
+                        const int64_t c2 = c0 + 8;
+                        const int64_t c3 = c2 + 1;
+                        if (nv_lo > b0) {
+                            float* row = scores_out + t_lo * max_blocks;
+                            if (c0 < nv_lo)
+                                row[c0] = acc.x[0];
+                            if (c1 < nv_lo)
+                                row[c1] = acc.x[1];
+                            if (c2 < nv_lo)
+                                row[c2] = acc.x[4];
+                            if (c3 < nv_lo)
+                                row[c3] = acc.x[5];
+                        }
+                        if (nv_hi > b0) {
+                            float* row = scores_out + t_hi * max_blocks;
+                            if (c0 < nv_hi)
+                                row[c0] = acc.x[2];
+                            if (c1 < nv_hi)
+                                row[c1] = acc.x[3];
+                            if (c2 < nv_hi)
+                                row[c2] = acc.x[6];
+                            if (c3 < nv_hi)
+                                row[c3] = acc.x[7];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1132,6 +1364,26 @@ void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, in
               kScoreHeads);
     const int64_t blocks_per_page = page_tokens / compress_ratio;
     const float scale = 1.0f / std::sqrt(float(idx_dim));
+    const auto* pool_h = reinterpret_cast<const __half*>(idx_pool_cache);
+
+    if (idx_dim == 128 && n_tokens >= kTcScoreTokens && seq_ids == nullptr && qsa_attend_tensor_core_supported()) {
+        const int64_t n_token_tiles = (n_tokens + kTcScoreTokens - 1) / kTcScoreTokens;
+        const int ctas = std::min(
+            kScoreCtasPerSm,
+            std::max(1, gpu::kernel_occupancy(reinterpret_cast<const void*>(&k_qsa_indexer_score_tc), kTcScoreBlockSize)
+                            .blocks_per_sm));
+        const int64_t target = int64_t(ctas) * std::max(1, gpu::current_device_info().sm_count);
+        const unsigned grid_x = unsigned(std::min<int64_t>(n_token_tiles, target));
+        const unsigned grid_y = unsigned(std::max<int64_t>(1, target / int64_t(grid_x)));
+        const dim3 grid{grid_x, grid_y, 1u};
+        const dim3 block{unsigned(WARP_SIZE), unsigned(kTcScoreWarps), 1u};
+        k_qsa_indexer_score_tc<<<grid, block, 0, stream>>>(idx_q, pool_h, idx_pool_page_stride, cells, page_table,
+                                                           scores_out, n_tokens, max_blocks, blocks_per_page,
+                                                           compress_ratio, n_idx_heads, scale, skip_if_le_blocks);
+        gpu::check_last_error("qsa_indexer_score_tc");
+        return;
+    }
+
     // Persistent grid from the token count and the device only: max_context is a capacity (the decode graphs are
     // captured per bucket), so the block loop stops at the device-side n_visible instead.
     const int64_t n_token_tiles = (n_tokens + kScoreTokens - 1) / kScoreTokens;
@@ -1139,7 +1391,6 @@ void launch_indexer_score(const float* idx_q, const uint16_t* idx_pool_cache, in
     const unsigned grid_x = unsigned(std::min<int64_t>(n_token_tiles, target));
     const unsigned grid_y = unsigned(std::max<int64_t>(1, target / int64_t(grid_x)));
     const dim3 grid(grid_x, grid_y, 1);
-    const auto* pool_h = reinterpret_cast<const __half*>(idx_pool_cache);
 
     switch (idx_dim) {
     case 16:
