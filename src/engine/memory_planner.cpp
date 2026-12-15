@@ -109,7 +109,7 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
     }
 
     // Step down through power-of-two candidates: streamed above cutoff, routed at/below cutoff.
-    constexpr int kCandidates[] = {16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32};
+    constexpr int kCandidates[] = {32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32};
     for (int c : kCandidates) {
         if (c >= want)
             continue;
