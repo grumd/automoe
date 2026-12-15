@@ -177,6 +177,12 @@ public:
     void begin_prefill(int64_t n_tokens, cudaStream_t stream);
     void end_prefill(cudaStream_t stream);
 
+    // Optional forward-pass brackets for overlapping hybrid decode background cache promotion across layers.
+    // CUDA-graph capturable: begin_decode_forward enables cross-layer overlap and end_decode_forward joins
+    // the background fetch stream back onto `stream` before graph capture ends.
+    void begin_decode_forward(cudaStream_t stream);
+    void end_decode_forward(cudaStream_t stream);
+
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,
              const float* shared_gate_logits = nullptr, int64_t shared_gate_stride = 0,

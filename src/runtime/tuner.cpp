@@ -207,18 +207,20 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
         out.routed_share = std::nullopt;
         out.stream_cutoff = 4096;
     } else {
-        const int idx = ShareTuner::snap(float(balanced));
+        // When CPU compute beats PCIe fetch, async background promotion lets CPU cover all misses while promoting
+        // at a low rate; seed at 0.06 when CPU is >2x faster than PCIe so ShareTuner quickly explores 0.02..0.12.
+        const double seed_share =
+            (profile.cpu_us * 2.0 < profile.fetch_us) ? std::min(balanced, 0.06) : balanced;
+        const int idx = ShareTuner::snap(float(seed_share));
         out.decode_share =
             (idx == ShareTuner::kPlainIndex) ? std::nullopt : std::optional<float>(ShareTuner::kLadder[size_t(idx)]);
         const double rshare = std::clamp(balanced, 0.15, 0.65);
         out.routed_share = float(rshare);
 
-        // Streamed prefill copies every expert per layer (cached D2D + missed H2D) and borrows the 2-layer staging
-        // buffer from the expert cache, so its crossover rises with cache residency. CutoffTuner refines this online.
-        const double miss_frac = std::max(1.0 - std::clamp(cache_residency, 0.0, 1.0), 0.25);
-        const double raw_cutoff = 2048.0 / miss_frac;
-        const int clamped = int(std::clamp(raw_cutoff, 2048.0, 8192.0));
-        out.stream_cutoff = std::max(2048, (clamped / 128) * 128);
+        // Miss-only DMA streaming copies only non-resident experts asynchronously on copy_stream without SM contention
+        // or decode-cache eviction, so it wins as soon as most experts are routed (~1k tokens). CutoffTuner refines
+        // this online.
+        out.stream_cutoff = 1024;
     }
     return out;
 }
@@ -279,13 +281,16 @@ void ShareTuner::start_search(int step_dir) {
             tries_.push_back(idx);
     };
     if (cur_ == kPlainIndex) {
-        // Leaving plain: probe mid-ladder shares as well as 0.50 so a slow 0.50 cannot trap the search on plain.
-        push_unique(2);
-        push_unique(1);
-        push_unique(3);
+        // Leaving plain: probe low-to-mid ladder shares so a slow 0.50 cannot trap the search on plain.
+        push_unique(3); // 0.25
+        push_unique(2); // 0.12
+        push_unique(1); // 0.06
     } else if (step_dir != 0) {
         push_unique(cur_ + step_dir);
-        push_unique(kPlainIndex);
+        // Stepping down toward lower fetch share means fetching is hurting: skip testing plain mid-descent,
+        // but still check plain once at the bottom of the ladder (cur_ == 0) or when stepping up.
+        if (step_dir > 0 || cur_ == 0)
+            push_unique(kPlainIndex);
     } else {
         push_unique(cur_ + 1);
         push_unique(cur_ - 1);
@@ -355,7 +360,8 @@ bool ShareTuner::block_done(double median_ms) {
     const double cur_avg = std::accumulate(cur_blocks_.begin(), cur_blocks_.end(), 0.0) / double(cur_blocks_.size());
     const double cand_avg =
         std::accumulate(cand_blocks_.begin(), cand_blocks_.end(), 0.0) / double(cand_blocks_.size());
-    if (cand_avg < cur_avg) {
+    const double threshold = (cand_ == kPlainIndex) ? (cur_avg * kPlainWinMargin) : cur_avg;
+    if (cand_avg < threshold) {
         const int dir = cand_ > cur_ ? 1 : -1;
         cur_ = cand_;
         wait_steps_ = kRecheckSteps;
@@ -464,8 +470,14 @@ bool CutoffTuner::use_routed(int tokens) {
 bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
     if (tokens <= 0)
         return false;
-    // Discard the very first routed observation to absorb cold-cache fill on startup; streamed does not populate the
-    // expert cache and kernels are already warmed up at engine init.
+    // Discard the very first chunk observation (whether routed or streamed) to absorb cold startup page faults /
+    // first-touch host RAM, and also discard the first routed observation to absorb cold-cache fill.
+    if (!warm_any_) {
+        warm_any_ = true;
+        if (routed)
+            warm_routed_ = true;
+        return false;
+    }
     if (routed && !warm_routed_) {
         warm_routed_ = true;
         return false;

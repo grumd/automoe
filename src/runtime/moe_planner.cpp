@@ -124,6 +124,7 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
                                             const std::vector<int>& max_slots, int max_tokens) {
     if (max_tokens <= 0)
         return make_error("MoeExecutor: max_tokens ({}) must be positive", max_tokens);
+    const int eff_tokens = std::min(max_tokens, kMaxMoeCallTokens);
     size_t max_half_gu_bytes = 0;
     size_t max_routed_bytes = 0;
     size_t max_routes = 0;
@@ -133,7 +134,7 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
         const int n_slots = max_slots[pi];
         for (int l : plan.layers) {
             const ExpertStore::LayerBanks& b = store.host_banks(l);
-            const size_t n_rows = checked_mul(size_t(max_tokens), size_t(b.top_k), "the route count");
+            const size_t n_rows = checked_mul(size_t(eff_tokens), size_t(b.top_k), "the route count");
             const size_t n_ff = size_t(b.down.n_in);
             max_half_gu_bytes = std::max(max_half_gu_bytes, checked_mul(n_rows, n_ff * sizeof(float), "gate_buf"));
             max_routed_bytes =
@@ -142,7 +143,7 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
             for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
                 if (v->matrix_bytes > 0)
                     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(
-                                                      v->type, v->n_in, n_slots, plan.n_expert, max_tokens, b.top_k));
+                                                      v->type, v->n_in, n_slots, plan.n_expert, eff_tokens, b.top_k));
             }
             ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, n_slots,
                                                                               plan.n_expert, int64_t(n_rows), 1));
@@ -153,11 +154,14 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
 
     CallScratchLayout lay;
     Carver carve;
-    // gate_buf and up_buf are contiguous: fused gate_up writes [n_rows, 2 * n_ff] starting at gate_buf.
-    lay.gate = carve.take(max_half_gu_bytes);
-    lay.up = carve.take(max_half_gu_bytes);
+    // gate_buf and up_buf are contiguous (fused gate_up writes [n_rows, 2 * n_ff] starting at gate_buf) and die before
+    // down projection writes routed_buf, so routed_buf aliases the same region.
+    const size_t half_gu_aligned = ceil_div(max_half_gu_bytes, kAlignBytes) * kAlignBytes;
+    const size_t gu_or_routed = std::max(checked_mul(size_t(2), half_gu_aligned, "gate_up"), max_routed_bytes);
+    lay.gate = carve.take(gu_or_routed);
+    lay.up = lay.gate + half_gu_aligned;
+    lay.routed = lay.gate;
     lay.act = carve.take(max_half_gu_bytes);
-    lay.routed = carve.take(max_routed_bytes);
     lay.ids = carve.take(max_routes * sizeof(int32_t));
     lay.ws_bytes = std::max(ws_bytes, kAlignBytes);
     lay.ws = carve.take(lay.ws_bytes);
@@ -207,6 +211,8 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_deco
         pool.usage = carve.take(size_t(pool.max_slots) * sizeof(uint64_t));
         pool.step = carve.take(sizeof(uint64_t));
         pool.n_slots = carve.take(sizeof(int32_t));
+        pool.clock_hand = carve.take(sizeof(uint32_t));
+        pool.clock_ref = carve.take(size_t(pool.max_slots) * sizeof(uint8_t));
         pool.last_seen_step = carve.take(keys * sizeof(uint64_t));
         pool.fetch_credit_q16 = carve.take(lay.plans[pi].layers.size() * sizeof(uint32_t));
     }

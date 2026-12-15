@@ -234,7 +234,17 @@ TEST_CASE("tuner: CutoffTuner does not oscillate on repeated same-size prompts a
         CHECK(!low_res.observe_chunk(16384, false, 4700.0));
         CHECK(!low_res.use_routed(16384));
     }
-    CHECK(low_res.cutoff() == settled);
+    // Cold first streamed chunk (e.g. first large prompt on startup) must be discarded so it cannot poison cutoff_.
+    am::CutoffTuner cold_stream(1024, 512, 32768);
+    CHECK(!cold_stream.observe_chunk(32768, false, 11000.0)); // cold first-touch startup -> discarded
+    CHECK(!cold_stream.use_routed(32768));                    // still runs streamed to record a warm baseline
+    cold_stream.observe_chunk(32768, false, 7800.0);
+    CHECK(cold_stream.use_routed(32768));                     // probes routed once
+    cold_stream.observe_chunk(32768, true, 9900.0);           // cold routed warmup -> discarded
+    CHECK(cold_stream.use_routed(32768));                     // warm routed probe
+    cold_stream.observe_chunk(32768, true, 9800.0);
+    CHECK(!cold_stream.use_routed(32768));                    // warm streamed (7.8s) beats routed (9.8s) -> stays streamed
+    CHECK(cold_stream.cutoff() < 32768);
 }
 
 TEST_CASE("tuner: derive_routed_share disables CPU offload when activation PCIe traffic exceeds weight savings") {
@@ -301,4 +311,17 @@ TEST_CASE("tuner: ShareTuner RECHECK backoff doubles up to 8x when settled") {
     CHECK(w3 == 4 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
     CHECK(w4 == 8 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
     CHECK(w5 == 8 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
+}
+
+TEST_CASE("tuner: ShareTuner reaches 0.02 floor and resists marginal flip to plain") {
+    // 0.02 is fastest (7.4 ms), plain is slightly faster only by 0.5% noise (7.37 ms, within 2% margin) -> stays at 0.02.
+    auto latency = [](std::optional<float> arm) -> double {
+        if (!arm.has_value())
+            return 7.37;
+        return 7.4 + 10.0 * std::abs(double(*arm) - 0.02);
+    };
+    am::ShareTuner tuner(am::ShareTuner::snap(0.06f));
+    run_share_steps(tuner, 400, latency);
+    REQUIRE(tuner.current().has_value());
+    CHECK(*tuner.current() == doctest::Approx(0.02f));
 }

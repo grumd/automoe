@@ -572,8 +572,10 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         dump_ptr->write_f32("hc_init", s.residual, {c.n_embd, c.hc_count, meta.T, 1}, stream);
 
     // 2. Trunk layers 0 .. n_layer - 1 (start N+1 MoE layer prefetch for streamed prefills before layer 0)
-    if (rt.moe != nullptr)
+    if (rt.moe != nullptr) {
         rt.moe->begin_prefill(meta.T, stream);
+        rt.moe->begin_decode_forward(stream);
+    }
     const int64_t tap_keep = impl_->tap_buf ? std::min<int64_t>(meta.T, impl_->tap_window) : 0;
     bool have_pre_norm = false;
     int gdn_idx = 0;
@@ -614,8 +616,10 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         else
             ++qsa_idx;
     }
-    if (rt.moe != nullptr)
+    if (rt.moe != nullptr) {
+        rt.moe->end_decode_forward(stream);
         rt.moe->end_prefill(stream);
+    }
     impl_->last_residual_dev = s.residual;
 
     // 3. Final HC mix + LM head

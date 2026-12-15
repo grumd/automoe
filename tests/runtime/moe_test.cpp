@@ -666,6 +666,20 @@ TEST_CASE("MoeExecutor streamed prefill matches oracle bit-for-bit, mixes hit-D2
         CHECK(same_bits(run(exec, l, in, 1, true, n_embd, stream), oracle(store.host_banks(l), in, 1, true, stream)));
     }
     CHECK(misses(exec.stats(stream.get())) == misses(stats_before));
+
+    // Also verify BankView::ptrs across small-batch mmvq (T=1, T=4), MMQ skipping few-row (T=16),
+    // and direct streamed fallback without begin_prefill().
+    must(exec.resize_prefill(32, /*need_stream_buf=*/true));
+    exec.set_prefill_streamed(true);
+    for (int64_t T : {1, 4, 16}) {
+        CAPTURE(T);
+        const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+        upload_inputs(in, ids, T, top_k, n_embd, 6000 + uint64_t(T), stream);
+        const auto got = run(exec, 0, in, T, true, n_embd, stream);
+        CHECK(same_bits(got, oracle(store.host_banks(0), in, T, true, stream)));
+    }
+    exec.set_prefill_streamed(false);
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
 }
 
 TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUDA graphs") {

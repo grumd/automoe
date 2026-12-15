@@ -151,8 +151,28 @@ void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
 
 void MoeExecutor::end_decode_step() {
     impl_->step_cpu_active = false;
+    if (impl_->fetch_pending && impl_->fetch_stream) {
+        impl_->fetch_stream->sync();
+        impl_->fetch_pending = false;
+    }
     if (impl_->cpu_pool != nullptr)
         impl_->cpu_pool->end_step();
+}
+
+void MoeExecutor::begin_decode_forward(cudaStream_t stream) {
+    if (impl_->fetch_pending) {
+        impl_->fetch_done->make_wait(stream);
+        impl_->fetch_pending = false;
+    }
+    impl_->decode_async_bracket = true;
+}
+
+void MoeExecutor::end_decode_forward(cudaStream_t stream) {
+    if (impl_->fetch_pending) {
+        impl_->fetch_done->make_wait(stream);
+        impl_->fetch_pending = false;
+    }
+    impl_->decode_async_bracket = false;
 }
 
 
@@ -190,16 +210,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const int64_t n_embd = b.down.n_out;
     const kernels::Workspace ws{sc.ws, sc.ws_bytes};
 
-    // Gate and up both read x, and a caller that already quantized it for the shared expert lets them share that
-    // q8_1 instead of quantizing x twice (the routed layouts other than mmvq depend on the ids and are not shared).
-    const auto gate_up_mm = [&](const kernels::BankView& bank, const int32_t* ids, float* dst) {
-        if (xq != nullptr)
-            kernels::matmul_ids(bank, pool.n_expert, *xq, ids, n_tokens, top_k, dst, ws, stream);
-        else
-            kernels::matmul_ids(bank, pool.n_expert, x, ids, n_tokens, top_k, dst, ws, stream);
-    };
-
-    // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with hit-D2D + H2D misses).
+    // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with miss-only H2D DMA).
     // Never mutates the decode expert cache tables.
     if (!impl_->force_routed && impl_->stream_buf_mapped &&
         (impl_->force_streamed || n_tokens > impl_->stream_cutoff)) {
@@ -209,15 +220,19 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     }
 
     // Path 1 (on-demand: n_rows < n_expert, demote=false) and Path 2 (routed prefill: n_rows >= n_expert, demote=true).
+    if (impl_->fetch_pending) {
+        impl_->fetch_done->make_wait(stream);
+        impl_->fetch_pending = false;
+    }
     const bool demote = n_rows >= pool.n_expert;
     const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
                         impl_->done_dbs[size_t(layer)].has_value();
     const bool decode_cpu =
         !demote && impl_->decode_use_cpu && has_db && n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr;
     // Routed CPU offload requires an active begin_decode_step(..., true) bracket so CpuMoePool and its watchdog are
-    // armed, and a single pass per layer (not the two-half prefill pipeline, which runs each layer twice per step_seq).
-    const bool routed_cpu =
-        demote && impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial && has_db;
+    // armed, and a single pass per layer (not the two-half prefill pipeline or >4096 sub-batched routed calls).
+    const bool routed_cpu = demote && impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial &&
+                            has_db && n_tokens <= kMaxMoeCallTokens;
     const bool use_cpu = decode_cpu || routed_cpu;
     kernels::ExpertCpuMailbox* active_mb = nullptr;
     if (decode_cpu) {
@@ -230,44 +245,82 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     }
     const auto& [gate, up, gate_up, down] = pool.slots;
     const int32_t* ids = sc.slot_ids;
+    const bool async_promote = decode_cpu && impl_->fetch_stream.has_value() && l.n_copies > 0;
 
-    kernels::ExpertSplitParams split{};
-    if (use_cpu) {
-        split = {
-            .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
-            .mailbox = active_mb,
-            .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
-            .x = x,
-            .topk_weights = topk_weights,
-            .n_tokens = int(n_tokens),
-            .n_embd = int(n_embd),
-            .layer = layer,
-            .rank_by_frequency = routed_cpu,
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += kMaxMoeCallTokens) {
+        const int64_t nt = std::min<int64_t>(kMaxMoeCallTokens, n_tokens - t0);
+        const int64_t nr = nt * top_k;
+        const float* x_t = x + t0 * n_embd;
+        const int32_t* ids_t = topk_ids + t0 * top_k;
+        const float* w_t = topk_weights + t0 * top_k;
+        float* out_t = out + t0 * n_embd;
+        const float* sh_t = shared_out != nullptr ? shared_out + t0 * n_embd : nullptr;
+        const float* sgl_t = shared_gate_logits != nullptr ? shared_gate_logits + t0 * shared_gate_stride : nullptr;
+        const bool reuse_xq = xq != nullptr && t0 == 0 && nt == n_tokens;
+
+        const auto slice_gate_up_mm = [&](const kernels::BankView& bank, const int32_t* slot_ids_ptr, float* dst) {
+            if (reuse_xq)
+                kernels::matmul_ids(bank, pool.n_expert, *xq, slot_ids_ptr, nt, top_k, dst, ws, stream);
+            else
+                kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };
-    }
 
-    kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), sc.slot_ids,
-                                   impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
-                                   use_cpu ? &split : nullptr);
-    if (l.n_copies > 0)
-        kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
+        kernels::ExpertSplitParams split{};
+        if (use_cpu) {
+            split = {
+                .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
+                .mailbox = active_mb,
+                .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
+                .x = x_t,
+                .topk_weights = w_t,
+                .n_tokens = int(nt),
+                .n_embd = int(n_embd),
+                .layer = layer,
+                .rank_by_frequency = routed_cpu,
+                .async_promote = async_promote,
+            };
+        }
 
-    if (gate_up.data != nullptr) {
-        gate_up_mm(gate_up, ids, sc.gate_buf);
-        kernels::swiglu(sc.gate_buf, sc.act_buf, n_rows, n_ff, stream);
-    } else {
-        gate_up_mm(gate, ids, sc.gate_buf);
-        gate_up_mm(up, ids, sc.up_buf);
-        kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, n_rows, n_ff, stream);
+        kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, ids_t, int(nr), sc.slot_ids,
+                                       impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
+                                       use_cpu ? &split : nullptr);
+        if (l.n_copies > 0) {
+            if (async_promote) {
+                // Promote selected misses asynchronously on fetch_stream while GPU runs pre-existing hits and CPU
+                // computes all misses in parallel.
+                impl_->classify_done->record(stream);
+                impl_->classify_done->make_wait(*impl_->fetch_stream);
+                const int async_blocks = std::min(16, impl_->fetch_blocks);
+                kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
+                                            impl_->fetch_stream->get());
+                impl_->fetch_done->record(*impl_->fetch_stream);
+                impl_->fetch_pending = true;
+            } else {
+                kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
+            }
+        }
+
+        if (gate_up.data != nullptr) {
+            slice_gate_up_mm(gate_up, ids, sc.gate_buf);
+            kernels::swiglu(sc.gate_buf, sc.act_buf, nr, n_ff, stream);
+        } else {
+            slice_gate_up_mm(gate, ids, sc.gate_buf);
+            slice_gate_up_mm(up, ids, sc.up_buf);
+            kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
+        }
+        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nr, 1, sc.routed_buf, ws, stream);
+        if (use_cpu) {
+            impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
+            kernels::moe_combine(sc.routed_buf, w_t, ids, sh_t, sgl_t, shared_gate_stride, out_t, nt, top_k, n_embd,
+                                 stream, active_mb->cpu_out, &active_mb->cpu_count);
+        } else {
+            kernels::moe_combine(sc.routed_buf, w_t, ids_t, sh_t, sgl_t, shared_gate_stride, out_t, nt, top_k, n_embd,
+                                 stream);
+        }
     }
-    kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, n_rows, 1, sc.routed_buf, ws, stream);
-    if (use_cpu) {
-        impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
-        kernels::moe_combine(sc.routed_buf, topk_weights, ids, shared_out, shared_gate_logits, shared_gate_stride, out,
-                             n_tokens, top_k, n_embd, stream, active_mb->cpu_out, &active_mb->cpu_count);
-    } else {
-        kernels::moe_combine(sc.routed_buf, topk_weights, topk_ids, shared_out, shared_gate_logits, shared_gate_stride,
-                             out, n_tokens, top_k, n_embd, stream);
+    if (impl_->fetch_pending && !impl_->decode_async_bracket) {
+        impl_->fetch_done->make_wait(stream);
+        impl_->fetch_pending = false;
     }
 }
 

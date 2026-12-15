@@ -106,6 +106,8 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                        reinterpret_cast<uint64_t*>(base + off.usage),
                        reinterpret_cast<uint64_t*>(base + off.step),
                        pool.n_slots_dev,
+                       reinterpret_cast<uint32_t*>(base + off.clock_hand),
+                       reinterpret_cast<uint8_t*>(base + off.clock_ref),
                        reinterpret_cast<uint64_t*>(base + off.last_seen_step),
                        reinterpret_cast<uint32_t*>(base + off.fetch_credit_q16)};
         if (vram_resident) {
@@ -155,8 +157,10 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
 
     // Ordered list of MoE layers and per-layer next pointer for N+1 streamed prefetch.
     for (int l = 0; l < store.layer_end(); ++l) {
-        if (store.has_layer(l))
+        if (store.has_layer(l)) {
+            impl->layers[size_t(l)].moe_ordinal = int(impl->moe_layers.size());
             impl->moe_layers.push_back(l);
+        }
     }
     for (size_t i = 0; i + 1 < impl->moe_layers.size(); ++i)
         impl->layers[size_t(impl->moe_layers[i])].next_moe_layer = impl->moe_layers[i + 1];
@@ -169,6 +173,14 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
     if (max_prefill_tokens > 0) {
         AM_TRY(auto se, gpu::Event::create(device, /*timing=*/false));
         impl->serial_event.emplace(std::move(se));
+    }
+    if (store.is_pinned()) {
+        AM_TRY(auto fs, gpu::Stream::create(device));
+        AM_TRY(auto cd, gpu::Event::create(device, /*timing=*/false));
+        AM_TRY(auto fd, gpu::Event::create(device, /*timing=*/false));
+        impl->fetch_stream.emplace(std::move(fs));
+        impl->classify_done.emplace(std::move(cd));
+        impl->fetch_done.emplace(std::move(fd));
     }
     if (store.is_pinned() && max_prefill_tokens > 0 && stream_layer > 0) {
         const size_t double_bytes = checked_mul(size_t(2), stream_layer, "the streaming double buffer");
@@ -184,6 +196,31 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         }
         AM_TRY(auto f, gpu::Event::create(device, /*timing=*/false));
         impl->prefill_fence.emplace(std::move(f));
+
+        // Pinned host snapshot of slot_of + per-layer expert pointer tables for miss-only DMA streaming.
+        Carver host_carve;
+        std::vector<size_t> slot_of_offs(impl->pools.size());
+        int max_e = 0;
+        for (size_t pi = 0; pi < impl->pools.size(); ++pi) {
+            const Pool& p = impl->pools[pi];
+            max_e = std::max(max_e, p.n_expert);
+            slot_of_offs[pi] = host_carve.take(size_t(p.n_layers) * size_t(p.n_expert) * sizeof(int32_t));
+        }
+        impl->stream_max_expert = max_e;
+        const size_t total_offs = checked_mul(impl->moe_layers.size() * size_t(4), size_t(max_e), "stream offsets");
+        const size_t offs_bytes = checked_mul(total_offs, sizeof(int64_t), "stream offsets bytes");
+        const size_t offs_off = host_carve.take(offs_bytes);
+        AM_TRY(auto hbuf, gpu::PinnedBuffer::create(host_carve.total));
+        auto* hbase = static_cast<std::byte*>(hbuf.host());
+        for (size_t pi = 0; pi < impl->pools.size(); ++pi)
+            impl->pools[pi].stream_slot_of = reinterpret_cast<int32_t*>(hbase + slot_of_offs[pi]);
+        impl->stream_offsets_host = reinterpret_cast<int64_t*>(hbase + offs_off);
+        impl->stream_host_buf.emplace(std::move(hbuf));
+
+        AM_TRY(auto dbuf, gpu::DeviceBuffer::create(device, offs_bytes));
+        impl->stream_offsets_dev = reinterpret_cast<int64_t*>(dbuf.data());
+        impl->stream_offsets_dev_buf.emplace(std::move(dbuf));
+        impl->stream_layer_buf.assign(impl->moe_layers.size(), -1);
     }
 
     impl->max_cache_bytes = max_bytes_sum;
@@ -297,10 +334,15 @@ Status MoeExecutor::resize_prefill(int max_tokens, bool need_stream_buf) {
         return make_error("MoeExecutor::resize_prefill: streaming double buffer was not reserved");
 
     gpu::set_device(impl_->device);
-    // Always fence copy_stream before unmapping or changing prefill buffers.
+    // Always fence copy_stream and fetch_stream before unmapping or changing prefill buffers.
+    if (impl_->fetch_stream)
+        impl_->fetch_stream->sync();
+    impl_->fetch_pending = false;
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
     impl_->stream_active = false;
+    impl_->stream_snapshot_valid = false;
+    std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
     impl_->stream_prefetched_layer = -1;
     impl_->buf_done_recorded = {false, false};
 
@@ -377,8 +419,13 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
                           dst_chunks - cur_chunks, impl_->chunk_pool->free_chunks());
 
     gpu::set_device(impl_->device);
+    if (impl_->fetch_stream)
+        impl_->fetch_stream->sync();
+    impl_->fetch_pending = false;
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
+    impl_->stream_snapshot_valid = false;
+    std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
 
     // 1. Shrink pools first (hot-first compaction, fenced before unmap) so freed chunks are available to any grow.
     for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {
@@ -392,9 +439,11 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
         std::vector<int32_t> slot_of(keys);
         std::vector<int32_t> owner(static_cast<size_t>(old_s));
         std::vector<uint64_t> usage(static_cast<size_t>(old_s));
+        std::vector<uint8_t> clock_ref(static_cast<size_t>(old_s));
         gpu::copy_async(slot_of.data(), p.tables.slot_of, keys * sizeof(int32_t), stream);
         gpu::copy_async(owner.data(), p.tables.owner, size_t(old_s) * sizeof(int32_t), stream);
         gpu::copy_async(usage.data(), p.tables.usage, size_t(old_s) * sizeof(uint64_t), stream);
+        gpu::copy_async(clock_ref.data(), p.tables.clock_ref, size_t(old_s) * sizeof(uint8_t), stream);
         gpu::sync_stream(stream);
 
         // Retired occupied slots sorted hottest first (descending usage).
@@ -436,9 +485,11 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
             const int32_t key = owner[size_t(r)];
             owner[size_t(d)] = key;
             usage[size_t(d)] = usage[size_t(r)];
+            clock_ref[size_t(d)] = clock_ref[size_t(r)];
             slot_of[size_t(key)] = d;
             owner[size_t(r)] = -1;
             usage[size_t(r)] = 0;
+            clock_ref[size_t(r)] = 0;
         }
         // Any remaining retired slots are evicted.
         for (int s = new_s; s < old_s; ++s) {
@@ -446,13 +497,17 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
                 slot_of[size_t(owner[size_t(s)])] = -1;
                 owner[size_t(s)] = -1;
                 usage[size_t(s)] = 0;
+                clock_ref[size_t(s)] = 0;
             }
         }
 
         const int32_t ns = new_s;
+        const uint32_t zero_hand = 0;
         gpu::copy_async(p.tables.slot_of, slot_of.data(), keys * sizeof(int32_t), stream);
         gpu::copy_async(p.tables.owner, owner.data(), size_t(old_s) * sizeof(int32_t), stream);
         gpu::copy_async(p.tables.usage, usage.data(), size_t(old_s) * sizeof(uint64_t), stream);
+        gpu::copy_async(p.tables.clock_ref, clock_ref.data(), size_t(old_s) * sizeof(uint8_t), stream);
+        gpu::copy_async(p.tables.clock_hand, &zero_hand, sizeof(zero_hand), stream);
         gpu::copy_async(p.n_slots_dev, &ns, sizeof(ns), stream);
         // Host-side fence before cuMemUnmap (ARCHITECTURE.md 4).
         gpu::sync_stream(stream);
@@ -502,6 +557,7 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
             const size_t added = size_t(new_s - old_s);
             gpu::memset_async(p.tables.owner + old_s, 0xff, added * sizeof(int32_t), stream);
             gpu::memset_async(p.tables.usage + old_s, 0, added * sizeof(uint64_t), stream);
+            gpu::memset_async(p.tables.clock_ref + old_s, 0, added * sizeof(uint8_t), stream);
             p.n_slots = new_s;
             gpu::copy_async(p.n_slots_dev, &p.n_slots, sizeof(int32_t), stream);
         }

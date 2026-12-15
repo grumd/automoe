@@ -23,6 +23,9 @@ namespace am {
 namespace moe_detail {
 
 constexpr size_t kAlignBytes = 256;
+// Cap MoE call scratch at 16384 tokens (larger 32k chunks split into 2 passes): avoids extra MMQ weight re-reads on
+// <=16k chunks while saving ~2.6 GiB of VRAM so 32k solo chunks fit in elastic VRAM on 20 GB GPUs.
+constexpr int kMaxMoeCallTokens = 16384;
 
 inline double gib(uint64_t bytes) {
     return double(bytes) / double(1ull << 30);
@@ -101,6 +104,7 @@ struct ScratchLayout {
     struct Pool {
         int max_slots = 0;
         size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
+        size_t clock_hand = 0, clock_ref = 0;
         size_t last_seen_step = 0, fetch_credit_q16 = 0;
     };
     std::vector<moe_detail::PoolPlan> plans;
@@ -144,11 +148,13 @@ struct MoeExecutor::Impl {
         std::array<kernels::BankView, 4> slots{}; // gate, up, gate_up, down over the VirtualBuffers
         std::array<size_t, 4> stream_offsets{};   // per-matrix byte offset within one streaming layer buffer
         kernels::ExpertCacheTables tables;
-        int32_t* n_slots_dev = nullptr; // device storage for tables.n_slots
+        int32_t* n_slots_dev = nullptr;    // device storage for tables.n_slots
+        int32_t* stream_slot_of = nullptr; // pinned host snapshot of tables.slot_of for DMA prefill streaming
     };
     struct Layer {
         int pool = -1;
         int pool_layer = 0;
+        int moe_ordinal = -1;    // 0 .. moe_layers.size() - 1
         int next_moe_layer = -1; // next MoE layer in forward order, or -1 for the last MoE layer
         std::array<kernels::ExpertMatrixCopy, kernels::kMaxExpertMatrices> copies{};
         int n_copies = 0;
@@ -175,7 +181,19 @@ struct MoeExecutor::Impl {
     std::optional<gpu::DeviceBuffer> memory;
     std::optional<gpu::VirtualBuffer> prefill_scratch_vb;
     std::optional<gpu::VirtualBuffer> stream_vb;
+    std::optional<gpu::PinnedBuffer> stream_host_buf;
+    std::optional<gpu::DeviceBuffer> stream_offsets_dev_buf;
+    int64_t* stream_offsets_host = nullptr; // [moe_layers.size() * 4 * stream_max_expert] byte offsets from stage_base
+    int64_t* stream_offsets_dev = nullptr;  // device copy of stream_offsets_host
+    int stream_max_expert = 0;
+    std::vector<int> stream_layer_buf; // buf_idx (0/1) currently populated in stream_ptrs_dev per moe_ordinal, or -1
+    bool stream_snapshot_valid = false;
     std::optional<gpu::Stream> copy_stream;
+    std::optional<gpu::Stream> fetch_stream; // background stream for hybrid decode async cache promotion
+    std::optional<gpu::Event> classify_done;
+    std::optional<gpu::Event> fetch_done;
+    bool decode_async_bracket = false;
+    bool fetch_pending = false;
     std::array<std::optional<gpu::Event>, 2> buf_ready;
     std::array<std::optional<gpu::Event>, 2> buf_done;
     std::optional<gpu::Event> prefill_fence;
@@ -216,6 +234,8 @@ struct MoeExecutor::Impl {
             cpu_pool->bind_prefill_mailbox(nullptr);
             cpu_pool->bind_mailbox(nullptr, {});
         }
+        if (fetch_stream)
+            fetch_stream->sync();
         if (copy_stream)
             copy_stream->sync();
     }
@@ -239,6 +259,8 @@ struct MoeExecutor::Impl {
     }
 
 
+    void snapshot_slot_of(cudaStream_t stream);
+    void build_layer_ptrs(int layer_idx, int buf_idx);
     void launch_stream_load(int layer_idx, int buf_idx);
 
     void run_streamed(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
