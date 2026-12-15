@@ -11,6 +11,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 namespace am::kernels {
 
@@ -20,6 +21,10 @@ constexpr int kHcBlockSize = 256;
 
 bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
+}
+
+bool is_aligned8(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 7) == 0;
 }
 
 // The flat producers map one thread per value in kHcBlockSize-thread blocks; each warp must stay inside one row, so
@@ -77,7 +82,7 @@ __global__ void k_hc_pre_gated(const float* __restrict__ xn, const float* __rest
 }
 
 __global__ void k_hc_post(float* residual, const float* __restrict__ block_out,
-                          const float* __restrict__ block_out_peer, const float* __restrict__ inject,
+                          const __half* __restrict__ block_out_peer, const float* __restrict__ inject,
                           int64_t inject_stride, float inject_scale, int64_t n_embd, int64_t hc, int64_t n_total) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_total)
@@ -89,14 +94,14 @@ __global__ void k_hc_post(float* residual, const float* __restrict__ block_out,
 
     float b = block_out[t * n_embd + i];
     if (block_out_peer != nullptr)
-        b += block_out_peer[t * n_embd + i];
+        b += __half2float(block_out_peer[t * n_embd + i]);
     const float p = 2.0f * sigmoid_f32(inject[t * inject_stride + s] * inject_scale);
     residual[idx] = b * p + residual[idx];
 }
 
 template <int block_size, int vpt, bool do_vec, bool do_gamma, bool do_peer>
 __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ block_out,
-                                   const float* __restrict__ block_out_peer, const float* __restrict__ inject,
+                                   const __half* __restrict__ block_out_peer, const float* __restrict__ inject,
                                    int64_t inject_stride, float inject_scale, const float* __restrict__ gamma,
                                    float eps, float* xn_out, int ncols, int64_t hc, void* q8_1, int64_t q8_1_n_in) {
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
@@ -109,7 +114,7 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
     const float p = 2.0f * sigmoid_f32(inject[t * inject_stride + s] * inject_scale);
     float* r_row = residual + row * ncols;
     const float* b_row = block_out + t * ncols;
-    const float* p_row = do_peer ? block_out_peer + t * ncols : nullptr;
+    const __half* p_row = do_peer ? block_out_peer + t * ncols : nullptr;
     const float* g_row = do_gamma ? gamma + s * ncols : nullptr;
     float* dst_row = xn_out + row * ncols;
 
@@ -118,7 +123,7 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
         const int tid = threadIdx.x;
         float4* r4 = reinterpret_cast<float4*>(r_row);
         const float4* b4 = reinterpret_cast<const float4*>(b_row);
-        const float4* p4 = reinterpret_cast<const float4*>(p_row);
+        const uint2* p2 = reinterpret_cast<const uint2*>(p_row);
         float4 xs[vpt];
 #pragma unroll
         for (int k = 0; k < vpt; ++k) {
@@ -127,11 +132,13 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
                 float4 rv = r4[i];
                 float4 bv = b4[i];
                 if constexpr (do_peer) {
-                    const float4 pv = p4[i];
-                    bv.x += pv.x;
-                    bv.y += pv.y;
-                    bv.z += pv.z;
-                    bv.w += pv.w;
+                    const uint2 raw = p2[i];
+                    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                    bv.x += p0.x;
+                    bv.y += p0.y;
+                    bv.z += p1.x;
+                    bv.w += p1.y;
                 }
                 rv.x = bv.x * p + rv.x;
                 rv.y = bv.y * p + rv.y;
@@ -147,7 +154,7 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
         for (int col = threadIdx.x; col < ncols; col += block_size) {
             float b = b_row[col];
             if constexpr (do_peer)
-                b += p_row[col];
+                b += __half2float(p_row[col]);
             r_row[col] = b * p + r_row[col];
         }
         rms_norm_row_scalar<block_size, do_gamma, false>(r_row, dst_row, ncols, eps, g_row, nullptr, 1.0f, smem);
@@ -159,7 +166,7 @@ __global__ void k_hc_post_rms_norm(float* residual, const float* __restrict__ bl
 }
 
 template <bool do_gamma, bool do_peer>
-void launch_hc_post_rms_norm(float* residual, const float* block_out, const float* block_out_peer, const float* inject,
+void launch_hc_post_rms_norm(float* residual, const float* block_out, const __half* block_out_peer, const float* inject,
                              int64_t inject_stride, float inject_scale, const float* gamma, float eps, float* xn_out,
                              int ncols, int64_t hc, int64_t n_rows, cudaStream_t stream, const Q8_1Out& q8_1) {
     const dim3 grid(unsigned(n_rows), 1, 1);
@@ -168,7 +175,7 @@ void launch_hc_post_rms_norm(float* residual, const float* block_out, const floa
     if constexpr (do_gamma)
         vec = vec && is_aligned16(gamma);
     if constexpr (do_peer)
-        vec = vec && is_aligned16(block_out_peer);
+        vec = vec && is_aligned8(block_out_peer);
 
 #define AM_LAUNCH_HC_POST_RMS(BS, VPT, VEC)                                                                            \
     k_hc_post_rms_norm<BS, VPT, VEC, do_gamma, do_peer>                                                                \
@@ -248,7 +255,7 @@ void hc_pre_gated(const float* xn, const float* gate, float* out, int64_t n_embd
 }
 
 void hc_post(float* residual, const float* block_out, const float* inject, int64_t inject_stride, float inject_scale,
-             int64_t n_embd, int64_t hc, int64_t n_tokens, cudaStream_t stream, const float* block_out_peer) {
+             int64_t n_embd, int64_t hc, int64_t n_tokens, cudaStream_t stream, const uint16_t* block_out_peer) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || hc <= 0)
@@ -258,14 +265,15 @@ void hc_post(float* residual, const float* block_out, const float* inject, int64
         fatal("hc_post: inject_stride {} < hc {}", stride, hc);
     const int64_t n_total = n_tokens * hc * n_embd;
     const int64_t blocks = (n_total + kHcBlockSize - 1) / kHcBlockSize;
-    k_hc_post<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(residual, block_out, block_out_peer, inject, stride,
-                                                             inject_scale, n_embd, hc, n_total);
+    k_hc_post<<<unsigned(blocks), kHcBlockSize, 0, stream>>>(
+        residual, block_out, reinterpret_cast<const __half*>(block_out_peer), inject, stride, inject_scale, n_embd, hc,
+        n_total);
     gpu::check_last_error("hc_post");
 }
 
 void hc_post_rms_norm(float* residual, const float* block_out, const float* inject, int64_t inject_stride,
                       float inject_scale, const float* gamma, float eps, float* xn_out, int64_t n_embd, int64_t hc,
-                      int64_t n_tokens, cudaStream_t stream, const float* block_out_peer, const Q8_1Out& q8_1) {
+                      int64_t n_tokens, cudaStream_t stream, const uint16_t* block_out_peer, const Q8_1Out& q8_1) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || n_embd > INT32_MAX || hc <= 0)
@@ -278,17 +286,18 @@ void hc_post_rms_norm(float* residual, const float* block_out, const float* inje
     if (q8_1.data != nullptr && (q8_1.n_in != n_embd * hc || q8_1.n_in % QK8_1 != 0))
         fatal("hc_post_rms_norm: q8_1 row width {} instead of hc*n_embd = {}", q8_1.n_in, n_embd * hc);
     const int64_t n_rows = n_tokens * hc;
+    const auto* peer_h = reinterpret_cast<const __half*>(block_out_peer);
     if (gamma != nullptr) {
-        if (block_out_peer != nullptr)
-            launch_hc_post_rms_norm<true, true>(residual, block_out, block_out_peer, inject, stride, inject_scale,
-                                                gamma, eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
+        if (peer_h != nullptr)
+            launch_hc_post_rms_norm<true, true>(residual, block_out, peer_h, inject, stride, inject_scale, gamma, eps,
+                                                xn_out, int(n_embd), hc, n_rows, stream, q8_1);
         else
             launch_hc_post_rms_norm<true, false>(residual, block_out, nullptr, inject, stride, inject_scale, gamma, eps,
                                                  xn_out, int(n_embd), hc, n_rows, stream, q8_1);
     } else {
-        if (block_out_peer != nullptr)
-            launch_hc_post_rms_norm<false, true>(residual, block_out, block_out_peer, inject, stride, inject_scale,
-                                                 nullptr, eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
+        if (peer_h != nullptr)
+            launch_hc_post_rms_norm<false, true>(residual, block_out, peer_h, inject, stride, inject_scale, nullptr,
+                                                 eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);
         else
             launch_hc_post_rms_norm<false, false>(residual, block_out, nullptr, inject, stride, inject_scale, nullptr,
                                                   eps, xn_out, int(n_embd), hc, n_rows, stream, q8_1);

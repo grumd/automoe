@@ -6,6 +6,7 @@
 #include "gpu/stream.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
+#include "kernels/p2p.h"
 #include "kernels/norm.h"
 #include "matmul_test_util.h"
 
@@ -206,15 +207,19 @@ TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-ident
         auto peer = random_floats(blk_n, uint64_t(n_embd * 31 + T + 4));
         auto lo_inject = random_floats(size_t(T * stride), uint64_t(n_embd * 23 + stride + 2));
         auto gamma = random_floats(size_t(hc * n_embd), uint64_t(n_embd * 29 + hc + 3));
+        auto d_peer_f32 = upload(peer, stream);
+        auto d_peer = must(gpu::DeviceBuffer::create(0, blk_n * sizeof(uint16_t)));
+        kernels::p2p_narrow_f32_to_f16(as<float>(d_peer_f32.data()), as<uint16_t>(d_peer.data()), int64_t(blk_n),
+                                       stream.get());
+        const auto peer_rt = download<float>(d_peer_f32, blk_n, stream);
         std::vector<float> block_sum(blk_n);
         for (size_t i = 0; i < blk_n; ++i)
-            block_sum[i] = block_out[i] + peer[i];
+            block_sum[i] = block_out[i] + peer_rt[i];
 
         auto d_res_ref = upload(residual, stream);
         auto d_sum = upload(block_sum, stream);
         auto d_res_peer = upload(residual, stream);
         auto d_blk = upload(block_out, stream);
-        auto d_peer = upload(peer, stream);
         auto d_lo_inj = upload(lo_inject, stream);
         auto d_gamma = upload(gamma, stream);
         auto d_xn_ref = must(gpu::DeviceBuffer::create(0, res_n * sizeof(float)));
@@ -227,12 +232,12 @@ TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-ident
                                       kRmsEps, as<float>(d_xn_ref.data()), n_embd, hc, T, stream.get());
             kernels::hc_post_rms_norm(as<float>(d_res_peer.data()), as<float>(d_blk.data()), d_inj, stride, 0.25f, d_g,
                                       kRmsEps, as<float>(d_xn_peer.data()), n_embd, hc, T, stream.get(),
-                                      as<float>(d_peer.data()));
+                                      as<uint16_t>(d_peer.data()));
         } else {
             kernels::hc_post(as<float>(d_res_ref.data()), as<float>(d_sum.data()), d_inj, stride, 0.25f, n_embd, hc, T,
                              stream.get());
             kernels::hc_post(as<float>(d_res_peer.data()), as<float>(d_blk.data()), d_inj, stride, 0.25f, n_embd, hc, T,
-                             stream.get(), as<float>(d_peer.data()));
+                             stream.get(), as<uint16_t>(d_peer.data()));
         }
         const auto res_ref = download<float>(d_res_ref, res_n, stream);
         const auto res_peer = download<float>(d_res_peer, res_n, stream);

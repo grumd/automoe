@@ -11,10 +11,13 @@ namespace am::kernels {
 void p2p_allreduce_f32_ll(float* x, int64_t n_elems, uint64_t* seq_dev, const uint2* my_lines, uint2* peer_lines,
                           int64_t slot_lines, cudaStream_t stream);
 
-// Two-rank FP32 all-reduce for arbitrarily large tensors via a 2-slot P2P staging buffer of `stage_elems` floats per
-// parity slot (`2 * stage_elems` total per rank). The caller copies its partial into the peer's stage slot (a peer
-// DMA copy) and then calls this barrier; the consumer adds the peer partial from its own stage slot. Full duplex,
-// no host sync and no cross-stream CUDA events.
+// Two-rank FP16-wire all-reduce for arbitrarily large tensors via a 2-slot P2P staging buffer of `stage_elems` halfs
+// per parity slot (`2 * stage_elems` halfs + `stage_elems` local send halfs per rank). The caller narrows its partial
+// to FP16 (rounding `x` in place to the same FP16 values so rank 0 and rank 1 hold bit-identical sums), peer-copies
+// the FP16 payload into the peer's stage slot, and calls p2p_stage_barrier; the consumer widens and adds the peer
+// partial from its own stage slot in FP32. Full duplex, no host sync and no cross-stream CUDA events.
+void p2p_narrow_f32_to_f16(float* x, uint16_t* dst, int64_t n_elems, cudaStream_t stream);
+void p2p_add_f16_inplace(float* x, const uint16_t* peer_f16, int64_t n_elems, cudaStream_t stream);
 void p2p_stage_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream);
 
 // Copies [n_rows, row_elems] from `src` (row stride `src_stride`) to `dst` (row stride `dst_stride`).

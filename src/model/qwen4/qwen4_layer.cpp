@@ -1,3 +1,4 @@
+#include "kernels/p2p.h"
 #include "model/qwen4/qwen4_internal.h"
 
 namespace am {
@@ -114,7 +115,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     }
 
     // 2. Token mixer (GDN or QSA)
-    const float* mixer_peer = nullptr;
+    const uint16_t* mixer_peer = nullptr;
     if (lc.mixer == MixerKind::Gdn) {
         const GdnWeights& gw = lw.gdn;
         const int64_t key_dim = int64_t(c.ssm_n_k_head) * c.ssm_state;
@@ -185,11 +186,11 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                           stream, q8_1_out(b.q8_1_tmp, c.ssm_inner));
         kernels::Q8_1Activations xq_normed = make_q8_1(b.gdn_normed, b.q8_1_tmp, c.ssm_inner);
         mm_x(xq_normed, gw.out.view(), b.blk_out);
-        const float* mix_peer =
+        const uint16_t* mix_peer =
             rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mix_peer != nullptr) {
             // Dump the reduced mixer output, not this rank's partial: add the peer partial here and pass none on.
-            kernels::add_inplace(b.blk_out, mix_peer, T * c.n_embd, stream);
+            kernels::p2p_add_f16_inplace(b.blk_out, mix_peer, T * c.n_embd, stream);
             mix_peer = nullptr;
         }
         if (dumper != nullptr)
@@ -301,7 +302,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         mm_x(xq_out, qw.out.view(), b.blk_out);
         mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mixer_peer != nullptr) {
-            kernels::add_inplace(b.blk_out, mixer_peer, T * c.n_embd, stream);
+            kernels::p2p_add_f16_inplace(b.blk_out, mixer_peer, T * c.n_embd, stream);
             mixer_peer = nullptr;
         }
         if (dumper != nullptr)
@@ -348,9 +349,9 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         kernels::Q8_1Activations xq_act = make_q8_1(b.sh_act, b.q8_1_tmp, c.dense_ffn);
         mm_x(xq_act, dfw.down.view(), b.blk_out);
     }
-    const float* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
+    const uint16_t* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
     if (dumper != nullptr && ffn_peer != nullptr) {
-        kernels::add_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
+        kernels::p2p_add_f16_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
         ffn_peer = nullptr;
     }
     if (dumper != nullptr)

@@ -13,7 +13,7 @@ namespace am {
 // Two-GPU tensor-parallel P2P communicator (ARCHITECTURE.md 7).
 // Owns fixed P2P DeviceBuffers on both ranks (outside the elastic ChunkPool so remaps never touch peer access):
 // - 1-CTA LL inbox (2 parity slots of 65,536 floats = 1 MiB/GPU) for low-latency graph-capturable decode all-reduce
-// - 2-slot FP32 staging buffer (16 MiB/GPU) for full-bandwidth prefill all-reduce
+// - 2-slot FP16 staging buffer + 1-slot local FP16 send buffer (12 MiB/GPU at 2M elems) for prefill all-reduce
 // - 2-slot one-way signal flags for LM head logits gather to rank 0
 // - an optional one-way rank 0 -> rank 1 hidden slot and its event for the DFlash draft head
 class TpComm {
@@ -34,11 +34,13 @@ public:
     int device(int rank) const;
     size_t device_bytes() const; // fixed P2P VRAM per GPU
 
-    // In-place FP32 sum across both ranks on `rank`'s stream for small tensors (the 1-CTA LL kernel).
-    // For large tensors it copies this rank's partial into the peer's stage slot, waits at the peer's barrier, and
-    // returns this rank's stage slot holding the peer's partial; the caller must add it to `x` (the model folds that
-    // add into its consumer). Returns nullptr when the sum is already in `x` (the LL path, single GPU, or n <= 0).
-    const float* reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
+    // In-place FP32 sum across both ranks on `rank`'s stream for small tensors (the 1-CTA LL kernel, bit-exact FP32).
+    // For large tensors (> kLlSlotLines) it narrows this rank's partial to FP16 (rounding `x` in place to the same
+    // FP16 values so both ranks produce bit-identical FP32 sums), peer-copies the FP16 payload into the peer's stage
+    // slot, waits at the peer's barrier, and returns this rank's FP16 stage slot holding the peer's partial; the caller
+    // widens and adds it to `x` in FP32 (the model folds that add into its HC consumer). Returns nullptr when the sum
+    // is already in `x` (the LL path, single GPU, or n <= 0).
+    const uint16_t* reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
 
     // In-place FP32 sum across both ranks for any tensor size, chunked into `stage_elems` slices when larger than
     // the P2P stage buffer. The final sum is always materialized in `x`.

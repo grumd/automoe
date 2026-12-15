@@ -2,6 +2,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/p2p.h"
 #include "runtime/p2p.h"
 
 #include <array>
@@ -68,8 +69,8 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
         }
     }
 
-    // Staged path (> 65536): the peer partial lands in this rank's stage slot; the caller adds it. Two rounds
-    // exercise the parity slots.
+    // Staged path (> 65536): narrows to FP16 on the wire and rounds local `x` to the same FP16 values so both ranks
+    // compute bit-identical FP32 sums within FP16 accuracy. Two rounds exercise both parity slots.
     for (int64_t n : {int64_t(100003), int64_t(4500000)}) {
         const size_t un = size_t(n);
         std::vector<float> h0(un), h1(un);
@@ -79,27 +80,42 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
         }
         auto d0 = am::gpu::DeviceBuffer::create(0, un * sizeof(float)).value();
         auto d1 = am::gpu::DeviceBuffer::create(1, un * sizeof(float)).value();
-        am::gpu::copy_async(d0.data(), h0.data(), un * sizeof(float), s0);
-        am::gpu::copy_async(d1.data(), h1.data(), un * sizeof(float), s1);
-        s0.sync();
-        s1.sync();
         for (int iter = 0; iter < 2; ++iter) {
-            am::gpu::set_device(0);
-            const float* stage0 = comm.reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get());
-            am::gpu::set_device(1);
-            const float* stage1 = comm.reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get());
-            REQUIRE(stage0 != nullptr);
-            REQUIRE(stage1 != nullptr);
-            std::vector<float> peer0(un), peer1(un);
-            am::gpu::copy_async(peer0.data(), stage0, un * sizeof(float), s0);
-            am::gpu::copy_async(peer1.data(), stage1, un * sizeof(float), s1);
+            am::gpu::copy_async(d0.data(), h0.data(), un * sizeof(float), s0);
+            am::gpu::copy_async(d1.data(), h1.data(), un * sizeof(float), s1);
             s0.sync();
             s1.sync();
+
+            am::gpu::set_device(0);
+            const uint16_t* stage0 = comm.reduce_f32(0, static_cast<float*>(d0.data()), n, s0.get());
+            am::gpu::set_device(1);
+            const uint16_t* stage1 = comm.reduce_f32(1, static_cast<float*>(d1.data()), n, s1.get());
+            REQUIRE(stage0 != nullptr);
+            REQUIRE(stage1 != nullptr);
+
+            am::gpu::set_device(0);
+            am::kernels::p2p_add_f16_inplace(static_cast<float*>(d0.data()), stage0, n, s0.get());
+            am::gpu::set_device(1);
+            am::kernels::p2p_add_f16_inplace(static_cast<float*>(d1.data()), stage1, n, s1.get());
+
+            std::vector<float> out0(un), out1(un);
+            am::gpu::copy_async(out0.data(), d0.data(), un * sizeof(float), s0);
+            am::gpu::copy_async(out1.data(), d1.data(), un * sizeof(float), s1);
+            s0.sync();
+            s1.sync();
+
+            double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
             for (int64_t i = 0; i < n; ++i) {
-                CHECK(peer0[size_t(i)] == h1[size_t(i)]);
-                CHECK(peer1[size_t(i)] == h0[size_t(i)]);
-                CHECK(h0[size_t(i)] + peer0[size_t(i)] == h0[size_t(i)] + h1[size_t(i)]);
+                CHECK(out0[size_t(i)] == out1[size_t(i)]); // bit-identical across both GPUs
+                const double want = double(h0[size_t(i)]) + double(h1[size_t(i)]);
+                const double diff = std::abs(double(out0[size_t(i)]) - want);
+                err2 += diff * diff;
+                ref2 += want * want;
+                max_abs = std::max(max_abs, diff);
             }
+            const double rel_rms = std::sqrt(err2 / std::max(ref2, 1e-30));
+            CHECK(rel_rms < 5e-4);
+            CHECK(max_abs < 1e-2);
         }
     }
 }

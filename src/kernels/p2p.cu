@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 namespace am::kernels {
 
@@ -48,6 +49,69 @@ __global__ void __launch_bounds__(kLlThreads) k_p2p_allreduce_f32_ll(float* __re
     __syncthreads();
     if (threadIdx.x == 0)
         *seq_dev = seq;
+}
+
+__global__ void k_p2p_narrow_f32_to_f16_vec(float* __restrict__ x, __half* __restrict__ dst, int64_t n_elems) {
+    constexpr float kHalfMax = 65504.0f;
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n4 = n_elems / 4;
+    if (idx < n4) {
+        const float4 v = reinterpret_cast<const float4*>(x)[idx];
+        const __half2 h0 = __floats2half2_rn(fminf(fmaxf(v.x, -kHalfMax), kHalfMax),
+                                             fminf(fmaxf(v.y, -kHalfMax), kHalfMax));
+        const __half2 h1 = __floats2half2_rn(fminf(fmaxf(v.z, -kHalfMax), kHalfMax),
+                                             fminf(fmaxf(v.w, -kHalfMax), kHalfMax));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t*>(&h0);
+        packed.y = *reinterpret_cast<const uint32_t*>(&h1);
+        reinterpret_cast<uint2*>(dst)[idx] = packed;
+        // Round `x` in place to the exact same FP16 values sent over P2P so both ranks compute bit-identical
+        // f32(h0) + f32(h1) == f32(h1) + f32(h0) sums.
+        const float2 r0 = __half22float2(h0);
+        const float2 r1 = __half22float2(h1);
+        reinterpret_cast<float4*>(x)[idx] = make_float4(r0.x, r0.y, r1.x, r1.y);
+    } else if (idx == n4) {
+        for (int64_t i = n4 * 4; i < n_elems; ++i) {
+            const __half h = __float2half_rn(fminf(fmaxf(x[i], -kHalfMax), kHalfMax));
+            dst[i] = h;
+            x[i] = __half2float(h);
+        }
+    }
+}
+
+__global__ void k_p2p_narrow_f32_to_f16_scalar(float* __restrict__ x, __half* __restrict__ dst, int64_t n_elems) {
+    constexpr float kHalfMax = 65504.0f;
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        const __half h = __float2half_rn(fminf(fmaxf(x[i], -kHalfMax), kHalfMax));
+        dst[i] = h;
+        x[i] = __half2float(h);
+    }
+}
+
+__global__ void k_p2p_add_f16_inplace_vec(float* __restrict__ x, const __half* __restrict__ peer, int64_t n_elems) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n4 = n_elems / 4;
+    if (idx < n4) {
+        float4 v = reinterpret_cast<const float4*>(x)[idx];
+        const uint2 raw = reinterpret_cast<const uint2*>(peer)[idx];
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        v.x += p0.x;
+        v.y += p0.y;
+        v.z += p1.x;
+        v.w += p1.y;
+        reinterpret_cast<float4*>(x)[idx] = v;
+    } else if (idx == n4) {
+        for (int64_t i = n4 * 4; i < n_elems; ++i)
+            x[i] += __half2float(peer[i]);
+    }
+}
+
+__global__ void k_p2p_add_f16_inplace_scalar(float* __restrict__ x, const __half* __restrict__ peer, int64_t n_elems) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elems)
+        x[i] += __half2float(peer[i]);
 }
 
 __global__ void k_p2p_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag) {
@@ -115,6 +179,39 @@ void p2p_allreduce_f32_ll(float* x, int64_t n_elems, uint64_t* seq_dev, const ui
         return;
     k_p2p_allreduce_f32_ll<<<1, kLlThreads, 0, stream>>>(x, n_elems, seq_dev, my_lines, peer_lines, slot_lines);
     gpu::check_last_error("p2p_allreduce_f32_ll");
+}
+
+void p2p_narrow_f32_to_f16(float* x, uint16_t* dst, int64_t n_elems, cudaStream_t stream) {
+    if (n_elems <= 0)
+        return;
+    auto* dst_h = reinterpret_cast<__half*>(dst);
+    const bool aligned = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0);
+    if (aligned && n_elems >= 4) {
+        const int64_t work = n_elems / 4 + ((n_elems & 3) != 0 ? 1 : 0);
+        const int64_t blocks = (work + kCopyThreads - 1) / kCopyThreads;
+        k_p2p_narrow_f32_to_f16_vec<<<unsigned(blocks), kCopyThreads, 0, stream>>>(x, dst_h, n_elems);
+    } else {
+        const int64_t blocks = (n_elems + kCopyThreads - 1) / kCopyThreads;
+        k_p2p_narrow_f32_to_f16_scalar<<<unsigned(blocks), kCopyThreads, 0, stream>>>(x, dst_h, n_elems);
+    }
+    gpu::check_last_error("p2p_narrow_f32_to_f16");
+}
+
+void p2p_add_f16_inplace(float* x, const uint16_t* peer_f16, int64_t n_elems, cudaStream_t stream) {
+    if (n_elems <= 0)
+        return;
+    const auto* peer_h = reinterpret_cast<const __half*>(peer_f16);
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(peer_f16) & 7u) == 0);
+    if (aligned && n_elems >= 4) {
+        const int64_t work = n_elems / 4 + ((n_elems & 3) != 0 ? 1 : 0);
+        const int64_t blocks = (work + kCopyThreads - 1) / kCopyThreads;
+        k_p2p_add_f16_inplace_vec<<<unsigned(blocks), kCopyThreads, 0, stream>>>(x, peer_h, n_elems);
+    } else {
+        const int64_t blocks = (n_elems + kCopyThreads - 1) / kCopyThreads;
+        k_p2p_add_f16_inplace_scalar<<<unsigned(blocks), kCopyThreads, 0, stream>>>(x, peer_h, n_elems);
+    }
+    gpu::check_last_error("p2p_add_f16_inplace");
 }
 
 void p2p_stage_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream) {
