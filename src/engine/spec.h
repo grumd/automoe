@@ -1,11 +1,16 @@
 #pragma once
 
-// Prompt-lookup n-gram drafter (SuffixDrafter) and cost-based adaptive policy (DraftPolicy).
-// Algorithms derived from Lowtide (commit 8e714fc, scheduler/ngram_spec.py, Apache-2.0).
+// Prompt-lookup n-gram drafter (SuffixDrafter), cost-based adaptive policy (DraftPolicy), and the engine's own
+// drafter over both (NgramDrafter). Algorithms derived from Lowtide (commit 8e714fc, scheduler/ngram_spec.py,
+// Apache-2.0).
+
+#include "model/drafter.h"
 
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -70,6 +75,38 @@ private:
     std::array<int, kMaxWidth + 1> warm_{};
     std::array<double, 4> ok_{};
     std::array<double, 4> bad_{};
+};
+
+// The engine's own drafter (--spec ngram): prompt lookup over each draft slot's token history, verified only when
+// DraftPolicy expects the window to pay. It drafts first in the cascade, before the round clock starts.
+class NgramDrafter final : public Drafter {
+public:
+    explicit NgramDrafter(int n_max);
+
+    std::string_view name() const override { return "ngram"; }
+    std::string config_text() const override;
+    DraftRequirements requirements() const override;
+    Status bind(const BoundTarget& target) override; // one history per draft slot
+    Status on_admit(int seq, int64_t cached_cells) override;
+    Status on_target_step(const TargetStep& step) override; // its own verified rounds teach the policy
+    // Syncs the slot's history with the tokens, then drafts up to the query's max_k (the verify window, not n_max).
+    Proposal propose(const DraftQuery& query, const DraftStaging& staging) override;
+    void on_finish(int seq) override;
+
+    // The policy's window is the engine's verify width, shared with the other drafters.
+    void set_window(int verify_width);
+    // A measured plain step (width 1) or verify round.
+    void observe_cost(int width, double ms);
+
+private:
+    struct Slot {
+        SuffixDrafter history;
+        int match_len = 0; // of the slot's last staged proposal
+    };
+
+    int max_drafts_ = 1;
+    DraftPolicy policy_;
+    std::vector<Slot> slots_;
 };
 
 } // namespace am

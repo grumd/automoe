@@ -48,7 +48,7 @@ automoe_module(engine
     engine/draft_arbiter.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
     engine/spec_controller.cpp
     engine/spec_stats.cpp engine/step_runner.cpp
-  DEPS base gguf gpu kernels runtime model model_qwen4)
+  DEPS base gguf gpu kernels runtime model)
 automoe_module(text
   SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/tokenizer.cpp
     text/families/registry.cpp text/families/qwen/qwen_output.cpp text/families/qwen/qwen_pre_tokenizer.cpp

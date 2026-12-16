@@ -166,19 +166,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         m.n_expert = sp.moe_layers[0].n_expert;
         m.n_expert_used = sp.moe_layers[0].top_k;
     }
-    m.use_ngram = spec && want_ngram;
-    m.ngram_k = m.use_ngram ? std::clamp(want_ngram->n_max, 1, kMaxNgramDraft) : 0;
-    AM_TRY(m.drafts, DraftArbiter::create(std::move(loaded.drafters)));
-    if (m.use_ngram && m.drafts.block_verify())
-        return make_error("--spec ngram cannot be combined with a block drafter");
-    m.verify_max_w = std::max({1, m.use_ngram ? m.ngram_k + 1 : 1, m.drafts.verify_width()});
-    m.draft_policy = DraftPolicy(m.verify_max_w);
-    // Speculation stats in cascade order: n-gram first, then the family's drafters.
-    if (m.use_ngram) {
-        m.stats_ngram = int(m.spec_stats.by_drafter.size());
-        m.spec_stats.by_drafter.push_back({.name = "ngram"});
-    }
-    m.drafts.add_stats(m.spec_stats);
+    // The engine's n-gram drafter first, then the family's.
+    AM_TRY(m.drafts, DraftArbiter::create(std::move(loaded.drafters), spec ? want_ngram : nullptr));
+    m.verify_max_w = m.drafts.verify_width();
+    m.spec_stats = m.drafts.new_stats();
     plan.dense = m.r0().model->dense_bytes();
     // 3. Validate KV geometry and explicit --max-context against model limits.
     if (sp.kv.compress_ratio > 0 && kPageTokens % sp.kv.compress_ratio != 0)
@@ -430,8 +421,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         AM_CHECK(m.drafts.bind({.streams = streams,
                                 .tp = m.tp ? &*m.tp : nullptr,
                                 .max_seqs = cap,
-                                .max_step_tokens = decode_max_tok,
-                                .shared_rounds = m.use_ngram}));
+                                .max_step_tokens = decode_max_tok}));
     }
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));
@@ -1026,13 +1016,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         log_info("prefix cache: off (--debug prefix-cache=off)");
     }
     if (m.verify_max_w > 1) {
-        log_info("speculative decoding: MTP {}, n-gram {}, dflash {}, W={}, scratch {:.0f} MiB/GPU",
-                 m.drafts.find("mtp") ? std::format("on ({})", m.drafts.find("mtp")->config_text())
-                                      : std::string("off"),
-                 m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"),
-                 m.drafts.find("dflash") ? std::format("on ({})", m.drafts.find("dflash")->config_text())
-                                         : std::string("off"),
-                 m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
+        log_info("speculative decoding: {}, W={}, scratch {:.0f} MiB/GPU", m.drafts.config_text(), m.verify_max_w,
+                 mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");
     }

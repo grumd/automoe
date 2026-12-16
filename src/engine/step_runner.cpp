@@ -353,8 +353,8 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     sync_step_done();
     const double step_ms = step_sw.elapsed_ms();
     if (enqueued.ok() && ple_io.ok()) {
-        if (decode && served && use_ngram && shape.n_seqs == 1)
-            draft_policy.observe_cost(1, step_ms);
+        if (decode && served && shape.n_seqs == 1)
+            drafts.observe_plain(step_ms);
         if (active_decode_tuner) {
             ShareTuner& st = share_tuner_for(shape.n_seqs, 1);
             if (st.observe_step(step_ms)) {

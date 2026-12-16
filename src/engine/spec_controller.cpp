@@ -152,53 +152,24 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
 
     // The drafter that proposes writes its rows straight into the verify staging.
     const DraftStaging staging = draft_staging();
-    int n_drafts = 0;
-    int source = -1; // s.spec_stats.by_drafter index of the drafter that staged the drafts
-    int ngram_match = 0;
-    const auto stats_of = [&](int index) -> DraftStats& { return s.spec_stats.by_drafter[size_t(index)]; };
-
-    if (use_ngram && max_k >= 1) {
-        const Stopwatch draft_sw;
-        SuffixDrafter::Proposal prop = s.drafter.propose(max_k);
-        const int nk = draft_policy.choose(int(prop.drafts.size()), prop.match_len);
-        if (nk > 0) {
-            for (int j = 0; j < nk; ++j)
-                stage_one_hot(staging, j, prop.drafts[size_t(j)]);
-            n_drafts = nk;
-            source = stats_ngram;
-            ngram_match = prop.match_len;
-        }
-        stats_of(stats_ngram).draft_ms += draft_sw.elapsed_ms();
-    }
-    const bool from_ngram = source >= 0 && source == stats_ngram;
-
-    const Stopwatch round_sw;
     std::vector<ModelRuntime> rts;
     if (s.draft_slot >= 0)
         rts = draft_runtimes();
-    const Drafter* family_source = nullptr;
-    if (n_drafts == 0 && s.draft_slot >= 0) {
-        const DraftQuery query{.seq = s.draft_slot,
-                               .state_slot = s.slot,
-                               .n_done = s.n_done,
-                               .next_pos = s.next_pos,
-                               .max_k = max_k,
-                               .tokens = s.tokens,
-                               .sampling = sampling_of(s),
-                               .rts = rts,
-                               .map_cells = [&](int64_t end) {
-                                   return grow_pages(s, end) ? std::span<const int32_t>(s.pages)
-                                                             : std::span<const int32_t>{};
-                               }};
-        const DraftArbiter::Round round = drafts.propose(query, staging, s.spec_stats);
-        if (round.n > 0) {
-            n_drafts = round.n;
-            source = round.stats_index;
-            family_source = round.source;
-        }
-    }
+    const DraftQuery query{.seq = s.draft_slot,
+                           .state_slot = s.slot,
+                           .n_done = s.n_done,
+                           .next_pos = s.next_pos,
+                           .max_k = max_k,
+                           .tokens = s.tokens,
+                           .sampling = sampling_of(s),
+                           .rts = rts,
+                           .map_cells = [&](int64_t end) {
+                               return grow_pages(s, end) ? std::span<const int32_t>(s.pages)
+                                                         : std::span<const int32_t>{};
+                           }};
+    const DraftArbiter::Round round = drafts.propose(query, staging, s.spec_stats);
 
-    const std::span<const int32_t> window(staging.tokens, size_t(n_drafts));
+    const std::span<const int32_t> window(staging.tokens, size_t(round.n));
     if (window.empty()) {
         // Plain W = 1 decode step.
         ++s.spec_stats.plain;
@@ -229,7 +200,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .tokens = s.tokens,
                            .kv_pages = s.pages,
                            .rts = rts});
-        note_decode(s, 1, round_sw.elapsed_ms());
+        note_decode(s, 1, round.clock.elapsed_ms());
         ++s.n_done;
         s.next_pos = s.pos4_of_cell(s.n_done)[0];
         take_token(s, ids.value()[0]);
@@ -267,29 +238,14 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                        .n_tokens = W,
                        .n_accepted = L,
                        .drafts = window,
-                       .source = family_source,
+                       .source = round.source,
                        .tokens = s.tokens,
                        .kv_pages = s.pages,
                        .rts = rts});
-
-    DraftStats& ds = stats_of(source);
-    ++ds.rounds;
-    ds.drafts += uint64_t(W - 1);
-    ds.accepted += uint64_t(L - 1);
-    ds.verify_ms += verify_ms;
-    for (int i = 0; i < L - 1 && i < kMaxDraftWidth; ++i)
-        ++ds.accepted_at[size_t(i)];
-    const double round_ms = round_sw.elapsed_ms();
-    if (use_ngram) {
-        draft_policy.observe_cost(W, round_ms);
-        if (from_ngram)
-            draft_policy.observe_round(W - 1, L - 1, ngram_match);
-    }
-    note_decode(s, L, round_ms);
+    note_decode(s, L, drafts.end_round(round, W, L, verify_ms, s.spec_stats));
 
     for (int j = 0; j < L && !s.done; ++j)
         take_token(s, spec_out_tokens_host[j]);
 }
-
 
 } // namespace am

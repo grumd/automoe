@@ -1,16 +1,18 @@
 #pragma once
 
-// The speculation cascade: the drafters in the order they are asked for a round, the draft slots they share, the
-// verify shape they need, and their per-drafter stats.
+// The speculation cascade: the engine's n-gram drafter, then the family's drafters in the order they are asked for a
+// round; the draft slots they share, the verify shape they need, and their per-drafter stats.
 
 #include "base/result.h"
 #include "base/time.h"
+#include "engine/spec.h"
 #include "engine/spec_stats.h"
 #include "model/drafter.h"
 
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -19,22 +21,24 @@ namespace am {
 class DraftArbiter {
 public:
     DraftArbiter() = default; // speculation off
-    // `drafters` in cascade order. Fails when they disagree on the verify mode or ask for an unusable width.
-    static Result<DraftArbiter> create(std::vector<std::unique_ptr<Drafter>> drafters);
+    // `family` in the loader's cascade order, after the n-gram drafter when `ngram` is set. Fails when the drafters
+    // disagree on the verify mode or ask for an unusable width.
+    static Result<DraftArbiter> create(std::vector<std::unique_ptr<Drafter>> family, const DraftConfig* ngram);
 
     bool active() const { return !drafters_.empty(); }
     int verify_width() const; // max(1, max_drafts + 1 over all drafters)
     bool block_verify() const;
     int min_logit_rows() const;
     size_t peer_broadcast_bytes() const;
-    int warm_verify_width() const;    // the first drafter's window, else 2
-    bool warm_verify_graphed() const; // a drafter exists
-    const Drafter* find(std::string_view name) const;
+    int warm_verify_width() const;    // the first family drafter's window, else 2
+    bool warm_verify_graphed() const; // a family drafter exists
+    // The drafters' settings for the startup line.
+    std::string config_text() const;
 
-    // Appends one stats entry per drafter to `stats` (cascade order); propose() counts into them from there.
-    void add_stats(SpecStats& stats);
+    // Zeroed stats, one entry per drafter in cascade order.
+    SpecStats new_stats() const;
     Result<size_t> reserve_fixed(const DraftCapacity& cap);
-    // Sets the shared-rounds flag and the slot free-list; `target.shared_rounds` is the caller's own share.
+    // Sets the shared-rounds flag and the slot free-list.
     Status bind(const BoundTarget& target);
     Status warm_up(WarmPhase phase, const WarmInputs& in, std::span<const ModelRuntime> rts);
 
@@ -47,16 +51,21 @@ public:
     struct Round {
         int n = 0;
         const Drafter* source = nullptr;
-        int stats_index = -1; // SpecStats::by_drafter index of the source
+        size_t index = 0; // the source's SpecStats::by_drafter entry
+        Stopwatch clock;  // started after the n-gram drafter: its cost model times the rest of the round
     };
     // Asks each drafter in order until one stages drafts, counting attempts and their host time into `stats`.
     Round propose(const DraftQuery& query, const DraftStaging& staging, SpecStats& stats);
+    // Counts a verified round of `width` tokens that committed `n_accepted`; returns the round's time.
+    double end_round(const Round& round, int width, int n_accepted, double verify_ms, SpecStats& stats);
+    // A served single-sequence plain decode step's time (the n-gram cost model's width 1).
+    void observe_plain(double step_ms);
 
 private:
-    std::vector<std::unique_ptr<Drafter>> drafters_;
+    std::vector<std::unique_ptr<Drafter>> drafters_; // the n-gram drafter first
     std::vector<DraftRequirements> reqs_;
+    NgramDrafter* ngram_ = nullptr; // typed: the arbiter built it
     std::vector<int> free_slots_;
-    size_t stats_base_ = 0;
 };
 
 } // namespace am

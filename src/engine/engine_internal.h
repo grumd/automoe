@@ -5,7 +5,6 @@
 #include "engine/draft_arbiter.h"
 #include "engine/engine.h"
 #include "engine/prefix_cache.h"
-#include "engine/spec.h"
 #include "engine/spec_stats.h"
 #include "gpu/device.h"
 #include "gpu/doorbell.h"
@@ -53,7 +52,6 @@ inline constexpr int kShortGraphContext = 65536;
 inline constexpr size_t kAlign = 256;
 // Watchdog timeout for async PLE I/O doorbell waits (ARCHITECTURE.md 9).
 inline constexpr std::chrono::milliseconds kPleWatchdogTimeout = std::chrono::seconds(10);
-inline constexpr int kMaxNgramDraft = 16; // hard cap for --spec-ngram-n-max (DraftPolicy::kMaxWidth)
 // The two-chunk prefill pipeline stops losing to the eager path at this chunk length. Measured on the reference
 // machine at 1k/2k/4k; below it the fill/drain layer outweighs the hidden all-reduce.
 inline constexpr int kPrefillPipelineMinTokens = 1024;
@@ -277,8 +275,7 @@ struct Sequence {
     int tip_slot = -1;     // the snapshot at T, from the prefill chunk containing T until finish
     bool tip_written = false;
     // Speculative decoding.
-    SuffixDrafter drafter;
-    int draft_slot = -1; // this sequence's slot in the family drafters (DraftArbiter), -1 without one
+    int draft_slot = -1; // this sequence's draft slot (DraftArbiter), -1 without one
     // Speculation, per request (logged at finish, then added to the session totals).
     SpecStats spec_stats;
     // Per-request speed reports.
@@ -424,15 +421,10 @@ struct Engine::Impl {
                 .cand_q = spec_cand_q_host,
                 .n_cand = std::min(kernels::kDraftCandidates, int(n_vocab))};
     }
-    bool use_ngram = false;
-    int ngram_k = 0;      // --spec-ngram-n-max: n-gram drafts per round
     int verify_max_w = 1; // 1 when speculation is off
-    DraftArbiter drafts;  // the family's drafters; destroyed before the ranks whose models they read
-    DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
-    // Session totals of the finished requests; by_drafter in cascade order, and each built-in source's index in it
-    // (-1 when off).
+    DraftArbiter drafts;  // the --spec drafters; destroyed before the ranks whose models they read
+    // Session totals of the finished requests; by_drafter in cascade order.
     SpecStats spec_stats;
-    int stats_ngram = -1;
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)

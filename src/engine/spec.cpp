@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 
 namespace am {
 
@@ -154,6 +155,63 @@ void DraftPolicy::observe_round(int drafts, int accepted, int match_len) {
     const int b = bucket(match_len);
     ok_[size_t(b)] = kDecay * ok_[size_t(b)] + double(accepted);
     bad_[size_t(b)] = kDecay * bad_[size_t(b)] + (accepted < drafts ? 1.0 : 0.0);
+}
+
+NgramDrafter::NgramDrafter(int n_max) : max_drafts_(std::clamp(n_max, 1, DraftPolicy::kMaxWidth)) {}
+
+std::string NgramDrafter::config_text() const {
+    return std::format("k={}", max_drafts_);
+}
+
+DraftRequirements NgramDrafter::requirements() const {
+    return {.max_drafts = max_drafts_, .verify = VerifyMode::Chain};
+}
+
+Status NgramDrafter::bind(const BoundTarget& target) {
+    slots_.assign(size_t(std::max(target.max_seqs, 0)), {});
+    return {};
+}
+
+Status NgramDrafter::on_admit(int seq, int64_t cached_cells) {
+    (void)cached_cells;
+    if (seq < 0 || size_t(seq) >= slots_.size())
+        return make_error("ngram: draft slot {} is outside [0, {})", seq, slots_.size());
+    slots_[size_t(seq)] = {};
+    return {};
+}
+
+void NgramDrafter::on_finish(int seq) {
+    if (seq >= 0 && size_t(seq) < slots_.size())
+        slots_[size_t(seq)] = {};
+}
+
+Status NgramDrafter::on_target_step(const TargetStep& step) {
+    if (step.kind == TargetStep::Kind::Verify && step.source == this)
+        policy_.observe_round(step.n_tokens - 1, step.n_accepted - 1, slots_[size_t(step.seq)].match_len);
+    return {};
+}
+
+Proposal NgramDrafter::propose(const DraftQuery& query, const DraftStaging& staging) {
+    Slot& slot = slots_[size_t(query.seq)];
+    if (slot.history.size() < query.tokens.size())
+        slot.history.append(query.tokens.subspan(slot.history.size()));
+    // The policy, not n_max, caps the round: it sees the whole verify window.
+    const SuffixDrafter::Proposal prop = slot.history.propose(query.max_k);
+    const int n = policy_.choose(int(prop.drafts.size()), prop.match_len);
+    if (n <= 0)
+        return {};
+    for (int j = 0; j < n; ++j)
+        stage_one_hot(staging, j, prop.drafts[size_t(j)]);
+    slot.match_len = prop.match_len;
+    return {.n = n, .outcome = DraftOutcome::Proposed};
+}
+
+void NgramDrafter::set_window(int verify_width) {
+    policy_ = DraftPolicy(verify_width);
+}
+
+void NgramDrafter::observe_cost(int width, double ms) {
+    policy_.observe_cost(width, ms);
 }
 
 } // namespace am

@@ -1,9 +1,8 @@
 # Module layering (AGENTS.md): a module may link only modules earlier in this list.
 # kernels_arch holds the model-architecture kernels. It sits after runtime so generic layers cannot link it, while
-# families (model_qwen4) can. model is the family-neutral model API; model_qwen4 is a family. engine still links the
-# family because spec_controller includes the Qwen4 drafters (v2 migration step 4 removes that); then families move
-# below app only.
-set(AUTOMOE_LAYERS base gguf gpu kernels runtime kernels_arch model model_qwen4 engine text server app)
+# families (model_qwen4) can. model is the family-neutral model API; a family sits after server, so only the app
+# (and the tests and tools that drive a family directly) can link it.
+set(AUTOMOE_LAYERS base gguf gpu kernels runtime kernels_arch model engine text server model_qwen4 app)
 
 # automoe_module(<name> SOURCES ... [DEPS ...] [CUDA])
 function(automoe_module name)
