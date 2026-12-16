@@ -178,6 +178,14 @@ struct ElasticSnapshot {
     uint64_t ram_pinned_bytes = 0; // the RAM tier's pinned blocks (they stay pinned once used)
 };
 
+// Speculation counters since create(): verify rounds, plain W = 1 rounds while speculating, drafts, accepted drafts.
+struct SpecTotals {
+    uint64_t rounds = 0;
+    uint64_t plain = 0;
+    uint64_t drafted = 0;
+    uint64_t accepted = 0;
+};
+
 // Serves requests on one GPU: a scheduler and step loop over the model (ARCHITECTURE.md 2, 5). Requests come in
 // through submit() from any thread; one engine thread calls run(). A decode step of n sequences replays the CUDA graph
 // captured for n in create(); prefill chunks run eagerly.
@@ -213,6 +221,8 @@ public:
     // Thread-safe: switches between plain GPU-only decode (`nullopt`) and CPU-split decode (`share` in [0, 1]) on the
     // next decode step without re-capturing CUDA graphs.
     void set_decode_share(std::optional<float> share);
+    // Not thread-safe: read after stop() and the run() thread returned (tests).
+    SpecTotals spec_totals() const;
 
 private:
     struct Impl;

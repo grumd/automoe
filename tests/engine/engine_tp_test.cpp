@@ -1,5 +1,6 @@
-// 2-GPU Engine test: creation, decode CUDA graphs, greedy parity vs 1-GPU, and prefix cache hit/restore.
+// 2-GPU Engine test: creation, decode CUDA graphs, greedy parity vs 1-GPU, prefix cache hit/restore, speculation.
 #include "../gpu/gpu_test.h"
+#include "../model/tiny_dflash.h"
 #include "../model/tiny_model.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
@@ -30,6 +31,15 @@ std::pair<std::vector<int32_t>, am::Finish> run_req(am::Engine& eng, am::Request
         if (ev.finish)
             return {out, *ev.finish};
     }
+}
+
+// Speculation counters pinned from the pre-Drafter engine (step 3): refactors must keep them identical.
+void check_totals(const am::SpecTotals& got, const am::SpecTotals& want) {
+    INFO("rounds ", got.rounds, ", plain ", got.plain, ", drafted ", got.drafted, ", accepted ", got.accepted);
+    CHECK(got.rounds == want.rounds);
+    CHECK(got.plain == want.plain);
+    CHECK(got.drafted == want.drafted);
+    CHECK(got.accepted == want.accepted);
 }
 
 } // namespace
@@ -116,6 +126,7 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     am::EngineOptions mtp1 = base;
     mtp1.spec_mtp = true;
     mtp1.spec_mtp_n_max = 2;
+    mtp1.spec_mtp_p_min = 0.0f; // the tiny head rarely clears 0.5: keep every draft so rounds verify
     am::EngineOptions mtp2 = mtp1;
     mtp2.devices = {0, 1};
 
@@ -147,6 +158,72 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     tp.join();
     t1.join();
     t2.join();
+    check_totals(eng_m2.spec_totals(), {.rounds = 10, .plain = 1, .drafted = 19, .accepted = 0});
+}
+
+TEST_CASE("Engine TP=2: DFlash speculation matches plain decode on both GPU counts") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    // The draft's width must equal the target's n_embd, which tp_scale leaves at 256.
+    using TinyDraft = am::test::TinyDflashT<256, 8, 32, 256>;
+    TinyDraft tiny;
+    tiny.block_size = 8;         // the published block width, so the verify is W = 8
+    tiny.target_layers = {1, 3}; // the tiny target has four trunk blocks
+    const std::string draft_path = tiny.write_finite(dir);
+    const std::vector<std::string> paths{path};
+    const std::vector<std::string> draft_paths{draft_path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+    const am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+
+    const am::EngineOptions base{.device = 0,
+                                 .max_seqs = 2,
+                                 .max_context = 512,
+                                 .max_chunk = 128,
+                                 .decode_graphs = true,
+                                 .autotune = false,
+                                 .probe_min_h2d_s = 0.0,
+                                 .prefix_cache = false};
+    am::EngineOptions plain2 = base;
+    plain2.devices = {0, 1};
+    am::EngineOptions df1 = base;
+    df1.spec_dflash = true;
+    df1.spec_dflash_n_max = 7;
+    df1.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random
+    am::EngineOptions df2 = df1;
+    df2.devices = {0, 1};
+
+    am::Engine eng_p2 = must(am::Engine::create(gguf, am::qwen4_loader(), plain2));
+    am::Engine eng_d1 = must(am::Engine::create(gguf, am::qwen4_loader(), df1, &draft));
+    am::Engine eng_d2 = must(am::Engine::create(gguf, am::qwen4_loader(), df2, &draft));
+    std::thread tp([&] { eng_p2.run(); });
+    std::thread t1([&] { eng_d1.run(); });
+    std::thread t2([&] { eng_d2.run(); });
+
+    std::vector<int32_t> prompt(96);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
+    const am::kernels::SamplingParams greedy{.temperature = 0.0f};
+    const am::Request req{
+        .prompt = prompt, .sampling = greedy, .max_tokens = 24, .images = {}, .image_spans = {}, .stop_tokens = {}};
+    auto [tok_p2, fin_p2] = run_req(eng_p2, req);
+    auto [tok_d1, fin_d1] = run_req(eng_d1, req);
+    auto [tok_d2, fin_d2] = run_req(eng_d2, req);
+    CHECK(fin_p2.reason == am::FinishReason::Length);
+    CHECK(fin_d1.reason == am::FinishReason::Length);
+    CHECK(fin_d2.reason == am::FinishReason::Length);
+    CHECK(tok_d1 == tok_p2);
+    CHECK(tok_d2 == tok_p2);
+
+    eng_p2.stop();
+    eng_d1.stop();
+    eng_d2.stop();
+    tp.join();
+    t1.join();
+    t2.join();
+    check_totals(eng_d2.spec_totals(), {.rounds = 20, .plain = 1, .drafted = 125, .accepted = 2});
 }
 
 TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybrid and plain") {

@@ -108,6 +108,23 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
     return p;
 }
 
+// "{1, 2, 3}", to paste a pinned token list from a failure message.
+std::string token_list(const std::vector<int32_t>& t) {
+    std::string out = "{";
+    for (size_t i = 0; i < t.size(); ++i)
+        out += (i ? ", " : "") + std::to_string(t[i]);
+    return out + "}";
+}
+
+// Speculation counters pinned from the pre-Drafter engine (step 3): refactors must keep them identical.
+void check_totals(const am::SpecTotals& got, const am::SpecTotals& want) {
+    INFO("rounds ", got.rounds, ", plain ", got.plain, ", drafted ", got.drafted, ", accepted ", got.accepted);
+    CHECK(got.rounds == want.rounds);
+    CHECK(got.plain == want.plain);
+    CHECK(got.drafted == want.drafted);
+    CHECK(got.accepted == want.accepted);
+}
+
 am::Request greedy(std::vector<int32_t> prompt, int max_tokens, std::vector<int32_t> stops = {}) {
     return {.prompt = std::move(prompt),
             .sampling = {},
@@ -1205,7 +1222,10 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     both_opt.spec_ngram = true;
     am::EngineOptions gated_opt = mtp_opt;
     gated_opt.spec_mtp_p_min = 1.0f; // every draft below p = 1 is dropped; the round falls back to a plain step
+    am::EngineOptions ungated_opt = mtp_opt;
+    ungated_opt.spec_mtp_p_min = 0.0f; // the tiny head rarely clears 0.5: keep every draft so rounds verify
 
+    am::SpecTotals totals;
     const auto run_with = [&](const am::EngineOptions& opt) {
         auto eng = fx.create(opt);
         std::thread th([&] { eng.run(); });
@@ -1213,19 +1233,26 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
         Output second = collect(*eng.submit(greedy(prompt2, 24)));
         eng.stop();
         th.join();
+        totals = eng.spec_totals();
         return std::pair{first, second};
     };
 
     const auto [ref1, ref2] = run_with(base_opt);
     const auto [mtp1, mtp2] = run_with(mtp_opt);
+    check_totals(totals, {.rounds = 0, .plain = 54, .drafted = 0, .accepted = 0});
     const auto [both1, both2] = run_with(both_opt);
     const auto [gated1, gated2] = run_with(gated_opt);
+    check_totals(totals, {.rounds = 0, .plain = 54, .drafted = 0, .accepted = 0});
+    const auto [ungated1, ungated2] = run_with(ungated_opt);
+    check_totals(totals, {.rounds = 52, .plain = 2, .drafted = 102, .accepted = 0});
     CHECK(mtp1.tokens == ref1.tokens);
     CHECK(mtp2.tokens == ref2.tokens);
     CHECK(both1.tokens == ref1.tokens);
     CHECK(both2.tokens == ref2.tokens);
     CHECK(gated1.tokens == ref1.tokens);
     CHECK(gated2.tokens == ref2.tokens);
+    CHECK(ungated1.tokens == ref1.tokens);
+    CHECK(ungated2.tokens == ref2.tokens);
     CHECK(mtp2.finish.cached_tokens == ref2.finish.cached_tokens);
     CHECK(mtp2.finish.cached_tokens > 0);
 }
@@ -1245,8 +1272,10 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
                           .spec_mtp = true,
                           .spec_ngram = false,
                           .spec_mtp_n_max = 2,
+                          .spec_mtp_p_min = 0.0f, // keep every draft so rounds verify by rejection sampling
                           .kv_ram_offload = am::KvRamOffload::Off};
 
+    am::SpecTotals sampled_totals;
     const auto run_with = [&](uint64_t seed) {
         auto eng = fx.create(opt);
         std::thread th([&] { eng.run(); });
@@ -1255,6 +1284,7 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
         Output out = collect(*eng.submit(std::move(req)));
         eng.stop();
         th.join();
+        sampled_totals = eng.spec_totals();
         return out;
     };
 
@@ -1265,6 +1295,12 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
     CHECK(a.tokens.size() == 32);
     CHECK(a.tokens == b.tokens);
     CHECK(a.tokens != c.tokens);
+    // Pinned from the pre-Drafter engine (step 3).
+    const std::vector<int32_t> pinned = {28, 4,  15, 14, 2, 27, 5,  27, 11, 10, 30, 26, 14, 0,  31, 29,
+                                         10, 10, 24, 28, 1, 3,  15, 23, 10, 28, 22, 17, 17, 19, 23, 23};
+    CHECK(sampled_totals.rounds > 0);
+    INFO("seed 7: ", token_list(a.tokens));
+    CHECK(a.tokens == pinned);
 }
 
 TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad drafts") {
@@ -1304,28 +1340,45 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
     dflash_opt.spec_dflash_n_max = 7;
     dflash_opt.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random, not the real one
 
-    const auto run_with = [&](const am::EngineOptions& opt, const am::GgufModel* draft, bool expect_ok = true) {
+    am::SpecTotals totals;
+    const auto run_with = [&](const am::EngineOptions& opt, const am::GgufModel* draft,
+                              am::kernels::SamplingParams sampling = {}) {
         auto eng = am::Engine::create(target, am::qwen4_loader(), opt, draft);
-        if (expect_ok)
-            REQUIRE_MESSAGE(eng.ok(), eng.error().message);
-        else
-            REQUIRE(!eng);
-        if (!eng.ok())
-            return std::pair{Output{}, Output{}};
+        REQUIRE_MESSAGE(eng.ok(), eng.error().message);
         std::thread th([&] { eng.value().run(); });
-        Output first = collect(*eng.value().submit(greedy(prompt, 32)));
-        Output second = collect(*eng.value().submit(greedy(prompt2, 24)));
+        am::Request r1 = greedy(prompt, 32);
+        am::Request r2 = greedy(prompt2, 24);
+        r1.sampling = sampling;
+        r2.sampling = sampling;
+        Output first = collect(*eng.value().submit(std::move(r1)));
+        Output second = collect(*eng.value().submit(std::move(r2)));
         eng.value().stop();
         th.join();
+        totals = eng.value().spec_totals();
         return std::pair{first, second};
     };
 
     const auto [ref1, ref2] = run_with(base_opt, nullptr);
     const auto [df1, df2] = run_with(dflash_opt, &dflash);
+    check_totals(totals, {.rounds = 51, .plain = 2, .drafted = 315, .accepted = 1});
     CHECK(df1.tokens == ref1.tokens);
     CHECK(df2.tokens == ref2.tokens);
     CHECK(df2.finish.cached_tokens == ref2.finish.cached_tokens);
     CHECK(df2.finish.cached_tokens > 0);
+
+    // Sampled DFlash (rejection sampling over the selector's candidates) is reproducible; pinned from step 3.
+    const am::kernels::SamplingParams sampled{.temperature = 1.0f, .top_p = 0.95f, .seed = 7};
+    const auto [sa1, sa2] = run_with(dflash_opt, &dflash, sampled);
+    const auto [sb1, sb2] = run_with(dflash_opt, &dflash, sampled);
+    CHECK(sa1.tokens == sb1.tokens);
+    CHECK(sa2.tokens == sb2.tokens);
+    const std::vector<int32_t> pinned1 = {12, 9, 27, 2, 19, 0, 16, 11, 26, 22, 3,  19, 30, 0, 21, 8,
+                                          3,  8, 25, 6, 16, 3, 18, 9,  28, 1,  13, 9,  5,  5, 1,  17};
+    const std::vector<int32_t> pinned2 = {21, 19, 0,  14, 26, 31, 4,  23, 8,  0,  0,  6,
+                                          22, 31, 18, 11, 20, 15, 26, 11, 30, 11, 31, 30};
+    INFO("sampled: ", token_list(sa1.tokens), " / ", token_list(sa2.tokens));
+    CHECK(sa1.tokens == pinned1);
+    CHECK(sa2.tokens == pinned2);
 
     // Misuse fails at startup, before any allocation.
     {

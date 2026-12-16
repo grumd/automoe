@@ -42,6 +42,11 @@ void Engine::set_decode_share(std::optional<float> share) {
     impl_->decode_share_cfg.store(share ? std::clamp(*share, 0.0f, 1.0f) : -1.0f, std::memory_order_release);
 }
 
+SpecTotals Engine::spec_totals() const {
+    const Impl& m = *impl_;
+    return {.rounds = m.spec_rounds, .plain = m.spec_plain, .drafted = m.spec_drafted, .accepted = m.spec_accepted};
+}
+
 std::shared_ptr<Channel> Engine::submit(Request request) {
     auto channel = std::make_shared<Channel>();
     const Impl& m = *impl_;
