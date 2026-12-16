@@ -82,6 +82,16 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
         --want;
 
     const size_t avail = prefill_avail_chunks();
+    // Chunks above 16k double model activation scratch; only pick >16384 when it fits without borrowing more than
+    // half of a pinned-offload expert cache so a single prefill chunk never evicts most of decode's hot experts.
+    const size_t chunk_sz = r0().chunk_pool->chunk_bytes();
+    const size_t cur_pf_chunks =
+        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk_sz;
+    const size_t cur_cache_chunks = has_moe() ? r0().moe->mapped_cache_bytes() / chunk_sz : 0;
+    const bool pinned_offload = has_moe() && r0().store && r0().store->is_pinned();
+    const size_t avail_above_16k =
+        pinned_offload ? std::min(avail, cur_pf_chunks + r0().chunk_pool->free_chunks() + cur_cache_chunks / 2)
+                       : avail;
     const auto make_choice = [&](int t, bool streamed) -> PrefillChoice {
         const bool split = allow_split && want_prefill_split(t);
         // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
@@ -89,7 +99,8 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
         return {.tokens = t, .streamed = streamed && !split, .split = split};
     };
     const auto fits = [&](const PrefillChoice& c) {
-        return prefill_workspace_chunks(c.tokens, c.streamed, c.split) <= avail;
+        const size_t limit = c.tokens > 16384 ? avail_above_16k : avail;
+        return prefill_workspace_chunks(c.tokens, c.streamed, c.split) <= limit;
     };
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
