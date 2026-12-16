@@ -110,51 +110,41 @@ Teacher-forced KL divergence against the `Qwen4-35B-A3B` BF16 top-2048 log-proba
 | `UD-IQ1_M` | 0.4584 | 0.4584 | 1.000x |
 | `UD-IQ1_S` | 0.5356 | 0.5355 | 1.000x |
 
-## Speed vs Strata & llama.cpp
+## Speed vs Strata & Basalt-Ampere
 
-Measured on 2x RTX 3080 20 GB (PCIe 4.0 x8 P2P), Ryzen 7 9800X3D, 96 GB DDR5, with fp16 KV cache on all three engines (`Strata 0.1.79`, `llama.cpp c59af87cb`). Median of 3 runs after warmup, temperature 0, thinking off, streaming `/v1/chat/completions`.
+2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same UD-Q6_K_XL.
 
-### Decode — 2 GPUs, All Weights in VRAM (tok/s)
+### Decode
 
-`UD-Q4_K_XL` + `engram-Q8_0` across 2x RTX 3080 20 GB. 512 generated tokens per run on prose and C++ code prompts at `<1k` (~120 prompt tokens) and `128k` (~120k–128k prompt tokens). MTP uses the same settings on all three engines (`n-max=3` drafts, `p-min=0.5`, suffix/n-gram drafting off).
+Plain (no MTP), 1024 generated tokens per run, temperature 0, median of 3 timed runs after warm-up. Config 1 is 1 GPU + CPU split with f16 KV (automoe ~14.4 GiB expert cache, Strata ~13.8 GiB); config 2 keeps all experts in VRAM across 2 GPUs with q8_0 / int8 KV.
 
-| Workload | Depth | automoe (plain) | automoe (MTP) | Strata (plain) | Strata (MTP) | llama.cpp (plain) | llama.cpp (MTP) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Prose | <1k | **180.6** | **217.9** | 166.1 | 187.9 | 117.9 | 114.4 |
-| Code | <1k | **181.4** | **336.3** | 166.2 | 286.3 | 117.9 | 187.4 |
-| Prose | 128k | **142.1** | **198.5** | 137.5 | 156.7 | 98.5 | 96.6 |
-| Code | 128k | **143.9** | **243.5** | 139.9 | 218.7 | 99.3 | 140.2 |
+| Depth | 1 GPU automoe | 1 GPU Strata | 1 GPU Basalt | 2 GPUs automoe | 2 GPUs Strata | 2 GPUs Basalt |
+|---:|---:|---:|---:|---:|---:|---:|
+| <1k | 123.9 | 136.6 | 121.6 | 173.6 | 152.4 | 124.7 |
+| 4k | 120.1 | 132.3 | 118.5 | 162.5 | 146.3 | 122.7 |
+| 16k | 118.8 | 130.1 | 116.6 | 161.9 | 144.6 | 121.2 |
+| 32k | 117.7 | 128.7 | 115.4 | 161.0 | 142.2 | 119.2 |
+| 64k | 114.8 | 122.4 | 111.2 | 155.0 | 135.0 | 116.3 |
+| 128k | 111.8 | 114.7 | 107.5 | 151.5 | 126.3 | 110.5 |
+| 256k | 106.4 | 103.3 | 103.3 | 145.7 | 113.9 | 101.2 |
 
-### Decode — 1 GPU + CPU Split (tok/s)
+### Prefill
 
-`UD-Q6_K_XL` + `engram-Q8_0` on 1x RTX 3080 20 GB + Ryzen 7 9800X3D (AVX-512), fp16 KV, same prompts and MTP settings (`n-max=3`, `p-min=0.5`, suffix/n-gram off). `automoe` holds ~57–62% of routed experts in VRAM and runs cache misses on 7 CPU workers; `Strata` holds ~55–59% in VRAM with 7 CPU workers; `llama.cpp` uses `-fit on`.
+**1 GPU + CPU split (f16 KV)**
 
-| Workload | Depth | automoe (plain) | automoe (MTP) | Strata (plain) | Strata (MTP) | llama.cpp (plain) | llama.cpp (MTP) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Prose | <1k | 125.1 | 144.2 | **137.5** | **156.9** | 55.3 | 44.2 |
-| Code | <1k | 123.9 | 199.8 | **134.7** | **213.3** | 55.4 | 65.0 |
-| Prose | 128k | 105.1 | 122.6 | **117.2** | **131.4** | 50.8 | 42.4 |
-| Code | 128k | 104.5 | 142.1 | **115.6** | **167.9** | 51.0 | 56.1 |
+| Prompt tokens | automoe | Strata | Basalt |
+|---:|---:|---:|---:|
+| 512 | 0.38 s (1,513) | 0.60 s (957) | 0.49 s (1,180) |
+| 4k | 1.30 s (3,205) | 1.73 s (2,404) | 1.03 s (4,058) |
+| 32k | 10.19 s (3,222) | 15.51 s (2,116) | 5.81 s (5,651) |
 
-### Prefill (tok/s)
+**2 GPUs, all experts in VRAM (q8_0 / int8 KV)**
 
-Cold prefill, 2 GPUs (`UD-Q4_K_XL` + `engram-Q8_0`, fp16 KV):
-
-| Prompt Size | automoe (plain) | automoe (MTP) | Strata (MTP) | llama.cpp |
-|---:|---:|---:|---:|---:|
-| 1k | **4,454** | 4,184 | 3,170 | 3,470 |
-| 4k | **5,899** | 5,422 | 3,518 | 4,259 |
-| 16k | **6,239** | 5,801 | 5,070 | 5,457 |
-
-Cold prefill, 1 GPU + CPU split (`UD-Q6_K_XL` + `engram-Q8_0`, fp16 KV):
-
-| Prompt Size | automoe (plain) | automoe (MTP) | Strata (MTP) | llama.cpp |
-|---:|---:|---:|---:|---:|
-| 1k | **2,043** | 1,953 | 1,752 | 951 |
-| 4k | 2,242 | 2,000 | **2,515** | 1,351 |
-| 16k | **3,269** | 3,011 | 2,074 | 1,522 |
-
-On a 20-turn cached agent session (2 GPUs, 22.7k final context), mean time-to-first-token for turns 2–20 is **0.26 s** (`automoe` plain) / **0.27 s** (`automoe` MTP) vs **0.42 s** (`Strata`, fp16 KV).
+| Prompt tokens | automoe | Strata | Basalt |
+|---:|---:|---:|---:|
+| 512 | 0.16 s (3,550) | 0.21 s (2,680) | 0.26 s (2,234) |
+| 4k | 0.73 s (5,680) | 0.87 s (4,761) | 0.82 s (5,046) |
+| 32k | 5.54 s (5,928) | 3.96 s (8,289) | 6.20 s (5,296) |
 
 ## Architecture
 
