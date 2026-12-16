@@ -1,4 +1,4 @@
-// The five reference images must decode and preprocess like llama.cpp mtmd. The fixture's
+// The three reference images must decode and preprocess like llama.cpp mtmd. The fixture's
 // inp_raw is the exact planar normalized RGB tensor the tower saw, so this compares the whole CPU path
 // (stb_image decode, smart_resize, Pillow bicubic, normalize) without a GPU or a model load.
 #include "../support/dump_reader.h"
@@ -36,17 +36,14 @@ struct ReferenceImage {
 
 // The fixture images, in the fixtures' order. Preprocessing is weight-independent, so the BF16 mmproj
 // directory is enough.
-constexpr std::array<ReferenceImage, 5> kReference{{
-    {"IMG_5210", "IMG_5210.JPG", 2731, 4096, 1664, 2496, 52, 78, 4056},
-    {"square_avatar", "square_avatar.png", 697, 697, 704, 704, 22, 22, 484},
-    {"IMG_2986", "IMG_2986.JPG", 3088, 2056, 2496, 1664, 78, 52, 4056},
-    {"Screenshot_20260403_005959", "Screenshot_20260403_005959.png", 519, 313, 512,
-     320, 16, 10, 160},
-    {"Screenshot_20251224_010306", "Screenshot_20251224_010306.png", 2024, 1019, 2016,
-     1024, 63, 32, 2016},
+// A progressive RGB JPEG over the max-pixel clamp, an RGBA PNG chart and a small greyscale JPEG.
+constexpr std::array<ReferenceImage, 3> kReference{{
+    {"san_juan_valley", "san_juan_valley.jpg", 4288, 2848, 2496, 1664, 78, 52, 4056},
+    {"tornado_count_2019", "tornado_count_2019.png", 1130, 700, 1120, 704, 35, 22, 770},
+    {"kinsey_mess_hall", "kinsey_mess_hall.jpg", 768, 619, 768, 608, 24, 19, 456},
 }};
 
-// Normalized units. Measured bit-exact on all five images (max-abs 0, rel-rms 0): the decode is the same
+// Normalized units. Measured bit-exact on all three images (max-abs 0, rel-rms 0): the decode is the same
 // stb_image, the resize is Pillow's integer fixed point and (x/255 - 0.5)/0.5 is exactly representable, so
 // this is a reproducible equality, not a lucky float match.
 constexpr double kMaxAbs = 0.0;
@@ -102,7 +99,7 @@ struct TransformCase {
 
 } // namespace
 
-TEST_CASE("the five reference images preprocess like llama.cpp") {
+TEST_CASE("the three reference images preprocess like llama.cpp") {
     const auto root = am::test::data_dir("vision/mmproj-BF16");
     const auto images = am::test::vision_images();
     if (!root || !images) {
@@ -229,7 +226,7 @@ TEST_CASE("malformed image bytes fail cleanly") {
             am::test::skip("AUTOMOE_TEST_VISION_IMAGES is not set");
             return;
         }
-        const fs::path path = *images / kReference[2].file; // IMG_2986
+        const fs::path path = *images / kReference[0].file; // san_juan_valley
         if (!fs::exists(path)) {
             am::test::skip("source image not found: " + path.string());
             return;

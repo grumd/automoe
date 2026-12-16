@@ -3,7 +3,7 @@
 The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K log-probabilities over it (K = 2048, chosen by `kcheck`), and a scorer that runs a candidate over the same tokens. Every candidate (llama.cpp on a quant, automoe on the same quant) is scored against the same BF16 files.
 
 - `kld.cpp`, `CMakeLists.txt`: the `kld` program, three modes (`record`, `generate`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`, with `libmtmd`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
-- The vision part: `$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-*.json` are the 20 image prompts (5 images x 4 questions), not part of the repository because they describe private images, each with the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
+- The vision part: `vision_prompts.json` holds the 12 questions (3 open images x 4); `vision-generate` writes one `$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-<image>-<kind>.json` per question (it holds the absolute image path, so it lives in the data root) and fills in the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
 - `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. Every step skips what is already done, per part or per transcript, so a stopped run resumes.
 - `sources.json`: every downloaded source with its URL, SHA-256 and licence, and how each corpus part is cut from them.
 - `prompts/*.json`: the 40 chat requests BF16 answers for the `chat` part.
@@ -19,7 +19,7 @@ All of it lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.
 | `corpus/<part>/<label>.txt` | the assembled text each sequence was tokenized from (`wiki`, `code`, `text`, `long`) |
 | `corpus/chat/<prompt>.json` | one BF16 transcript: the rendered prompt, its ids, the sampled ids, the request, the stop reason |
 | `ref/<part>.txt`, `ref/<part>.bin` | the BF16 reference of a part (header and records, format below) |
-| `corpus/vision.json` | the assembled 20 vision prompts, the `record --vision-corpus` input |
+| `corpus/vision.json` | the assembled 12 vision prompts, the `record --vision-corpus` input |
 | `ref/vision.txt`, `ref/vision.bin` | the BF16 main + BF16 mmproj reference of the vision part |
 | `scores/<run>/<part>.json` | the result of one `score` run on one part |
 | `*.log` | llama.cpp output and timings of each run, outside the manifest |
@@ -31,7 +31,7 @@ python3 -I tools/kld/kld.py build                     # the kld program, into bu
 python3 -I tools/kld/kld.py corpus wiki code text long
 python3 -I tools/kld/kld.py generate                  # the chat transcripts (both GPUs, about an hour)
 python3 -I tools/kld/kld.py corpus chat
-python3 -I tools/kld/kld.py vision-generate           # the 20 BF16 image answers (vision-prompts/vision-*.json)
+python3 -I tools/kld/kld.py vision-generate           # the 12 BF16 image answers (vision-prompts/vision-*.json)
 python3 -I tools/kld/kld.py vision-corpus             # assemble corpus/vision.json
 python3 -I tools/kld/kld.py record                    # the BF16 reference, all parts (vision included)
 python3 -I tools/kld/kld.py manifest
@@ -95,10 +95,12 @@ Reading it takes a few lines: parse the `seq` lines, seek to `offset`, read `n_t
 
 ## Vision
 
-20 prompts: the five images x 4 questions each (describe, count/read text, spatial, short reasoning). The
-corpus lives in \`$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-*.json\`; neither the prompts nor the images are in the repo,
-and the images are identified by path and SHA-256.
-Each JSON is the OpenAI request (\`messages\`, \`image_path\`, \`question\`) plus the rendered template \`prompt\`
+12 prompts: the three open images of \`tools/fixtures/README.md\` x 4 questions each, labelled
+\`vision.<image>.<kind>\` with the kinds \`describe\`, \`count\` (count objects or read text), \`spatial\` and \`reason\`
+(short reasoning). The questions are in \`vision_prompts.json\`; \`vision-generate\` writes the prompt files
+\`$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-<image>-<kind>.json\` from them (the images come from
+\`$AUTOMOE_TEST_VISION_IMAGES\`, filled by \`tools/fixtures/vision_fixtures.py fetch\`, and are identified by path and SHA-256).
+Each JSON is the OpenAI request (\`messages\`, \`image\`, \`question\`) plus the rendered template \`prompt\`
 (with one \`<__media__>\` marker), \`prompt_ids\` (image pads included), the grid, and a greedy 256-token answer
 from the BF16 main + BF16 mmproj with thinking off. \`vision-generate\` fills the answer in place; \`vision-corpus\`
 assembles \`corpus/vision.json\`.
@@ -147,7 +149,7 @@ Per part, per sequence, and for chat transcripts per span (`prompt`: positions p
 | `text` | 25 x 4096 | 102,400 | English prose 2, dialogue 2 (Hamlet, Plato), math as LaTeX 3, science 3, Chinese 3, Japanese 2, Russian 3, Hebrew 2, French 2, German 2, Spanish 1 |
 | `chat` | 40 | 92,707 (4,511 prompt + 88,196 generated) | `prompts/*.json` rendered with the GGUF's chat template, reasoning on, plus BF16's sampled answer |
 | `long` | 2 x 131072 | 262,144 | one prose document, one code repository |
-| `vision` | 20 | 20 x (prompt + BF16 answer) | `vision-prompts/vision-*.json` (data root): 5 images x 4 questions, images by path + SHA-256 |
+| `vision` | 12 | 12 x (prompt + BF16 answer) | `vision_prompts.json`: 3 open images x 4 questions, images by path + SHA-256 |
 
 Each sequence starts at the start of its text and the next sequence continues where it ended. Text from Project Gutenberg is cut between its `*** START OF` and `*** END OF` lines (the licence is not included); the LaTeX book between `\mainmatter` and `\backmatter`. Line ends are LF. Text is tokenized with `llama-tokenize --no-bos --no-parse-special` (BF16's vocabulary; the vocab has no BOS), so special-token text in a source stays plain text.
 

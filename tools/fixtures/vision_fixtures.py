@@ -3,10 +3,12 @@
 
 Usage: python3 -I tools/fixtures/vision_fixtures.py [step ...] [filter ...]
 
-Steps, in order (default: all): build run manifest doc
+Steps, in order (default: all): fetch build run manifest doc
+  fetch     download the three open images into AUTOMOE_TEST_VISION_IMAGES (skipped when present) and check
+            their SHA-256
   build     configure and build vision_dump against the llama.cpp build
-  run       all 3 mmprojs x 5 images through vision_dump (GPU 0, under flock /tmp/automoe-gpu.lock); an argument
-            filters the pairs, for example `run mmproj-F16/IMG_5210`
+  run       all 3 mmprojs x 3 images through vision_dump (GPU 0, under flock /tmp/automoe-gpu.lock); an argument
+            filters the pairs, for example `run mmproj-F16/san_juan_valley`
   manifest  rewrites tools/fixtures/vision_manifest.sha256
   doc       rewrites the generated part of docs/reference/qwen4-35b-a3b-vision.md
 Only the manifest step touches the manifest, so `run <pair>` then
@@ -19,7 +21,8 @@ prompt.txt, manifest.txt and run.txt (format in tools/fixtures/README.md).
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_MODEL_DIR (the unsloth snapshot with the
 UD-Q4_K_XL weights, the engram and the BF16/F16 mmprojs), AUTOMOE_TEST_VISION_Q8_MMPROJ (the nokeepai Unbound Q8_0
 mmproj), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the pinned commit, built in build/ with libmtmd).
-The five images are never copied into the repository: they are read by file name from AUTOMOE_TEST_VISION_IMAGES.
+The images are public domain or CC0 (sources and licences in tools/fixtures/README.md); the repository holds their
+URLs and hashes, not the files: `fetch` downloads them and the other steps read them from AUTOMOE_TEST_VISION_IMAGES.
 """
 import hashlib
 import os
@@ -27,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -55,14 +59,24 @@ MMPROJS = [
     ('mmproj-Q8_0', Path(os.environ.get(Q8_ENV, '/nonexistent'))),
 ]
 
-# The reference images, by file name under AUTOMOE_TEST_VISION_IMAGES; the image tokens they must produce.
+# The reference images: stem, file name under AUTOMOE_TEST_VISION_IMAGES, the image tokens it must produce, the
+# Wikimedia Commons original it is downloaded from, and its SHA-256. Licences and authors: tools/fixtures/README.md.
 IMAGES = [
-    ('IMG_5210', 'IMG_5210.JPG', 4056),
-    ('square_avatar', 'square_avatar.png', 484),
-    ('IMG_2986', 'IMG_2986.JPG', 4056),
-    ('Screenshot_20260403_005959', 'Screenshot_20260403_005959.png', 160),
-    ('Screenshot_20251224_010306', 'Screenshot_20251224_010306.png', 2016),
+    # 4288x2848 progressive RGB JPEG: hits the max-pixel clamp
+    ('san_juan_valley', 'san_juan_valley.jpg', 4056,
+     'https://upload.wikimedia.org/wikipedia/commons/5/5a/San_Juan_Valley.jpg',
+     '9f0f4043dc944bdb2a32dd6bc86894516ecbe1339b9d21c4568c2f91b199c9fe'),
+    # 1130x700 RGBA PNG chart with readable text
+    ('tornado_count_2019', 'tornado_count_2019.png', 770,
+     'https://upload.wikimedia.org/wikipedia/commons/b/b7/2019_Tornado_count.png',
+     '146145ef8cb765da99d98135ffa233f14699fe9916beec1d536f78ed51b41d94'),
+    # 768x619 greyscale JPEG photo
+    ('kinsey_mess_hall', 'kinsey_mess_hall.jpg', 456,
+     'https://upload.wikimedia.org/wikipedia/commons/d/d5/'
+     'Mess_hall_crew%2C_Turvey_Brothers_Logging_Company%2C_Tenino%2C_ca_1930_%28KINSEY_706%29.jpg',
+     'a0284df30c7f26b85703b5f3dd26f566baf22e5d750f5f6850cc159e6a7ebf9b'),
 ]
+USER_AGENT = 'automoe-fixtures/1.0'
 
 # one GPU, routed experts in RAM: the vision tower runs on the GPU, the text model only does the first step
 MODEL_ARGS = ['-m', str(MODEL), '--ple', str(ENGRAM), '-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off',
@@ -85,13 +99,32 @@ def run(cmd, env=None, **kw):
 def pairs(filters):
     out = []
     for mmproj, mmproj_path in MMPROJS:
-        for image, image_file, tokens in IMAGES:
+        for image, image_file, tokens, _url, _sha in IMAGES:
             image_path = vision_images() / image_file
             key = f'{mmproj}/{image}'
             if filters and not any(f in key for f in filters):
                 continue
             out.append((key, mmproj, mmproj_path, image, image_path, tokens))
     return out
+
+
+def step_fetch(_filters):
+    root = vision_images()
+    root.mkdir(parents=True, exist_ok=True)
+    for _image, image_file, _tokens, url, digest in IMAGES:
+        path = root / image_file
+        if not path.is_file():
+            log(f'downloading {url}')
+            req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                data = r.read()
+            tmp = path.with_name(path.name + '.tmp')
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        got = sha256(path)
+        if got != digest:
+            sys.exit(f'{path}: SHA-256 {got}, expected {digest} (delete it to download it again)')
+        log(f'{image_file}: SHA-256 ok')
 
 
 def step_build(_filters):
@@ -154,7 +187,7 @@ def step_doc(_filters):
     run([sys.executable, '-I', REPO / 'tools' / 'vision_inventory.py', *[p for _, p in MMPROJS]])
 
 
-STEPS = ['build', 'run', 'manifest', 'doc']
+STEPS = ['fetch', 'build', 'run', 'manifest', 'doc']
 
 
 def main():
@@ -164,7 +197,8 @@ def main():
     if not steps:
         steps = STEPS
     for s in steps:
-        {'build': step_build, 'run': step_run, 'manifest': step_manifest, 'doc': step_doc}[s](filters)
+        {'fetch': step_fetch, 'build': step_build, 'run': step_run, 'manifest': step_manifest,
+         'doc': step_doc}[s](filters)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,8 @@ Steps:
   corpus [part ...]  download the sources, assemble the text and tokenize it into corpus/<part>.ids
                      (chat needs `generate` first); parts: wiki code text chat long
   generate           BF16 answers the prompts in prompts/*.json through llama-server (both GPUs, under the lock)
+  vision-generate    writes the vision prompt files from vision_prompts.json, then BF16 answers them (greedy)
+  vision-corpus      assembles corpus/vision.json from the answered vision prompt files
   kcheck             the K validation of step 2: full-logit KLD against the top-K bound for several K
   record [part ...]  the BF16 reference, unfused, into ref/<part>.{txt,bin} (both GPUs, under the lock)
   score RUN [part ...]
@@ -19,7 +21,9 @@ Every step skips what is already done (a finished part, a finished transcript), 
 left off. Delete an output to redo it.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory).
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory); for the vision
+part also AUTOMOE_TEST_VISION_IMAGES (the images, see tools/fixtures/vision_fixtures.py fetch) and
+AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
 import concurrent.futures
 import fcntl
@@ -35,7 +39,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'kld'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, llama_cpp, model_dir  # noqa: E402
+from dev_env import data_root, llama_cpp, model_dir, vision_images  # noqa: E402
 
 DATA = data_root()
 LLAMA = llama_cpp()
@@ -80,8 +84,10 @@ RUNS = {
     'q4-fused-repeat': (Q4_ARGS, {}),  # run-to-run spread
 }
 
-# Vision part: the 20 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
-# The prompt files name the private reference images and describe them, so they live in the data root, not here.
+# Vision part: the 12 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
+# The questions are in vision_prompts.json; the prompt files built from them hold the absolute image path and the
+# BF16 answer, so they live in the data root.
+VISION_QUESTIONS = HERE / 'vision_prompts.json'
 VISION_PROMPTS = OUT / 'vision-prompts'
 # -fitt 3000: default -fit's 1 GiB margin is smaller than the tower's graph for a 4056-row image, which then fails
 # to allocate on GPU 0; -ub 1024 keeps that graph and the text ubatch buffers small.
@@ -362,11 +368,36 @@ def tool(mode, opts, args, env, logfile):
 
 # ------------------------------------------------------------------------------------------------- vision
 
+def write_vision_prompts():
+    """vision-prompts/vision-<image>-<kind>.json for each question of vision_prompts.json whose file is missing: the
+    label, the image path and SHA-256 and the OpenAI request; `kld generate` adds the prompt, its ids and the answer."""
+    sys.path.insert(0, str(REPO / 'tools' / 'fixtures'))
+    from vision_fixtures import IMAGES  # noqa: E402
+    images = {stem: (vision_images() / file, digest) for stem, file, _tokens, _url, digest in IMAGES}
+    VISION_PROMPTS.mkdir(parents=True, exist_ok=True)
+    for q in json.loads(VISION_QUESTIONS.read_text(encoding='utf-8')):
+        path = VISION_PROMPTS / f'vision-{q["image"]}-{q["kind"]}.json'
+        if path.exists():
+            continue
+        image, digest = images[q['image']]
+        if not image.is_file() or sha256(image) != digest:
+            sys.exit(f'{image} is missing or differs: run tools/fixtures/vision_fixtures.py fetch')
+        entry = {'label': f'vision.{q["image"]}.{q["kind"]}', 'image': str(image), 'image_sha256': digest,
+                 'question': q['question'],
+                 'messages': [{'role': 'user', 'content': [
+                     {'type': 'image_url', 'image_url': {'url': f'file://{image}'}},
+                     {'type': 'text', 'text': q['question']}]}],
+                 'chat_template_kwargs': {'enable_thinking': False}}
+        write_atomic(path, (json.dumps(entry, ensure_ascii=False, indent=1) + '\n').encode())
+        log(f'vision prompt {path.name}')
+
+
 def step_vision_generate():
-    """The BF16 answers of the 20 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
+    """The BF16 answers of the 12 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
     mmproj = VISION_MMPROJS['bf16']
     if not mmproj.is_file():
         sys.exit(f'{mmproj} is missing')
+    write_vision_prompts()
     tool('generate', ['--vision-corpus', VISION_PROMPTS, '--mmproj', mmproj, '--max-tokens', '256'],
          VISION_ARGS, {}, OUT / 'vision-generate.log')
 
@@ -382,6 +413,8 @@ def step_vision_corpus():
     write_atomic(CORPUS / 'vision.json', (json.dumps(entries, ensure_ascii=False, indent=1) + '\n').encode())
     n = sum(len(e['prompt_ids']) + len(e['answer_ids']) for e in entries)
     log(f'corpus vision: {len(entries)} prompts, {n} tokens')
+
+
 def step_record(*parts):
     ref = OUT / 'ref'
     ref.mkdir(parents=True, exist_ok=True)

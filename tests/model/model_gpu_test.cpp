@@ -514,7 +514,7 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
     CHECK(q.dense_bytes() >= text_bytes + v->vram_bytes()); // the projector's weights and its workspace
 }
 
-TEST_CASE("two large images encode independently through the tower's shared staging buffer") {
+TEST_CASE("two images encode independently through the tower's shared staging buffer") {
     const std::optional<std::vector<std::string>> paths = am::test::reference_paths();
     if (!paths) {
         am::test::skip("AUTOMOE_TEST_MODEL_DIR is not set");
@@ -534,30 +534,32 @@ TEST_CASE("two large images encode independently through the tower's shared stag
     REQUIRE(v != nullptr);
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
 
-    // Two different 4,056-token images: the tower's one pinned staging buffer must not carry image 0's pixels into
-    // image 1's encode, and each paired result must equal the image's solo encode bit for bit.
-    const auto preprocess_fixture = [&](const char* stem) {
+    // Two different images, 4,056 and 770 tokens: the tower's one pinned staging buffer must not carry image 0's
+    // pixels into image 1's encode, and each paired result must equal the image's solo encode bit for bit.
+    const auto preprocess_fixture = [&](const char* stem, int64_t tokens) {
         const std::filesystem::path dir = *root / stem;
         const std::filesystem::path source = manifest_value(dir, "image");
         REQUIRE_MESSAGE(std::filesystem::exists(source), "source image not found: ", source.string());
         am::vision::Image decoded = must(am::vision::load(read_file_bytes(source)));
         am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
-        CHECK(prepared.image_tokens() == 4056);
+        CHECK(prepared.image_tokens() == tokens);
         return prepared;
     };
-    const am::vision::Preprocessed a = preprocess_fixture("IMG_5210");
-    const am::vision::Preprocessed b = preprocess_fixture("IMG_2986");
-    const size_t bytes = size_t(a.image_tokens()) * size_t(q.config().n_embd) * sizeof(float);
-    am::gpu::DeviceBuffer solo_a = must(am::gpu::DeviceBuffer::create(0, bytes));
-    am::gpu::DeviceBuffer solo_b = must(am::gpu::DeviceBuffer::create(0, bytes));
-    am::gpu::DeviceBuffer pair_a = must(am::gpu::DeviceBuffer::create(0, bytes));
-    am::gpu::DeviceBuffer pair_b = must(am::gpu::DeviceBuffer::create(0, bytes));
+    const am::vision::Preprocessed a = preprocess_fixture("san_juan_valley", 4056);
+    const am::vision::Preprocessed b = preprocess_fixture("tornado_count_2019", 770);
+    const size_t row_bytes = size_t(q.config().n_embd) * sizeof(float);
+    const size_t bytes_a = size_t(a.image_tokens()) * row_bytes;
+    const size_t bytes_b = size_t(b.image_tokens()) * row_bytes;
+    am::gpu::DeviceBuffer solo_a = must(am::gpu::DeviceBuffer::create(0, bytes_a));
+    am::gpu::DeviceBuffer solo_b = must(am::gpu::DeviceBuffer::create(0, bytes_b));
+    am::gpu::DeviceBuffer pair_a = must(am::gpu::DeviceBuffer::create(0, bytes_a));
+    am::gpu::DeviceBuffer pair_b = must(am::gpu::DeviceBuffer::create(0, bytes_b));
     must(q.encode_image_copy(a, static_cast<float*>(solo_a.data()), stream.get()));
     must(q.encode_image_copy(b, static_cast<float*>(solo_b.data()), stream.get()));
     must(q.encode_image_copy(a, static_cast<float*>(pair_a.data()), stream.get()));
     must(q.encode_image_copy(b, static_cast<float*>(pair_b.data()), stream.get()));
-    CHECK(read_device(solo_a.data(), bytes, stream) == read_device(pair_a.data(), bytes, stream));
-    CHECK(read_device(solo_b.data(), bytes, stream) == read_device(pair_b.data(), bytes, stream));
+    CHECK(read_device(solo_a.data(), bytes_a, stream) == read_device(pair_a.data(), bytes_a, stream));
+    CHECK(read_device(solo_b.data(), bytes_b, stream) == read_device(pair_b.data(), bytes_b, stream));
 }
 
 TEST_CASE("a prefill chunk that starts inside an image copies only its subrange") {

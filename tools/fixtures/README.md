@@ -91,8 +91,8 @@ The template's switches (`enable_thinking`, `reasoning_effort`) are set through 
 ## Vision fixtures: `vision/`
 
 Reference data for the Qwen4-35B-A3B vision tower from the same pinned llama.cpp, whose mtmd library
-does the preprocessing and the tower. Three projectors (`mmproj-BF16`, `mmproj-F16`, `mmproj-Q8_0`) x five user
-images: 15 directories under `$AUTOMOE_TEST_DATA/vision/<mmproj>/<image>/`. `docs/reference/qwen4-35b-a3b-vision.md`
+does the preprocessing and the tower. Three projectors (`mmproj-BF16`, `mmproj-F16`, `mmproj-Q8_0`) x three open
+images: 9 directories under `$AUTOMOE_TEST_DATA/vision/<mmproj>/<image>/`. `docs/reference/qwen4-35b-a3b-vision.md`
 has the projector inventory, the image -> target size -> token table, the activation names and the implementation
 notes; `tools/fixtures/vision_manifest.sha256` has the hashes.
 
@@ -102,12 +102,28 @@ marker still in place), `manifest.txt` (image hash, source/target size, grid, to
 `run.txt` (exact command). The default tensors are `inp_raw`, `patch_bias`, `inp_pos_emb`, `layer_out-0..26`,
 `norm_b-27`, `ffn_up_b`, `ffn_down`, `image_embd` and `result_output`; `--names REGEX` dumps more graph nodes.
 
+### Images
+
+Wikimedia Commons originals, downloaded by `vision_fixtures.py fetch` into `$AUTOMOE_TEST_VISION_IMAGES` under the
+file names below and checked against the SHA-256 (also in `IMAGES` in `vision_fixtures.py`). The files are not in
+the repository. Fetched on 2026-12-16.
+
+| stem / file | what it covers | pixels, format | source | author | licence | SHA-256 |
+|---|---|---|---|---|---|---|
+| `san_juan_valley` / `.jpg` | a landscape photo over the max-pixel clamp: 2496x1664 target, 78x52 grid, 4,056 tokens | 4288x2848 progressive RGB JPEG | [File:San_Juan_Valley.jpg](https://commons.wikimedia.org/wiki/File:San_Juan_Valley.jpg) | Wilfredo Rodríguez (Wilfredor), own work | CC0 1.0 | `9f0f4043dc944bdb2a32dd6bc86894516ecbe1339b9d21c4568c2f91b199c9fe` |
+| `tornado_count_2019` / `.png` | a chart with readable text, 1.61:1: 1120x704, 35x22, 770 tokens | 1130x700 RGBA PNG | [File:2019_Tornado_count.png](https://commons.wikimedia.org/wiki/File:2019_Tornado_count.png) | NOAA Storm Prediction Center | public domain (PD-USGov-NOAA) | `146145ef8cb765da99d98135ffa233f14699fe9916beec1d536f78ed51b41d94` |
+| `kinsey_mess_hall` / `.jpg` | a small, near-square photo: 768x608, 24x19, 456 tokens | 768x619 greyscale JPEG | [File:Mess hall crew, Turvey Brothers Logging Company, Tenino, ca 1930 (KINSEY 706).jpg](https://commons.wikimedia.org/wiki/File:Mess_hall_crew,_Turvey_Brothers_Logging_Company,_Tenino,_ca_1930_(KINSEY_706).jpg) | Clark Kinsey, ca. 1930 (University of Washington Libraries) | public domain (PD-US-expired) | `a0284df30c7f26b85703b5f3dd26f566baf22e5d750f5f6850cc159e6a7ebf9b` |
+
 ### Regenerating
 
 ```
-python3 -I tools/fixtures/vision_fixtures.py              # build, run all 15, manifest, doc
-python3 -I tools/fixtures/vision_fixtures.py run mmproj-F16/IMG_5210
+python3 -I tools/fixtures/vision_fixtures.py              # fetch, build, run all 9, manifest, doc
+python3 -I tools/fixtures/vision_fixtures.py fetch        # only download and check the images
+python3 -I tools/fixtures/vision_fixtures.py run mmproj-F16/san_juan_valley
 ```
+
+- `fetch` downloads each missing image with a generic User-Agent and checks every image's SHA-256; a mismatch
+  stops it (delete the file to download it again).
 
 - `build` compiles `vision_dump.cpp` into `build/fixtures/` (git-ignored). It links the llama.cpp build's
   `libmtmd.so`, `libllama-common.so`, `libllama.so` and `libggml*.so`; the pinned build already has them
@@ -117,8 +133,8 @@ python3 -I tools/fixtures/vision_fixtures.py run mmproj-F16/IMG_5210
 - `manifest` rewrites `vision_manifest.sha256`; check with
   `cd $AUTOMOE_TEST_DATA && sha256sum -c --ignore-missing <repo>/tools/fixtures/vision_manifest.sha256`.
 - `doc` rewrites the generated part of `docs/reference/qwen4-35b-a3b-vision.md` (`tools/vision_inventory.py`).
-- Environment: `AUTOMOE_TEST_VISION_Q8_MMPROJ` points at the nokeepai Q8_0 projector (see `.env.example`). The five
-  image paths are the user's, fixed in `vision_fixtures.py`; they are never copied into the repository.
+- Environment: `AUTOMOE_TEST_VISION_Q8_MMPROJ` points at the nokeepai Q8_0 projector and
+  `AUTOMOE_TEST_VISION_IMAGES` at the image directory (see `.env.example`).
 
 ## DFlash2 fixtures: `dflash/`
 

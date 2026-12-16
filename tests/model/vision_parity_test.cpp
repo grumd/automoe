@@ -1,4 +1,4 @@
-// The assembled vision tower against llama.cpp's per-tensor dumps for the 5 reference images and
+// The assembled vision tower against llama.cpp's per-tensor dumps for the 3 reference images and
 // the 3 mmproj quants: the patch embed, the position add, every block output, the post LayerNorm, the merger and the
 // final embeddings, plus a determinism check and the encode time. GPU + parity tiers.
 #include "../gpu/gpu_test.h"
@@ -45,18 +45,17 @@ struct Projector {
 };
 
 constexpr std::array<Projector, 3> kProjectors{{
-    {"BF16", "mmproj-BF16", nullptr, 1.3e-3},
-    {"F16", "mmproj-F16", nullptr, 1.3e-3},
-    {"Q8_0", "mmproj-Q8_0", "AUTOMOE_TEST_VISION_Q8_MMPROJ", 1.3e-3},
+    {"BF16", "mmproj-BF16", nullptr, 1.4e-3},
+    {"F16", "mmproj-F16", nullptr, 1.4e-3},
+    {"Q8_0", "mmproj-Q8_0", "AUTOMOE_TEST_VISION_Q8_MMPROJ", 1.4e-3},
 }};
 
 // The patch conv follows the reference's F16 path: F16 im2col columns, the two F32 kernels packed to F16, one
 // F16 GEMM per temporal conv with f16 accumulation (CUBLAS_COMPUTE_16F), the two results summed and the bias added in
 // f32. llama.cpp's accumulation order inside cuBLAS cannot be reproduced, so the patch stage is that path's
-// arithmetic class rather than bit-exact; measured 9.5e-4 at patch_bias / inp_pos_emb (was 9.33e-4 with the old
-// single F32 matmul over the F32-folded kernels), and the 27 blocks amplify it to the envelope below. The improvement
-// is in the *tower*: BF16 image embeddings went from 1.27e-2..3.14e-2 to 0.91e-2..1.41e-2, because the reference's
-// patch inputs and kernels are now rounded the way the reference rounds them.
+// arithmetic class rather than bit-exact; measured 1.05e-3 at patch_bias / inp_pos_emb (tornado_count_2019, the same
+// on all three projectors), and the 27 blocks amplify it to the envelope below. Rounding the patch inputs and kernels
+// the way the reference does is what keeps the BF16 image embeddings at 0.83e-2..1.18e-2.
 //
 // The attention is llama.cpp's own fattn-mma-f16, bit-identical to the dumps' kqv_out. What remains in
 // this envelope is not attention but the accumulation class of the rest:
@@ -64,21 +63,20 @@ constexpr std::array<Projector, 3> kProjectors{{
 //   oracle); ours accumulate in fp32. The Q8_0 projector's 1152-wide matmuls are int8 MMQ in the reference, which
 //   quantizes its activations to q8_1, while our loader runs those weights as F16. BF16 matches ours (bf16 inputs,
 //   f32 accumulate), so its rows are the patch seed alone.
-// The patch bound is the measured 9.5e-4 + 30%. The block, post-LN and merger stages and the final embeddings use the
-// worst measured value per image and projector plus 30%, from the measured tables; they still catch structural
-// errors by 10-100x. kernels_oracle is where the ops themselves are checked against ggml.
+// The patch bound is the measured 1.05e-3 + 30%. The block, post-LN and merger stages and the final embeddings use the
+// worst measured value per image and projector plus 30%, rounded up to two digits (the per-image `downstream` and
+// `image_embd` values this test prints); they still catch structural errors by 10-100x. kernels_oracle is where the
+// ops themselves are checked against ggml.
 struct ImageBound {
     const char* stem;
     std::array<double, 3> downstream; // blocks, post-LN and merger; BF16, F16, Q8_0
     std::array<double, 3> final;      // image_embd; BF16, F16, Q8_0
 };
 
-constexpr std::array<ImageBound, 5> kImages{{
-    {"IMG_5210", {1.5e-2, 6.8e-2, 1.3e-1}, {1.2e-2, 4.3e-2, 6.0e-2}},
-    {"square_avatar", {2.9e-2, 2.9e-2, 6.3e-2}, {1.8e-2, 2.5e-2, 4.8e-2}},
-    {"IMG_2986", {1.6e-2, 5.1e-2, 7.8e-2}, {1.3e-2, 3.5e-2, 5.6e-2}},
-    {"Screenshot_20260403_005959", {2.7e-2, 2.1e-2, 5.5e-2}, {1.9e-2, 1.4e-2, 5.5e-2}},
-    {"Screenshot_20251224_010306", {1.4e-2, 5.1e-2, 6.8e-2}, {1.2e-2, 3.7e-2, 5.8e-2}},
+constexpr std::array<ImageBound, 3> kImages{{
+    {"san_juan_valley", {1.2e-2, 4.5e-2, 6.0e-2}, {1.1e-2, 2.8e-2, 5.1e-2}},
+    {"tornado_count_2019", {2.9e-2, 3.2e-2, 5.2e-2}, {1.6e-2, 2.0e-2, 3.3e-2}},
+    {"kinsey_mess_hall", {1.8e-2, 2.2e-2, 4.7e-2}, {1.6e-2, 1.7e-2, 4.3e-2}},
 }};
 
 struct Metrics {
@@ -158,7 +156,7 @@ struct Capture {
 
 } // namespace
 
-TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmprojs") {
+TEST_CASE("the vision tower matches llama.cpp per tensor for 3 images x 3 mmprojs") {
     must(am::kernels::init());
     must(am::kernels::arch_init());
     const auto root = am::test::data_dir("vision");
@@ -173,7 +171,7 @@ TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmproj
     }
     const Stream stream = must(Stream::create(0));
 
-    // Preprocess the five images once: the fixture manifest names the source file and the exact grid and target.
+    // Preprocess the three images once: the fixture manifest names the source file and the exact grid and target.
     struct ImageCase {
         const char* stem;
         std::array<double, 3> downstream;
@@ -291,6 +289,7 @@ TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmproj
             Metrics first_m; // layer_out-0: one block's worth of the reference noise, before it compounds
             std::string image_worst;
             double image_worst_rel = 0.0;
+            double image_downstream = 0.0; // the worst non-final stage, what the downstream bound is set from
             double image_worst_max_abs = 0.0;
             for (const Stage& stage : stages) {
                 const std::vector<float> want = dump.read_f32(stage.name);
@@ -315,9 +314,12 @@ TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmproj
                         worst_final_where = std::format("{} {}", image.stem, stage.name);
                     }
                     worst_final_max_abs = std::max(worst_final_max_abs, m.max_abs);
-                } else if (m.rel_rms > worst_downstream) {
-                    worst_downstream = m.rel_rms;
-                    worst_downstream_where = std::format("{} {}", image.stem, stage.name);
+                } else {
+                    image_downstream = std::max(image_downstream, m.rel_rms);
+                    if (m.rel_rms > worst_downstream) {
+                        worst_downstream = m.rel_rms;
+                        worst_downstream_where = std::format("{} {}", image.stem, stage.name);
+                    }
                 }
                 if (m.rel_rms > image_worst_rel) {
                     image_worst_rel = m.rel_rms;
@@ -339,9 +341,10 @@ TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmproj
                 std::memcmp(got_again.data(), got_embd.data(), got_embd.size() * sizeof(float)) == 0;
             CHECK_MESSAGE(identical, projector.name, "/", image.stem, ": the second encode differs");
             MESSAGE(std::format("{}/{}: {} image tokens, layer_out-0 {:.3e}, worst {} rel-rms {:.3e} max-abs {:.3e}, "
-                                "image_embd rel-rms {:.3e} max-abs {:.3e}, {:.1f} ms",
+                                "downstream {:.3e}, image_embd rel-rms {:.3e} max-abs {:.3e}, {:.1f} ms",
                                 projector.name, image.stem, tokens, first_m.rel_rms, image_worst, image_worst_rel,
-                                image_worst_max_abs, final_m.rel_rms, final_m.max_abs, stop.elapsed_ms_since(start)));
+                                image_worst_max_abs, image_downstream, final_m.rel_rms, final_m.max_abs,
+                                stop.elapsed_ms_since(start)));
         }
 
         MESSAGE(std::format("{}: worst patch {:.3e} ({}), worst downstream {:.3e} ({}), worst image_embd {:.3e} "

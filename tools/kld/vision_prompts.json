@@ -1,0 +1,14 @@
+[
+ {"image": "san_juan_valley", "kind": "describe", "question": "Describe this image in detail."},
+ {"image": "san_juan_valley", "kind": "count", "question": "How many palm trees can you see in this photo? Say roughly where each one is."},
+ {"image": "san_juan_valley", "kind": "spatial", "question": "Where is the dirt road relative to the tallest palm tree, and what lies in the background behind them?"},
+ {"image": "san_juan_valley", "kind": "reason", "question": "Based on the vegetation and the sky, what kind of climate does this place most likely have? Explain briefly."},
+ {"image": "tornado_count_2019", "kind": "describe", "question": "Describe this chart: what does it show, and what do its axes and lines represent?"},
+ {"image": "tornado_count_2019", "kind": "count", "question": "Read the legend: list each line with the count it gives through May 28."},
+ {"image": "tornado_count_2019", "kind": "spatial", "question": "Where on the chart is the NOAA logo, and which line ends highest at the right edge?"},
+ {"image": "tornado_count_2019", "kind": "reason", "question": "Was 2019 an above-average tornado year through May 28? Use the numbers in the chart to explain."},
+ {"image": "kinsey_mess_hall", "kind": "describe", "question": "Describe this photograph in detail."},
+ {"image": "kinsey_mess_hall", "kind": "count", "question": "How many people are in this photo, and how many animals? Name the animals."},
+ {"image": "kinsey_mess_hall", "kind": "spatial", "question": "Where is the dog lying relative to the group of people, and what is the woman on the left sitting on?"},
+ {"image": "kinsey_mess_hall", "kind": "reason", "question": "Roughly when was this photo taken, and what kind of workplace is it? Say which clues you used."}
+]

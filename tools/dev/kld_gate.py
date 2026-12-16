@@ -31,40 +31,34 @@ AUTOMOE_TEST_LLAMA_CPP = {
     "chat": (0.049623, 92667),
     "long": (0.129854, 262142),
 }
-# Vision: llama.cpp on UD-Q4_K_XL + the engram PLE + each mmproj, mean KLD and n on the same 20
-# prompts. Filled from tools/kld/kld.py table q4-vision-*; the mmproj basename selects the row.
+# Vision: llama.cpp on UD-Q4_K_XL + the engram PLE + each mmproj, mean KLD and n on the same 12
+# prompts (3 open images x 4 questions). Filled from tools/kld/kld.py table q4-vision-*; the mmproj basename selects the row.
 VISION_LLAMA_CPP = {
     "mmproj-BF16.gguf": {
         "run": "q4-vision-bf16",
-        "all": (0.044507490, 2140),
+        "all": (0.042106603, 2330),
         "images": {
-            "IMG_2986": (0.039540055, 606),
-            "IMG_5210": (0.054514712, 512),
-            "Screenshot_20251224_010306": (0.046813434, 288),
-            "Screenshot_20260403_005959": (0.039289291, 481),
-            "square_avatar": (0.043449821, 253),
+            "kinsey_mess_hall": (0.056951612, 690),
+            "san_juan_valley": (0.048013623, 800),
+            "tornado_count_2019": (0.024286755, 840),
         },
     },
     "mmproj-F16.gguf": {
         "run": "q4-vision-f16",
-        "all": (0.051770227, 2140),
+        "all": (0.039944706, 2330),
         "images": {
-            "IMG_2986": (0.045392622, 606),
-            "IMG_5210": (0.060217012, 512),
-            "Screenshot_20251224_010306": (0.053566811, 288),
-            "Screenshot_20260403_005959": (0.052661104, 481),
-            "square_avatar": (0.046213495, 253),
+            "kinsey_mess_hall": (0.055283334, 690),
+            "san_juan_valley": (0.043485510, 800),
+            "tornado_count_2019": (0.023972926, 840),
         },
     },
     "mmproj-Q8_0.gguf": {
         "run": "q4-vision-q8_0",
-        "all": (0.051570614, 2140),
+        "all": (0.046231274, 2330),
         "images": {
-            "IMG_2986": (0.046407172, 606),
-            "IMG_5210": (0.059322568, 512),
-            "Screenshot_20251224_010306": (0.053766460, 288),
-            "Screenshot_20260403_005959": (0.047143516, 481),
-            "square_avatar": (0.054167751, 253),
+            "kinsey_mess_hall": (0.062104054, 690),
+            "san_juan_valley": (0.052418916, 800),
+            "tornado_count_2019": (0.027299926, 840),
         },
     },
 }
