@@ -24,7 +24,8 @@ void Engine::Impl::spec_on_finish(Sequence& s) {
     s.draft_slot = -1;
 }
 
-Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> window, double& out_ms) {
+Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> window,
+                                          const std::function<void(int)>& on_accepted, double& out_ms) {
     const int W = int(window.size()) + 1;
     step_tokens.clear();
     step_tokens.push_back(s.tokens[size_t(s.n_done)]);
@@ -124,6 +125,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     AM_CHECK(ple_io);
 
     const int L = std::clamp(spec_n_acc_host[0], 1, W);
+    on_accepted(L);
     if (ranks.size() == 2 && ranks[1].states && ranks[1].verify_scratch) {
         Rank& r1 = ranks[1];
         gpu::set_device(r1.device);
@@ -212,16 +214,32 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         finish(s, FinishReason::Length);
         return;
     }
+    const int64_t C = s.n_done;
+    const int64_t verify_pos = s.next_pos; // position of the window's first token, cell C
+    TargetStep step{.kind = TargetStep::Kind::Accepted,
+                    .seq = s.draft_slot,
+                    .state_slot = s.slot,
+                    .cell = C,
+                    .pos = verify_pos,
+                    .n_tokens = W,
+                    .drafts = window,
+                    .source = round.source,
+                    .tokens = s.tokens,
+                    .rts = rts};
     double verify_ms = 0.0;
-    auto res = run_verify_step(s, window, verify_ms);
+    auto res = run_verify_step(
+        s, window,
+        [&](int accepted) {
+            step.n_accepted = accepted;
+            drafts.after_step(step);
+        },
+        verify_ms);
     if (!res) {
         log_error("engine: verify step failed: {}", res.error().message);
         finish(s, FinishReason::Error, res.error().message);
         return;
     }
     const int L = res.value();
-    const int64_t C = s.n_done;
-    const int64_t verify_pos = s.next_pos; // position of the window's first token, cell C
     s.n_done += L;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
     // Roll back any excess tail KV pages allocated for rejected draft positions.
@@ -230,18 +248,9 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         release_kv_page(s.pages.back());
         s.pages.pop_back();
     }
-    drafts.after_step({.kind = TargetStep::Kind::Verify,
-                       .seq = s.draft_slot,
-                       .state_slot = s.slot,
-                       .cell = C,
-                       .pos = verify_pos,
-                       .n_tokens = W,
-                       .n_accepted = L,
-                       .drafts = window,
-                       .source = round.source,
-                       .tokens = s.tokens,
-                       .kv_pages = s.pages,
-                       .rts = rts});
+    step.kind = TargetStep::Kind::Verify;
+    step.kv_pages = s.pages;
+    drafts.after_step(step);
     note_decode(s, L, drafts.end_round(round, W, L, verify_ms, s.spec_stats));
 
     for (int j = 0; j < L && !s.done; ++j)

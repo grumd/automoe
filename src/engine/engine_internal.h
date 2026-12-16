@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <format>
 #include <map>
 #include <memory>
@@ -667,7 +668,9 @@ struct Engine::Impl {
     void spec_on_admit(engine_detail::Sequence& s, int cached_tokens);
     void spec_on_finish(engine_detail::Sequence& s);
     // `window` (the drafts) and their candidate rows are already in the verify staging (draft_staging()).
-    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> window, double& out_ms);
+    // `on_accepted(L)` runs once L is read, before the other ranks commit.
+    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> window,
+                                const std::function<void(int)>& on_accepted, double& out_ms);
     void spec_decode_single(engine_detail::Sequence& s);
 
     // memory_planner.cpp

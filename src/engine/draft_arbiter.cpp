@@ -17,6 +17,8 @@ const char* step_name(TargetStep::Kind kind) {
         return "prefill";
     case TargetStep::Kind::Decode:
         return "decode";
+    case TargetStep::Kind::Accepted:
+        return "accepted verify";
     case TargetStep::Kind::Verify:
         return "verify";
     }

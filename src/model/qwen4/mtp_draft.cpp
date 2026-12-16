@@ -134,6 +134,8 @@ Status MtpDraft::on_target_step(const TargetStep& step) {
             after_decode(step.seq, step.rts);
         }
         return {};
+    case TargetStep::Kind::Accepted:
+        return {}; // the replay reads the committed target
     case TargetStep::Kind::Verify:
         return after_verify(step.seq, step.n_accepted, step.cell, step.pos, step.tokens, step.drafts,
                             /*replay=*/step.source != this, step.kv_pages, step.state_slot, step.rts);

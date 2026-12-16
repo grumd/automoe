@@ -66,9 +66,11 @@ struct WarmInputs {
     std::span<const int32_t> kv_pages = {}; // mapped warm-up pages
 };
 
-// One served target step over a sequence holding a draft slot.
+// One served target step over a sequence holding a draft slot. A verify step is delivered twice: Accepted as soon as
+// L is known, while the other ranks still commit and the rejected tail pages are still mapped (work that reads only
+// rank 0's step outputs goes here, overlapping that commit), then Verify once the step is fully committed.
 struct TargetStep {
-    enum class Kind { Prefill, Decode, Verify };
+    enum class Kind { Prefill, Decode, Accepted, Verify };
     Kind kind = Kind::Decode;
     int seq = -1; // draft slot
     int state_slot = -1;
@@ -77,11 +79,11 @@ struct TargetStep {
     int n_tokens = 0;                  // chunk length, 1, or W
     int row = 0;                       // decode: this sequence's row in the step
     int batch_rows = 1;                // decode: sequences in the step
-    int n_accepted = 0;                // verify: committed L in [1, W]
+    int n_accepted = 0;                // accepted / verify: committed L in [1, W]
     std::span<const int32_t> drafts = {};   // verify: the window's drafts
     const Drafter* source = nullptr;   // verify: who drafted them
     std::span<const int32_t> tokens = {};   // prompt + generated so far
-    std::span<const int32_t> kv_pages = {}; // after a verify's rejected tail pages were released
+    std::span<const int32_t> kv_pages = {}; // verify: after the rejected tail pages were released
     const StepPlan* plan = nullptr;    // prefill: the chunk's plan
     std::span<const ModelRuntime> rts = {}; // per rank: no PLE wait, no verify scratch
 };
