@@ -581,12 +581,17 @@ bool gdn_wy_supported(int64_t head_dim) {
            (head_dim == 64 || head_dim == 128);
 }
 
-// Splits an fp32 value into an f16 hi/lo pair reproducing v to ~2^-22 relative (emulated fp32 on f16 tensor cores).
+// Splits an fp32 value into an f16 hi/lo pair with lo scaled up by 2^11 (2048). Since |v - hi| <= 2^-11 * |v|,
+// |(v - hi) * 2048| <= |v| <= 32768 < 65504 never overflows f16, while keeping lo in normal f16 range all the way
+// down to |v| = 2^-14 (6.1e-5) so small-magnitude states/activations retain full ~22-bit emulated-fp32 precision.
+constexpr float kWyLoScale = 2048.0f;
+constexpr float kWyInvLoScale = 1.0f / kWyLoScale;
+
 __device__ __forceinline__ void gdn_split_half(float v, __half& hi, __half& lo) {
     constexpr float kHalfMax = 65504.0f;
     const float clamped = fminf(fmaxf(v, -kHalfMax), kHalfMax);
     hi = __float2half_rn(clamped);
-    lo = __float2half_rn(clamped - __half2float(hi));
+    lo = __float2half_rn((clamped - __half2float(hi)) * kWyLoScale);
 }
 
 __device__ __forceinline__ void gdn_split_half2(float v0, float v1, __half2& hi, __half2& lo) {
@@ -597,14 +602,23 @@ __device__ __forceinline__ void gdn_split_half2(float v0, float v1, __half2& hi,
     lo = __halves2half2(l0, l1);
 }
 
-// Emulated-FP32 16x16x16 MMA using 3 f16 MMAs: (a_hi + a_lo) * (b_hi + b_lo)^T ~= a_hi*b_hi + a_hi*b_lo + a_lo*b_hi.
-__device__ __forceinline__ void gdn_mma_hilo(mma::tile<16, 16, float>& acc, const mma::tile<16, 8, __half2>& a_hi,
+// Emulated-FP32 16x16x16 MMA using 3 f16 MMAs:
+//   (a_hi + 2^-11 * a_lo) * (b_hi + 2^-11 * b_lo)^T ~= a_hi*b_hi + 2^-11 * (a_hi*b_lo + a_lo*b_hi).
+__device__ __forceinline__ void gdn_mma_hilo(mma::tile<16, 16, float>& acc_hi, mma::tile<16, 16, float>& acc_lo,
+                                             const mma::tile<16, 8, __half2>& a_hi,
                                              const mma::tile<16, 8, __half2>& a_lo,
                                              const mma::tile<16, 8, __half2>& b_hi,
                                              const mma::tile<16, 8, __half2>& b_lo) {
-    mma::mma(acc, a_hi, b_hi);
-    mma::mma(acc, a_hi, b_lo);
-    mma::mma(acc, a_lo, b_hi);
+    mma::mma(acc_hi, a_hi, b_hi);
+    mma::mma(acc_lo, a_hi, b_lo);
+    mma::mma(acc_lo, a_lo, b_hi);
+}
+
+__device__ __forceinline__ void gdn_fold_hilo(mma::tile<16, 16, float>& acc_hi,
+                                              const mma::tile<16, 16, float>& acc_lo) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+        acc_hi.x[e] = fmaf(kWyInvLoScale, acc_lo.x[e], acc_hi.x[e]);
 }
 
 // Kernel 1 (parallel over chunks x heads x seqs): computes chunk prefix sum G, lower-triangular A, 2-warp block
@@ -707,20 +721,21 @@ __global__ void __launch_bounds__(kWyThreads, 2)
     if (warp < 3) {
         const int bm = (warp == 0) ? 0 : 16;
         const int bn = (warp == 1) ? 16 : 0;
-        mma::tile<16, 16, float> acc;
+        mma::tile<16, 16, float> acc, acc_lo;
 #pragma unroll
         for (int kk = 0; kk < kDTiles; ++kk) {
             mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
             mma::load_ldmatrix(a_hi, kv_hi + bm * kDH2 + kk * 8, kDH2);
             mma::load_ldmatrix(a_lo, kv_lo + bm * kDH2 + kk * 8, kDH2);
             if (bm == bn) {
-                gdn_mma_hilo(acc, a_hi, a_lo, a_hi, a_lo);
+                gdn_mma_hilo(acc, acc_lo, a_hi, a_lo, a_hi, a_lo);
             } else {
                 mma::load_ldmatrix(b_hi, kv_hi + bn * kDH2 + kk * 8, kDH2);
                 mma::load_ldmatrix(b_lo, kv_lo + bn * kDH2 + kk * 8, kDH2);
-                gdn_mma_hilo(acc, a_hi, a_lo, b_hi, b_lo);
+                gdn_mma_hilo(acc, acc_lo, a_hi, a_lo, b_hi, b_lo);
             }
         }
+        gdn_fold_hilo(acc, acc_lo);
         const int lr0 = gid, lr1 = gid + 8;
         const int lc0 = 2 * tig, lc1 = lc0 + 1, lc2 = lc0 + 8, lc3 = lc2 + 1;
         const int r0 = bm + lr0, r1 = bm + lr1;
@@ -784,13 +799,14 @@ __global__ void __launch_bounds__(kWyThreads, 2)
 
     // 3b. Merge 16x16 -> 32x32: X_10 = A_10 * T_00, then T_10 = -T_11 * X_10 (warp 0, emulated fp32).
     if (warp == 0) {
-        mma::tile<16, 16, float> x;
+        mma::tile<16, 16, float> x, x_lo;
         mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
         mma::load_ldmatrix(a_hi, T_hi + 16 * kCH2, kCH2);
         mma::load_ldmatrix(a_lo, T_lo + 16 * kCH2, kCH2);
         mma::load_ldmatrix_trans(b_hi, T_hi, kCH2);
         mma::load_ldmatrix_trans(b_lo, T_lo, kCH2);
-        gdn_mma_hilo(x, a_hi, a_lo, b_hi, b_lo);
+        gdn_mma_hilo(x, x_lo, a_hi, a_lo, b_hi, b_lo);
+        gdn_fold_hilo(x, x_lo);
         const int c0 = 2 * tig;
         gdn_split_half2(x.x[0], x.x[1], *reinterpret_cast<__half2*>(&s_u.inv.tmp[0][gid][c0]),
                         *reinterpret_cast<__half2*>(&s_u.inv.tmp[1][gid][c0]));
@@ -802,12 +818,13 @@ __global__ void __launch_bounds__(kWyThreads, 2)
                         *reinterpret_cast<__half2*>(&s_u.inv.tmp[1][gid + 8][c0 + 8]));
         __syncwarp();
 
-        mma::tile<16, 16, float> t;
+        mma::tile<16, 16, float> t, t_lo;
         mma::load_ldmatrix(a_hi, T_hi + 16 * kCH2 + 8, kCH2);
         mma::load_ldmatrix(a_lo, T_lo + 16 * kCH2 + 8, kCH2);
         mma::load_ldmatrix_trans(b_hi, tmp_hi, kCH2);
         mma::load_ldmatrix_trans(b_lo, tmp_lo, kCH2);
-        gdn_mma_hilo(t, a_hi, a_lo, b_hi, b_lo);
+        gdn_mma_hilo(t, t_lo, a_hi, a_lo, b_hi, b_lo);
+        gdn_fold_hilo(t, t_lo);
         gdn_split_half2(-t.x[0], -t.x[1], *reinterpret_cast<__half2*>(&s_T[0][16 + gid][c0]),
                         *reinterpret_cast<__half2*>(&s_T[1][16 + gid][c0]));
         gdn_split_half2(-t.x[2], -t.x[3], *reinterpret_cast<__half2*>(&s_T[0][24 + gid][c0]),
@@ -826,8 +843,8 @@ __global__ void __launch_bounds__(kWyThreads, 2)
         const float sc = s_beta[r] * s_exp_G[r];
         const float2 kh = __half22float2(kv_hi[r * kDH2 + h2]);
         const float2 kl = __half22float2(kv_lo[r * kDH2 + h2]);
-        gdn_split_half2((kh.x + kl.x) * sc, (kh.y + kl.y) * sc, reinterpret_cast<__half2*>(s_kv[0][r])[h2],
-                        reinterpret_cast<__half2*>(s_kv[1][r])[h2]);
+        gdn_split_half2(fmaf(kWyInvLoScale, kl.x, kh.x) * sc, fmaf(kWyInvLoScale, kl.y, kh.y) * sc,
+                        reinterpret_cast<__half2*>(s_kv[0][r])[h2], reinterpret_cast<__half2*>(s_kv[1][r])[h2]);
     }
     __syncthreads();
 
@@ -844,14 +861,16 @@ __global__ void __launch_bounds__(kWyThreads, 2)
             mma::tile<16, 16, float> acc[2];
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
+                mma::tile<16, 16, float> acc_lo;
                 for (int kk = 0; kk <= mb; ++kk) {
                     mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
                     mma::load_ldmatrix(a_hi, T_hi + m0 * kCH2 + kk * 8, kCH2);
                     mma::load_ldmatrix(a_lo, T_lo + m0 * kCH2 + kk * 8, kCH2);
                     mma::load_ldmatrix_trans(b_hi, kv_hi + (kk * 16) * kDH2 + (d0 / 2) + nt * 8, kDH2);
                     mma::load_ldmatrix_trans(b_lo, kv_lo + (kk * 16) * kDH2 + (d0 / 2) + nt * 8, kDH2);
-                    gdn_mma_hilo(acc[nt], a_hi, a_lo, b_hi, b_lo);
+                    gdn_mma_hilo(acc[nt], acc_lo, a_hi, a_lo, b_hi, b_lo);
                 }
+                gdn_fold_hilo(acc[nt], acc_lo);
             }
             const bool v0 = (m0 + gid) < n;
             const bool v1 = (m0 + gid + 8) < n;
@@ -1053,7 +1072,7 @@ __global__ void __launch_bounds__(kWyThreads, 2)
             const int m0 = (warp >> 1) * 16;
             const int vt = warp & 1;
             const int c0 = vt * 16 + 2 * tig;
-            mma::tile<16, 16, float> ws;
+            mma::tile<16, 16, float> ws, ws_lo;
 #pragma unroll
             for (int kk = 0; kk < kDTiles; ++kk) {
                 mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
@@ -1061,14 +1080,15 @@ __global__ void __launch_bounds__(kWyThreads, 2)
                 mma::load_ldmatrix(a_lo, wk_lo + m0 * kDH2 + kk * 8, kDH2);
                 mma::load_ldmatrix(b_hi, st_hi + (vt * 16) * kDH2 + kk * 8, kDH2);
                 mma::load_ldmatrix(b_lo, st_lo + (vt * 16) * kDH2 + kk * 8, kDH2);
-                gdn_mma_hilo(ws, a_hi, a_lo, b_hi, b_lo);
+                gdn_mma_hilo(ws, ws_lo, a_hi, a_lo, b_hi, b_lo);
             }
+            gdn_fold_hilo(ws, ws_lo);
             const int r0 = m0 + gid, r1 = r0 + 8;
             auto sub_and_split = [&](int r, int col, float ws0, float ws1) {
                 const float2 uh = __half22float2(*reinterpret_cast<const __half2*>(&s_u[0][r][col]));
                 const float2 ul = __half22float2(*reinterpret_cast<const __half2*>(&s_u[1][r][col]));
-                const float d0 = r < n ? ((uh.x + ul.x) - ws0) : 0.0f;
-                const float d1 = r < n ? ((uh.y + ul.y) - ws1) : 0.0f;
+                const float d0 = r < n ? (fmaf(kWyInvLoScale, ul.x, uh.x) - ws0) : 0.0f;
+                const float d1 = r < n ? (fmaf(kWyInvLoScale, ul.y, uh.y) - ws1) : 0.0f;
                 gdn_split_half2(d0, d1, *reinterpret_cast<__half2*>(&s_u[0][r][col]),
                                 *reinterpret_cast<__half2*>(&s_u[1][r][col]));
             };
@@ -1096,7 +1116,8 @@ __global__ void __launch_bounds__(kWyThreads, 2)
             for (int j = 0; j < 4; ++j) {
                 const float2 fh = __half22float2(s_hi[j]);
                 const float2 fl = __half22float2(s_lo[j]);
-                gdn_split_half2((fh.x + fl.x) * dec, (fh.y + fl.y) * dec, dst_hi[j], dst_lo[j]);
+                gdn_split_half2(fmaf(kWyInvLoScale, fl.x, fh.x) * dec, fmaf(kWyInvLoScale, fl.y, fh.y) * dec, dst_hi[j],
+                                dst_lo[j]);
             }
         }
         for (int idx = tid; idx < kWyChunk * kVec4D; idx += kWyThreads) {
@@ -1123,7 +1144,7 @@ __global__ void __launch_bounds__(kWyThreads, 2)
             const int m0 = (warp >> 1) * 16;
             const int vt = warp & 1;
             const int c0 = vt * 16 + 2 * tig;
-            mma::tile<16, 16, float> qs;
+            mma::tile<16, 16, float> qs, qs_lo;
 #pragma unroll
             for (int kk = 0; kk < kDTiles; ++kk) {
                 mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
@@ -1131,8 +1152,9 @@ __global__ void __launch_bounds__(kWyThreads, 2)
                 mma::load_ldmatrix(a_lo, wk_lo + m0 * kDH2 + kk * 8, kDH2);
                 mma::load_ldmatrix(b_hi, st_hi + (vt * 16) * kDH2 + kk * 8, kDH2);
                 mma::load_ldmatrix(b_lo, st_lo + (vt * 16) * kDH2 + kk * 8, kDH2);
-                gdn_mma_hilo(qs, a_hi, a_lo, b_hi, b_lo);
+                gdn_mma_hilo(qs, qs_lo, a_hi, a_lo, b_hi, b_lo);
             }
+            gdn_fold_hilo(qs, qs_lo);
             const int r0 = m0 + gid, r1 = r0 + 8;
             const float e0 = s_exp_G[r0];
             const float e1 = s_exp_G[r1];
@@ -1169,25 +1191,23 @@ __global__ void __launch_bounds__(kWyThreads, 2)
         __syncthreads();
 
         const float decay_chunk = s_exp_G[n - 1];
+        const int n_tc = (n + 15) / 16;
 #pragma unroll
         for (int kt = 0; kt < kKTilesPerWarp; ++kt) {
 #pragma unroll
             for (int l = 0; l < 8; ++l)
                 s_reg[kt].x[l] *= decay_chunk;
-        }
-        const int n_tc = (n + 15) / 16;
-        for (int tc = 0; tc < n_tc; ++tc) {
-            mma::tile<16, 8, __half2> a_hi, a_lo;
-            mma::load_ldmatrix_trans(a_hi, u_hi + (tc * 16) * kVH2 + v_block * 8, kVH2);
-            mma::load_ldmatrix_trans(a_lo, u_lo + (tc * 16) * kVH2 + v_block * 8, kVH2);
-#pragma unroll
-            for (int kt = 0; kt < kKTilesPerWarp; ++kt) {
-                const int k_tile = (k0_warp / 16) + kt;
-                mma::tile<16, 8, __half2> b_hi, b_lo;
+            const int k_tile = (k0_warp / 16) + kt;
+            mma::tile<16, 16, float> s_lo;
+            for (int tc = 0; tc < n_tc; ++tc) {
+                mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
+                mma::load_ldmatrix_trans(a_hi, u_hi + (tc * 16) * kVH2 + v_block * 8, kVH2);
+                mma::load_ldmatrix_trans(a_lo, u_lo + (tc * 16) * kVH2 + v_block * 8, kVH2);
                 mma::load_ldmatrix_trans(b_hi, wk_hi + (tc * 16) * kDH2 + k_tile * 8, kDH2);
                 mma::load_ldmatrix_trans(b_lo, wk_lo + (tc * 16) * kDH2 + k_tile * 8, kDH2);
-                gdn_mma_hilo(s_reg[kt], a_hi, a_lo, b_hi, b_lo);
+                gdn_mma_hilo(s_reg[kt], s_lo, a_hi, a_lo, b_hi, b_lo);
             }
+            gdn_fold_hilo(s_reg[kt], s_lo);
         }
         __syncthreads();
     }
@@ -1313,7 +1333,7 @@ __global__ void __launch_bounds__(kWyThreads, 2)
     if (warp < 3) {
         const int bm = (warp == 0) ? 0 : 16;
         const int bn = (warp == 1) ? 16 : 0;
-        mma::tile<16, 16, float> blk;
+        mma::tile<16, 16, float> blk, blk_lo;
 #pragma unroll
         for (int kk = 0; kk < kDTiles; ++kk) {
             mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
@@ -1321,8 +1341,9 @@ __global__ void __launch_bounds__(kWyThreads, 2)
             mma::load_ldmatrix(a_lo, q_lo + bm * kDH2 + kk * 8, kDH2);
             mma::load_ldmatrix(b_hi, k_hi + bn * kDH2 + kk * 8, kDH2);
             mma::load_ldmatrix(b_lo, k_lo + bn * kDH2 + kk * 8, kDH2);
-            gdn_mma_hilo(blk, a_hi, a_lo, b_hi, b_lo);
+            gdn_mma_hilo(blk, blk_lo, a_hi, a_lo, b_hi, b_lo);
         }
+        gdn_fold_hilo(blk, blk_lo);
         const int r0 = bm + gid, r1 = r0 + 8;
         const int c0 = bn + 2 * tig, c1 = c0 + 1, c2 = c0 + 8, c3 = c2 + 1;
         const float p0 = (r0 >= c0 && r0 < n) ? blk.x[0] * expf(s_G[r0] - s_G[c0]) : 0.0f;
@@ -1365,15 +1386,16 @@ __global__ void __launch_bounds__(kWyThreads, 2)
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int vt = half_w * 2 + sub; // 0..3 within the 64-col pass
-            mma::tile<16, 16, float> acc;
+            mma::tile<16, 16, float> acc, acc_lo;
             for (int kk = 0; kk <= mb; ++kk) {
                 mma::tile<16, 8, __half2> a_hi, a_lo, b_hi, b_lo;
                 mma::load_ldmatrix(a_hi, p_hi + m0 * kCH2 + kk * 8, kCH2);
                 mma::load_ldmatrix(a_lo, p_lo + m0 * kCH2 + kk * 8, kCH2);
                 mma::load_ldmatrix_trans(b_hi, d_hi + (kk * 16) * kVH2 + vt * 8, kVH2);
                 mma::load_ldmatrix_trans(b_lo, d_lo + (kk * 16) * kVH2 + vt * 8, kVH2);
-                gdn_mma_hilo(acc, a_hi, a_lo, b_hi, b_lo);
+                gdn_mma_hilo(acc, acc_lo, a_hi, a_lo, b_hi, b_lo);
             }
+            gdn_fold_hilo(acc, acc_lo);
             const int col_base = v0 + vt * 16;
             const int r0 = m0 + gid, r1 = r0 + 8;
             const float* oi_base = o_inter_buf + o_inter_base + col_base;
