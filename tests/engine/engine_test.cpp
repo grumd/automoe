@@ -17,7 +17,6 @@
 #include "model/qwen4/qwen4_loader.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
 #include <algorithm>
@@ -165,12 +164,11 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
             must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
         am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 1));
         am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 1));
-        am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
         must(q.reserve(
             {.max_tokens = kChunk, .max_seqs = 1, .max_context = kPage, .max_logit_rows = 1, .page_tokens = kPage}));
         const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
         am::gpu::PinnedBuffer id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)));
-        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
         const int slot = states.allocate();
         const int32_t pages[1] = {kv.allocate()};
         states.reset(slot, stream);
@@ -1564,11 +1562,10 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
             must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
         am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 1));
         am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 1));
-        am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
         must(q.reserve(
             {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
         const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
-        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
         const int slot = states.allocate();
         const int32_t pages[1] = {kv.allocate()};
         states.reset(slot, stream);
@@ -1650,11 +1647,10 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
     am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 2));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
-    am::RowStore rows = must(am::RowStore::open(*q.weights().global.ple_table, fx.path, 1));
     must(q.reserve(
         {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
     const int slot0 = states.allocate(), slot1 = states.allocate();
     const int page0 = kv.allocate(), page1 = kv.allocate();
     REQUIRE(slot0 >= 0);

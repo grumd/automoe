@@ -66,12 +66,6 @@ public:
     // rank 0's (which peer-copies the hidden rows and records the exchange event) must be enqueued before rank 1's.
     // Both are stream-ordered; the caller syncs rank 0's stream after driving rank 1, when it needs the rows on host.
     Result<const float*> project_logits(const float* h, int n_tokens, const ModelRuntime& rt, cudaStream_t stream);
-    void* ple_raw_ptr() const override;        // pinned PLE staging buffer (rank 1 reuses rank 0's in TP=2)
-    const TensorInfo* ple_table_tensor() const override;
-    int64_t ple_n_heads() const override;
-    bool has_ple() const override;
-    Status ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n,
-                           std::span<int64_t> row_ids) const override;
     // Rank > 0 in TP: this rank's PLE layers read rank 0's PLE rows (its staging and read-ahead, over PCIe) and wait
     // on its doorbell. The loader calls it once both are loaded; `rank0` must outlive this model.
     Status read_step_inputs_from(const Qwen4& rank0);

@@ -12,7 +12,6 @@
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "tiny_model.h"
 
@@ -135,7 +134,6 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
         must(am::MoeExecutor::create(store_ref, 0, max_tokens, am::MoeExecutor::cache_floor_bytes(store_ref) * 4));
     am::KvPool kv_ref = must(am::KvPool::create(0, q_ref.config().kv_geometry(page_tokens), 8));
     am::StateSlots st_ref = must(am::StateSlots::create(0, q_ref.config().state_layout(), 2));
-    am::RowStore ple_ref = must(am::RowStore::open(*q_ref.weights().global.ple_table, path, 2));
     am::gpu::Stream s_ref = must(am::gpu::Stream::create(0));
 
     // --- 2-GPU TP=2 ---
@@ -161,13 +159,11 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     am::gpu::Stream s0 = must(am::gpu::Stream::create(0));
     am::gpu::Stream s1 = must(am::gpu::Stream::create(1));
 
-    const am::ModelRuntime rt_ref{.moe = &moe_ref, .kv = &kv_ref, .states = &st_ref, .ple_rows = &ple_ref};
-    const am::ModelRuntime rt0{.moe = &moe0, .kv = &kv0, .states = &st0, .ple_rows = &ple_ref, .tp = &comm};
+    const am::ModelRuntime rt_ref{.moe = &moe_ref, .kv = &kv_ref, .states = &st_ref};
+    const am::ModelRuntime rt0{.moe = &moe0, .kv = &kv0, .states = &st0, .tp = &comm};
     const am::ModelRuntime rt1{.moe = &moe1,
                                .kv = &kv1,
                                .states = &st1,
-                               .ple_rows = &ple_ref,
-                               .ple_prefetched_raw = q0.ple_raw_ptr(),
                                .tp = &comm};
 
     // The shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 over the fixed P2P slot, each rank
@@ -382,7 +378,6 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     am::KvPool kv1 = must(am::KvPool::create(1, q1.config().kv_geometry(page_tokens), 40));
     am::StateSlots st0 = must(am::StateSlots::create(0, q0.config().state_layout(), 2));
     am::StateSlots st1 = must(am::StateSlots::create(1, q1.config().state_layout(), 2));
-    am::RowStore ple = must(am::RowStore::open(*q0.weights().global.ple_table, path, 2));
 
     am::gpu::Stream s0 = must(am::gpu::Stream::create(0));
     am::gpu::Stream s1 = must(am::gpu::Stream::create(1));
@@ -392,15 +387,12 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     const am::ModelRuntime rt0{.moe = &moe0,
                                .kv = &kv0,
                                .states = &st0,
-                               .ple_rows = &ple,
                                .tp = &comm_a,
                                .tp_b = &comm_b,
                                .stream_b = s0b.get()};
     const am::ModelRuntime rt1{.moe = &moe1,
                                .kv = &kv1,
                                .states = &st1,
-                               .ple_rows = &ple,
-                               .ple_prefetched_raw = q0.ple_raw_ptr(),
                                .tp = &comm_a,
                                .tp_b = &comm_b,
                                .stream_b = s1b.get()};

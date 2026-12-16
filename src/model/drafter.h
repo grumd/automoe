@@ -85,7 +85,7 @@ struct TargetStep {
     std::span<const int32_t> tokens = {};   // prompt + generated so far
     std::span<const int32_t> kv_pages = {}; // verify: after the rejected tail pages were released
     const StepPlan* plan = nullptr;    // prefill: the chunk's plan
-    std::span<const ModelRuntime> rts = {}; // per rank: no PLE wait, no verify scratch
+    std::span<const ModelRuntime> rts = {}; // per rank: no doorbell (step_seq 0), no verify scratch
 };
 
 struct DraftQuery {
@@ -96,7 +96,7 @@ struct DraftQuery {
     int max_k = 0;                   // drafts the round may hold (generation and context left)
     std::span<const int32_t> tokens = {}; // prompt + generated so far; tokens[n_done] is the next input
     kernels::SamplingParams sampling{};
-    std::span<const ModelRuntime> rts = {}; // per rank: no PLE wait, no verify scratch
+    std::span<const ModelRuntime> rts = {}; // per rank: no doorbell (step_seq 0), no verify scratch
     // Maps KV pages for cells [0, end) and returns the sequence's page table, or an empty span when VRAM is short
     // (the drafter then skips the round). A drafter that writes target KV while drafting calls it first.
     std::function<std::span<const int32_t>(int64_t end)> map_cells = {};

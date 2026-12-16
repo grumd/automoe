@@ -17,7 +17,6 @@
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "runtime/tuner.h"
 
@@ -51,8 +50,8 @@ inline constexpr int kPageTokens = 64;
 // Short decode graph bucket: avoids paying 500k+ indexer early-exit block-launch overhead at shallow depths.
 inline constexpr int kShortGraphContext = 65536;
 inline constexpr size_t kAlign = 256;
-// Watchdog timeout for async PLE I/O doorbell waits (ARCHITECTURE.md 9).
-inline constexpr std::chrono::milliseconds kPleWatchdogTimeout = std::chrono::seconds(10);
+// Watchdog for a model's host input reads (Model::await_io): a hung read fails the step instead of the engine.
+inline constexpr std::chrono::milliseconds kStepIoTimeout = std::chrono::seconds(10);
 // The two-chunk prefill pipeline stops losing to the eager path at this chunk length. Measured on the reference
 // machine at 1k/2k/4k; below it the fill/drain layer outweighs the hidden all-reduce.
 inline constexpr int kPrefillPipelineMinTokens = 1024;
@@ -248,8 +247,8 @@ struct Sequence {
     std::shared_ptr<Channel> channel;
     Request request;
     std::vector<int32_t> tokens; // the prompt, then every sampled token
-    // A token's KV cell (its ordinal: pages, PLE rank, snapshots, context bound) and its IMROPE position are
-    // separate. Text has cell == position and prompt_positions stays empty; an image's cells can share one t.
+    // A token's KV cell (its ordinal: pages, per-cell model inputs, snapshots, context bound) and its IMROPE position
+    // are separate. Text has cell == position and prompt_positions stays empty; an image's cells can share one t.
     std::vector<std::array<int32_t, 4>> prompt_positions; // one (t,y,x,z) per prompt cell; empty for text
     int64_t gen_pos0 = 0;                                 // position of the first generated token
     int64_t next_pos = 0;                                 // position of tokens[n_done]

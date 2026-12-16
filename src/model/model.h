@@ -8,7 +8,6 @@
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
 #include <array>
@@ -64,7 +63,7 @@ struct SeqSlice {
     int n_tokens = 0;
     // start_pos is the temporal position of the first token; start_tok is its KV cell. Text has cell == position.
     // An image's N cells share one temporal position, so only the KV cell fixes pages, indexer pool membership and
-    // PLE rank. start_tok < 0 means start_pos, which is what every text-only plan uses.
+    // per-cell model inputs. start_tok < 0 means start_pos, which is what every text-only plan uses.
     int64_t start_pos = 0;
     int64_t start_tok = -1;
     // Optional per-cell 4-tuples (t, y, x, z), AoS: token j's section s is positions[4 * j + s]. Empty means text,
@@ -89,8 +88,8 @@ struct StepPlan {
     bool all_logits = false; // logits for every token (parity tests), else for each sequence's last token
 };
 
-// What fixes a step's launch configuration. enqueue() reads everything else (tokens, positions, slots, pages, PLE
-// rows) from the staging prepare() wrote, so one capture of a shape replays for every step that fits it.
+// What fixes a step's launch configuration. enqueue() reads everything else (tokens, positions, slots, pages, model
+// inputs) from the staging prepare() wrote, so one capture of a shape replays for every step that fits it.
 struct StepShape {
     int n_seqs = 0;
     int n_seq_tokens = 0;
@@ -124,14 +123,10 @@ struct ModelRuntime {
     // This step's doorbell sequence: Graph::launch patches captured waits to it and the MoeExecutor step uses it.
     // 0 = no doorbell, so the model finishes its host inputs inside prepare().
     uint64_t step_seq = 0;
-    RowStore* ple_rows = nullptr;
-    const gpu::Doorbell* ple_ready = nullptr;
-    uint64_t ple_wait_seq = 0;
-    const void* ple_prefetched_raw = nullptr; // mapped pinned buffer already holding this step's PLE rows
-    const TpComm* tp = nullptr;               // non-null when running TP=2
-    const TpComm* tp_b = nullptr;             // two-chunk prefill: the second chunk's communicator (TP=2 only)
-    cudaStream_t stream_b = nullptr;          // two-chunk prefill: the second chunk's stream (TP=2 only)
-    VerifyScratch* verify_scratch = nullptr;  // non-null for non-mutating speculative verify
+    const TpComm* tp = nullptr;              // non-null when running TP=2
+    const TpComm* tp_b = nullptr;            // two-chunk prefill: the second chunk's communicator (TP=2 only)
+    cudaStream_t stream_b = nullptr;         // two-chunk prefill: the second chunk's stream (TP=2 only)
+    VerifyScratch* verify_scratch = nullptr; // non-null for non-mutating speculative verify
 };
 
 // A hint for the step likely to follow the current one: cells [first_cell, first_cell + n_tokens) of `seq`. The view
@@ -204,19 +199,6 @@ public:
     virtual void prefetch(const StepLookahead& next) { (void)next; }
 
     // Optional model capability hooks (default no-ops for models that do not use them).
-    virtual void* ple_raw_ptr() const { return nullptr; }
-    virtual const TensorInfo* ple_table_tensor() const { return nullptr; }
-    virtual int64_t ple_n_heads() const { return 0; }
-    virtual bool has_ple() const { return false; }
-    // PLE rows of cells [first_cell, first_cell + n) of `seq`, token-major into row_ids [n, ple_n_heads()].
-    virtual Status ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n,
-                                   std::span<int64_t> row_ids) const {
-        (void)seq;
-        (void)first_cell;
-        (void)n;
-        (void)row_ids;
-        return make_error("model does not support PLE");
-    }
     virtual size_t vision_max_image_tokens() const { return 0; }
     virtual Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
                                                    const TpComm* tp = nullptr) {

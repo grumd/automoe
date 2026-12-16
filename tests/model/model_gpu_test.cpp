@@ -13,7 +13,6 @@
 #include "model/qwen4/vision/vision.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "tiny_model.h"
 
@@ -157,10 +156,9 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(16), 8));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
     must(q.reserve({.max_tokens = 16, .max_seqs = 2, .max_context = 128, .max_logit_rows = 16, .page_tokens = 16}));
-    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, path, 1));
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
 
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
     const std::vector<int32_t> tokens{1, 2, 3, 4, 7, 8, 9, 10};
     const int64_t T = int64_t(tokens.size());
     const am::SequenceView view = am::test::text_view(tokens);
@@ -362,8 +360,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
         must(am::MoeExecutor::create(store, 0, lim.max_tokens, am::MoeExecutor::cache_floor_bytes(store)));
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(page_tokens), /*n_pages=*/32));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), /*n_slots=*/4));
-    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, path, /*io_threads=*/2));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
 
     // Two sequences with distinct tokens, crossing a KV page boundary (page_tokens = 16).
     const int n_steps = 20;
@@ -621,10 +618,8 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, int(T), am::MoeExecutor::cache_floor_bytes(store)));
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 2));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
-    const am::TensorInfo* ple = q.weights().global.ple_table;
-    am::RowStore ple_rows = must(am::RowStore::open(*ple, model.files()[size_t(ple->file_index)], 1));
     must(q.reserve({.max_tokens = int(T), .max_seqs = 1, .max_context = 64, .max_logit_rows = 1, .page_tokens = 64}));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
 
     am::gpu::DeviceBuffer embeddings =
         must(am::gpu::DeviceBuffer::create(0, size_t(kImageTokens) * size_t(c.n_embd) * sizeof(float)));

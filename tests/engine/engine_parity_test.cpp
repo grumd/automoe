@@ -14,7 +14,6 @@
 #include "model/qwen4/qwen4_loader.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
@@ -310,8 +309,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 8 * kN / kPage));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 8));
     must(q.reserve({.max_tokens = kN, .max_seqs = 1, .max_context = kN, .max_logit_rows = kN, .page_tokens = kPage}));
-    am::RowStore ple_rows = must(am::RowStore::open(*q.weights().global.ple_table, (*paths)[1], 4));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
     const size_t page = kv.page_stride_bytes();
     const size_t block = (states.bytes_per_slot() + page - 1) / page * page;

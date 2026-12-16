@@ -19,7 +19,6 @@
 #include "model/qwen4/qwen4.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
@@ -209,9 +208,8 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                     .max_context = 4 * 64,
                     .max_logit_rows = kMaxTokens,
                     .page_tokens = 64}));
-    RowStore ple_rows = must(RowStore::open(*q.weights().global.ple_table, (*model_paths)[1], 4));
 
-    const ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+    const ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
     const int slot0 = states.allocate();
     const int slot1 = states.allocate();
     const int page0 = kv.allocate();
@@ -564,7 +562,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
         constexpr int kPrefill = 4, kDecode = 8, kSeq = kPrefill + kDecode;
         MoeExecutor big = must(MoeExecutor::create(store, 0, kMaxTokens, size_t(9) << 30));
         const auto run_seq = [&](MoeExecutor& exec) {
-            const ModelRuntime r{.moe = &exec, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
+            const ModelRuntime r{.moe = &exec, .kv = &kv, .states = &states};
             states.reset(slot1, stream);
             std::vector<float> logits(size_t(kSeq * c.n_vocab));
             StepPlan p;

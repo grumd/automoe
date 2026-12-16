@@ -473,22 +473,6 @@ float* Qwen4::logits_ptr() const {
     return impl_->scratch.b.logits;
 }
 
-void* Qwen4::ple_raw_ptr() const {
-    return impl_->scratch.b.ple_raw;
-}
-
-const TensorInfo* Qwen4::ple_table_tensor() const {
-    return impl_->weights.global.ple_table;
-}
-
-int64_t Qwen4::ple_n_heads() const {
-    return impl_->config.ple_n_heads();
-}
-
-bool Qwen4::has_ple() const {
-    return std::ranges::any_of(impl_->config.layers, &LayerConfig::ple);
-}
-
 Status Qwen4::read_step_inputs_from(const Qwen4& rank0) {
     Impl& m = *impl_;
     const Impl& peer = *rank0.impl_;
@@ -517,17 +501,6 @@ void Qwen4::prefetch(const StepLookahead& next) {
 
 uint64_t Qwen4::lookahead_hits() const {
     return impl_->ple_io ? impl_->ple_io->hits() : 0;
-}
-
-Status Qwen4::ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n, std::span<int64_t> row_ids) const {
-    const Qwen4Config& c = impl_->config;
-    const PleHashConfig hcfg = ple_hash_config(c);
-    if (first_cell < 0 || n < 0 || first_cell + n > int64_t(seq.tokens.size()))
-        return make_error("Qwen4::ple_hash_tokens: cells [{}, {}) are outside the {}-cell history", first_cell,
-                          first_cell + n, seq.tokens.size());
-    std::vector<int32_t> prev(size_t(std::max(0, c.ple_ngram - 1)));
-    return am::ple_hash_tokens(hcfg, seq.tokens.subspan(size_t(first_cell), size_t(n)),
-                               ple_predecessors(&seq, first_cell, prev), row_ids);
 }
 
 const float* Qwen4::residual_ptr() const {

@@ -23,7 +23,6 @@
 #include "model/qwen4/qwen4_loader.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/tokenizer.h"
 
@@ -188,12 +187,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: Qwen4::reserve: %s\n", st.error().message.c_str());
         return 1;
     }
-    std::optional<am::RowStore> ple_rows;
-    if (q.weights().global.ple_table != nullptr) {
-        const std::string& file = gguf.files()[size_t(q.weights().global.ple_table->file_index)];
-        const int io_threads = std::max(1, std::min(int(cpu.physical_core_cpus.size()), 4));
-        ple_rows.emplace(must(am::RowStore::open(*q.weights().global.ple_table, file, io_threads), "RowStore::open"));
-    }
     const am::gpu::Stream stream = must(am::gpu::Stream::create(device), "Stream::create");
     am::gpu::PinnedBuffer next_id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)), "PinnedBuffer::create");
     auto* next_host = static_cast<int32_t*>(next_id.host());
@@ -202,7 +195,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> pages;
     for (int p = 0; p < n_pages; ++p)
         pages.push_back(kv.allocate());
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = ple_rows ? &*ple_rows : nullptr};
+    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
     states.reset(slot, stream);
     stream.sync();
 

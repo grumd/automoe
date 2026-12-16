@@ -24,7 +24,6 @@
 #include "model/vision_image.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
 #include <algorithm>
@@ -533,18 +532,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::optional<am::RowStore> ple_rows;
-    if (q.weights().global.ple_table != nullptr) {
-        const std::string& ple_file = gguf.files()[size_t(q.weights().global.ple_table->file_index)];
-        const int io_threads = std::max(1, std::min(int(cpu.physical_core_cpus.size()), 4));
-        auto rs_r = am::RowStore::open(*q.weights().global.ple_table, ple_file, io_threads);
-        if (!rs_r) {
-            std::fprintf(stderr, "error: RowStore::open: %s\n", rs_r.error().message.c_str());
-            return 1;
-        }
-        ple_rows.emplace(std::move(rs_r).value());
-    }
-
     auto stream_r = am::gpu::Stream::create(device);
     if (!stream_r) {
         std::fprintf(stderr, "error: Stream::create: %s\n", stream_r.error().message.c_str());
@@ -562,7 +549,6 @@ int main(int argc, char** argv) {
         .moe = &moe,
         .kv = &kv,
         .states = &states,
-        .ple_rows = ple_rows ? &*ple_rows : nullptr,
     };
 
     const int n_threads = std::max(1, cpu.logical_cpus);

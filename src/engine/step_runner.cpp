@@ -204,14 +204,14 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
 
 void Engine::Impl::await_step_io() {
     for (Rank& rk : ranks)
-        if (Status st = rk.model->await_io(kPleWatchdogTimeout); !st)
+        if (Status st = rk.model->await_io(kStepIoTimeout); !st)
             log_warn("engine: step input read failed: {}", st.error().message);
 }
 
 Status Engine::Impl::await_enqueued_io() {
     Status first;
     for (Rank& rk : ranks)
-        if (Status st = rk.model->await_io(kPleWatchdogTimeout); !st && first.ok())
+        if (Status st = rk.model->await_io(kStepIoTimeout); !st && first.ok())
             first = std::move(st);
     return first;
 }

@@ -23,7 +23,6 @@
 #include "model/qwen4/qwen4.h"
 #include "runtime/moe.h"
 #include "runtime/kv_pool.h"
-#include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
 #include <algorithm>
@@ -365,9 +364,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         must(MoeExecutor::create(target_store, 0, kTargetMaxTokens, MoeExecutor::cache_floor_bytes(target_store)));
     KvPool target_kv = must(KvPool::create(0, target.config().kv_geometry(64), kTargetMaxTokens / 64));
     StateSlots target_states = must(StateSlots::create(0, target.config().state_layout(), 2));
-    RowStore target_ple = must(RowStore::open(*target.weights().global.ple_table, target_engram.string(), 4));
-    const ModelRuntime target_rt{
-        .moe = &target_moe, .kv = &target_kv, .states = &target_states, .ple_rows = &target_ple};
+    const ModelRuntime target_rt{.moe = &target_moe, .kv = &target_kv, .states = &target_states};
     const int target_slot = target_states.allocate();
     REQUIRE(target_slot >= 0);
     std::vector<int32_t> target_pages(size_t(kTargetMaxTokens / 64));
