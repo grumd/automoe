@@ -31,6 +31,9 @@ LOCK = '/tmp/automoe-gpu.lock'
 MAX_TOKENS = 96
 DEBUG_BASE = 'autotune=off'
 SPEC_RE = re.compile(r'req \d+: speculate .*')
+# request name -> file under AUTOMOE_TEST_VISION_IMAGES: the open images of tools/fixtures/vision_fixtures.py
+VISION_IMAGES = {'landscape': 'san_juan_valley.jpg', 'chart': 'tornado_count_2019.png',
+                 'small': 'kinsey_mess_hall.jpg'}
 
 # name -> flags, request set, determinism. "deterministic": False downgrades differences between two runs of the same
 # binary to a warning in `compare`. Keep this table honest: a config is marked only after two identical-binary runs
@@ -51,6 +54,8 @@ CONFIGS = {
     'kvq8': {'flags': ['--gpus', '0', '--kv-cache-type', 'q8_0'], 'requests': 'standard', 'deterministic': True},
     'kvoffload': {'flags': ['--gpus', '0', '--kv-ram-offload', 'on'], 'requests': 'long', 'deterministic': True},
     'vision': {'flags': ['--gpus', '0'], 'extra_models': ['{mmproj}'], 'requests': 'vision', 'deterministic': True},
+    'tp2_vision': {'flags': ['--gpus', '0,1'], 'extra_models': ['{mmproj}'], 'requests': 'vision',
+                   'deterministic': True},
     'concurrent': {'flags': ['--gpus', '0'], 'requests': 'concurrent', 'deterministic': False,
                    'logits_comparable': False}  # batch composition follows request arrival timing,
 }
@@ -72,9 +77,10 @@ def env_paths():
         'draft': d / 'MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf',
         'mmproj': d / 'mmproj-F16.gguf',
     }
+    # the open reference images (tools/fixtures/vision_fixtures.py fetch)
     images = os.environ.get('AUTOMOE_TEST_VISION_IMAGES')
-    if images and (Path(images) / 'square_avatar.png').is_file():
-        paths['image'] = Path(images) / 'square_avatar.png'
+    if images and all((Path(images) / f).is_file() for f in VISION_IMAGES.values()):
+        paths['images'] = {name: Path(images) / f for name, f in VISION_IMAGES.items()}
     return paths
 
 
@@ -123,12 +129,15 @@ def long_requests(p):
 
 
 def vision_requests(p):
-    if 'image' not in p:
-        die('no vision image found (AUTOMOE_TEST_VISION_IMAGES/square_avatar.png)')
-    content = [{'type': 'image_url', 'image_url': {'url': 'file://' + str(p['image'])}},
-               {'type': 'text', 'text': 'Describe this image in detail.'}]
-    return [('image', [{'role': 'user', 'content': content}]),
-            ('text_after', [user('What is the capital of Australia?')])]
+    if 'images' not in p:
+        die(f'the vision images are missing from AUTOMOE_TEST_VISION_IMAGES ({", ".join(VISION_IMAGES.values())}; '
+            'run tools/fixtures/vision_fixtures.py fetch)')
+    out = []
+    for name, path in p['images'].items():
+        content = [{'type': 'image_url', 'image_url': {'url': 'file://' + str(path)}},
+                   {'type': 'text', 'text': 'Describe this image in detail.'}]
+        out.append((name, [{'role': 'user', 'content': content}]))
+    return out + [('text_after', [user('What is the capital of Australia?')])]
 
 
 def concurrent_requests(p):
