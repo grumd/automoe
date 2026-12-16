@@ -14,11 +14,9 @@ namespace am::kernels {
 struct ExpertCacheTables {
     int32_t* slot_of = nullptr;       // [n_pool_layers * n_expert]: the slot holding a key, or -1
     int32_t* owner = nullptr;         // [max_slots]: the key held by a slot, or -1 when empty
-    uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used (used by resize)
+    uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used
     uint64_t* step = nullptr;         // [1]: the number of classify calls on this pool
     const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_expert)
-    uint32_t* clock_hand = nullptr;   // [1]: CLOCK eviction hand in [0, n_slots)
-    uint8_t* clock_ref = nullptr;     // [max_slots]: CLOCK second-chance bit (0 = cold/empty/demoted, 1 = hot)
     // Optional hybrid-split state (allocated when CPU offload is attached, nullptr otherwise):
     uint64_t* last_seen_step = nullptr;   // [n_pool_layers * n_expert]: last step each expert was routed (recency)
     uint32_t* fetch_credit_q16 = nullptr; // [n_pool_layers]: carried Q16 fractional fetch credit across steps

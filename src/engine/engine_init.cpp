@@ -915,7 +915,7 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
         if (!o.stream_cutoff.has_value() && o.autotune && o.dump_dir.empty() &&
             (tp_size > 1 || (run_probe && m.host_profile))) {
             m.tune_cutoff = true;
-            const int cutoff_hi = std::max(4096, std::min(plan.max_chunk, m.prefill_max_tokens));
+            const int cutoff_hi = std::max(4096, std::min({plan.max_chunk, m.prefill_max_tokens, 16384}));
             m.cutoff_tuner.emplace(init_cutoff, 512, cutoff_hi);
         }
         m.last_tuned_cache_bytes = m.r0().moe->cache_bytes();

@@ -211,8 +211,6 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_deco
         pool.usage = carve.take(size_t(pool.max_slots) * sizeof(uint64_t));
         pool.step = carve.take(sizeof(uint64_t));
         pool.n_slots = carve.take(sizeof(int32_t));
-        pool.clock_hand = carve.take(sizeof(uint32_t));
-        pool.clock_ref = carve.take(size_t(pool.max_slots) * sizeof(uint8_t));
         pool.last_seen_step = carve.take(keys * sizeof(uint64_t));
         pool.fetch_credit_q16 = carve.take(lay.plans[pi].layers.size() * sizeof(uint32_t));
     }

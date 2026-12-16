@@ -202,49 +202,51 @@ TEST_CASE("tuner: CutoffTuner does not oscillate on repeated same-size prompts a
         tuner.observe_chunk(4158, true, 1300.0);
     }
 
-    // 16k chunks (> cutoff_): first runs streamed, second probes routed once; routed wins -> promotes cutoff to 16384.
+    // 8k-class chunks (within 2x of cutoff_): first runs streamed, second probes routed once; routed wins -> promotes
+    // cutoff toward 8k, and then 16k (within 2x of new cutoff) can also probe and promote to 16384.
+    CHECK(!tuner.use_routed(8192));
+    tuner.observe_chunk(8192, false, 2800.0);
+    CHECK(tuner.use_routed(8192));
+    CHECK(tuner.observe_chunk(8192, true, 2400.0));
+    CHECK(tuner.cutoff() >= 8192);
+
     CHECK(!tuner.use_routed(16384));
-    tuner.observe_chunk(16384, false, 4800.0);
+    const bool promoted_s = tuner.observe_chunk(16384, false, 4800.0);
     CHECK(tuner.use_routed(16384));
-    const bool promoted = tuner.observe_chunk(16384, true, 4400.0);
-    CHECK(promoted);
+    const bool promoted_r = tuner.observe_chunk(16384, true, 4400.0);
+    CHECK((promoted_s || promoted_r));
     CHECK(tuner.cutoff() == 16384);
     for (int i = 0; i < 4; ++i)
         CHECK(tuner.use_routed(16384));
 
-    // Conversely, when streamed beats routed at 16k on a low-residency machine, cutoff settles without limit-cycling.
-    am::CutoffTuner low_res(2688, 512, 16384);
+    // Conversely, when streamed beats routed near cutoff on a low-residency machine, large chunks (> 2x cutoff)
+    // never probe routed and tiny tail chunks (< lo_/2) never churn cutoff_.
+    am::CutoffTuner low_res(4864, 512, 16384);
     low_res.observe_chunk(573, true, 500.0); // cold warmup
     low_res.observe_chunk(573, true, 300.0);
-    low_res.observe_chunk(4158, false, 1900.0);
+    low_res.observe_chunk(4158, false, 1500.0);
     low_res.observe_chunk(4158, true, 1300.0);
-    CHECK(!low_res.use_routed(16384));
-    low_res.observe_chunk(16384, false, 4700.0);
-    CHECK(low_res.use_routed(16384)); // probes routed once
-    low_res.observe_chunk(16384, true, 5500.0);
-    // Repeated 16k streamed + small tail observations must converge and stay stable (zero churn).
-    for (int i = 0; i < 6; ++i) {
-        low_res.observe_chunk(16384, false, 4700.0);
-        low_res.observe_chunk(62, true, 200.0);
+    CHECK(!low_res.use_routed(32768)); // > 2 * cutoff_ and > hi_: never probes routed
+    low_res.observe_chunk(32768, false, 6500.0);
+    CHECK(!low_res.use_routed(32768)); // stays streamed without probing routed
+    const int before_tails = low_res.cutoff();
+    // Repeated tiny tail chunks (< lo_/2 = 256) must be ignored completely (zero churn, no window eviction).
+    for (int i = 0; i < 8; ++i) {
+        CHECK(!low_res.observe_chunk(49, true, 100.0));
+        CHECK(!low_res.observe_chunk(62, true, 200.0));
     }
-    const int settled = low_res.cutoff();
-    CHECK(settled >= 4158);
-    CHECK(settled < 16384);
-    for (int i = 0; i < 4; ++i) {
-        CHECK(!low_res.observe_chunk(16384, false, 4700.0));
-        CHECK(!low_res.use_routed(16384));
-    }
+    CHECK(low_res.cutoff() == before_tails);
     // Cold first streamed chunk (e.g. first large prompt on startup) must be discarded so it cannot poison cutoff_.
-    am::CutoffTuner cold_stream(1024, 512, 32768);
-    CHECK(!cold_stream.observe_chunk(32768, false, 11000.0)); // cold first-touch startup -> discarded
-    CHECK(!cold_stream.use_routed(32768));                    // still runs streamed to record a warm baseline
-    cold_stream.observe_chunk(32768, false, 7800.0);
-    CHECK(cold_stream.use_routed(32768));                     // probes routed once
-    cold_stream.observe_chunk(32768, true, 9900.0);           // cold routed warmup -> discarded
-    CHECK(cold_stream.use_routed(32768));                     // warm routed probe
-    cold_stream.observe_chunk(32768, true, 9800.0);
-    CHECK(!cold_stream.use_routed(32768));                    // warm streamed (7.8s) beats routed (9.8s) -> stays streamed
-    CHECK(cold_stream.cutoff() < 32768);
+    am::CutoffTuner cold_stream(4864, 512, 16384);
+    CHECK(!cold_stream.observe_chunk(8192, false, 11000.0)); // cold first-touch startup -> discarded
+    CHECK(!cold_stream.use_routed(8192));                    // still runs streamed to record a warm baseline
+    cold_stream.observe_chunk(8192, false, 2400.0);
+    CHECK(cold_stream.use_routed(8192));                     // probes routed once (within 2x of cutoff)
+    cold_stream.observe_chunk(8192, true, 3500.0);           // cold routed warmup -> discarded
+    CHECK(cold_stream.use_routed(8192));                     // warm routed probe
+    cold_stream.observe_chunk(8192, true, 3400.0);
+    CHECK(!cold_stream.use_routed(8192));                    // warm streamed (2.4s) beats routed (3.4s) -> stays streamed
+    CHECK(cold_stream.cutoff() < 8192);
 }
 
 TEST_CASE("tuner: derive_routed_share disables CPU offload when activation PCIe traffic exceeds weight savings") {
@@ -313,15 +315,15 @@ TEST_CASE("tuner: ShareTuner RECHECK backoff doubles up to 8x when settled") {
     CHECK(w5 == 8 * am::ShareTuner::kRecheckSteps + am::ShareTuner::kBlockSteps);
 }
 
-TEST_CASE("tuner: ShareTuner reaches 0.02 floor and resists marginal flip to plain") {
-    // 0.02 is fastest (7.4 ms), plain is slightly faster only by 0.5% noise (7.37 ms, within 2% margin) -> stays at 0.02.
+TEST_CASE("tuner: ShareTuner reaches 0.06 floor and resists marginal flip to plain") {
+    // 0.06 is fastest (7.4 ms), plain is slightly faster only by 0.5% noise (7.37 ms, within 2% margin) -> stays at 0.06.
     auto latency = [](std::optional<float> arm) -> double {
         if (!arm.has_value())
             return 7.37;
-        return 7.4 + 10.0 * std::abs(double(*arm) - 0.02);
+        return 7.4 + 10.0 * std::abs(double(*arm) - 0.06);
     };
-    am::ShareTuner tuner(am::ShareTuner::snap(0.06f));
+    am::ShareTuner tuner(am::ShareTuner::snap(0.12f));
     run_share_steps(tuner, 400, latency);
     REQUIRE(tuner.current().has_value());
-    CHECK(*tuner.current() == doctest::Approx(0.02f));
+    CHECK(*tuner.current() == doctest::Approx(0.06f));
 }

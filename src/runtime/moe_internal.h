@@ -104,7 +104,6 @@ struct ScratchLayout {
     struct Pool {
         int max_slots = 0;
         size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
-        size_t clock_hand = 0, clock_ref = 0;
         size_t last_seen_step = 0, fetch_credit_q16 = 0;
     };
     std::vector<moe_detail::PoolPlan> plans;

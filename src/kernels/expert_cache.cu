@@ -15,6 +15,38 @@ constexpr int kWarp = 32;
 constexpr int kClassifyThreads = 1024;
 constexpr int kClassifyWarps = kClassifyThreads / kWarp;
 constexpr unsigned kFullMask = 0xffffffffu;
+static_assert(kClassifyWarps == kWarp, "block_argmin reduces one value per warp in one warp");
+
+// Lexicographic min of (usage, slot) over the block; the result is valid in thread 0.
+__device__ void block_argmin(uint64_t& u, int& s, uint64_t* warp_u, int* warp_s) {
+    const int lane = int(threadIdx.x) % kWarp;
+    const int warp = int(threadIdx.x) / kWarp;
+    for (int off = kWarp / 2; off > 0; off /= 2) {
+        const uint64_t ou = __shfl_down_sync(kFullMask, u, off);
+        const int os = __shfl_down_sync(kFullMask, s, off);
+        if (ou < u || (ou == u && os < s)) {
+            u = ou;
+            s = os;
+        }
+    }
+    if (lane == 0) {
+        warp_u[warp] = u;
+        warp_s[warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        u = warp_u[lane];
+        s = warp_s[lane];
+        for (int off = kWarp / 2; off > 0; off /= 2) {
+            const uint64_t ou = __shfl_down_sync(kFullMask, u, off);
+            const int os = __shfl_down_sync(kFullMask, s, off);
+            if (ou < u || (ou == u && os < s)) {
+                u = ou;
+                s = os;
+            }
+        }
+    }
+}
 
 // Shared memory: hit_usage[n_expert], prev_seen[n_expert] (for recency admission), active[n_expert],
 // slot[n_expert] (the slot of each active expert after the call), miss[n_expert] (the missed experts).
@@ -31,6 +63,8 @@ __global__ void __launch_bounds__(kClassifyThreads)
     __shared__ uint64_t s_step;
     __shared__ int s_n_fetch;
     __shared__ int warp_count[kClassifyWarps];
+    __shared__ uint64_t warp_u[kClassifyWarps];
+    __shared__ int warp_s[kClassifyWarps];
 
     const int key_base = pool_layer * n_expert;
     const bool has_split = split.fetch_share_q16 != nullptr;
@@ -70,8 +104,6 @@ __global__ void __launch_bounds__(kClassifyThreads)
         if (s >= 0) {
             if (demote)
                 hit_usage[e] = t.usage[s];
-            else
-                t.clock_ref[s] = 1u;
             t.usage[s] = step;
         }
         if (e < n_expert)
@@ -163,64 +195,34 @@ __global__ void __launch_bounds__(kClassifyThreads)
     __syncthreads();
 
     const int n_fetch = s_n_fetch;
-    // O(1)-amortized warp-parallel CLOCK / second-chance eviction: checks up to 32 slots per step.
-    if (n_fetch > 0 && warp == 0) {
-        int hand = int(*t.clock_hand);
-        if (hand < 0 || hand >= n_slots)
-            hand = 0;
-        const int step_w = n_slots < kWarp ? n_slots : kWarp;
-        int found = 0;
-        while (found < n_fetch) {
-            const bool valid = lane < step_w;
-            int s = hand + lane;
-            if (s >= n_slots)
-                s -= n_slots;
-            const uint64_t u = valid ? t.usage[s] : step;
-            const uint8_t ref = valid ? t.clock_ref[s] : 1u;
-            const bool not_self = valid && (u < step);
-            const bool can_evict = not_self && (ref == 0u);
-            const unsigned mask = __ballot_sync(kFullMask, can_evict);
-            const int count = __popc(mask);
-            if (count == 0) {
-                if (not_self)
-                    t.clock_ref[s] = 0u;
-                hand += step_w;
-                if (hand >= n_slots)
-                    hand -= n_slots;
-            } else {
-                const int need = n_fetch - found;
-                const int take = count < need ? count : need;
-                const int last_lane = int(__fns(mask, 0u, take));
-                if (valid && lane <= last_lane) {
-                    if (can_evict) {
-                        const int rank = __popc(mask & ((1u << lane) - 1u));
-                        const int fi = found + rank;
-                        const int e = miss[fi];
-                        const int old = t.owner[s];
-                        if (old >= 0)
-                            t.slot_of[old] = -1;
-                        t.owner[s] = key_base + e;
-                        t.slot_of[key_base + e] = s;
-                        t.usage[s] = step;
-                        t.clock_ref[s] = demote ? 0u : 1u;
-                        fetch.slots[fi] = s;
-                        fetch.experts[fi] = e;
-                        if (!split.async_promote)
-                            slot[e] = s;
-                    } else if (not_self) {
-                        t.clock_ref[s] = 0u;
-                    }
-                }
-                hand += last_lane + 1;
-                if (hand >= n_slots)
-                    hand -= n_slots;
-                found += take;
+    for (int i = 0; i < n_fetch; ++i) {
+        uint64_t best_u = UINT64_MAX;
+        int best_s = INT_MAX;
+        for (int s = tid; s < n_slots; s += kClassifyThreads) {
+            const uint64_t u = t.usage[s];
+            if (u < step && u < best_u) {
+                best_u = u;
+                best_s = s;
             }
         }
-        if (lane == 0)
-            *t.clock_hand = uint32_t(hand);
+        block_argmin(best_u, best_s, warp_u, warp_s);
+        if (tid == 0) {
+            if (best_s == INT_MAX)
+                __trap(); // below the floor: create() rules this out
+            const int e = miss[i];
+            const int old = t.owner[best_s];
+            if (old >= 0)
+                t.slot_of[old] = -1;
+            t.owner[best_s] = key_base + e;
+            t.slot_of[key_base + e] = best_s;
+            t.usage[best_s] = step;
+            fetch.slots[i] = best_s;
+            fetch.experts[i] = e;
+            if (!split.async_promote)
+                slot[e] = best_s;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (demote) {
         // Restore hits' existing usage and demote newly fetched misses to kPrefillUsage so decode evicts them next.
@@ -228,10 +230,8 @@ __global__ void __launch_bounds__(kClassifyThreads)
             if (hit_usage[e] != UINT64_MAX)
                 t.usage[slot[e]] = hit_usage[e];
         }
-        for (int i = tid; i < n_fetch; i += kClassifyThreads) {
+        for (int i = tid; i < n_fetch; i += kClassifyThreads)
             t.usage[fetch.slots[i]] = kPrefillUsage;
-            t.clock_ref[fetch.slots[i]] = 0u;
-        }
     }
 
     for (int r = tid; r < n_routes; r += kClassifyThreads)
@@ -324,8 +324,7 @@ void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int 
                            cudaStream_t stream, bool demote, const ExpertSplitParams* split) {
     if (n_routes <= 0)
         return;
-    if (n_expert < 1 || pool_layer < 0 || tables.n_slots == nullptr || tables.clock_hand == nullptr ||
-        tables.clock_ref == nullptr)
+    if (n_expert < 1 || pool_layer < 0 || tables.n_slots == nullptr)
         fatal("expert_cache_classify: invalid arguments (n_expert={}, pool_layer={}, n_slots_ptr={})", n_expert,
               pool_layer, static_cast<const void*>(tables.n_slots));
     ExpertSplitParams sp{};

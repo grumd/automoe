@@ -106,8 +106,6 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                        reinterpret_cast<uint64_t*>(base + off.usage),
                        reinterpret_cast<uint64_t*>(base + off.step),
                        pool.n_slots_dev,
-                       reinterpret_cast<uint32_t*>(base + off.clock_hand),
-                       reinterpret_cast<uint8_t*>(base + off.clock_ref),
                        reinterpret_cast<uint64_t*>(base + off.last_seen_step),
                        reinterpret_cast<uint32_t*>(base + off.fetch_credit_q16)};
         if (vram_resident) {
@@ -439,11 +437,9 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
         std::vector<int32_t> slot_of(keys);
         std::vector<int32_t> owner(static_cast<size_t>(old_s));
         std::vector<uint64_t> usage(static_cast<size_t>(old_s));
-        std::vector<uint8_t> clock_ref(static_cast<size_t>(old_s));
         gpu::copy_async(slot_of.data(), p.tables.slot_of, keys * sizeof(int32_t), stream);
         gpu::copy_async(owner.data(), p.tables.owner, size_t(old_s) * sizeof(int32_t), stream);
         gpu::copy_async(usage.data(), p.tables.usage, size_t(old_s) * sizeof(uint64_t), stream);
-        gpu::copy_async(clock_ref.data(), p.tables.clock_ref, size_t(old_s) * sizeof(uint8_t), stream);
         gpu::sync_stream(stream);
 
         // Retired occupied slots sorted hottest first (descending usage).
@@ -485,11 +481,9 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
             const int32_t key = owner[size_t(r)];
             owner[size_t(d)] = key;
             usage[size_t(d)] = usage[size_t(r)];
-            clock_ref[size_t(d)] = clock_ref[size_t(r)];
             slot_of[size_t(key)] = d;
             owner[size_t(r)] = -1;
             usage[size_t(r)] = 0;
-            clock_ref[size_t(r)] = 0;
         }
         // Any remaining retired slots are evicted.
         for (int s = new_s; s < old_s; ++s) {
@@ -497,17 +491,13 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
                 slot_of[size_t(owner[size_t(s)])] = -1;
                 owner[size_t(s)] = -1;
                 usage[size_t(s)] = 0;
-                clock_ref[size_t(s)] = 0;
             }
         }
 
         const int32_t ns = new_s;
-        const uint32_t zero_hand = 0;
         gpu::copy_async(p.tables.slot_of, slot_of.data(), keys * sizeof(int32_t), stream);
         gpu::copy_async(p.tables.owner, owner.data(), size_t(old_s) * sizeof(int32_t), stream);
         gpu::copy_async(p.tables.usage, usage.data(), size_t(old_s) * sizeof(uint64_t), stream);
-        gpu::copy_async(p.tables.clock_ref, clock_ref.data(), size_t(old_s) * sizeof(uint8_t), stream);
-        gpu::copy_async(p.tables.clock_hand, &zero_hand, sizeof(zero_hand), stream);
         gpu::copy_async(p.n_slots_dev, &ns, sizeof(ns), stream);
         // Host-side fence before cuMemUnmap (ARCHITECTURE.md 4).
         gpu::sync_stream(stream);
@@ -557,7 +547,6 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
             const size_t added = size_t(new_s - old_s);
             gpu::memset_async(p.tables.owner + old_s, 0xff, added * sizeof(int32_t), stream);
             gpu::memset_async(p.tables.usage + old_s, 0, added * sizeof(uint64_t), stream);
-            gpu::memset_async(p.tables.clock_ref + old_s, 0, added * sizeof(uint8_t), stream);
             p.n_slots = new_s;
             gpu::copy_async(p.n_slots_dev, &p.n_slots, sizeof(int32_t), stream);
         }

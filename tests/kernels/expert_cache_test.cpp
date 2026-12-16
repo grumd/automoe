@@ -30,18 +30,16 @@ std::vector<T> download(const T* p, size_t n, const gpu::Stream& stream) {
     return v;
 }
 
-// The cache rules (CLOCK / second-chance eviction), written plainly.
+// The cache rules (exact LRU, ties to the lowest slot), written plainly.
 struct HostCache {
     int n_expert, n_slots;
     std::vector<int32_t> slot_of, owner;
     std::vector<uint64_t> usage;
-    std::vector<uint8_t> clock_ref;
-    uint32_t clock_hand = 0;
     uint64_t step = kernels::kPrefillUsage;
 
     HostCache(int layers, int e, int slots)
         : n_expert(e), n_slots(slots), slot_of(size_t(layers * e), -1), owner(size_t(slots), -1),
-          usage(size_t(slots), 0), clock_ref(size_t(slots), 0) {}
+          usage(size_t(slots), 0) {}
 
     struct Call {
         std::vector<int32_t> slot_ids, fetch_slots, fetch_experts;
@@ -62,28 +60,18 @@ struct HostCache {
             if (s >= 0) {
                 if (demote)
                     saved_hits.push_back({s, usage[size_t(s)]});
-                else
-                    clock_ref[size_t(s)] = 1;
                 usage[size_t(s)] = step;
             }
         }
-        int hand = int(clock_hand);
-        if (hand < 0 || hand >= n_slots)
-            hand = 0;
         for (int32_t e : active) {
             if (e < 0 || slot_of[size_t(base + e)] >= 0)
                 continue;
             int victim = -1;
-            for (int tries = 0; tries < 2 * n_slots + 1; ++tries) {
-                const int s = hand;
-                hand = (hand + 1) % n_slots;
+            for (int s = 0; s < n_slots; ++s) {
                 if (usage[size_t(s)] == step)
                     continue;
-                if (clock_ref[size_t(s)] == 0) {
+                if (victim < 0 || usage[size_t(s)] < usage[size_t(victim)])
                     victim = s;
-                    break;
-                }
-                clock_ref[size_t(s)] = 0;
             }
             REQUIRE(victim >= 0);
             if (owner[size_t(victim)] >= 0)
@@ -91,18 +79,14 @@ struct HostCache {
             owner[size_t(victim)] = base + e;
             slot_of[size_t(base + e)] = victim;
             usage[size_t(victim)] = step;
-            clock_ref[size_t(victim)] = demote ? 0 : 1;
             c.fetch_slots.push_back(victim);
             c.fetch_experts.push_back(e);
         }
-        clock_hand = uint32_t(hand);
         if (demote) {
             for (const auto& [s, u] : saved_hits)
                 usage[size_t(s)] = u;
-            for (int32_t s : c.fetch_slots) {
+            for (int32_t s : c.fetch_slots)
                 usage[size_t(s)] = kernels::kPrefillUsage;
-                clock_ref[size_t(s)] = 0;
-            }
         }
         for (int32_t e : ids)
             c.slot_ids.push_back(e < 0 ? -1 : slot_of[size_t(base + e)]);
@@ -135,8 +119,6 @@ struct DeviceCache {
         t.step = reinterpret_cast<uint64_t*>(take(8));
         auto* n_slots_dev = reinterpret_cast<int32_t*>(take(4));
         t.n_slots = n_slots_dev;
-        t.clock_hand = reinterpret_cast<uint32_t*>(take(4));
-        t.clock_ref = reinterpret_cast<uint8_t*>(take(size_t(n_slots)));
         fetch.slots = reinterpret_cast<int32_t*>(take(size_t(n_expert) * 4));
         fetch.experts = reinterpret_cast<int32_t*>(take(size_t(n_expert) * 4));
         fetch.count = reinterpret_cast<int32_t*>(take(4));
@@ -176,8 +158,6 @@ void check_call(HostCache& host, DeviceCache& dev, int pool_layer, const std::ve
     CHECK(slot_of == host.slot_of);
     CHECK(owner == host.owner);
     CHECK(download(dev.t.usage, size_t(host.n_slots), stream) == host.usage);
-    CHECK(download(dev.t.clock_ref, size_t(host.n_slots), stream) == host.clock_ref);
-    CHECK(download(dev.t.clock_hand, 1, stream)[0] == host.clock_hand);
     CHECK(download(dev.t.step, 1, stream)[0] == host.step);
     CHECK(download(dev.stats, 3, stream) == std::vector<uint64_t>{calls, active, misses});
 
@@ -202,7 +182,7 @@ void check_call(HostCache& host, DeviceCache& dev, int pool_layer, const std::ve
 
 } // namespace
 
-TEST_CASE("expert_cache_classify: scripted CLOCK at the floor") {
+TEST_CASE("expert_cache_classify: scripted LRU at the floor") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
@@ -215,22 +195,18 @@ TEST_CASE("expert_cache_classify: scripted CLOCK at the floor") {
     check_call(host, dev, 0, {3, 1}, stream, calls, active, misses);
     CHECK(host.slot_of[1] == 0);
     CHECK(host.slot_of[3] == 1);
-    // A hit only restamps its slot and sets clock_ref = 1.
+    // A hit only restamps its slot; expert 3 is now older than expert 1.
     check_call(host, dev, 0, {1, -1}, stream, calls, active, misses);
     CHECK(misses == 2);
-    // A call touching every expert of layer 1 fills the 6 empty slots, then clears second-chance bits on slots 0, 1
-    // and evicts them in hand order (slot 0, then slot 1).
+    // A call touching every expert of layer 1 fills the 6 empty slots, then evicts 3 before 1.
     check_call(host, dev, 1, {0, 1, 2, 3, 4, 5, 6, 7, 7, 0}, stream, calls, active, misses);
     CHECK(host.slot_of[3] == -1);
     CHECK(host.slot_of[1] == -1);
-    CHECK(host.owner[0] == E + 6);
-    CHECK(host.owner[1] == E + 7);
-    // Layer 1's experts 2 and 5 are hit; layer 0's expert 3 then evicts an unreferenced slot without touching 2 or 5.
-    check_call(host, dev, 1, {2, 5}, stream, calls, active, misses);
-    check_call(host, dev, 0, {3, -1}, stream, calls, active, misses);
-    CHECK(host.slot_of[3] >= 0);
-    CHECK(host.slot_of[E + 2] >= 0);
-    CHECK(host.slot_of[E + 5] >= 0);
+    CHECK(host.owner[1] == E + 6);
+    CHECK(host.owner[0] == E + 7);
+    // Tie on usage goes to the lowest slot: every layer-1 expert has the same stamp, so slot 0 goes first.
+    check_call(host, dev, 0, {2, -1}, stream, calls, active, misses);
+    CHECK(host.slot_of[2] == 0);
     // All inactive: a call with no work still counts and changes no slot.
     check_call(host, dev, 0, {-1, -1}, stream, calls, active, misses);
 }

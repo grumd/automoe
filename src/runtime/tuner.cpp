@@ -208,19 +208,22 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
         out.stream_cutoff = 4096;
     } else {
         // When CPU compute beats PCIe fetch, async background promotion lets CPU cover all misses while promoting
-        // at a low rate; seed at 0.06 when CPU is >2x faster than PCIe so ShareTuner quickly explores 0.02..0.12.
+        // at a moderate rate; seed at <=0.12 when CPU is >2x faster than PCIe so cold cache warms quickly and
+        // ShareTuner explores 0.06..0.25 online.
         const double seed_share =
-            (profile.cpu_us * 2.0 < profile.fetch_us) ? std::min(balanced, 0.06) : balanced;
+            (profile.cpu_us * 2.0 < profile.fetch_us) ? std::min(balanced, 0.12) : balanced;
         const int idx = ShareTuner::snap(float(seed_share));
         out.decode_share =
             (idx == ShareTuner::kPlainIndex) ? std::nullopt : std::optional<float>(ShareTuner::kLadder[size_t(idx)]);
         const double rshare = std::clamp(balanced, 0.15, 0.65);
         out.routed_share = float(rshare);
 
-        // Miss-only DMA streaming copies only non-resident experts asynchronously on copy_stream without SM contention
-        // or decode-cache eviction, so it wins as soon as most experts are routed (~1k tokens). CutoffTuner refines
-        // this online.
-        out.stream_cutoff = 1024;
+        // Routed hybrid offloads misses to CPU in parallel with PCIe fetch, so it beats miss-only DMA streaming on
+        // medium chunks (~512..4k) and the crossover rises with cache residency. CutoffTuner refines this online.
+        const double miss_frac = std::max(1.0 - std::clamp(cache_residency, 0.0, 1.0), 0.25);
+        const double raw_cutoff = 2048.0 / miss_frac;
+        const int clamped = int(std::clamp(raw_cutoff, 2048.0, 8192.0));
+        out.stream_cutoff = std::max(2048, (clamped / 128) * 128);
     }
     return out;
 }
@@ -282,9 +285,9 @@ void ShareTuner::start_search(int step_dir) {
     };
     if (cur_ == kPlainIndex) {
         // Leaving plain: probe low-to-mid ladder shares so a slow 0.50 cannot trap the search on plain.
-        push_unique(3); // 0.25
-        push_unique(2); // 0.12
-        push_unique(1); // 0.06
+        push_unique(2); // 0.25
+        push_unique(1); // 0.12
+        push_unique(0); // 0.06
     } else if (step_dir != 0) {
         push_unique(cur_ + step_dir);
         // Stepping down toward lower fetch share means fetching is hurting: skip testing plain mid-descent,
@@ -460,15 +463,17 @@ bool CutoffTuner::use_routed(int tokens) {
             return false;
         return true;
     }
-    // Above cutoff: follow streamed by default, but probe routed once per unmeasured size band (up to hi_) once we
-    // have a streamed baseline near this size so large chunks (e.g. 4k/16k) can promote cutoff_ if routed wins.
-    if (tokens <= hi_ && has_point_near(false, tokens) && !has_point_near(true, tokens))
+    // Above cutoff: follow streamed by default, and only probe routed once per unmeasured size band within 2x of
+    // cutoff_ (symmetric with cutoff_/2 below) so very large chunks (e.g. 32k) never probe synchronous routed.
+    if (tokens <= hi_ && tokens <= 2 * cutoff_ && has_point_near(false, tokens) && !has_point_near(true, tokens))
         return true;
     return false;
 }
 
 bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
-    if (tokens <= 0)
+    // Ignore tiny leftover/tail chunks (< lo_/2): they are excluded from line fitting anyway, and recording them
+    // would evict real size bands from kWindow and trigger spurious cutoff_ steps on cached-prefix decode turns.
+    if (tokens < lo_ / 2)
         return false;
     // Discard the very first chunk observation (whether routed or streamed) to absorb cold startup page faults /
     // first-touch host RAM, and also discard the first routed observation to absorb cold-cache fill.

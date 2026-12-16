@@ -56,12 +56,12 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
 std::optional<float> derive_routed_share(const HostProfile& profile, double cache_residency, int n_tokens,
                                          int n_expert, int top_k, int n_embd);
 
-// Online A/B hill-climber for decode fetch share over {0.02, 0.06, 0.12, 0.25, 0.50, plain} (Lowtide ShareTuner).
+// Online A/B hill-climber for decode fetch share over {0.06, 0.12, 0.25, 0.50, plain} (Lowtide ShareTuner).
 // Compares current arm against neighbours and plain in interleaved ABBA blocks of 8 steps (median per block),
 // fast-failing any candidate > 1.2x slower on its first block, and re-checks after 1024 steps (backing off to 8x).
 class ShareTuner {
 public:
-    static constexpr std::array<float, 6> kLadder = {0.02f, 0.06f, 0.12f, 0.25f, 0.50f, 1.0f}; // 1.0f = plain arm
+    static constexpr std::array<float, 5> kLadder = {0.06f, 0.12f, 0.25f, 0.50f, 1.0f}; // 1.0f = plain arm
     static constexpr int kPlainIndex = int(kLadder.size()) - 1;
     static constexpr int kBlockSteps = 8;
     static constexpr int kRecheckSteps = 1024;
