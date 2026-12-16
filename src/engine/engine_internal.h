@@ -278,7 +278,6 @@ struct Sequence {
     bool tip_written = false;
     // Speculative decoding.
     SuffixDrafter drafter;
-    int mtp_slot = -1;   // this sequence's MtpDraft chain, -1 when MTP is off
     int draft_slot = -1; // this sequence's slot in the family drafters (DraftArbiter), -1 without one
     // Speculation, per request (logged at finish, then added to the session totals).
     SpecStats spec_stats;
@@ -346,13 +345,6 @@ struct NextPleAhead {
     int64_t start_tok = 0;
     int n_tokens = 0;
     int buf_idx = 0;
-};
-
-// Concrete drafter instances (MtpDraft) live behind this opaque handle,
-// keeping model-specific drafter headers isolated to spec_controller.cpp.
-struct SpecState;
-struct SpecStateDeleter {
-    void operator()(SpecState* p) const;
 };
 
 } // namespace engine_detail
@@ -432,20 +424,15 @@ struct Engine::Impl {
                 .cand_q = spec_cand_q_host,
                 .n_cand = std::min(kernels::kDraftCandidates, int(n_vocab))};
     }
-    bool use_mtp = false;
     bool use_ngram = false;
-    int mtp_k = 0;
-    int ngram_k = 0;           // --spec-ngram-n-max: n-gram drafts per round
-    float mtp_p_min = 0.0f;    // drop MTP drafts below this proposal probability
-    int verify_max_w = 1;      // 1 when speculation is off
-    std::unique_ptr<engine_detail::SpecState, engine_detail::SpecStateDeleter> spec;
-    DraftArbiter drafts; // the family's drafters; destroyed before the ranks whose models they read
+    int ngram_k = 0;      // --spec-ngram-n-max: n-gram drafts per round
+    int verify_max_w = 1; // 1 when speculation is off
+    DraftArbiter drafts;  // the family's drafters; destroyed before the ranks whose models they read
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
     // Session totals of the finished requests; by_drafter in cascade order, and each built-in source's index in it
     // (-1 when off).
     SpecStats spec_stats;
     int stats_ngram = -1;
-    int stats_mtp = -1;
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
@@ -685,11 +672,6 @@ struct Engine::Impl {
     void step();
 
     // spec_controller.cpp
-    Status init_mtp_drafter(int cap, int decode_max_tok);
-    Status mtp_warm_up_prefill(const StepPlan& mp);
-    Status mtp_warm_up_decode(const StepPlan& mp);
-    Status mtp_after_prefill(engine_detail::Sequence& s, const StepPlan& plan, int64_t start, int n);
-    void mtp_after_decode(engine_detail::Sequence& s);
     void spec_on_admit(engine_detail::Sequence& s, int cached_tokens);
     void spec_on_finish(engine_detail::Sequence& s);
     // `window` (the drafts) and their candidate rows are already in the verify staging (draft_staging()).

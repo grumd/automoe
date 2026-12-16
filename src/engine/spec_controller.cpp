@@ -1,8 +1,5 @@
 #include "engine/engine_internal.h"
 
-#include "model/qwen4/mtp_draft.h"
-#include "model/qwen4/qwen4.h"
-
 #include <algorithm>
 #include <cstdint>
 #include <format>
@@ -16,73 +13,13 @@ namespace am {
 
 using namespace engine_detail;
 
-namespace engine_detail {
-
-struct SpecState {
-    std::optional<MtpDraft> mtp;
-};
-
-void SpecStateDeleter::operator()(SpecState* p) const {
-    delete p;
-}
-
-} // namespace engine_detail
-
-Status Engine::Impl::init_mtp_drafter(int cap, int decode_max_tok) {
-    if (!use_mtp)
-        return {};
-    if (!spec)
-        spec.reset(new SpecState());
-    std::vector<MtpDraft::Rank> views;
-    views.reserve(ranks.size());
-    for (Rank& rk : ranks) {
-        auto* q4 = dynamic_cast<Qwen4*>(rk.model.get());
-        if (q4 == nullptr)
-            return make_error("--spec mtp: loaded model does not support Qwen4 MTP drafting");
-        views.push_back({.model = q4, .stream = &*rk.stream, .device = rk.device});
-    }
-    AM_TRY(MtpDraft draft, MtpDraft::create(std::move(views), cap, decode_max_tok, std::max(1, mtp_k)));
-    spec->mtp.emplace(std::move(draft));
-    return {};
-}
-
-Status Engine::Impl::mtp_warm_up_prefill(const StepPlan& mp) {
-    if (!use_mtp || !spec || !spec->mtp)
-        return {};
-    return spec->mtp->warm_up(mp, /*zero_h=*/false, /*need_logits=*/false, /*write_draft_h=*/false, draft_runtimes());
-}
-
-Status Engine::Impl::mtp_warm_up_decode(const StepPlan& mp) {
-    if (!use_mtp || !spec || !spec->mtp)
-        return {};
-    return spec->mtp->warm_up(mp, /*zero_h=*/true, /*need_logits=*/true, /*write_draft_h=*/true, draft_runtimes());
-}
-
-Status Engine::Impl::mtp_after_prefill(Sequence& s, const StepPlan& plan_arg, int64_t start, int n) {
-    if (!use_mtp || s.mtp_slot < 0 || !spec || !spec->mtp)
-        return {};
-    std::vector<ModelRuntime> rts = draft_runtimes();
-    return spec->mtp->after_prefill(s.mtp_slot, plan_arg, start, n, rts);
-}
-
-void Engine::Impl::mtp_after_decode(Sequence& s) {
-    if (use_mtp && s.mtp_slot >= 0 && spec && spec->mtp)
-        spec->mtp->invalidate(s.mtp_slot);
-}
-
 void Engine::Impl::spec_on_admit(Sequence& s, int cached_tokens) {
     s.spec_stats = spec_stats.fresh();
-    if (use_mtp && s.cache_this_request && spec && spec->mtp)
-        s.mtp_slot = spec->mtp->acquire(cached_tokens);
     if (s.cache_this_request)
         s.draft_slot = drafts.admit(cached_tokens);
 }
 
 void Engine::Impl::spec_on_finish(Sequence& s) {
-    if (spec && spec->mtp && s.mtp_slot >= 0) {
-        spec->mtp->release(s.mtp_slot);
-        s.mtp_slot = -1;
-    }
     drafts.finish(s.draft_slot);
     s.draft_slot = -1;
 }
@@ -237,36 +174,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
 
     const Stopwatch round_sw;
     std::vector<ModelRuntime> rts;
-    if ((use_mtp && s.mtp_slot >= 0) || s.draft_slot >= 0)
+    if (s.draft_slot >= 0)
         rts = draft_runtimes();
-    MtpDraft::Proposal proposal;
-    if (n_drafts == 0 && use_mtp && s.mtp_slot >= 0 && max_k >= 1 && spec && spec->mtp) {
-        DraftStats& ds = stats_of(stats_mtp);
-        if (!spec->mtp->ready(s.mtp_slot)) {
-            ++ds.not_ready;
-        } else {
-            const int mk = std::min(mtp_k, max_k);
-            if (grow_pages(s, s.n_done + mk + 1)) {
-                const Stopwatch draft_sw;
-                const bool drafted = spec->mtp->draft(s.mtp_slot, s.n_done, s.next_pos, mk, s.tokens, s.pages, s.slot,
-                                                      sampling_of(s), mtp_p_min, proposal, rts);
-                ds.draft_ms += draft_sw.elapsed_ms();
-                if (drafted && proposal.tokens.empty()) {
-                    ++ds.gated;
-                } else if (drafted) {
-                    n_drafts = int(proposal.tokens.size());
-                    for (int j = 0; j < n_drafts; ++j) {
-                        const size_t row = size_t(j) * size_t(proposal.n_cand);
-                        stage_draft(staging, j, proposal.tokens[size_t(j)], proposal.cand_ids + row,
-                                    proposal.cand_q + row, proposal.n_cand);
-                    }
-                    source = stats_mtp;
-                } else {
-                    ++ds.failed;
-                }
-            }
-        }
-    }
     const Drafter* family_source = nullptr;
     if (n_drafts == 0 && s.draft_slot >= 0) {
         const DraftQuery query{.seq = s.draft_slot,
@@ -320,16 +229,6 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .tokens = s.tokens,
                            .kv_pages = s.pages,
                            .rts = rts});
-        if (use_mtp && s.mtp_slot >= 0 && spec && spec->mtp) {
-            if (use_ngram && spec->mtp->ready(s.mtp_slot)) {
-                const Status synced =
-                    spec->mtp->after_plain(s.mtp_slot, s.n_done, s.next_pos, s.tokens, s.pages, s.slot, rts);
-                if (!synced)
-                    log_warn("engine: MTP plain-step sync failed: {}", synced.error().message);
-            } else {
-                spec->mtp->after_decode(s.mtp_slot, rts);
-            }
-        }
         note_decode(s, 1, round_sw.elapsed_ms());
         ++s.n_done;
         s.next_pos = s.pos4_of_cell(s.n_done)[0];
@@ -372,12 +271,6 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                        .tokens = s.tokens,
                        .kv_pages = s.pages,
                        .rts = rts});
-    if (use_mtp && s.mtp_slot >= 0 && spec && spec->mtp) {
-        if (Status st = spec->mtp->after_verify(s.mtp_slot, L, C, verify_pos, s.tokens, window, from_ngram, s.pages,
-                                                s.slot, rts);
-            !st)
-            log_warn("engine: MTP verify update failed: {}", st.error().message);
-    }
 
     DraftStats& ds = stats_of(source);
     ++ds.rounds;

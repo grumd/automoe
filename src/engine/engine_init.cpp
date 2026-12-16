@@ -8,7 +8,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -43,7 +42,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         if (d.p_min < 0.0f || d.p_min > 1.0f)
             return make_error("--spec {}: p_min {} is outside [0, 1]", d.kind, d.p_min);
     }
-    const DraftConfig* want_mtp = find_draft(o.drafts, "mtp");
     const DraftConfig* want_ngram = find_draft(o.drafts, "ngram");
     // The family's loader validates its own kinds; the engine's n-gram drafter has no weights.
     if (want_ngram && want_ngram->model != nullptr)
@@ -168,28 +166,19 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         m.n_expert = sp.moe_layers[0].n_expert;
         m.n_expert_used = sp.moe_layers[0].top_k;
     }
-    m.use_mtp = m.r0().model->has_mtp();
     m.use_ngram = spec && want_ngram;
-    m.mtp_k = m.use_mtp ? want_mtp->n_max : 0;
-    m.mtp_p_min = want_mtp ? want_mtp->p_min : 0.0f;
     m.ngram_k = m.use_ngram ? std::clamp(want_ngram->n_max, 1, kMaxNgramDraft) : 0;
     AM_TRY(m.drafts, DraftArbiter::create(std::move(loaded.drafters)));
     if (m.use_ngram && m.drafts.block_verify())
         return make_error("--spec ngram cannot be combined with a block drafter");
-    m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
-                               m.drafts.verify_width()});
+    m.verify_max_w = std::max({1, m.use_ngram ? m.ngram_k + 1 : 1, m.drafts.verify_width()});
     m.draft_policy = DraftPolicy(m.verify_max_w);
-    // Speculation stats in cascade order: n-gram first, then the model drafters.
-    for (auto [on, name, index] :
-         {std::tuple{m.use_ngram, "ngram", &m.stats_ngram}, std::tuple{m.use_mtp, "mtp", &m.stats_mtp}}) {
-        if (!on)
-            continue;
-        *index = int(m.spec_stats.by_drafter.size());
-        m.spec_stats.by_drafter.push_back({.name = name});
+    // Speculation stats in cascade order: n-gram first, then the family's drafters.
+    if (m.use_ngram) {
+        m.stats_ngram = int(m.spec_stats.by_drafter.size());
+        m.spec_stats.by_drafter.push_back({.name = "ngram"});
     }
     m.drafts.add_stats(m.spec_stats);
-    if (want_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
-        return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();
     // 3. Validate KV geometry and explicit --max-context against model limits.
     if (sp.kv.compress_ratio > 0 && kPageTokens % sp.kv.compress_ratio != 0)
@@ -434,8 +423,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             }
         }
     }
-    if (m.use_mtp)
-        AM_CHECK(m.init_mtp_drafter(cap, decode_max_tok));
     {
         std::vector<gpu::Stream*> streams;
         for (Rank& rk : m.ranks)
@@ -444,7 +431,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                                 .tp = m.tp ? &*m.tp : nullptr,
                                 .max_seqs = cap,
                                 .max_step_tokens = decode_max_tok,
-                                .shared_rounds = m.use_mtp || m.use_ngram}));
+                                .shared_rounds = m.use_ngram}));
     }
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));
@@ -1040,7 +1027,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     }
     if (m.verify_max_w > 1) {
         log_info("speculative decoding: MTP {}, n-gram {}, dflash {}, W={}, scratch {:.0f} MiB/GPU",
-                 m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
+                 m.drafts.find("mtp") ? std::format("on ({})", m.drafts.find("mtp")->config_text())
+                                      : std::string("off"),
                  m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"),
                  m.drafts.find("dflash") ? std::format("on ({})", m.drafts.find("dflash")->config_text())
                                          : std::string("off"),

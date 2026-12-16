@@ -29,7 +29,7 @@ const fs::path kAllowlist = kRoot / "tests/lint/boundary_allowlist.txt";
 const std::set<std::string> kGeneric = {"base", "gguf", "gpu", "kernels", "runtime", "engine", "text", "server", "app"};
 
 // Files that still break an include rule. The migration removes them; these lists only shrink.
-const std::set<std::string> kFamilyIncludeExceptions = {"engine/spec_controller.cpp"};
+const std::set<std::string> kFamilyIncludeExceptions = {};
 // The app registry is the one generic file that lists model families, so it includes their loaders by design.
 const std::set<std::string> kFamilyRegistry = {"app/registry.cpp"};
 const std::set<std::string> kArchIncludeExceptions = {};

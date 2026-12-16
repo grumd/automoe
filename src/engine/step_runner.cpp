@@ -412,19 +412,9 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                .ple_prev_tokens = {}}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
-    if (use_mtp) {
-        // Warm MTP Q5_K dense MMQ (T > 8) and MMVQ (T = 1) while prefill workspace is mapped.
-        const int mtp_n = std::min(n, 32);
-        StepPlan mp;
-        mp.tokens = std::span(tokens).first(size_t(mtp_n));
-        mp.seqs = {{.state_slot = 0,
-                    .first_token = 0,
-                    .n_tokens = mtp_n,
-                    .start_pos = 0,
-                    .kv_pages = std::span(pages).first(1),
-                    .ple_prev_tokens = {}}};
-        AM_CHECK(mtp_warm_up_prefill(mp));
-    }
+    // The drafters warm their own kernels while the prefill workspace is mapped.
+    AM_CHECK(drafts.warm_up(WarmPhase::Prefill, {.tokens = tokens, .max_tokens = n, .kv_pages = pages},
+                            draft_runtimes()));
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
     for (Rank& rk : ranks) {
@@ -451,20 +441,11 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
             !r)
             return r.error();
     }
-    if (use_mtp) {
-        StepPlan mp;
-        mp.tokens = std::span(tokens).first(1);
-        mp.seqs = {{.state_slot = 0,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = 0,
-                    .kv_pages = std::span(pages).first(1),
-                    .ple_prev_tokens = {}}};
-        AM_CHECK(mtp_warm_up_decode(mp));
-    }
+    AM_CHECK(drafts.warm_up(WarmPhase::Decode, {.tokens = tokens, .max_tokens = 1, .kv_pages = pages},
+                            draft_runtimes()));
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
-        const int W = use_mtp ? (mtp_k + 1) : drafts.warm_verify_width();
+        const int W = drafts.warm_verify_width();
         std::vector<int32_t> wtoks(size_t(W), 0);
         StepPlan vp;
         vp.tokens = wtoks;
@@ -487,7 +468,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
             (void)sh;
         }
         const StepShape vsh = verify_shape(W, max_context);
-        if (use_graphs && (use_mtp || drafts.warm_verify_graphed()) && !r0().verify_graphs.empty()) {
+        if (use_graphs && drafts.warm_verify_graphed() && !r0().verify_graphs.empty()) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
                 rk.verify_graphs[size_t(W - 2)][0].launch(*rk.stream, 1);
@@ -647,10 +628,6 @@ void Engine::Impl::prefill_step(Sequence& s) {
                            .plan = &step_plan,
                            .rts = rts});
     }
-    if (use_mtp && s.mtp_slot >= 0) {
-        if (Status st = mtp_after_prefill(s, step_plan, start, n); !st)
-            log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
-    }
     s.prefill_speed.observe(n, chunk_sw.elapsed_ms());
     log_prefill(s);
     s.tip_written = s.tip_written || hook;
@@ -750,7 +727,6 @@ void Engine::Impl::decode_step() {
         note_decode(*batch[i], 1, step_ms);
         ++batch[i]->n_done;
         batch[i]->next_pos = batch[i]->pos4_of_cell(batch[i]->n_done)[0];
-        mtp_after_decode(*batch[i]);
         take_token(*batch[i], ids.value()[i]);
     }
 }

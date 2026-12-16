@@ -31,7 +31,7 @@ public:
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
     int n_layers() const;
-    bool has_mtp() const override;
+    bool has_mtp() const;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const override;       // this rank's text arena plus vision projector, padding included
     bool has_vision() const;                   // the mmproj is loaded on this rank

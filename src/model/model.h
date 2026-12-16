@@ -194,7 +194,6 @@ public:
         (void)tp;
         return make_error("model has no vision encoder");
     }
-    virtual bool has_mtp() const { return false; }
 };
 
 } // namespace am

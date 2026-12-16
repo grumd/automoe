@@ -1,6 +1,7 @@
 #include "model/qwen4/qwen4_loader.h"
 
 #include "model/qwen4/dflash_drafter.h"
+#include "model/qwen4/mtp_draft.h"
 #include "model/qwen4/qwen4.h"
 
 #include <utility>
@@ -45,6 +46,13 @@ public:
             ranks.push_back(std::make_unique<Qwen4>(std::move(q)));
         }
         LoadedModel out;
+        if (want_mtp != nullptr) {
+            std::vector<MtpDraft::Rank> views;
+            for (int r = 0; r < tp_size; ++r)
+                views.push_back({.model = ranks[size_t(r)].get(), .device = req.devices[size_t(r)]});
+            AM_TRY(std::unique_ptr<MtpDraft> d, MtpDraft::create(std::move(views), *want_mtp));
+            out.drafters.push_back(std::move(d));
+        }
         if (want_dflash != nullptr) {
             Qwen4* peer = tp_size > 1 ? ranks[1].get() : nullptr;
             AM_TRY(std::unique_ptr<DflashDrafter> d,
