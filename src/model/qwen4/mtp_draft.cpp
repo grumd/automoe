@@ -465,10 +465,8 @@ bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::spa
         }
         st.kv_len = n_done + j + 1;
         // The MTP KV for this position stays valid even when the proposal is dropped.
-        if (p_min > 0.0f && *static_cast<const float*>(draft_p_->host()) < p_min) {
-            ++out.gated;
+        if (p_min > 0.0f && *static_cast<const float*>(draft_p_->host()) < p_min)
             break;
-        }
         out.tokens.push_back(next_tok);
     }
     out.cand_ids = cand_ids_;

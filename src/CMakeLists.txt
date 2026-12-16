@@ -45,7 +45,7 @@ automoe_module(model_qwen4 SOURCES
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp engine/spec_controller.cpp
-    engine/step_runner.cpp
+    engine/spec_stats.cpp engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model model_qwen4)
 automoe_module(text
   SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/tokenizer.cpp

@@ -5,6 +5,7 @@
 #include "engine/engine.h"
 #include "engine/prefix_cache.h"
 #include "engine/spec.h"
+#include "engine/spec_stats.h"
 #include "gpu/device.h"
 #include "gpu/doorbell.h"
 #include "gpu/memory.h"
@@ -286,23 +287,8 @@ struct Sequence {
     SuffixDrafter drafter;
     int mtp_slot = -1;    // this sequence's MtpDraft chain, -1 when MTP is off
     int dflash_slot = -1; // this sequence's DFlash2 draft ring, -1 when DFlash is off
-    // Speculation, per request (logged at finish; the engine keeps the session totals).
-    uint64_t spec_rounds = 0;
-    uint64_t spec_plain = 0;
-    uint64_t spec_ngram = 0;
-    uint64_t spec_drafted = 0;
-    uint64_t spec_accepted = 0;
-    uint64_t spec_mtp_rounds = 0;    // rounds whose drafts came from the MTP chain
-    uint64_t spec_dflash_rounds = 0; // rounds whose drafts came from the DFlash2 draft
-    uint64_t spec_dflash_gated = 0;  // dflash drafts dropped by --spec-dflash-p-min
-    double spec_dflash_block_ms = 0; // the draft block forward, summed over calls
-    double spec_dflash_selector_ms = 0;
-    double spec_dflash_verify_ms = 0; // the target verify steps a dflash round took
-    // Rounds accepting draft position i (prefix-inclusive): the draft chain's acceptance per position, for the logs.
-    std::array<uint64_t, kMaxNgramDraft> spec_acc_pos{};
-    uint64_t spec_mtp_ready_miss = 0; // n-gram had no window and the MTP chain was not ready
-    uint64_t spec_mtp_fail = 0;       // n-gram had no window, the MTP draft call failed
-    uint64_t spec_mtp_gated = 0;      // n-gram had no window, every MTP draft was below p_min
+    // Speculation, per request (logged at finish, then added to the session totals).
+    SpecStats spec_stats;
     // Per-request speed reports.
     SpeedMeter prefill_speed;
     SpeedMeter decode_speed;
@@ -327,24 +313,6 @@ inline void log_prefill(const Sequence& s) {
              s.n_done - s.cached_tokens, s.n_prompt - s.cached_tokens, s.cached_tokens, s.prefill_speed.ms / 1000.0);
 }
 
-// The draft chain's acceptance per draft position, "68%/31%/12%" down to its deepest accepted one. Empty when the
-// request never drafted, so the n-gram-only and spec-off runs are unchanged.
-inline std::string spec_accept_text(const Sequence& s) {
-    if (s.spec_mtp_rounds == 0 && s.spec_dflash_rounds == 0)
-        return {};
-    const uint64_t rounds = s.spec_dflash_rounds > 0 ? s.spec_dflash_rounds : s.spec_mtp_rounds;
-    std::string out = s.spec_dflash_rounds > 0 ? "dflash accept " : "mtp accept ";
-    for (size_t i = 0; i < s.spec_acc_pos.size(); ++i) {
-        if (i > 0) {
-            if (s.spec_acc_pos[i] == 0)
-                break;
-            out += '/';
-        }
-        out += std::format("{}%", 100 * s.spec_acc_pos[i] / rounds);
-    }
-    return out;
-}
-
 // Adds one decode step or speculative round and reports every 5 s of decode time.
 inline void note_decode(Sequence& s, int tokens, double elapsed_ms) {
     s.decode_speed.observe(tokens, elapsed_ms);
@@ -356,13 +324,13 @@ inline void note_decode(Sequence& s, int tokens, double elapsed_ms) {
     if (now - s.decode_report_ns < kDecodeReportNs)
         return;
     s.decode_report_ns = now;
-    const std::string accept = spec_accept_text(s);
+    const std::string accept = spec_accept_text(s.spec_stats);
     log_info("req {}: decode {} ({} tokens){}", s.id, speed_text(s.decode_speed), s.decode_speed.tokens,
              accept.empty() ? "" : ", " + accept);
 }
 
 inline void log_decode_final(const Sequence& s, const char* state) {
-    const std::string accept = spec_accept_text(s);
+    const std::string accept = spec_accept_text(s.spec_stats);
     const std::string extra = accept.empty() ? "" : ", " + accept;
     if (s.decode_speed.samples == 0)
         log_info("req {}: decode {}, n/a (0 tokens){}", s.id, state, extra);
@@ -479,13 +447,12 @@ struct Engine::Impl {
     int verify_max_w = 1;               // 1 when speculation is off
     std::unique_ptr<engine_detail::SpecState, engine_detail::SpecStateDeleter> spec;
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
-    uint64_t spec_rounds = 0;
-    uint64_t spec_drafted = 0;
-    uint64_t spec_accepted = 0;
-    uint64_t spec_plain = 0;         // rounds that ran as a plain W=1 step while speculation was on
-    uint64_t spec_gated = 0;         // MTP drafts dropped by --spec-mtp-p-min
-    uint64_t spec_dflash_rounds = 0; // DFlash2 rounds (also counted in spec_rounds)
-    uint64_t spec_dflash_gated = 0;  // DFlash2 proposals dropped by --spec-dflash-p-min
+    // Session totals of the finished requests; by_drafter in cascade order, and each built-in source's index in it
+    // (-1 when off).
+    SpecStats spec_stats;
+    int stats_ngram = -1;
+    int stats_mtp = -1;
+    int stats_dflash = -1;
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)

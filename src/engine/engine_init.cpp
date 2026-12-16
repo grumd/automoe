@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -184,6 +185,15 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
                                m.use_dflash ? m.dflash_k + 1 : 1});
     m.draft_policy = DraftPolicy(m.verify_max_w);
+    // Speculation stats in cascade order: n-gram first, then the model drafters.
+    for (auto [on, name, index] :
+         {std::tuple{m.use_ngram, "ngram", &m.stats_ngram}, std::tuple{m.use_mtp, "mtp", &m.stats_mtp},
+          std::tuple{m.use_dflash, "dflash", &m.stats_dflash}}) {
+        if (!on)
+            continue;
+        *index = int(m.spec_stats.by_drafter.size());
+        m.spec_stats.by_drafter.push_back({.name = name});
+    }
     if (want_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();

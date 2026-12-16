@@ -37,25 +37,9 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         else if (reason == FinishReason::Cancelled)
             log_decode_final(s, "cancelled");
     }
-    const uint64_t req_rounds = s.spec_rounds + s.spec_plain;
-    if (req_rounds > 0) {
-        const double pct = s.spec_drafted > 0 ? 100.0 * double(s.spec_accepted) / double(s.spec_drafted) : 0.0;
-        std::string extra;
-        if (s.spec_dflash_rounds > 0) {
-            const double rounds = double(s.spec_dflash_rounds);
-            extra = std::format("; dflash rounds {}, gated {}, block {:.2f} ms, selector {:.2f} ms, "
-                                "verify {:.2f} ms/round",
-                                s.spec_dflash_rounds, s.spec_dflash_gated, s.spec_dflash_block_ms / rounds,
-                                s.spec_dflash_selector_ms / rounds, s.spec_dflash_verify_ms / rounds);
-        } else {
-            extra = std::format("; mtp misses: ready {}, fail {}, gated {}", s.spec_mtp_ready_miss, s.spec_mtp_fail,
-                                s.spec_mtp_gated);
-        }
-        log_info("req {}: speculate {} rounds ({} plain, {} n-gram), {} drafts, {} accepted ({:.1f}%), "
-                 "{:.2f} tokens/round{}",
-                 s.id, req_rounds, s.spec_plain, s.spec_ngram, s.spec_drafted, s.spec_accepted, pct,
-                 double(req_rounds + s.spec_accepted) / double(req_rounds), extra);
-    }
+    if (const std::string text = spec_stats_text(s.spec_stats); !text.empty())
+        log_info("req {}: speculate {}", s.id, text);
+    spec_stats += s.spec_stats;
     // The page table: [0, P) the cache's; then the sequence's own, of which the cache may take [P, T).
     size_t own_from = size_t(s.cached_tokens / kPageTokens);
     std::vector<int32_t> dups;

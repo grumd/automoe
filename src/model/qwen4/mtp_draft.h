@@ -29,7 +29,6 @@ public:
     // row-major [tokens.size(), n_cand], valid until the next draft() call. Greedy drafts carry a one-hot q.
     struct Proposal {
         std::vector<int32_t> tokens;
-        int gated = 0; // drafts sampled and dropped because their probability was below p_min
         const int32_t* cand_ids = nullptr;
         const float* cand_q = nullptr;
         int n_cand = 0;

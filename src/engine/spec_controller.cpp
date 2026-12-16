@@ -166,6 +166,7 @@ void Engine::Impl::mtp_after_decode(Sequence& s) {
 }
 
 void Engine::Impl::spec_on_admit(Sequence& s, int cached_tokens) {
+    s.spec_stats = spec_stats.fresh();
     if (use_mtp && s.cache_this_request && spec && spec->mtp)
         s.mtp_slot = spec->mtp->acquire(cached_tokens);
     if (use_dflash && s.cache_this_request && !free_dflash_slots.empty() && spec && spec->dflash) {
@@ -355,18 +356,22 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     const int max_k = std::min({verify_max_w - 1, rem_gen - 1, rem_ctx});
 
     std::vector<int32_t> drafts;
-    bool from_ngram = false;
+    int source = -1; // s.spec_stats.by_drafter index of the drafter that drafted `drafts`
     int ngram_match = 0;
+    const auto stats_of = [&](int index) -> DraftStats& { return s.spec_stats.by_drafter[size_t(index)]; };
 
     if (use_ngram && max_k >= 1) {
+        const Stopwatch draft_sw;
         SuffixDrafter::Proposal prop = s.drafter.propose(max_k);
         const int nk = draft_policy.choose(int(prop.drafts.size()), prop.match_len);
         if (nk > 0) {
             drafts.assign(prop.drafts.begin(), prop.drafts.begin() + nk);
-            from_ngram = true;
+            source = stats_ngram;
             ngram_match = prop.match_len;
         }
+        stats_of(stats_ngram).draft_ms += draft_sw.elapsed_ms();
     }
+    const bool from_ngram = source >= 0 && source == stats_ngram;
 
     const Stopwatch round_sw;
     std::vector<ModelRuntime> mtp_rts;
@@ -375,26 +380,30 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     MtpDraft::Proposal proposal;
     ProposalCandidates proposal_view;
     const ProposalCandidates* proposal_ptr = nullptr;
-    bool from_dflash = false;
     // DFlash rows the verify path stages: one slot per proposal row, padded to the verify candidate width.
     std::vector<int32_t> dflash_cand_ids;
     std::vector<float> dflash_cand_q;
     if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && max_k >= 1 && spec && spec->mtp) {
+        DraftStats& ds = stats_of(stats_mtp);
         if (!spec->mtp->ready(s.mtp_slot)) {
-            ++s.spec_mtp_ready_miss;
+            ++ds.not_ready;
         } else {
             const int mk = std::min(mtp_k, max_k);
             if (grow_pages(s, s.n_done + mk + 1)) {
-                if (spec->mtp->draft(s.mtp_slot, s.n_done, s.next_pos, mk, s.tokens, s.pages, s.slot, sampling_of(s),
-                                     mtp_p_min, proposal, mtp_rts)) {
+                const Stopwatch draft_sw;
+                const bool drafted = spec->mtp->draft(s.mtp_slot, s.n_done, s.next_pos, mk, s.tokens, s.pages, s.slot,
+                                                      sampling_of(s), mtp_p_min, proposal, mtp_rts);
+                ds.draft_ms += draft_sw.elapsed_ms();
+                if (drafted) {
                     drafts = proposal.tokens;
-                    spec_gated += uint64_t(proposal.gated);
                     if (proposal.tokens.empty())
-                        ++s.spec_mtp_gated;
+                        ++ds.gated;
+                    else
+                        source = stats_mtp;
                     proposal_view = {int(proposal.tokens.size()), proposal.cand_ids, proposal.cand_q, proposal.n_cand};
                     proposal_ptr = &proposal_view;
                 } else {
-                    ++s.spec_mtp_fail;
+                    ++ds.failed;
                 }
             }
         }
@@ -402,20 +411,21 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     if (drafts.empty() && use_dflash && s.dflash_slot >= 0 && max_k >= 1 && spec && spec->dflash) {
         const int dk = std::min({dflash_k, max_k, dflash_block_size - 1});
         if (grow_pages(s, s.n_done + dk + 1)) {
+            DraftStats& ds = stats_of(stats_dflash);
             DflashProposal dp;
             gpu::set_device(device);
+            const Stopwatch draft_sw;
             const Status st = spec->dflash->draft(s.dflash_slot, s.n_done, s.tokens[size_t(s.n_done)], dk,
                                                   sampling_of(s), dflash_p_min, dp, r0().stream->get());
-            s.spec_dflash_block_ms += spec->dflash->timing().block_ms;
-            s.spec_dflash_selector_ms += spec->dflash->timing().selector_ms;
+            ds.draft_ms += draft_sw.elapsed_ms();
             if (!st) {
                 log_warn("engine: DFlash draft failed: {}", st.error().message);
+                ++ds.failed;
             } else if (dp.tokens.empty()) {
-                ++spec_dflash_gated;
-                ++s.spec_dflash_gated;
+                ++ds.gated;
             } else {
                 drafts = dp.tokens;
-                from_dflash = true;
+                source = stats_dflash;
                 const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
                 const int top_k = int(dp.cand_ids.size() / dp.tokens.size());
                 dflash_cand_ids.assign(size_t(drafts.size()) * size_t(n_cand), -1);
@@ -434,8 +444,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
 
     if (drafts.empty()) {
         // Plain W = 1 decode step.
-        ++spec_plain;
-        ++s.spec_plain;
+        ++s.spec_stats.plain;
         step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
         step_prev.resize(size_t(n_prev));
         step_params.assign(1, sampling_of(s));
@@ -503,25 +512,13 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
             log_warn("engine: MTP verify update failed: {}", st.error().message);
     }
 
-    ++spec_rounds;
-    spec_drafted += uint64_t(W - 1);
-    spec_accepted += uint64_t(L - 1);
-    ++s.spec_rounds;
-    s.spec_drafted += uint64_t(W - 1);
-    s.spec_accepted += uint64_t(L - 1);
-    if (from_dflash) {
-        ++spec_dflash_rounds;
-        ++s.spec_dflash_rounds;
-        s.spec_dflash_verify_ms += verify_ms;
-    } else if (!from_ngram) {
-        ++s.spec_mtp_rounds;
-    }
-    if (from_dflash || !from_ngram) {
-        for (int i = 0; i < L - 1 && i < int(s.spec_acc_pos.size()); ++i)
-            ++s.spec_acc_pos[size_t(i)];
-    }
-    if (from_ngram)
-        ++s.spec_ngram;
+    DraftStats& ds = stats_of(source);
+    ++ds.rounds;
+    ds.drafts += uint64_t(W - 1);
+    ds.accepted += uint64_t(L - 1);
+    ds.verify_ms += verify_ms;
+    for (int i = 0; i < L - 1 && i < kMaxDraftWidth; ++i)
+        ++ds.accepted_at[size_t(i)];
     const double round_ms = round_sw.elapsed_ms();
     if (use_ngram) {
         draft_policy.observe_cost(W, round_ms);

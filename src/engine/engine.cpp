@@ -43,8 +43,8 @@ void Engine::set_decode_share(std::optional<float> share) {
 }
 
 SpecTotals Engine::spec_totals() const {
-    const Impl& m = *impl_;
-    return {.rounds = m.spec_rounds, .plain = m.spec_plain, .drafted = m.spec_drafted, .accepted = m.spec_accepted};
+    const SpecStats& st = impl_->spec_stats;
+    return {.rounds = st.rounds() - st.plain, .plain = st.plain, .drafted = st.drafts(), .accepted = st.accepted()};
 }
 
 std::shared_ptr<Channel> Engine::submit(Request request) {
@@ -186,20 +186,10 @@ void Engine::run() {
         std::erase_if(m.running, [](const Sequence& s) { return s.done; });
         m.step();
     }
-    const uint64_t rounds = m.spec_rounds + m.spec_plain;
-    if (rounds > 0) {
-        const double accepted_pct = m.spec_drafted > 0 ? 100.0 * double(m.spec_accepted) / double(m.spec_drafted) : 0.0;
-        log_info("speculative decoding: {} rounds ({} plain), {} drafts, {} accepted ({:.1f}% of drafts, {:.2f} "
-                 "tokens/round)",
-                 rounds, m.spec_plain, m.spec_drafted, m.spec_accepted, accepted_pct,
-                 double(rounds + m.spec_accepted) / double(rounds));
-    }
-    if (m.spec_gated > 0)
-        log_info("speculative decoding: {} drafts dropped below --spec-mtp-p-min {:.2f}", m.spec_gated, m.mtp_p_min);
-    if (m.spec_dflash_rounds > 0)
-        log_info("dflash: {} rounds, {} proposals dropped below --spec-dflash-p-min {:.2f}", m.spec_dflash_rounds,
-                 m.spec_dflash_gated, m.dflash_p_min);
+    // Every request still running finishes first, so the session totals include it.
     m.finish_all("engine stopped");
+    if (const std::string text = spec_stats_text(m.spec_stats); !text.empty())
+        log_info("speculative decoding: {}", text);
 }
 
 } // namespace am
