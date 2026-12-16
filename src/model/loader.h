@@ -5,18 +5,23 @@
 #include "model/model.h"
 
 #include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace am {
 
-// What the engine asks of a family when loading one device / TP shard.
+// What the engine asks of a family: the model, sharded over one CUDA device per TP rank.
 struct LoadRequest {
-    int device = 0;
-    int tp_rank = 0;
-    int tp_size = 1;
+    std::span<const int> devices; // one per TP rank, rank order
     bool load_mtp = false;
     int page_tokens = 64;
     KvType kv_type = KvType::F16;
+};
+
+// What a family returns: one model per TP rank, in `devices` order.
+struct LoadedModel {
+    std::vector<std::unique_ptr<Model>> ranks;
 };
 
 // One model family's entry point. The app registry picks the loader whose arch() matches the GGUF.
@@ -25,7 +30,7 @@ public:
     virtual ~ModelLoader() = default;
     // The general.architecture value this loader handles.
     virtual std::string_view arch() const = 0;
-    virtual Result<std::unique_ptr<Model>> load(const GgufModel& gguf, const LoadRequest& req) const = 0;
+    virtual Result<LoadedModel> load(const GgufModel& gguf, const LoadRequest& req) const = 0;
 };
 
 } // namespace am

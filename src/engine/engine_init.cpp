@@ -125,14 +125,15 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
+    AM_TRY(LoadedModel loaded, loader.load(model, LoadRequest{.devices = devs,
+                                                              .load_mtp = spec && want_mtp,
+                                                              .page_tokens = kPageTokens,
+                                                              .kv_type = o.kv_type}));
+    if (loaded.ranks.size() != devs.size())
+        return make_error("Engine::create: the {} loader returned {} ranks for {} GPUs", loader.arch(),
+                          loaded.ranks.size(), devs.size());
     for (size_t r = 0; r < devs.size(); ++r) {
-        AM_TRY(std::unique_ptr<Model> loaded, loader.load(model, LoadRequest{.device = devs[r],
-                                                                                 .tp_rank = int(r),
-                                                                                 .tp_size = tp_size,
-                                                                                 .load_mtp = spec && want_mtp,
-                                                                                 .page_tokens = kPageTokens,
-                                                                                 .kv_type = o.kv_type}));
-        m.ranks[r].model = std::move(loaded);
+        m.ranks[r].model = std::move(loaded.ranks[r]);
         const auto& moe_layers = m.ranks[r].model->spec().moe_layers;
         if (!moe_layers.empty()) {
             AM_TRY(ExpertStore store, ExpertStore::describe(moe_layers, int(r), tp_size));

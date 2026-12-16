@@ -12,10 +12,16 @@ class Qwen4Loader final : public ModelLoader {
 public:
     std::string_view arch() const override { return "qwen4exp"; }
 
-    Result<std::unique_ptr<Model>> load(const GgufModel& gguf, const LoadRequest& req) const override {
-        AM_TRY(Qwen4 q, Qwen4::load(gguf, req.device, req.tp_rank, req.tp_size, req.load_mtp, req.page_tokens,
-                                    req.kv_type));
-        return std::unique_ptr<Model>(std::make_unique<Qwen4>(std::move(q)));
+    Result<LoadedModel> load(const GgufModel& gguf, const LoadRequest& req) const override {
+        const int tp_size = int(req.devices.size());
+        LoadedModel out;
+        out.ranks.reserve(req.devices.size());
+        for (int r = 0; r < tp_size; ++r) {
+            AM_TRY(Qwen4 q,
+                   Qwen4::load(gguf, req.devices[size_t(r)], r, tp_size, req.load_mtp, req.page_tokens, req.kv_type));
+            out.ranks.push_back(std::make_unique<Qwen4>(std::move(q)));
+        }
+        return out;
     }
 };
 
