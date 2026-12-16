@@ -12,6 +12,7 @@
 #include "runtime/state_slots.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <driver_types.h>
@@ -100,6 +101,9 @@ struct StepShape {
     // Trailing so old aggregate initializers keep working. position_table: the step staged per-cell 4-tuples.
     bool position_table = false;
     int64_t max_position = 0; // exclusive bound of the staged positions, for int32 validation only
+    // Which model-defined host staging prepare() filled. 0 is the fixed set captured graphs read; only a step that
+    // consumed a prefetch() may report another, and such a step runs eagerly on this shape.
+    int staging_set = 0;
 };
 
 // The largest step forward() will be given. reserve() sizes every step buffer for it once, so forward() never
@@ -117,6 +121,9 @@ struct ModelRuntime {
     MoeExecutor* moe = nullptr;
     KvPool* kv = nullptr;
     StateSlots* states = nullptr;
+    // This step's doorbell sequence: Graph::launch patches captured waits to it and the MoeExecutor step uses it.
+    // 0 = no doorbell, so the model finishes its host inputs inside prepare().
+    uint64_t step_seq = 0;
     RowStore* ple_rows = nullptr;
     const gpu::Doorbell* ple_ready = nullptr;
     uint64_t ple_wait_seq = 0;
@@ -125,6 +132,14 @@ struct ModelRuntime {
     const TpComm* tp_b = nullptr;             // two-chunk prefill: the second chunk's communicator (TP=2 only)
     cudaStream_t stream_b = nullptr;          // two-chunk prefill: the second chunk's stream (TP=2 only)
     VerifyScratch* verify_scratch = nullptr;  // non-null for non-mutating speculative verify
+};
+
+// A hint for the step likely to follow the current one: cells [first_cell, first_cell + n_tokens) of `seq`. The view
+// is valid only during the prefetch() call that receives it.
+struct StepLookahead {
+    const SequenceView* seq = nullptr;
+    int64_t first_cell = 0;
+    int n_tokens = 0;
 };
 
 // Model-agnostic metadata the engine needs for memory planning, scheduling, and graph capture.
@@ -164,6 +179,12 @@ public:
     virtual size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const = 0;
     virtual size_t mapped_prefill_bytes() const = 0;
     virtual size_t fixed_step_bytes() const = 0;
+    // Fixed (non-elastic) VRAM the step buffers add beyond step_bytes(decode limits) to serve prefill chunks of
+    // `max_prefill_tokens` tokens.
+    virtual size_t prefill_fixed_bytes(int max_prefill_tokens) const {
+        (void)max_prefill_tokens;
+        return 0;
+    }
 
     // Step execution (prepare -> enqueue -> fence_staging; forward = all three)
     virtual Result<StepShape> prepare(const StepPlan& plan, const ModelRuntime& rt) = 0;
@@ -172,6 +193,15 @@ public:
     virtual void fence_staging(cudaStream_t stream) = 0;
     virtual Result<const float*> forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                          const char* dump_dir = nullptr) = 0;
+    // Waits up to `timeout` (a watchdog) for every host input read the model has in flight. The engine calls it on
+    // every rank before a step's timed region, and again after enqueue, before it waits for the GPU.
+    virtual Status await_io(std::chrono::milliseconds timeout) {
+        (void)timeout;
+        return {};
+    }
+    // Hint: `next` is likely the following step. May start reading its inputs; never blocks. Called after await_io
+    // succeeded, while the GPU still runs the current step.
+    virtual void prefetch(const StepLookahead& next) { (void)next; }
 
     // Optional model capability hooks (default no-ops for models that do not use them).
     virtual void* ple_raw_ptr() const { return nullptr; }

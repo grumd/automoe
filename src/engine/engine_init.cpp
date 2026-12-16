@@ -346,10 +346,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const int warm_kv_pages =
         std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
     const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * full_kv_page_bytes, unit);
-    const size_t ple_iota_extra =
-        m.r0().model->has_ple()
-            ? align_up(size_t(m.prefill_max_tokens) * size_t(m.r0().model->ple_n_heads()) * sizeof(int32_t))
-            : 0;
+    const size_t prefill_fixed = m.r0().model->prefill_fixed_bytes(m.prefill_max_tokens);
     const size_t verify_scratch_bytes = (m.verify_max_w > 1 && has_state) ? size_t(m.verify_max_w) * state_bytes : 0;
     // Free VRAM kept for the per-request image embedding buffers: each admitted sequence may hold the largest image's
     // rows. They are allocated outside the elastic pool, so the plan must not map this headroom.
@@ -365,7 +362,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         const size_t st_chunks = has_state ? ceil_div(size_t(n) * state_bytes, unit) : 0;
         const size_t elastic_min = (floor_chunks + st_chunks + warm_kv_chunks) * unit;
         size_t total = 0;
-        if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, ple_iota_extra, &total) ||
+        if (steps == SIZE_MAX || ms == SIZE_MAX || __builtin_add_overflow(steps, prefill_fixed, &total) ||
             __builtin_add_overflow(total, sampler_bytes(n, m.verify_max_w, m.n_vocab), &total) ||
             __builtin_add_overflow(total, verify_scratch_bytes, &total) ||
             __builtin_add_overflow(total, image_reserve_bytes(n), &total) ||
@@ -450,7 +447,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         if (step_est != SIZE_MAX && moe_scratch != SIZE_MAX) {
             const uint64_t target_kv_bytes = uint64_t(cpu_target_context / kPageTokens) * uint64_t(kv_page_bytes);
             const uint64_t state_bytes_total = uint64_t(cap) * uint64_t(seq_slots) * uint64_t(state_bytes);
-            int64_t b = engine_budget - used() - int64_t(step_est) - int64_t(ple_iota_extra) - int64_t(moe_scratch) -
+            int64_t b = engine_budget - used() - int64_t(step_est) - int64_t(prefill_fixed) - int64_t(moe_scratch) -
                         int64_t(target_kv_bytes) - int64_t(state_bytes_total) - int64_t(kEstSplitGraphReserveBytes);
             if (target_kv_bytes > uint64_t(std::numeric_limits<int64_t>::max()) ||
                 state_bytes_total > uint64_t(std::numeric_limits<int64_t>::max()))
@@ -543,7 +540,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         bool warm_stream = has_moe && !vram_resident_experts && warm_prefill > MoeExecutor::kDefaultStreamCutoff;
         const size_t base_temp_chunks = min_floor_chunks + warm_st_chunks + warm_kv_chunks;
         const size_t fixed_est =
-            m.r0().model->step_bytes(m.decode_limits(cap, est_max_context)) + ple_iota_extra +
+            m.r0().model->step_bytes(m.decode_limits(cap, est_max_context)) + prefill_fixed +
             (has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, min_cache_floor) : 0);
         const int64_t avail_warm = std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_est));
         const auto warm_extra_chunks = [&](int t, bool st) -> size_t {
@@ -617,7 +614,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const size_t image_reserve = image_reserve_bytes(cap);
     plan.vision = image_reserve;
     const size_t fixed_reserve =
-        ceil_div(moe_scratch + ple_iota_extra + tier_vram_est + tier_graph_pad + image_reserve, unit) * unit;
+        ceil_div(moe_scratch + prefill_fixed + tier_vram_est + tier_graph_pad + image_reserve, unit) * unit;
     const size_t graph_reserve_aligned = ceil_div(size_t(graph_reserve), unit) * unit;
     const int64_t avail_for_pool =
         std::max<int64_t>(0, engine_budget - used() - int64_t(fixed_reserve) - int64_t(graph_reserve_aligned));

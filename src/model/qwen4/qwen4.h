@@ -103,6 +103,9 @@ public:
     size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const override;
     size_t mapped_prefill_bytes() const override;
     size_t fixed_step_bytes() const override;
+    // The fixed decode buffers hold the PLE row indices of the largest prefill chunk (ple_iota), shared by every
+    // elastic prefill set.
+    size_t prefill_fixed_bytes(int max_prefill_tokens) const override;
 
     // prepare() + enqueue() + fence_staging() for eager callers. Returns device logits [n_out, n_vocab], valid until
     // the next step. When `dump_dir` is set, writes per-layer activations in the format of the llama.cpp reference

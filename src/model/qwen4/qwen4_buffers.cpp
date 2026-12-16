@@ -321,6 +321,13 @@ size_t Qwen4::step_bytes(const StepLimits& limits) const {
     return sizes ? sizes.value().first : SIZE_MAX;
 }
 
+size_t Qwen4::prefill_fixed_bytes(int max_prefill_tokens) const {
+    const Qwen4Config& c = impl_->config;
+    if (max_prefill_tokens <= 0 || !std::ranges::any_of(c.layers, &LayerConfig::ple))
+        return 0;
+    return align_up(size_t(max_prefill_tokens) * size_t(c.ple_n_heads()) * sizeof(int32_t), kScratchAlign);
+}
+
 size_t Qwen4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split) const {
     if (chunk_bytes == 0 || !check_limits(limits).ok())
         return SIZE_MAX;
