@@ -15,7 +15,8 @@
 #   --port N        server port (default 18123)
 #   --llama DIR     llama.cpp build directory; when set, run llama-server with draft-dflash2 too
 #   --llama-gpus LIST  devices for llama.cpp (default 0; llama.cpp's DFlash2 path is much slower on one GPU)
-#   --server-args "ARGS"  extra automoe flags, word-split (for example "--spec-dflash-p-min 0")
+#   --server-args "ARGS"  extra automoe flags, word-split (for example "--spec-dflash-p-min 0"); a --gpus LIST here
+#                   picks automoe's devices (default 0,1)
 #
 # The script takes /tmp/automoe-gpu.lock itself, so do not wrap it in flock. Every server command is written to
 # the log and into the summary record. The client is tools/bench/decode_depth.py.
@@ -45,7 +46,7 @@ while [[ $# -gt 0 ]]; do
     --llama) LLAMA=$2; shift 2 ;;
     --llama-gpus) LLAMA_GPUS=$2; shift 2 ;;
     --server-args) SERVER_ARGS=$2; shift 2 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *) die "unknown argument '$1' (see --help)" ;;
   esac
 done
@@ -139,9 +140,21 @@ run_arm() {
     N_GPUS=1
   else
     # shellcheck disable=SC2206
-    local -a C=("$BIN" --model "$MODEL" --model "$PLE" "$@" $SERVER_ARGS --gpus 0,1 --host 127.0.0.1 --port "$PORT")
+    local -a extra=($SERVER_ARGS)
+    # The device list comes from --server-args when it has one, else 0,1.
+    local gpus= i
+    for ((i = 0; i < ${#extra[@]}; i++)); do
+      case ${extra[i]} in
+        --gpus) gpus=${extra[i + 1]:-} ;;
+        --gpus=*) gpus=${extra[i]#--gpus=} ;;
+      esac
+    done
+    [[ -n $gpus ]] || { gpus=0,1; extra+=(--gpus "$gpus"); }
+    local -a C=("$BIN" --model "$MODEL" --model "$PLE" "$@" "${extra[@]}" --host 127.0.0.1 --port "$PORT")
     CMD=$(printf '%q ' "${C[@]}"); CMD=${CMD% }
-    N_GPUS=2
+    local -a devs
+    IFS=, read -ra devs <<< "$gpus"
+    N_GPUS=${#devs[@]}
   fi
   echo "== $arm: $CMD"
   "${C[@]}" >"$LOG" 2>&1 &
