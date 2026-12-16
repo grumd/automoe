@@ -405,7 +405,6 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                .n_tokens = n,
                .start_pos = 0,
                .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
-               .ple_prev_tokens = {},
                .seq = nullptr}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
@@ -432,7 +431,6 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                               .n_tokens = 1,
                               .start_pos = max_context - 1 - i,
                               .kv_pages = pages,
-                              .ple_prev_tokens = {},
                               .seq = nullptr});
         if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, max_context,
                               /*served=*/false);
@@ -453,7 +451,6 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .n_tokens = W,
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
-                    .ple_prev_tokens = {},
                     .seq = nullptr}};
         params_host[0] = sampling[0];
         const DraftStaging staging = draft_staging();
@@ -570,7 +567,6 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .start_tok = start,
                        .positions = positions,
                        .kv_pages = s.pages,
-                       .ple_prev_tokens = {},
                        .seq = &step_views[0],
                        .snapshot_slot = hook ? s.tip_slot : -1,
                        .snapshot_tok = hook ? s.tip : -1,
@@ -679,7 +675,6 @@ void Engine::Impl::decode_step() {
              .start_tok = s.n_done,
              .positions = table ? std::span<const int32_t>(positions).subspan(4 * i, 4) : std::span<const int32_t>{},
              .kv_pages = s.pages,
-             .ple_prev_tokens = {},
              .seq = &step_views[i]});
     }
     step_plan.tokens = step_tokens;

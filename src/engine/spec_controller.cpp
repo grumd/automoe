@@ -50,7 +50,6 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                        .start_tok = s.n_done,
                        .positions = positions,
                        .kv_pages = s.pages,
-                       .ple_prev_tokens = {},
                        .seq = &step_views[0]}};
 
     const bool async_ple = ple_rows.has_value();
@@ -180,7 +179,6 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .start_pos = s.next_pos,
                            .start_tok = s.n_done,
                            .kv_pages = s.pages,
-                           .ple_prev_tokens = {},
                            .seq = &step_views[0]}};
         auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
         if (!ids) {

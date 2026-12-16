@@ -3,6 +3,7 @@
 #include "../gpu/gpu_test.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
@@ -11,8 +12,8 @@
 #include "kernels/kernels.h"
 #include "model/qwen4/qwen4.h"
 #include "model/qwen4/qwen4_loader.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/chat_template.h"
@@ -324,7 +325,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     std::vector<int32_t> tokens = tok.encode(text, false);
     REQUIRE(int(tokens.size()) >= kN);
     tokens.resize(kN);
-    const int n_prev = c.ple_ngram - 1;
+    const am::SequenceView view = am::test::text_view(tokens);
     const auto take_pages = [&](int n) {
         std::vector<int32_t> p;
         for (int i = 0; i < n; ++i)
@@ -341,8 +342,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
                       .n_tokens = end - start,
                       .start_pos = start,
                       .kv_pages = pages,
-                      .ple_prev_tokens = start == 0 ? std::span<const int32_t>()
-                                                    : std::span(tokens).subspan(size_t(start - n_prev), size_t(n_prev)),
+                      .seq = &view,
                       .snapshot_slot = snapshot_slot,
                       .snapshot_tok = snapshot_tok}};
         plan.all_logits = true;

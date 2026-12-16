@@ -12,6 +12,7 @@
 // --corpus records an automoe-kld 1 reference: one `.ids` sequence per line, `label first gen id ...`.
 
 #include "../support/ram_budget.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "base/log.h"
 #include "gguf/gguf.h"
@@ -21,12 +22,13 @@
 #include "kernels/kernels.h"
 #include "model/qwen4/qwen4.h"
 #include "model/vision_image.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <clocale>
@@ -599,12 +601,11 @@ int main(int argc, char** argv) {
             }
             offset += 4 * uint64_t(n);
             states.reset(slot, stream);
-            const int prev_k = c.ple_ngram > 1 ? c.ple_ngram - 1 : 0;
+            const am::SequenceView view = am::test::text_view(s.tokens);
             int64_t scored = 0;
             for (int64_t b = 0; b < n; b += chunk_size) {
                 const int64_t m = std::min<int64_t>(chunk_size, n - b);
                 const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
-                const int64_t prev_start = std::max<int64_t>(0, b - prev_k);
                 am::StepPlan plan;
                 plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
                 plan.seqs = {{
@@ -614,8 +615,7 @@ int main(int argc, char** argv) {
                     .start_pos = b,
                     .start_tok = b,
                     .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
-                    .ple_prev_tokens = b > 0 ? std::span(s.tokens).subspan(size_t(prev_start), size_t(b - prev_start))
-                                             : std::span<const int32_t>{},
+                    .seq = &view,
                 }};
                 plan.all_logits = b + m > s.first;
                 auto d_logits_r = q.forward(plan, rt, stream.get());
@@ -763,7 +763,14 @@ int main(int argc, char** argv) {
 
             states.reset(slot, stream);
             const int64_t n = int64_t(s.tokens.size());
-            const int prev_k = c.ple_ngram > 1 ? c.ple_ngram - 1 : 0;
+            // The history, with the position table for vision: the model derives the PLE predecessors and each
+            // token's indexer block-first position from it, as the engine's steps do.
+            std::vector<std::array<int32_t, 4>> table;
+            if (s.media)
+                for (int64_t i = 0; i < n; ++i)
+                    table.push_back({s.positions[size_t(4 * i)], s.positions[size_t(4 * i + 1)],
+                                     s.positions[size_t(4 * i + 2)], s.positions[size_t(4 * i + 3)]});
+            const am::SequenceView view{.tokens = s.tokens, .prompt_positions = table, .n_prompt = n, .gen_pos0 = n};
 
             // Vision: preprocess and encode once, then splice the rows into the prefill chunks by cell.
             std::optional<am::gpu::DeviceBuffer> image_buf;
@@ -811,7 +818,6 @@ int main(int argc, char** argv) {
             for (int64_t b = 0; b < n; b += chunk_size) {
                 const int64_t m = std::min<int64_t>(chunk_size, n - b);
                 const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
-                const int64_t prev_start = std::max<int64_t>(0, b - prev_k);
 
                 const std::span<const int32_t> positions =
                     s.media ? std::span<const int32_t>(s.positions).subspan(size_t(4 * b), size_t(4 * m))
@@ -828,8 +834,7 @@ int main(int argc, char** argv) {
                     .start_tok = b,
                     .positions = positions,
                     .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
-                    .ple_prev_tokens = b > 0 ? std::span(s.tokens).subspan(size_t(prev_start), size_t(b - prev_start))
-                                             : std::span<const int32_t>{},
+                    .seq = &view,
                     .images = images,
                 }};
                 plan.all_logits = b + m > s.first;

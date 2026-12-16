@@ -4,6 +4,7 @@
 #include "../model/tiny_dflash.h"
 #include "../model/tiny_model.h"
 #include "../support/ram_budget.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "base/host_memory.h"
 #include "engine/engine.h"
@@ -14,8 +15,8 @@
 #include "kernels/sampler.h"
 #include "model/qwen4/qwen4.h"
 #include "model/qwen4/qwen4_loader.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 
@@ -26,8 +27,8 @@
 #include <doctest.h>
 #include <fstream>
 #include <optional>
-#include <sstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -163,11 +164,8 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
         states.reset(slot, stream);
 
         std::vector<int32_t> tokens = prompt;
-        const int n_prev = c.ple_ngram - 1;
         const auto step = [&](int64_t start, int n, bool sample) {
-            std::vector<int32_t> prev;
-            for (int64_t p = start - n_prev; start > 0 && p < start; ++p)
-                prev.push_back(p < 0 ? -1 : tokens[size_t(p)]);
+            const am::SequenceView view = am::test::text_view(tokens);
             am::StepPlan plan;
             plan.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
             plan.seqs = {{.state_slot = slot,
@@ -175,7 +173,7 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
                           .n_tokens = n,
                           .start_pos = start,
                           .kv_pages = pages,
-                          .ple_prev_tokens = prev}};
+                          .seq = &view}};
             const float* logits = must(q.forward(plan, rt, stream.get()));
             if (sample)
                 am::kernels::sample_greedy(logits, 1, c.n_vocab, static_cast<int32_t*>(id.device_ptr()), stream.get());
@@ -1439,9 +1437,7 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
     // Four cells that are one image-like 2x2 block: one temporal position, y/x from the grid. The block's first cell
     // is cell 0, so qsa_pool_keys rotates the completed block at (2, 2, 2, 0).
     std::vector<int32_t> pos4{2, 2, 2, 0, 2, 2, 3, 0, 2, 3, 2, 0, 2, 3, 3, 0};
-    std::vector<int32_t> pool4;
-    for (int i = 0; i < 4; ++i)
-        pool4.insert(pool4.end(), {2, 2, 2, 0});
+    const std::vector<std::array<int32_t, 4>> table{{2, 2, 2, 0}, {2, 2, 3, 0}, {2, 3, 2, 0}, {2, 3, 3, 0}};
     const std::vector<int32_t> prompt = prompt_of(4, 11);
 
     std::vector<float> direct;
@@ -1462,6 +1458,7 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
         const int slot = states.allocate();
         const int32_t pages[1] = {kv.allocate()};
         states.reset(slot, stream);
+        const am::SequenceView view{.tokens = prompt, .prompt_positions = table, .n_prompt = 4, .gen_pos0 = 5};
         am::StepPlan plan;
         plan.tokens = prompt;
         plan.seqs = {{.state_slot = slot,
@@ -1470,9 +1467,8 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
                       .start_pos = 2,
                       .start_tok = 0,
                       .positions = pos4,
-                      .pool_positions = pool4,
                       .kv_pages = pages,
-                      .ple_prev_tokens = {}}};
+                      .seq = &view}};
         const float* logits = must(q.forward(plan, rt, stream.get()));
         direct.resize(size_t(c.n_vocab));
         am::gpu::copy_async(direct.data(), logits, direct.size() * sizeof(float), stream);
@@ -1486,7 +1482,7 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
                          .logit_dump = dump,
                          .autotune = false}));
     am::Request req = greedy(prompt, 1);
-    req.prompt_positions = {{2, 2, 2, 0}, {2, 2, 3, 0}, {2, 3, 2, 0}, {2, 3, 3, 0}};
+    req.prompt_positions = table;
     req.next_pos = 5; // p + 2 + max(nx, ny) for p = 1, a 2x2 grid
     const Output out = collect(*r.submit(std::move(req)));
     REQUIRE(out.finish.reason == am::FinishReason::Length);
@@ -1528,11 +1524,6 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
     // Cells 4..7 are indexer block 1: cell 4 is the image's bottom-right cell, and the block completes at generated
     // cell 7.
     const std::vector<int32_t> prompt_pos4{0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 2, 0, 1, 2, 1, 0, 1, 2, 2, 0, 3, 3, 3, 3};
-    std::vector<int32_t> prompt_pool(24);
-    for (int32_t cell = 0; cell < 6; ++cell) {
-        const int32_t first = (cell / 4) * 4;
-        std::copy_n(prompt_pos4.begin() + 4 * first, 4, prompt_pool.begin() + 4 * cell);
-    }
     const std::vector<std::array<int32_t, 4>> request_positions{{0, 0, 0, 0}, {1, 1, 1, 0}, {1, 1, 2, 0},
                                                                 {1, 2, 1, 0}, {1, 2, 2, 0}, {3, 3, 3, 3}};
 
@@ -1550,7 +1541,6 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
         {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
     const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &rows};
-    const int n_prev = c.ple_ngram - 1;
     const int slot0 = states.allocate(), slot1 = states.allocate();
     const int page0 = kv.allocate(), page1 = kv.allocate();
     REQUIRE(slot0 >= 0);
@@ -1572,15 +1562,18 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
         std::vector<int32_t> history = prompt;
         states.reset(slot, stream);
         const int32_t pages[1] = {int32_t(page)};
+        // The model derives the block-first tuple (cell 4's (1, 2, 2, 0)) from the history's position table.
+        const auto view = [&] {
+            return am::SequenceView{
+                .tokens = history, .prompt_positions = request_positions, .n_prompt = 6, .gen_pos0 = 4};
+        };
         const auto step = [&](int64_t cell, int32_t token, bool table, const char* dump_dir) {
             std::vector<int32_t> positions;
-            std::vector<int32_t> pool;
-            const int64_t first = (cell / 4) * 4;
             if (table) {
                 const int64_t t = cell < 6 ? int64_t(prompt_pos4[size_t(4 * cell)]) : 4 + (cell - 6);
                 positions = {int32_t(t), int32_t(t), int32_t(t), int32_t(t)};
-                pool.assign(prompt_pos4.begin() + 4 * first, prompt_pos4.begin() + 4 * first + 4);
             }
+            const am::SequenceView v = view();
             am::StepPlan p;
             p.tokens = std::span(&token, 1);
             p.seqs = {{.state_slot = slot,
@@ -1589,12 +1582,12 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
                        .start_pos = table ? positions[0] : int32_t(4 + (cell - 6)),
                        .start_tok = cell,
                        .positions = positions,
-                       .pool_positions = pool,
                        .kv_pages = pages,
-                       .ple_prev_tokens = std::span(history).subspan(size_t(cell - n_prev), size_t(n_prev))}};
+                       .seq = &v}};
             return q.forward(p, rt, stream.get(), dump_dir);
         };
         {
+            const am::SequenceView v = view();
             am::StepPlan p;
             p.tokens = prompt;
             p.seqs = {{.state_slot = slot,
@@ -1603,9 +1596,8 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
                        .start_pos = 0,
                        .start_tok = 0,
                        .positions = prompt_pos4,
-                       .pool_positions = prompt_pool,
                        .kv_pages = pages,
-                       .ple_prev_tokens = {}}};
+                       .seq = &v}};
             tokens->push_back(sample_last(must(q.forward(p, rt, stream.get()))));
             history.push_back(tokens->back());
             tokens->push_back(sample_last(must(step(6, tokens->at(0), true, nullptr))));

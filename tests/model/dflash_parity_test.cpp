@@ -391,15 +391,13 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         const int64_t T = dump.n_tokens();
         const int64_t used = std::string_view(prompt) == "8k" ? std::min<int64_t>(T, tap_window + 123) : T;
         target_states.reset(target_slot, stream);
-        const StepPlan plan{
-            .tokens = std::span(dump.tokens()).first(size_t(used)),
-            .seqs = {{.state_slot = target_slot,
-                      .first_token = 0,
-                      .n_tokens = int(used),
-                      .start_pos = 0,
-                      .kv_pages = target_pages,
-                      .ple_prev_tokens = {}}},
-            .all_logits = false};
+        const StepPlan plan{.tokens = std::span(dump.tokens()).first(size_t(used)),
+                            .seqs = {{.state_slot = target_slot,
+                                      .first_token = 0,
+                                      .n_tokens = int(used),
+                                      .start_pos = 0,
+                                      .kv_pages = target_pages}},
+                            .all_logits = false};
         must(target.forward(plan, target_rt, stream.get(),
                             std::string_view(prompt) == "short" ? short_dump_dir.c_str() : nullptr));
 

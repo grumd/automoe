@@ -1,6 +1,7 @@
 // 2-GPU tensor-parallel forward parity against 1-GPU on the tiny synthetic qwen4exp model (GDN, QSA, PLE, MoE, LM head).
 #include "../gpu/gpu_test.h"
 #include "../support/ram_budget.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -8,9 +9,9 @@
 #include "model/qwen4/qwen4.h"
 #include "model/qwen4/vision/vision.h"
 #include "model/vision_image.h"
+#include "runtime/kv_pool.h"
 #include "runtime/moe.h"
 #include "runtime/p2p.h"
-#include "runtime/kv_pool.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "tiny_model.h"
@@ -225,14 +226,10 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
         st_ref.reset(1, s_ref);
         st0.reset(1, s0);
         st1.reset(1, s1);
-        am::StepPlan sp{.tokens = std::span(prompt).first(size_t(test_t)),
-                        .seqs = {{.state_slot = 1,
-                                  .first_token = 0,
-                                  .n_tokens = test_t,
-                                  .start_pos = 0,
-                                  .kv_pages = pages,
-                                  .ple_prev_tokens = {}}},
-                        .all_logits = true};
+        am::StepPlan sp{
+            .tokens = std::span(prompt).first(size_t(test_t)),
+            .seqs = {{.state_slot = 1, .first_token = 0, .n_tokens = test_t, .start_pos = 0, .kv_pages = pages}},
+            .all_logits = true};
         const float* r_dev = must(q_ref.forward(sp, rt_ref, s_ref.get()));
         std::vector<float> r_out(size_t(test_t) * size_t(n_vocab));
         am::gpu::copy_async(r_out.data(), r_dev, r_out.size() * sizeof(float), s_ref);
@@ -258,14 +255,11 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     st_ref.reset(0, s_ref);
     st0.reset(0, s0);
     st1.reset(0, s1);
-    am::StepPlan pf_plan{.tokens = prompt,
-                         .seqs = {{.state_slot = 0,
-                                   .first_token = 0,
-                                   .n_tokens = int(prompt.size()),
-                                   .start_pos = 0,
-                                   .kv_pages = pages,
-                                   .ple_prev_tokens = {}}},
-                         .all_logits = true};
+    am::StepPlan pf_plan{
+        .tokens = prompt,
+        .seqs =
+            {{.state_slot = 0, .first_token = 0, .n_tokens = int(prompt.size()), .start_pos = 0, .kv_pages = pages}},
+        .all_logits = true};
 
     const float* ref_pf_dev = must(q_ref.forward(pf_plan, rt_ref, s_ref.get()));
     std::vector<float> ref_pf(size_t(prompt.size()) * size_t(n_vocab));
@@ -284,16 +278,17 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     s1.sync();
     CHECK(rel_rms(tp_pf, ref_pf) < 1e-2);
 
+    std::vector<int32_t> history = prompt;
     for (int step = 0; step < 4; ++step) {
-        const std::vector<int32_t> tok = {int32_t((step * 5 + 1) % am::test::kForwardTinyVocab)};
-        const std::vector<int32_t> prev = {prompt[prompt.size() - 2], prompt[prompt.size() - 1]};
-        am::StepPlan dec_plan{.tokens = tok,
+        history.push_back(int32_t((step * 5 + 1) % am::test::kForwardTinyVocab));
+        const am::SequenceView view = am::test::text_view(history);
+        am::StepPlan dec_plan{.tokens = std::span<const int32_t>(history).last(1),
                               .seqs = {{.state_slot = 0,
                                         .first_token = 0,
                                         .n_tokens = 1,
                                         .start_pos = int64_t(prompt.size()) + step,
                                         .kv_pages = pages,
-                                        .ple_prev_tokens = prev}},
+                                        .seq = &view}},
                               .all_logits = false};
 
         const size_t uv = size_t(n_vocab);
@@ -416,7 +411,7 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
         pages[size_t(i)] = i;
 
     const int64_t n_vocab = q0.config().n_vocab;
-    const int ngram = q0.config().ple_ngram;
+    const am::SequenceView view = am::test::text_view(prompt);
     uint64_t pipeline_steps = q0.pipelined_steps_for_test();
     const auto reset_states = [&] {
         st0.reset(0, s0);
@@ -435,20 +430,16 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
         std::vector<float> out(static_cast<size_t>(n_vocab));
         for (const int n : pieces) {
             const bool here = snap > start && snap <= start + n;
-            const std::span<const int32_t> prev =
-                start > 0 ? std::span<const int32_t>(prompt).subspan(size_t(start - (ngram - 1)), size_t(ngram - 1))
-                          : std::span<const int32_t>{};
-            const am::StepPlan plan{
-                .tokens = std::span<const int32_t>(prompt).subspan(size_t(start), size_t(n)),
-                .seqs = {{.state_slot = 0,
-                          .first_token = 0,
-                          .n_tokens = n,
-                          .start_pos = start,
-                          .kv_pages = pages,
-                          .ple_prev_tokens = prev,
-                          .snapshot_slot = here ? 1 : -1,
-                          .snapshot_tok = here ? int64_t(snap) : -1}},
-                .all_logits = false};
+            const am::StepPlan plan{.tokens = std::span<const int32_t>(prompt).subspan(size_t(start), size_t(n)),
+                                    .seqs = {{.state_slot = 0,
+                                              .first_token = 0,
+                                              .n_tokens = n,
+                                              .start_pos = start,
+                                              .kv_pages = pages,
+                                              .seq = &view,
+                                              .snapshot_slot = here ? 1 : -1,
+                                              .snapshot_tok = here ? int64_t(snap) : -1}},
+                                    .all_logits = false};
             const am::StepShape sh0 = must(q0.prepare(plan, rt0));
             const am::StepShape sh1 = must(q1.prepare(plan, rt1));
             const float* lg = must(q0.enqueue(sh0, rt0, s0.get()));
@@ -483,14 +474,10 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     // must be rejected rather than served by an empty buffer set (which drifted to a null prefill_b in round 1).
     must(q0.resize_prefill(N, /*split=*/true));
     {
-        const am::StepPlan between{.tokens = std::span<const int32_t>(prompt).first(size_t(half + 1)),
-                                   .seqs = {{.state_slot = 0,
-                                             .first_token = 0,
-                                             .n_tokens = half + 1,
-                                             .start_pos = 0,
-                                             .kv_pages = pages,
-                                             .ple_prev_tokens = {}}},
-                                   .all_logits = false};
+        const am::StepPlan between{
+            .tokens = std::span<const int32_t>(prompt).first(size_t(half + 1)),
+            .seqs = {{.state_slot = 0, .first_token = 0, .n_tokens = half + 1, .start_pos = 0, .kv_pages = pages}},
+            .all_logits = false};
         const auto between_res = q0.prepare(between, rt0);
         REQUIRE_FALSE(between_res.ok());
         CHECK(between_res.error().message.find("split prefill buffers") != std::string::npos);

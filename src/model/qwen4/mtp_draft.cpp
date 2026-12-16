@@ -100,12 +100,7 @@ Status MtpDraft::warm_up(WarmPhase phase, const WarmInputs& in, std::span<const 
     const int n = prefill ? std::min(in.max_tokens, 32) : 1;
     StepPlan mp;
     mp.tokens = in.tokens.first(size_t(n));
-    mp.seqs = {{.state_slot = 0,
-                .first_token = 0,
-                .n_tokens = n,
-                .start_pos = 0,
-                .kv_pages = in.kv_pages.first(1),
-                .ple_prev_tokens = {}}};
+    mp.seqs = {{.state_slot = 0, .first_token = 0, .n_tokens = n, .start_pos = 0, .kv_pages = in.kv_pages.first(1)}};
     return warm(mp, /*zero_h=*/!prefill, /*need_logits=*/!prefill, /*write_draft_h=*/!prefill, rts);
 }
 
@@ -284,7 +279,6 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                 .start_tok = start_tok,
                 .positions = positions_for(0, 1),
                 .kv_pages = src.kv_pages,
-                .ple_prev_tokens = {},
                 .seq = src.seq}};
     AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
@@ -304,7 +298,6 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                         .start_tok = start_tok + off,
                         .positions = positions_for(off, len),
                         .kv_pages = src.kv_pages,
-                        .ple_prev_tokens = {},
                         .seq = src.seq}};
             std::vector<const float*> h_piece(ranks_.size());
             for (size_t r = 0; r < ranks_.size(); ++r)
@@ -357,8 +350,7 @@ Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const i
                     .n_tokens = 1,
                     .start_pos = pos - 1,
                     .start_tok = p - 1,
-                    .kv_pages = pages,
-                    .ple_prev_tokens = {}}};
+                    .kv_pages = pages}};
         const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
         if (!caught.ok())
             return caught;
@@ -377,8 +369,7 @@ Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const i
                     .n_tokens = 1,
                     .start_pos = pos,
                     .start_tok = p,
-                    .kv_pages = pages,
-                    .ple_prev_tokens = {}}};
+                    .kv_pages = pages}};
         const Status stp = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
         if (!stp.ok())
             return stp;
@@ -426,8 +417,7 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span
                     .n_tokens = 1,
                     .start_pos = pos - 1,
                     .start_tok = C - 1,
-                    .kv_pages = pages,
-                    .ple_prev_tokens = {}}};
+                    .kv_pages = pages}};
         const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
         if (!caught.ok())
             return make_error("MtpDraft::after_verify: one-token catch-up at {} failed: {}", C - 1, caught.error().message);
@@ -450,8 +440,7 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span
                         .n_tokens = 1,
                         .start_pos = pos + (p - C),
                         .start_tok = p,
-                        .kv_pages = pages,
-                        .ple_prev_tokens = {}}};
+                        .kv_pages = pages}};
             const Status synced = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
             if (!synced.ok())
                 return make_error("MtpDraft::after_verify: n-gram sync at {} failed: {}", p, synced.error().message);
@@ -497,8 +486,7 @@ bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::spa
                     .n_tokens = 1,
                     .start_pos = next_pos - 1,
                     .start_tok = n_done - 1,
-                    .kv_pages = pages,
-                    .ple_prev_tokens = {}}};
+                    .kv_pages = pages}};
         if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
             st.kv_len = n_done;
     }
@@ -517,8 +505,7 @@ bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::spa
                     .n_tokens = 1,
                     .start_pos = next_pos + j,
                     .start_tok = n_done + j,
-                    .kv_pages = pages,
-                    .ple_prev_tokens = {}}};
+                    .kv_pages = pages}};
         auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
         *params = sampling;
         params->step += uint64_t(j);

@@ -3,6 +3,7 @@
 #include "../support/dump_reader.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -10,8 +11,8 @@
 #include "kernels/kernels.h"
 #include "model/qwen4/qwen4.h"
 #include "model/qwen4/vision/vision.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "tiny_model.h"
@@ -162,6 +163,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .ple_rows = &ple_rows};
     const std::vector<int32_t> tokens{1, 2, 3, 4, 7, 8, 9, 10};
     const int64_t T = int64_t(tokens.size());
+    const am::SequenceView view = am::test::text_view(tokens);
 
     // Validation checks
     {
@@ -170,8 +172,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
 
         const int32_t oob[1] = {c.n_vocab};
         bad.tokens = oob;
-        bad.seqs = {
-            {.state_slot = 0, .first_token = 0, .n_tokens = 1, .start_pos = 0, .kv_pages = {}, .ple_prev_tokens = {}}};
+        bad.seqs = {{.state_slot = 0, .first_token = 0, .n_tokens = 1, .start_pos = 0, .kv_pages = {}}};
         CHECK(!q.forward(bad, rt, stream.get()));
 
         const int32_t ok_tok[1] = {1};
@@ -196,12 +197,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
         const std::vector<int32_t> many(17, 1);
         am::StepPlan big;
         big.tokens = many;
-        big.seqs = {{.state_slot = 0,
-                     .first_token = 0,
-                     .n_tokens = 17,
-                     .start_pos = 0,
-                     .kv_pages = page,
-                     .ple_prev_tokens = {}}};
+        big.seqs = {{.state_slot = 0, .first_token = 0, .n_tokens = 17, .start_pos = 0, .kv_pages = page}};
         exceeds(big); // 17 tokens, 16 reserved
         am::StepPlan deep = bad;
         deep.seqs[0].start_pos = 128;
@@ -209,12 +205,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
         am::StepPlan wide;
         wide.tokens = std::span(many).first(3);
         for (int s = 0; s < 3; ++s)
-            wide.seqs.push_back({.state_slot = s,
-                                 .first_token = s,
-                                 .n_tokens = 1,
-                                 .start_pos = 0,
-                                 .kv_pages = page,
-                                 .ple_prev_tokens = {}});
+            wide.seqs.push_back({.state_slot = s, .first_token = s, .n_tokens = 1, .start_pos = 0, .kv_pages = page});
         exceeds(wide); // 3 sequences, 2 reserved
     }
 
@@ -229,12 +220,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     const std::filesystem::path dump_path = std::filesystem::path(dir.file("dump_out"));
     am::StepPlan full_plan;
     full_plan.tokens = tokens;
-    full_plan.seqs = {{.state_slot = slot0,
-                       .first_token = 0,
-                       .n_tokens = int(T),
-                       .start_pos = 0,
-                       .kv_pages = pages0,
-                       .ple_prev_tokens = {}}};
+    full_plan.seqs = {{.state_slot = slot0, .first_token = 0, .n_tokens = int(T), .start_pos = 0, .kv_pages = pages0}};
     full_plan.all_logits = true;
 
     const float* d_logits_full = must(q.forward(full_plan, rt, stream.get(), dump_path.c_str()));
@@ -272,28 +258,21 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     {
         am::StepPlan p;
         p.tokens = std::span(tokens).subspan(0, 4);
-        p.seqs = {{.state_slot = slot1,
-                   .first_token = 0,
-                   .n_tokens = 4,
-                   .start_pos = 0,
-                   .kv_pages = pages1,
-                   .ple_prev_tokens = {}}};
+        p.seqs = {{.state_slot = slot1, .first_token = 0, .n_tokens = 4, .start_pos = 0, .kv_pages = pages1}};
         p.all_logits = true;
         const float* d_out = must(q.forward(p, rt, stream.get()));
         am::gpu::copy_async(logits_chunked.data(), d_out, size_t(4 * c.n_vocab) * sizeof(float), stream);
     }
-    const int prev_k = c.ple_ngram - 1;
     for (int pos = 4; pos < int(T); ++pos) {
         am::StepPlan p;
         p.tokens = std::span(tokens).subspan(size_t(pos), 1);
-        const int prev_start = std::max(0, pos - prev_k);
         p.seqs = {{
             .state_slot = slot1,
             .first_token = 0,
             .n_tokens = 1,
             .start_pos = pos,
             .kv_pages = pages1,
-            .ple_prev_tokens = std::span(tokens).subspan(size_t(prev_start), size_t(pos - prev_start)),
+            .seq = &view,
         }};
         p.all_logits = false;
         const float* d_out = must(q.forward(p, rt, stream.get()));
@@ -318,12 +297,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     {
         am::StepPlan p;
         p.tokens = std::span(tokens).subspan(0, 4);
-        p.seqs = {{.state_slot = slot0,
-                   .first_token = 0,
-                   .n_tokens = 4,
-                   .start_pos = 0,
-                   .kv_pages = pages0,
-                   .ple_prev_tokens = {}}};
+        p.seqs = {{.state_slot = slot0, .first_token = 0, .n_tokens = 4, .start_pos = 0, .kv_pages = pages0}};
         p.all_logits = true;
         const float* d_out = must(q.forward(p, rt, stream.get()));
         am::gpu::copy_async(logits_4.data(), d_out, logits_4.size() * sizeof(float), stream);
@@ -332,12 +306,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     {
         am::StepPlan p;
         p.tokens = std::span(tokens).subspan(0, 2);
-        p.seqs = {{.state_slot = slot1,
-                   .first_token = 0,
-                   .n_tokens = 2,
-                   .start_pos = 0,
-                   .kv_pages = pages1,
-                   .ple_prev_tokens = {}}};
+        p.seqs = {{.state_slot = slot1, .first_token = 0, .n_tokens = 2, .start_pos = 0, .kv_pages = pages1}};
         p.all_logits = true;
         const float* d_out = must(q.forward(p, rt, stream.get()));
         am::gpu::copy_async(logits_211.data(), d_out, size_t(2 * c.n_vocab) * sizeof(float), stream);
@@ -345,14 +314,13 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     for (int pos = 2; pos < 4; ++pos) {
         am::StepPlan p;
         p.tokens = std::span(tokens).subspan(size_t(pos), 1);
-        const int prev_start = std::max(0, pos - prev_k);
         p.seqs = {{
             .state_slot = slot1,
             .first_token = 0,
             .n_tokens = 1,
             .start_pos = pos,
             .kv_pages = pages1,
-            .ple_prev_tokens = std::span(tokens).subspan(size_t(prev_start), size_t(pos - prev_start)),
+            .seq = &view,
         }};
         p.all_logits = false;
         const float* d_out = must(q.forward(p, rt, stream.get()));
@@ -368,28 +336,6 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     }
     const double rel_rms_4 = sr4 > 0.0 ? std::sqrt(sd4 / sr4) : std::sqrt(sd4);
     CHECK(rel_rms_4 < 1e-5);
-
-    // 4. The same 2 + 1 + 1 run with the predecessors derived from a SequenceView is bit-identical.
-    states.reset(slot1, stream);
-    const am::SequenceView view{.tokens = tokens, .n_prompt = T, .gen_pos0 = T};
-    std::vector<float> logits_view(size_t(4 * c.n_vocab));
-    for (const auto [pos, n] : {std::pair{0, 2}, std::pair{2, 1}, std::pair{3, 1}}) {
-        am::StepPlan p;
-        p.tokens = std::span(tokens).subspan(size_t(pos), size_t(n));
-        p.seqs = {{.state_slot = slot1,
-                   .first_token = 0,
-                   .n_tokens = n,
-                   .start_pos = pos,
-                   .kv_pages = pages1,
-                   .ple_prev_tokens = {},
-                   .seq = &view}};
-        p.all_logits = n > 1;
-        const float* d_out = must(q.forward(p, rt, stream.get()));
-        am::gpu::copy_async(logits_view.data() + size_t(pos * c.n_vocab), d_out, size_t(n * c.n_vocab) * sizeof(float),
-                            stream);
-    }
-    stream.sync();
-    CHECK(std::memcmp(logits_view.data(), logits_211.data(), logits_view.size() * sizeof(float)) == 0);
 }
 
 TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state slots") {
@@ -429,27 +375,19 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     }
     const std::vector<int32_t> pages_a = {0, 1, 2, 3, 4, 5, 6, 7};
     const std::vector<int32_t> pages_b = {8, 9, 10, 11, 12, 13, 14, 15};
-    const int prev_k = c.ple_ngram - 1;
-    std::vector<int32_t> prev_buf(size_t(prev_k), 0);
+    const am::SequenceView view_a = am::test::text_view(seq_a);
+    const am::SequenceView view_b = am::test::text_view(seq_b);
 
-    const auto make_plan = [&](int slot, const std::vector<int32_t>& seq, const std::vector<int32_t>& pages, int pos) {
-        std::span<const int32_t> prev;
-        if (pos > 0) {
-            for (int k = 0; k < prev_k; ++k) {
-                const int idx_p = pos - prev_k + k;
-                prev_buf[size_t(k)] = idx_p >= 0 ? seq[size_t(idx_p)] : c.ple_eos_token;
-            }
-            prev = prev_buf;
-        }
+    const auto make_plan = [&](int slot, const am::SequenceView& view, const std::vector<int32_t>& pages, int pos) {
         am::StepPlan p;
-        p.tokens = std::span(seq).subspan(size_t(pos), 1);
+        p.tokens = view.tokens.subspan(size_t(pos), 1);
         p.seqs = {{
             .state_slot = slot,
             .first_token = 0,
             .n_tokens = 1,
             .start_pos = pos,
             .kv_pages = pages,
-            .ple_prev_tokens = prev,
+            .seq = &view,
         }};
         p.all_logits = false;
         return p;
@@ -461,7 +399,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     std::vector<std::vector<float>> eager_logits;
     for (int pos = 0; pos < n_steps; ++pos) {
         for (int s = 0; s < 2; ++s) {
-            const am::StepPlan p = make_plan(s, s == 0 ? seq_a : seq_b, s == 0 ? pages_a : pages_b, pos);
+            const am::StepPlan p = make_plan(s, s == 0 ? view_a : view_b, s == 0 ? pages_a : pages_b, pos);
             const float* d_out = must(q.forward(p, rt, stream.get()));
             std::vector<float> host(size_t(c.n_vocab));
             am::gpu::copy_async(host.data(), d_out, host.size() * sizeof(float), stream);
@@ -488,7 +426,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     size_t idx = 0;
     for (int pos = 0; pos < n_steps; ++pos) {
         for (int s = 0; s < 2; ++s) {
-            const am::StepPlan p = make_plan(2 + s, s == 0 ? seq_a : seq_b, s == 0 ? pages_ga : pages_gb, pos);
+            const am::StepPlan p = make_plan(2 + s, s == 0 ? view_a : view_b, s == 0 ? pages_ga : pages_gb, pos);
             must(q.prepare(p, rt));
             graph.launch(stream, uint64_t(idx));
             q.fence_staging(stream.get());
@@ -667,12 +605,8 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
         for (int s = 0; s < 4; ++s)
             flat_positions[size_t(4 * i + s)] = p[size_t(s)];
     }
-    std::vector<int32_t> pool_positions(size_t(4 * T));
-    for (int64_t i = 0; i < T; ++i) {
-        const int64_t block = (i / c.index_compress_ratio) * c.index_compress_ratio;
-        for (int s = 0; s < 4; ++s)
-            pool_positions[size_t(4 * i + s)] = positions[size_t(block)][size_t(s)];
-    }
+    // The history: the model derives each token's indexer block-first position and PLE predecessors from it.
+    const am::SequenceView view{.id = 1, .tokens = tokens, .prompt_positions = positions, .n_prompt = T, .gen_pos0 = T};
 
     am::vision::Preprocessed image;
     image.width = 128;
@@ -685,7 +619,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     am::ExpertStore store =
         must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
     am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, int(T), am::MoeExecutor::cache_floor_bytes(store)));
-    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 3));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 2));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
     const am::TensorInfo* ple = q.weights().global.ple_table;
     am::RowStore ple_rows = must(am::RowStore::open(*ple, model.files()[size_t(ple->file_index)], 1));
@@ -722,9 +656,8 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                   .start_pos = 0,
                   .start_tok = 0,
                   .positions = flat_positions,
-                  .pool_positions = pool_positions,
                   .kv_pages = std::span<const int32_t>(&page_full, 1),
-                  .ple_prev_tokens = {},
+                  .seq = &view,
                   .snapshot_slot = -1,
                   .snapshot_tok = -1,
                   .images = std::span<const am::ImageSlice>(&slice, 1)}};
@@ -739,14 +672,12 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                    .start_pos = 0,
                    .start_tok = 0,
                    .positions = std::span(flat_positions).first(40),
-                   .pool_positions = std::span(pool_positions).first(40),
                    .kv_pages = std::span<const int32_t>(&page_chunk, 1),
-                   .ple_prev_tokens = {},
+                   .seq = &view,
                    .snapshot_slot = -1,
                    .snapshot_tok = -1,
                    .images = std::span<const am::ImageSlice>(&slice, 1)}};
     must(q.forward(first, rt, stream.get()));
-    const int32_t prev[2] = {tokens[8], tokens[9]};
     am::StepPlan second;
     second.tokens = std::span(tokens).subspan(10);
     second.seqs = {{.state_slot = slot_chunk,
@@ -755,31 +686,13 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                     .start_pos = positions[10][0],
                     .start_tok = 10,
                     .positions = std::span(flat_positions).subspan(40),
-                    .pool_positions = std::span(pool_positions).subspan(40),
                     .kv_pages = std::span<const int32_t>(&page_chunk, 1),
-                    .ple_prev_tokens = prev,
+                    .seq = &view,
                     .snapshot_slot = -1,
                     .snapshot_tok = -1,
                     .images = std::span<const am::ImageSlice>(&slice, 1)}};
     must(q.forward(second, rt, stream.get(), chunk_dir.string().c_str()));
 
-    // The same two chunks with pool positions and predecessors derived from a SequenceView: bit-identical.
-    const std::filesystem::path view_dir = dir.path / "view";
-    std::filesystem::create_directories(view_dir);
-    const int page_view = kv.allocate();
-    REQUIRE(page_view >= 0);
-    states.reset(slot_full, stream);
-    const am::SequenceView view{.id = 1, .tokens = tokens, .prompt_positions = positions, .n_prompt = T, .gen_pos0 = T};
-    for (am::StepPlan* p : {&first, &second}) {
-        am::SeqSlice& sl = p->seqs[0];
-        sl.state_slot = slot_full;
-        sl.kv_pages = std::span<const int32_t>(&page_view, 1);
-        sl.pool_positions = {};
-        sl.ple_prev_tokens = {};
-        sl.seq = &view;
-    }
-    must(q.forward(first, rt, stream.get()));
-    must(q.forward(second, rt, stream.get(), view_dir.string().c_str()));
 
     const am::test::DumpReader full_dump = must(am::test::DumpReader::open(full_dir));
     const am::test::DumpReader chunk_dump = must(am::test::DumpReader::open(chunk_dir));
@@ -790,7 +703,4 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     // Cells 10..16 are image rows 5..11 in both dumps; they must be identical.
     CHECK(std::memcmp(full_embed.data() + 10 * c.n_embd, chunk_embed.data(), 7 * size_t(c.n_embd) * sizeof(float)) ==
           0);
-    const am::test::DumpReader view_dump = must(am::test::DumpReader::open(view_dir));
-    REQUIRE(view_dump.has("result_output"));
-    CHECK(view_dump.read_f32("result_output") == chunk_dump.read_f32("result_output"));
 }

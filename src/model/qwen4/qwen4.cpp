@@ -46,17 +46,12 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         // Per-slice: a step may mix image-like sequences (a table) with text ones (cell == position). Any table
         // makes the step rotate with IMROPE; text slices then stage equal sections and stay bit-identical.
         if (!sl.positions.empty()) {
-            if (sl.positions.size() != size_t(4 * n_seq_tokens) ||
-                (!sl.pool_positions.empty() && sl.pool_positions.size() != sl.positions.size()))
-                return make_error("Qwen4::forward: seq {} positions need 4 values per token and pool positions "
-                                  "either none or the same count",
-                                  s_idx);
+            if (sl.positions.size() != size_t(4 * n_seq_tokens))
+                return make_error("Qwen4::forward: seq {} positions need 4 values per token", s_idx);
             position_table = true;
             for (int32_t v : sl.positions)
                 max_position = std::max(max_position, int64_t(v) + 1);
         } else {
-            if (!sl.pool_positions.empty())
-                return make_error("Qwen4::forward: seq {} has pool positions without a position table", s_idx);
             max_position = std::max(max_position, sl.start_pos + sl.n_tokens);
         }
         if (!sl.images.empty()) {
@@ -186,19 +181,19 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
         const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
         h_slot[s_idx] = sl.state_slot;
-        const bool derive_pool = sl.pool_positions.empty() && sl.seq != nullptr;
-        const std::span<const int32_t> pool = sl.pool_positions.empty() ? sl.positions : sl.pool_positions;
         for (int64_t j = 0; j < n_seq_tokens; ++j) {
             const int64_t t = sl.first_token + j;
             h_cells[t] = int32_t(start_tok + j);
             h_seq[t] = int32_t(s_idx);
             if (!sl.positions.empty()) {
-                const std::array<int32_t, 4> b4 =
-                    derive_pool ? block_first_pos4(*sl.seq, start_tok + j, compress_ratio)
-                                : std::array<int32_t, 4>{pool[size_t(4 * j)], pool[size_t(4 * j + 1)],
-                                                         pool[size_t(4 * j + 2)], pool[size_t(4 * j + 3)]};
+                // A table also stages, per token, the position of its indexer block's first cell, which
+                // qsa_pool_keys rotates the completed block with. Without history: the token's own position.
+                const std::span<const int32_t> p4 = sl.positions.subspan(size_t(4 * j), 4);
+                const std::array<int32_t, 4> b4 = sl.seq != nullptr
+                                                      ? block_first_pos4(*sl.seq, start_tok + j, compress_ratio)
+                                                      : std::array<int32_t, 4>{p4[0], p4[1], p4[2], p4[3]};
                 for (int sec = 0; sec < 4; ++sec) {
-                    h_pos[sec * T + t] = sl.positions[size_t(4 * j + sec)];
+                    h_pos[sec * T + t] = p4[size_t(sec)];
                     h_pool[sec * T + t] = b4[size_t(sec)];
                 }
             } else {
@@ -231,9 +226,8 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             const auto row_span =
                 std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
             const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
-            const std::span<const int32_t> prev =
-                sl.ple_prev_tokens.empty() ? ple_predecessors(sl.seq, start_tok, scratch.ple_prev) : sl.ple_prev_tokens;
-            AM_CHECK(am::ple_hash_tokens(hcfg, tok_span, prev, row_span));
+            AM_CHECK(
+                am::ple_hash_tokens(hcfg, tok_span, ple_predecessors(sl.seq, start_tok, scratch.ple_prev), row_span));
         }
         if (rt->ple_ready != nullptr) {
             AM_CHECK(rt->ple_rows->start_async(scratch.ple_row_ids, ple_raw, rt->ple_ready, rt->ple_wait_seq));

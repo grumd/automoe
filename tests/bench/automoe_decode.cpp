@@ -9,6 +9,7 @@
 // arrive on the channel.
 
 #include "../support/ram_budget.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "base/time.h"
 #include "engine/engine.h"
@@ -20,8 +21,8 @@
 #include "kernels/sampler.h"
 #include "model/qwen4/qwen4.h"
 #include "model/qwen4/qwen4_loader.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/tokenizer.h"
@@ -207,10 +208,7 @@ int main(int argc, char** argv) {
 
     // One forward over tokens[start, start + n); with `sample`, the greedy pick of its last token is appended.
     const auto step = [&](int64_t start, int n, bool sample) {
-        // PLE n-gram predecessors, oldest first; -1 before the sequence start.
-        std::vector<int32_t> prev;
-        for (int64_t p = start - (c.ple_ngram - 1); start > 0 && p < start; ++p)
-            prev.push_back(p < 0 ? -1 : tokens[size_t(p)]);
+        const am::SequenceView view = am::test::text_view(tokens);
         am::StepPlan plan;
         plan.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
         plan.seqs = {{
@@ -219,7 +217,7 @@ int main(int argc, char** argv) {
             .n_tokens = n,
             .start_pos = start,
             .kv_pages = std::span(pages).subspan(0, size_t((start + n + kPageTokens - 1) / kPageTokens)),
-            .ple_prev_tokens = prev,
+            .seq = &view,
         }};
         const float* logits = must(q.forward(plan, rt, stream.get()), "Qwen4::forward");
         if (sample)

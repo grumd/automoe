@@ -9,6 +9,7 @@
 #include "../support/gguf_writer.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
+#include "../support/text_view.h"
 #include "base/cpu.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -16,8 +17,8 @@
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
 #include "model/qwen4/qwen4.h"
-#include "runtime/moe.h"
 #include "runtime/kv_pool.h"
+#include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
 #include "text/chat_template.h"
@@ -232,12 +233,8 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
 
     StepPlan short_plan;
     short_plan.tokens = short_dump.tokens();
-    short_plan.seqs = {{.state_slot = slot0,
-                        .first_token = 0,
-                        .n_tokens = int(T_short),
-                        .start_pos = 0,
-                        .kv_pages = pages0,
-                        .ple_prev_tokens = {}}};
+    short_plan.seqs = {
+        {.state_slot = slot0, .first_token = 0, .n_tokens = int(T_short), .start_pos = 0, .kv_pages = pages0}};
     short_plan.all_logits = true;
 
     double worst_layer_rel_rms = 0.0;
@@ -361,28 +358,23 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
     {
         StepPlan p;
         p.tokens = std::span(short_dump.tokens()).subspan(0, kPrefillChunk);
-        p.seqs = {{.state_slot = slot1,
-                   .first_token = 0,
-                   .n_tokens = kPrefillChunk,
-                   .start_pos = 0,
-                   .kv_pages = pages1,
-                   .ple_prev_tokens = {}}};
+        p.seqs = {
+            {.state_slot = slot1, .first_token = 0, .n_tokens = kPrefillChunk, .start_pos = 0, .kv_pages = pages1}};
         p.all_logits = true;
         const float* d_out = must(q.forward(p, rt, stream.get()));
         gpu::copy_async(chunked_logits.data(), d_out, size_t(kPrefillChunk * c.n_vocab) * sizeof(float), stream);
     }
-    const int prev_k = c.ple_ngram - 1;
+    const SequenceView short_view = test::text_view(short_dump.tokens());
     for (int pos = kPrefillChunk; pos < int(T_short); ++pos) {
         StepPlan p;
         p.tokens = std::span(short_dump.tokens()).subspan(size_t(pos), 1);
-        const int prev_start = std::max(0, pos - prev_k);
         p.seqs = {{
             .state_slot = slot1,
             .first_token = 0,
             .n_tokens = 1,
             .start_pos = pos,
             .kv_pages = pages1,
-            .ple_prev_tokens = std::span(short_dump.tokens()).subspan(size_t(prev_start), size_t(pos - prev_start)),
+            .seq = &short_view,
         }};
         p.all_logits = false;
         const float* d_out = must(q.forward(p, rt, stream.get()));
@@ -430,12 +422,8 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
     const int64_t res_elems_code = kCodeWin * c.hc_count * c.n_embd;
     StepPlan code_plan;
     code_plan.tokens = std::span(code_dump.tokens()).subspan(0, kCodeWin);
-    code_plan.seqs = {{.state_slot = slot0,
-                       .first_token = 0,
-                       .n_tokens = int(kCodeWin),
-                       .start_pos = 0,
-                       .kv_pages = pages0,
-                       .ple_prev_tokens = {}}};
+    code_plan.seqs = {
+        {.state_slot = slot0, .first_token = 0, .n_tokens = int(kCodeWin), .start_pos = 0, .kv_pages = pages0}};
     code_plan.all_logits = true;
 
     for (int il : {1, 2, 3}) {
@@ -516,8 +504,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                      .first_token = 0,
                      .n_tokens = int(seq_tokens.size()),
                      .start_pos = 0,
-                     .kv_pages = gen_pages,
-                     .ple_prev_tokens = {}}};
+                     .kv_pages = gen_pages}};
         pre.all_logits = false;
         const float* d_logits = must(q.forward(pre, rt, stream.get()));
 
@@ -542,7 +529,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                 break;
 
             const int pos = int(seq_tokens.size()) - 1;
-            const int prev_start = std::max(0, pos - prev_k);
+            const SequenceView view = test::text_view(seq_tokens);
             StepPlan dec;
             dec.tokens = std::span(seq_tokens).subspan(size_t(pos), 1);
             dec.seqs = {{
@@ -551,7 +538,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                 .n_tokens = 1,
                 .start_pos = pos,
                 .kv_pages = gen_pages,
-                .ple_prev_tokens = std::span(seq_tokens).subspan(size_t(prev_start), size_t(pos - prev_start)),
+                .seq = &view,
             }};
             dec.all_logits = false;
             const float* d_step_logits = must(q.forward(dec, rt, stream.get()));
@@ -582,24 +569,19 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
             std::vector<float> logits(size_t(kSeq * c.n_vocab));
             StepPlan p;
             p.tokens = std::span(short_dump.tokens()).subspan(0, kPrefill);
-            p.seqs = {{.state_slot = slot1,
-                       .first_token = 0,
-                       .n_tokens = kPrefill,
-                       .start_pos = 0,
-                       .kv_pages = pages1,
-                       .ple_prev_tokens = {}}};
+            p.seqs = {
+                {.state_slot = slot1, .first_token = 0, .n_tokens = kPrefill, .start_pos = 0, .kv_pages = pages1}};
             p.all_logits = true;
             gpu::copy_async(logits.data(), must(q.forward(p, r, stream.get())),
                             size_t(kPrefill * c.n_vocab) * sizeof(float), stream);
             for (int pos = kPrefill; pos < kSeq; ++pos) {
                 p.tokens = std::span(short_dump.tokens()).subspan(size_t(pos), 1);
-                p.seqs = {
-                    {.state_slot = slot1,
-                     .first_token = 0,
-                     .n_tokens = 1,
-                     .start_pos = pos,
-                     .kv_pages = pages1,
-                     .ple_prev_tokens = std::span(short_dump.tokens()).subspan(size_t(pos - prev_k), size_t(prev_k))}};
+                p.seqs = {{.state_slot = slot1,
+                           .first_token = 0,
+                           .n_tokens = 1,
+                           .start_pos = pos,
+                           .kv_pages = pages1,
+                           .seq = &short_view}};
                 p.all_logits = false;
                 gpu::copy_async(logits.data() + size_t(pos * c.n_vocab), must(q.forward(p, r, stream.get())),
                                 size_t(c.n_vocab) * sizeof(float), stream);

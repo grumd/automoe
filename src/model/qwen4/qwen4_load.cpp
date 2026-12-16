@@ -308,7 +308,6 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     sp.n_ctx_train = lc.n_ctx_train;
     sp.n_embd = lc.n_embd;
     sp.page_tokens = page_tokens;
-    sp.prev_token_window = n_ple > 0 ? lc.ple_ngram - 1 : 0;
     sp.kv = lc.kv_geometry(page_tokens, impl->weights.has_mtp, kv_type);
     sp.state = lc.state_layout();
     sp.moe_layers = impl->weights.moe;

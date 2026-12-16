@@ -67,14 +67,11 @@ struct SeqSlice {
     int64_t start_pos = 0;
     int64_t start_tok = -1;
     // Optional per-cell 4-tuples (t, y, x, z), AoS: token j's section s is positions[4 * j + s]. Empty means text,
-    // where all four sections are start_pos + j. pool_positions, when set, is the block-first 4-tuple for a token
-    // that completes a compress_ratio indexer block; empty falls back to positions.
+    // where all four sections are start_pos + j.
     std::span<const int32_t> positions{};
-    std::span<const int32_t> pool_positions{};
-    std::span<const int32_t> kv_pages;        // pages covering [0, start_tok + n_tokens)
-    std::span<const int32_t> ple_prev_tokens; // oldest-first (prev_token_window) tokens before first_token
-    // The sequence's history. The model derives what the explicit spans above leave empty from it. Null = no history:
-    // predecessors are missing and pool positions fall back to positions.
+    std::span<const int32_t> kv_pages; // pages covering [0, start_tok + n_tokens)
+    // The sequence's history, for inputs the model derives from earlier cells (e.g. n-gram predecessors or a block's
+    // first position). Null = no history: earlier tokens are missing and earlier cells' positions unknown.
     const SequenceView* seq = nullptr;
     // Prefill only (prefix cache): the recurrent state after the cells before snapshot_tok also goes to snapshot_slot.
     // One sequence per step, with snapshot_tok - start_tok in (0, n_tokens]. -1 when unused.
@@ -137,7 +134,6 @@ struct ModelSpec {
     int64_t n_ctx_train = 0;
     int n_embd = 0;
     int page_tokens = 64;
-    int prev_token_window = 0;         // e.g. ple_ngram - 1 for Qwen4 PLE; 0 for models without it
     KvGeometry kv;
     StateLayout state;
     std::vector<MoeLayerDesc> moe_layers; // empty for dense models
