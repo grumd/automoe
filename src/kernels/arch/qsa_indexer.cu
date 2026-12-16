@@ -1,5 +1,6 @@
 #include "gpu/memory.h"
 #include "kernels/arch/qsa_internal.cuh"
+#include "kernels/kv_encode.cuh"
 #include "kernels/rope_mrope.cuh"
 #include "kernels/quant/mma.cuh"
 
@@ -43,16 +44,7 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
         }
     }
 
-    for (int64_t i = int64_t(threadIdx.x); i < kv_elems; i += int64_t(blockDim.x)) {
-        const __half kh = __float2half(k_src[i]);
-        const __half vh = __float2half(v_src[i]);
-        k_dst[i] = kh;
-        v_dst[i] = vh;
-        if (km_dst != nullptr) {
-            km_dst[i] = kh;
-            vm_dst[i] = vh;
-        }
-    }
+    kv_encode::token_f16(k_src, v_src, k_dst, v_dst, km_dst, vm_dst, kv_elems);
 
     if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
         const float* idx_src = idx_k_raw + tok * idx_dim;
@@ -60,13 +52,6 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
         for (int64_t i = int64_t(threadIdx.x); i < idx_dim; i += int64_t(blockDim.x))
             idx_dst[i] = __float2half(idx_src[i]);
     }
-}
-
-__device__ __forceinline__ float warp_max_f32(float v) {
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
-    return v;
 }
 
 __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float* idx_k_raw, const int32_t* cells,
@@ -104,53 +89,8 @@ __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float
         }
     }
 
-    const int warp = int(threadIdx.x) / WARP_SIZE;
-    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
-    const int n_warps = int(blockDim.x) / WARP_SIZE;
-    const int64_t groups_per_head = head_dim / kKvQ8GroupSize;
-    const int64_t total_groups = n_kv_heads * groups_per_head;
-
-    for (int64_t g = int64_t(warp); g < total_groups; g += int64_t(n_warps)) {
-        const int64_t h = g / groups_per_head;
-        const int64_t gh = g % groups_per_head;
-
-        constexpr float kHalfMax = 65504.0f;
-        const float kv = k_src[g * kKvQ8GroupSize + lane];
-        const float k_amax = warp_max_f32(fabsf(kv));
-        const __half k_dh = __float2half(fminf(k_amax / 127.0f, kHalfMax));
-        const float k_df = __half2float(k_dh);
-        const float k_inv = k_df != 0.0f ? (1.0f / k_df) : 0.0f;
-        const int8_t kq = int8_t(max(-127, min(127, __float2int_rn(kv * k_inv))));
-
-        uint8_t* k_row = k_tok_dst + h * row_bytes;
-        reinterpret_cast<int8_t*>(k_row)[gh * kKvQ8GroupSize + lane] = kq;
-        if (lane == 0)
-            reinterpret_cast<__half*>(k_row + head_dim)[gh] = k_dh;
-        if (km_tok_dst != nullptr) {
-            uint8_t* km_row = km_tok_dst + h * row_bytes;
-            reinterpret_cast<int8_t*>(km_row)[gh * kKvQ8GroupSize + lane] = kq;
-            if (lane == 0)
-                reinterpret_cast<__half*>(km_row + head_dim)[gh] = k_dh;
-        }
-
-        const float vv = v_src[g * kKvQ8GroupSize + lane];
-        const float v_amax = warp_max_f32(fabsf(vv));
-        const __half v_dh = __float2half(fminf(v_amax / 127.0f, kHalfMax));
-        const float v_df = __half2float(v_dh);
-        const float v_inv = v_df != 0.0f ? (1.0f / v_df) : 0.0f;
-        const int8_t vq = int8_t(max(-127, min(127, __float2int_rn(vv * v_inv))));
-
-        uint8_t* v_row = v_tok_dst + h * row_bytes;
-        reinterpret_cast<int8_t*>(v_row)[gh * kKvQ8GroupSize + lane] = vq;
-        if (lane == 0)
-            reinterpret_cast<__half*>(v_row + head_dim)[gh] = v_dh;
-        if (vm_tok_dst != nullptr) {
-            uint8_t* vm_row = vm_tok_dst + h * row_bytes;
-            reinterpret_cast<int8_t*>(vm_row)[gh * kKvQ8GroupSize + lane] = vq;
-            if (lane == 0)
-                reinterpret_cast<__half*>(vm_row + head_dim)[gh] = v_dh;
-        }
-    }
+    kv_encode::token_q8_0(k_src, v_src, k_tok_dst, v_tok_dst, km_tok_dst, vm_tok_dst, n_kv_heads, head_dim,
+                          row_bytes);
 
     if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
         const float* idx_src = idx_k_raw + tok * idx_dim;
