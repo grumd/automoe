@@ -1,5 +1,7 @@
 #include "model/qwen4/qwen4_internal.h"
 
+#include "base/cpu.h"
+
 namespace am {
 
 using namespace qwen4_detail;
@@ -296,6 +298,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         impl->config.shared_ffn /= tp_size;
         impl->config.expert_ffn /= tp_size;
         impl->config.dense_ffn /= tp_size;
+    }
+
+    // Rank 0 reads the PLE rows; the loader pairs the other ranks with it (read_step_inputs_from).
+    if (const TensorInfo* table = impl->weights.global.ple_table; table != nullptr && tp_rank == 0) {
+        const int io_threads = std::max(1, int(detect_cpu().physical_core_cpus.size()));
+        AM_TRY(impl->ple_io, PleIo::open(*table, model.files()[size_t(table->file_index)],
+                                         ple_hash_config(impl->config), device, io_threads));
+        log_info("model: PLE rows: {} I/O threads", io_threads);
     }
 
     const Qwen4Config& lc = impl->config;

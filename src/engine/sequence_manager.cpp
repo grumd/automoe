@@ -14,8 +14,6 @@ using namespace engine_detail;
 // to T and the snapshot there, as a VRAM tip. The tip the request resumed from becomes an older snapshot: into RAM
 // when it is far enough past the previous one, else discarded. Then everything the cache didn't take is freed.
 void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
-    if (ple_ahead.valid && ple_ahead.seq_id == s.id)
-        cancel_ple_ahead();
     s.channel->finish({.reason = reason,
                        .error = std::move(error),
                        .prompt_tokens = s.n_prompt,
@@ -249,7 +247,6 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
 
 
 void Engine::Impl::finish_all(const std::string& error) {
-    cancel_ple_ahead();
     for (Sequence& s : running)
         finish(s, FinishReason::Error, error);
     running.clear();

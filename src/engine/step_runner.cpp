@@ -133,7 +133,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         Rank& rk = ranks[r];
         gpu::set_device(rk.device);
         // Placeholder seq 1 for doorbell wait nodes; Graph::launch patches them to each step's monotonic seq.
-        const ModelRuntime capture_rt = runtime(r, ple_ready ? 1 : 0, nullptr);
+        const ModelRuntime capture_rt = runtime(r, 1);
         auto capture_arm = [&](bool split, std::vector<gpu::Graph>& out_graphs) -> Status {
             if (rk.moe) {
                 rk.moe->set_decode_use_cpu(split);
@@ -161,7 +161,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         if (r < cpu_pools.size() && cpu_pools[r].has_value())
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
         if (verify_max_w > 1) {
-            const ModelRuntime verify_rt = runtime(r, ple_ready ? 1 : 0, nullptr, /*verify=*/true);
+            const ModelRuntime verify_rt = runtime(r, 1, /*verify=*/true);
             auto capture_verify_arm = [&](bool split, std::vector<std::vector<gpu::Graph>>& out_graphs) -> Status {
                 if (rk.moe) {
                     rk.moe->set_decode_use_cpu(split);
@@ -202,77 +202,35 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
     return {};
 }
 
-Status Engine::Impl::drain_ple_ahead() {
-    if (!ple_ahead.in_flight)
-        return {};
-    ple_ahead.in_flight = false;
-    Status st = ple_rows->wait_async(kPleWatchdogTimeout);
-    if (!st)
-        ple_ahead.valid = false;
-    return st;
+void Engine::Impl::await_step_io() {
+    for (Rank& rk : ranks)
+        if (Status st = rk.model->await_io(kPleWatchdogTimeout); !st)
+            log_warn("engine: step input read failed: {}", st.error().message);
 }
 
-void Engine::Impl::cancel_ple_ahead() {
-    if (ple_ahead.in_flight) {
-        if (Status st = drain_ple_ahead(); !st)
-            log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
-    }
-    ple_ahead.valid = false;
+Status Engine::Impl::await_enqueued_io() {
+    Status first;
+    for (Rank& rk : ranks)
+        if (Status st = rk.model->await_io(kPleWatchdogTimeout); !st && first.ok())
+            first = std::move(st);
+    return first;
 }
 
-void Engine::Impl::start_ple_ahead(const NextPleAhead& next) {
-    if (!ple_rows || next.seq == nullptr || next.n_tokens <= 0)
-        return;
-    const int64_t n_heads = r0().model->ple_n_heads();
-    const size_t need_bytes = size_t(prefill_max_tokens) * size_t(n_heads) * size_t(ple_rows->row_bytes());
-    auto& buf = ple_ahead_buf[size_t(next.buf_idx)];
-    if (!buf) {
-        auto created = gpu::PinnedBuffer::create(need_bytes);
-        if (!created) {
-            log_warn("engine: PLE read-ahead buffer allocation ({:.1f} MiB) failed: {}", mib(int64_t(need_bytes)),
-                     created.error().message);
-            return;
-        }
-        buf.emplace(std::move(created).value());
-    }
-    std::vector<int64_t> row_ids(size_t(next.n_tokens) * size_t(n_heads));
-    if (Status st = r0().model->ple_hash_tokens(next.seq->view(), next.start_tok, next.n_tokens, row_ids); !st) {
-        log_warn("engine: PLE read-ahead hash failed: {}", st.error().message);
-        return;
-    }
-    if (Status st = ple_rows->start_async(std::move(row_ids), buf->host(), nullptr, 0); !st) {
-        log_warn("engine: PLE read-ahead start failed: {}", st.error().message);
-        return;
-    }
-    ple_ahead = {.valid = true,
-                 .in_flight = true,
-                 .seq_id = next.seq->id,
-                 .start_tok = next.start_tok,
-                 .n_tokens = next.n_tokens,
-                 .buf_idx = next.buf_idx};
-}
-
-// One step on the engine's stream and, with params, one sampled token per sequence: the host work (and async PLE
-// dispatch), then a decode graph's replay or the eager enqueue. Overlaps PLE I/O with layers before the PLE layer,
-// and optionally starts the next prefill chunk's PLE read-ahead while the GPU finishes the current chunk.
+// One step on the engine's stream and, with params, one sampled token per sequence: the host work (the models may
+// start async input reads that the step's doorbell sequence orders), then a decode graph's replay or the eager
+// enqueue. With `next`, hints the models at the following step while the GPU finishes this one.
 Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
                                                         std::span<const kernels::SamplingParams> params, bool decode,
-                                                        int max_context, bool served, const void* ple_prefetched_raw,
-                                                        const NextPleAhead* next_ahead) {
+                                                        int max_context, bool served, const StepLookahead* next) {
     const char* dump = served && !dump_dir.empty() ? dump_dir.c_str() : nullptr;
-    const bool async_ple = ple_rows.has_value() && ple_prefetched_raw == nullptr;
-    if (async_ple) {
-        if (Status st = drain_ple_ahead(); !st)
-            log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
-    }
+    await_step_io();
     const Stopwatch step_sw;
-    const uint64_t seq = ++ple_seq;
-    const uint64_t wait_seq = async_ple ? seq : 0;
+    const uint64_t seq = ++step_seq;
     std::vector<ModelRuntime> rts;
     rts.reserve(ranks.size());
     StepShape shape{};
     for (size_t r = 0; r < ranks.size(); ++r) {
-        rts.push_back(runtime(r, wait_seq, ple_prefetched_raw));
+        rts.push_back(runtime(r, seq));
         AM_TRY(const StepShape sh, ranks[r].model->prepare(step, rts[r]));
         if (r == 0)
             shape = sh;
@@ -326,8 +284,9 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
     Status enqueued;
     // A decode step with a position table cannot replay a captured graph: the graph was captured with pool_pos null
-    // (text) and would rotate the completed indexer block at a cell. Such steps run eagerly on the prepared shape.
-    if (decode && use_graphs && !shape.position_table) {
+    // (text) and would rotate the completed indexer block at a cell. Nor can a step whose inputs are in another
+    // staging set than the one graphs read. Such steps run eagerly on the prepared shape.
+    if (decode && use_graphs && !shape.position_table && shape.staging_set == 0) {
         const size_t bucket = graph_bucket_for(shape);
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -335,21 +294,20 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
             return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
         });
     } else {
-        const StepShape launch_shape =
-            decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
+        StepShape launch_shape = decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
+        launch_shape.staging_set = shape.staging_set;
         enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
             return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
         });
     }
     record_step_done();
-    Status ple_io;
-    if (async_ple)
-        ple_io = ple_rows->wait_async(kPleWatchdogTimeout);
-    if (enqueued.ok() && ple_io.ok() && next_ahead != nullptr)
-        start_ple_ahead(*next_ahead);
+    const Status io = await_enqueued_io();
+    if (enqueued.ok() && io.ok() && next != nullptr)
+        for (Rank& rk : ranks)
+            rk.model->prefetch(*next);
     sync_step_done();
     const double step_ms = step_sw.elapsed_ms();
-    if (enqueued.ok() && ple_io.ok()) {
+    if (enqueued.ok() && io.ok()) {
         if (decode && served && shape.n_seqs == 1)
             drafts.observe_plain(step_ms);
         if (active_decode_tuner) {
@@ -369,7 +327,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         }
     }
     AM_CHECK(enqueued);
-    AM_CHECK(ple_io);
+    AM_CHECK(io);
     return std::span<const int32_t>(sampled_ids, params.size());
 }
 
@@ -459,7 +417,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
         spec_slot_host[0] = 0;
         std::vector<ModelRuntime> rts;
         for (size_t r = 0; r < ranks.size(); ++r) {
-            rts.push_back(runtime(r, 0, nullptr, /*verify=*/true));
+            rts.push_back(runtime(r, 0, /*verify=*/true));
             AM_TRY(const StepShape sh, ranks[r].model->prepare(vp, rts[r]));
             (void)sh;
         }
@@ -521,38 +479,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     const bool hook = prep.value().hook_tip;
     const bool table = !s.prompt_positions.empty();
 
-    const void* prefetched_raw = nullptr;
-    int used_ahead_buf = -1;
-    if (ple_rows && ple_ahead.valid) {
-        if (ple_ahead.seq_id == s.id && ple_ahead.start_tok == start && ple_ahead.n_tokens == n) {
-            if (Status st = drain_ple_ahead(); !st) {
-                log_error("engine: PLE read-ahead failed: {}", st.error().message);
-                finish(s, FinishReason::Error, st.error().message);
-                return;
-            }
-            prefetched_raw = ple_ahead_buf[size_t(ple_ahead.buf_idx)]->host();
-            used_ahead_buf = ple_ahead.buf_idx;
-            ple_ahead.valid = false;
-        } else {
-            cancel_ple_ahead();
-        }
-    }
-
-    NextPleAhead next_ahead;
-    const NextPleAhead* next_ahead_ptr = nullptr;
     const int64_t end_pos = start + n;
-    if (ple_rows && end_pos < s.n_prompt) {
-        const PrefillChoice next =
-            choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, /*allow_split=*/!table);
-        if (next.tokens > 0) {
-            next_ahead = {.seq = &s,
-                          .start_tok = end_pos,
-                          .n_tokens = next.tokens,
-                          .buf_idx = used_ahead_buf >= 0 ? (1 - used_ahead_buf) : 0};
-            next_ahead_ptr = &next_ahead;
-        }
-    }
-
     // A request with a position table stages its chunk's 4-tuples (AoS); text stages none: cell == position.
     std::span<const int32_t> positions;
     if (table)
@@ -571,10 +498,19 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .snapshot_slot = hook ? s.tip_slot : -1,
                        .snapshot_tok = hook ? s.tip : -1,
                        .images = s.image_slices}};
+    // The chunk the scheduler would pick next, if nothing changes meanwhile: the models may start reading its inputs.
+    StepLookahead next;
+    const StepLookahead* next_ptr = nullptr;
+    if (end_pos < s.n_prompt) {
+        const PrefillChoice c = choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, /*allow_split=*/!table);
+        if (c.tokens > 0) {
+            next = {.seq = &step_views[0], .first_cell = end_pos, .n_tokens = c.tokens};
+            next_ptr = &next;
+        }
+    }
     const bool last = end_pos == s.n_prompt;
     step_params.assign(last ? 1 : 0, sampling_of(s));
-    auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, prefetched_raw,
-                        next_ahead_ptr);
+    auto ids = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, next_ptr);
     if (!ids) {
         log_error("engine: prefill step failed: {}", ids.error().message);
         finish(s, FinishReason::Error, ids.error().message);

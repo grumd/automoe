@@ -138,11 +138,9 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         if (rt->states->layout() != c.state_layout())
             return make_error("Qwen4::forward: StateSlots layout does not match Qwen4Config");
 
-        if (has_ple && rt->ple_rows == nullptr && rt->ple_prefetched_raw == nullptr)
-            return make_error("Qwen4::forward: model has PLE layers but rt.ple_rows is null");
-        if (has_ple && rt->ple_rows != nullptr && rt->ple_rows->row_bytes() != scratch.ple_row_bytes)
-            return make_error("Qwen4::forward: rt.ple_rows reads {} B rows, the PLE table has {} B rows",
-                              rt->ple_rows->row_bytes(), scratch.ple_row_bytes);
+        if (has_ple && ple_owner() == nullptr)
+            return make_error("Qwen4::forward: TP rank {} has PLE layers but no PLE rows (read_step_inputs_from)",
+                              tp_rank);
 
         for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
             const SeqSlice& sl = plan.seqs[size_t(s_idx)];
@@ -207,32 +205,18 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             std::memcpy(h_pt + s_idx * pt_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
     }
 
-    // The PLE rows of every token, read from disk; PLE layers read them from the pinned staging (or a
-    // caller-provided read-ahead buffer).
-    if (rt != nullptr && has_ple && rt->ple_prefetched_raw == nullptr) {
-        const PleHashConfig hcfg{
-            .ngram_size = c.ple_ngram,
-            .heads_per_ngram = c.ple_heads_per_ngram,
-            .eos_token_id = c.ple_eos_token,
-            .multipliers = c.ple_multipliers,
-            .head_vocab_sizes = c.ple_head_vocab,
-            .head_offsets = c.ple_head_offsets,
-        };
-        const int64_t n_heads = c.ple_n_heads();
-        scratch.ple_row_ids.resize(size_t(T * n_heads));
-        scratch.ple_prev.resize(size_t(c.ple_ngram - 1));
-        for (const SeqSlice& sl : plan.seqs) {
-            const auto tok_span = plan.tokens.subspan(size_t(sl.first_token), size_t(sl.n_tokens));
-            const auto row_span =
-                std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
-            const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
-            AM_CHECK(
-                am::ple_hash_tokens(hcfg, tok_span, ple_predecessors(sl.seq, start_tok, scratch.ple_prev), row_span));
-        }
-        if (rt->ple_ready != nullptr) {
-            AM_CHECK(rt->ple_rows->start_async(scratch.ple_row_ids, ple_raw, rt->ple_ready, rt->ple_wait_seq));
+    // The PLE rows of every token: rank 0 consumes the read-ahead that matches this step, or reads them from disk into
+    // the pinned staging; another rank reads rank 0's buffers and reports rank 0's choice.
+    if (rt != nullptr && has_ple) {
+        if (ple_io) {
+            // The engine awaits every read before the step; a direct caller may not have.
+            if (Status st = ple_io->await(kPleDrainTimeout); !st)
+                log_warn("Qwen4: PLE read failed, the step reads its own rows: {}", st.error().message);
+            shape.staging_set = ple_io->take_ahead(plan);
+            if (shape.staging_set == 0)
+                AM_CHECK(ple_io->read(plan, ple_raw, rt->step_seq));
         } else {
-            AM_CHECK(rt->ple_rows->gather(scratch.ple_row_ids, ple_raw));
+            shape.staging_set = ple_peer->ple_io->current_set();
         }
     }
 
@@ -267,8 +251,19 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     return shape;
 }
 
-// Enqueues the copy of the staged metadata; its layout follows from the shape alone.
-StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, cudaStream_t stream) {
+Status Qwen4::Impl::check_staging_set(const StepShape& shape) const {
+    if (shape.staging_set == 0)
+        return {};
+    const Impl* owner = ple_owner();
+    if (owner == nullptr || owner->ple_io->ahead_rows(shape.staging_set) == nullptr)
+        return make_error("Qwen4::enqueue: staging set {} holds no PLE rows", shape.staging_set);
+    return {};
+}
+
+// Enqueues the copy of the staged metadata; its layout follows from the shape alone. The PLE source is resolved here,
+// at enqueue or capture time, because reserve_elastic() moves the staging.
+StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, uint64_t step_seq,
+                                  cudaStream_t stream) {
     StepMeta meta;
     meta.n_seqs = shape.n_seqs;
     meta.n_seq_tokens = shape.n_seq_tokens;
@@ -295,6 +290,19 @@ StepMeta Qwen4::Impl::upload_meta(const StepBuffers& b, const StepShape& shape, 
     meta.d_seq_ids = seq;
     meta.d_slot_ids = slot;
     meta.d_page_table = pt;
+    meta.ple_src = b.ple_raw;
+    if (const Impl* owner = ple_owner(); owner != nullptr && b.ple_raw != nullptr) {
+        // b's rows start at this offset into its rank's staging: 0, or one pipeline half.
+        const size_t offset = size_t(static_cast<const std::byte*>(b.ple_raw) -
+                                     static_cast<const std::byte*>(scratch.b.ple_raw));
+        const void* base = shape.staging_set == 0 ? owner->scratch.b.ple_raw
+                                                  : owner->ple_io->ahead_rows(shape.staging_set);
+        meta.ple_src = static_cast<const std::byte*>(base) + offset;
+        if (step_seq > 0 && shape.staging_set == 0) {
+            meta.ple_wait = &owner->ple_io->doorbell();
+            meta.ple_wait_seq = step_seq;
+        }
+    }
     return meta;
 }
 
@@ -481,16 +489,39 @@ bool Qwen4::has_ple() const {
     return std::ranges::any_of(impl_->config.layers, &LayerConfig::ple);
 }
 
+Status Qwen4::read_step_inputs_from(const Qwen4& rank0) {
+    Impl& m = *impl_;
+    const Impl& peer = *rank0.impl_;
+    if (m.tp_rank == 0 || peer.tp_rank != 0)
+        return make_error("Qwen4::read_step_inputs_from: TP rank {} cannot read rank {}'s inputs", m.tp_rank,
+                          peer.tp_rank);
+    if (!std::ranges::any_of(m.config.layers, &LayerConfig::ple))
+        return {};
+    if (!peer.ple_io)
+        return make_error("Qwen4::read_step_inputs_from: rank 0 has no PLE rows");
+    // This rank's first PLE layer waits on rank 0's doorbell.
+    AM_CHECK(gpu::probe_memops(m.device));
+    m.ple_peer = &peer;
+    return {};
+}
+
+Status Qwen4::await_io(std::chrono::milliseconds timeout) {
+    return impl_->ple_io ? impl_->ple_io->await(timeout) : Status{};
+}
+
+void Qwen4::prefetch(const StepLookahead& next) {
+    const StepScratch& s = impl_->scratch;
+    if (impl_->ple_io)
+        impl_->ple_io->prefetch(next, std::max(s.limits.max_tokens, s.prefill_max_limits.max_tokens));
+}
+
+uint64_t Qwen4::lookahead_hits() const {
+    return impl_->ple_io ? impl_->ple_io->hits() : 0;
+}
+
 Status Qwen4::ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n, std::span<int64_t> row_ids) const {
     const Qwen4Config& c = impl_->config;
-    const PleHashConfig hcfg{
-        .ngram_size = c.ple_ngram,
-        .heads_per_ngram = c.ple_heads_per_ngram,
-        .eos_token_id = c.ple_eos_token,
-        .multipliers = c.ple_multipliers,
-        .head_vocab_sizes = c.ple_head_vocab,
-        .head_offsets = c.ple_head_offsets,
-    };
+    const PleHashConfig hcfg = ple_hash_config(c);
     if (first_cell < 0 || n < 0 || first_cell + n > int64_t(seq.tokens.size()))
         return make_error("Qwen4::ple_hash_tokens: cells [{}, {}) are outside the {}-cell history", first_cell,
                           first_cell + n, seq.tokens.size());
@@ -527,6 +558,7 @@ Result<StepShape> Qwen4::prepare(const StepPlan& plan, const ModelRuntime& rt) {
 Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
                                     const char* dump_dir) {
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, /*need_logits=*/true));
+    AM_CHECK(impl_->check_staging_set(shape));
     const bool need_moe = !impl_->weights.moe.empty();
     if ((need_moe && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
         return make_error("Qwen4::forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
@@ -540,7 +572,7 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
         return impl_->enqueue_pipelined(shape, rt, stream);
     }
     const StepBuffers& s = *s_ptr;
-    const StepMeta meta = impl_->upload_meta(s, shape, stream);
+    const StepMeta meta = impl_->upload_meta(s, shape, rt.step_seq, stream);
 
     std::optional<ActivationDumper> dumper;
     if (dump_dir != nullptr) {
@@ -659,7 +691,7 @@ Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev
         return make_error("Qwen4::mtp_forward: the two-half pipeline shape is not an MTP draft step");
     gpu::set_device(impl_->device);
     const StepBuffers& s = *s_ptr;
-    const StepMeta meta = impl_->upload_meta(s, shape, stream);
+    const StepMeta meta = impl_->upload_meta(s, shape, /*step_seq=*/0, stream);
 
     const Qwen4Config& c = impl_->config;
     const Qwen4Weights& w = impl_->weights;
@@ -712,7 +744,7 @@ Status Qwen4::forward_layer_for_test(int layer, const StepPlan& plan, const Mode
     if (s_ptr == nullptr)
         return make_error("Qwen4::forward_layer_for_test: the two-half pipeline shape is not a single-layer step");
     gpu::set_device(impl_->device);
-    const StepMeta meta = impl_->upload_meta(*s_ptr, shape, stream);
+    const StepMeta meta = impl_->upload_meta(*s_ptr, shape, rt.step_seq, stream);
 
     int gdn_idx = 0;
     int qsa_idx = 0;
@@ -745,7 +777,7 @@ Result<const float*> Qwen4::forward_head_for_test(const StepPlan& plan, const fl
     if (s_ptr == nullptr)
         return make_error("Qwen4::forward_head_for_test: the two-half pipeline shape is not a single-head step");
     gpu::set_device(impl_->device);
-    const StepMeta meta = impl_->upload_meta(*s_ptr, shape, stream);
+    const StepMeta meta = impl_->upload_meta(*s_ptr, shape, /*step_seq=*/0, stream);
     const GlobalWeights& gw = impl_->weights.global;
     const float* logits =
         impl_->run_head(*s_ptr, meta, residual_dev, /*have_pre_norm=*/false, gw.output_hc_norm, gw.output_hc_down,

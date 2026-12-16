@@ -129,7 +129,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     log_info("memory plan: RAM {:.2f} GiB, reserve {:.2f} GiB, budget {:.2f} GiB", gib(int64_t(ram_total)),
              gib(int64_t(o.keep_free_ram_bytes)), gib(int64_t(ram_budget)));
 
-    // 2. The model, its experts in pinned RAM and the PLE rows on disk.
+    // 2. The model and its experts in pinned RAM.
     // Dumps are per-step, so they disable speculation; warn rather than surprise.
     if (!o.dump_dir.empty() && !o.drafts.empty())
         log_warn("speculative decoding is disabled while --debug dump is on (dumps are per-step)");
@@ -214,16 +214,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
             m.tp_b.emplace(std::move(comm_b));
         }
-    }
-    if (const TensorInfo* table = m.r0().model->ple_table_tensor()) {
-        for (int d : devs)
-            AM_CHECK(gpu::probe_memops(d));
-        AM_TRY(gpu::Doorbell db, gpu::Doorbell::create());
-        m.ple_ready.emplace(std::move(db));
-        const int io_threads = std::max(1, int(cpu.physical_core_cpus.size()));
-        AM_TRY(RowStore rows, RowStore::open(*table, model.files()[size_t(table->file_index)], io_threads));
-        m.ple_rows.emplace(std::move(rows));
-        log_info("engine: PLE rows: {} I/O threads", io_threads);
     }
 
     const KvGeometry kvg = sp.kv;

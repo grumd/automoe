@@ -457,7 +457,8 @@ Status Qwen4::reserve(const StepLimits& limits) {
     s.b = b;
     s.max_pages = max_pages;
     s.ple_row_bytes = ple_row_bytes;
-    s.ple_row_ids.reserve(size_t(limits.max_tokens) * size_t(m.config.ple_n_heads()));
+    if (m.ple_io)
+        m.ple_io->reserve(limits.max_tokens);
     s.limits = limits;
     return {};
 }
@@ -589,7 +590,8 @@ Status Qwen4::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_lim
     s.b = dec_b;
     s.max_pages = max_pages;
     s.ple_row_bytes = ple_row_bytes;
-    s.ple_row_ids.reserve(size_t(max_tok) * size_t(m.config.ple_n_heads()));
+    if (m.ple_io)
+        m.ple_io->reserve(int(max_tok));
     s.limits = decode_limits;
     s.prefill_max_limits = max_prefill_limits;
     s.prefill_mapped_tokens = 0;

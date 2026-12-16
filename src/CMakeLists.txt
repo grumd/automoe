@@ -36,7 +36,7 @@ target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/th
 automoe_module(model_qwen4 SOURCES
     model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_drafter.cpp
     model/qwen4/dflash_weights.cpp
-    model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp
+    model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp model/qwen4/ple_io.cpp
     model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
     model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_loader.cpp model/qwen4/qwen4_prefill.cpp
     model/qwen4/qwen4_weights.cpp

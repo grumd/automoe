@@ -35,8 +35,8 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     sb.snapshot_slot = snap > half ? shape.snapshot_slot : -1;
     sb.snapshot_tokens = sb.snapshot_slot >= 0 ? snap - half : -1;
 
-    StepMeta ma = upload_meta(ba, sa, stream);
-    StepMeta mb = upload_meta(bb, sb, stream_b);
+    StepMeta ma = upload_meta(ba, sa, rt.step_seq, stream);
+    StepMeta mb = upload_meta(bb, sb, rt.step_seq, stream_b);
 
     // Per-layer constants: mixer indices, whether the mixer itself consumes a pre-normalized residual, and the norm
     // fused into the previous layer's combine.
@@ -69,10 +69,6 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     rb.stream_b = nullptr;
     rb.tp = rt.tp_b;
     rb.tp_b = nullptr;
-    if (rt.ple_prefetched_raw != nullptr) {
-        const size_t half_ple = size_t(half) * size_t(c.ple_n_heads()) * size_t(s.ple_row_bytes);
-        rb.ple_prefetched_raw = static_cast<const std::byte*>(rt.ple_prefetched_raw) + half_ple;
-    }
 
     const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
     kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, ma.d_tokens,

@@ -30,6 +30,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -96,9 +97,20 @@ struct TinyFixture {
         const std::vector<std::string> paths{path};
         model.emplace(must(am::GgufModel::open(paths)));
     }
-    am::Engine create(am::EngineOptions o) {
+    am::Engine create(am::EngineOptions o, const am::ModelLoader& loader = am::qwen4_loader()) {
         o.probe_min_h2d_s = 0.0;
-        return must(am::Engine::create(*model, am::qwen4_loader(), o));
+        return must(am::Engine::create(*model, loader, o));
+    }
+};
+
+// The Qwen4 loader, remembering the rank 0 model it handed the engine (the engine owns it).
+struct WatchingLoader final : am::ModelLoader {
+    mutable const am::Qwen4* rank0 = nullptr;
+    std::string_view arch() const override { return am::qwen4_loader().arch(); }
+    am::Result<am::LoadedModel> load(const am::GgufModel& gguf, const am::LoadRequest& req) const override {
+        AM_TRY(am::LoadedModel out, am::qwen4_loader().load(gguf, req));
+        rank0 = static_cast<const am::Qwen4*>(out.ranks[0].get());
+        return out;
     }
 };
 
@@ -670,6 +682,97 @@ TEST_CASE("engine: elastic prefill borrow returns 100% of chunks before decode a
     CHECK(graphed.tokens == eager.tokens);
 }
 
+TEST_CASE("qwen4: a prefetched prefill chunk gives the logits of its own PLE read") {
+    TinyFixture fx;
+    constexpr int kChunk = 16, kPage = 64;
+    const std::vector<int32_t> prompt = prompt_of(2 * kChunk, 5);
+    const std::vector<int32_t> other = prompt_of(1, 9);
+
+    am::Qwen4 q = must(am::Qwen4::load(*fx.model, 0));
+    const am::Qwen4Config& c = q.config();
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, kChunk, am::MoeExecutor::cache_floor_bytes(store)));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 2));
+    am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
+    must(q.reserve({.max_tokens = kChunk,
+                    .max_seqs = 1,
+                    .max_context = kPage,
+                    .max_logit_rows = kChunk,
+                    .page_tokens = kPage}));
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const int32_t pages[2] = {kv.allocate(), kv.allocate()};
+    am::SequenceView view = am::test::text_view(prompt);
+    view.id = 1;
+    am::SequenceView other_view = am::test::text_view(other);
+    other_view.id = 2;
+    uint64_t seq = 0;
+
+    // One step the way the engine drives it: await, a doorbell sequence when `async`, enqueue, await, the hint.
+    const auto step = [&](const am::SequenceView& v, int slot, int page, int64_t start, int n, bool async,
+                          const am::StepLookahead* next) {
+        am::StepPlan plan;
+        plan.tokens = v.tokens.subspan(size_t(start), size_t(n));
+        plan.seqs = {{.state_slot = slot,
+                      .first_token = 0,
+                      .n_tokens = n,
+                      .start_pos = start,
+                      .kv_pages = std::span(pages).subspan(size_t(page), 1),
+                      .seq = &v}};
+        plan.all_logits = true;
+        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .step_seq = async ? ++seq : 0};
+        must(q.await_io(10s));
+        const am::StepShape shape = must(q.prepare(plan, rt));
+        const float* logits = must(q.enqueue(shape, rt, stream.get()));
+        q.fence_staging(stream.get());
+        must(q.await_io(10s));
+        if (next != nullptr)
+            q.prefetch(*next);
+        std::vector<float> out(size_t(n) * size_t(c.n_vocab));
+        am::gpu::copy_async(out.data(), logits, out.size() * sizeof(float), stream);
+        stream.sync();
+        return std::pair{out, shape.staging_set};
+    };
+    // Two chunks of `view`, optionally with a decode step of another sequence in between; returns chunk 2's logits.
+    const auto run = [&](bool async, const am::StepLookahead* next, bool interleave, int want_set) {
+        states.reset(0, stream);
+        states.reset(1, stream);
+        (void)step(view, 0, 0, 0, kChunk, async, next);
+        if (interleave)
+            CHECK(step(other_view, 1, 1, 0, 1, async, nullptr).second == 0);
+        const auto [logits, set] = step(view, 0, 0, kChunk, kChunk, async, nullptr);
+        CHECK(set == want_set);
+        return logits;
+    };
+
+    const std::vector<float> ref = run(/*async=*/false, nullptr, false, 0);
+    const am::StepLookahead chunk2{.seq = &view, .first_cell = kChunk, .n_tokens = kChunk};
+    const am::StepLookahead wrong_n{.seq = &view, .first_cell = kChunk, .n_tokens = kChunk - 1};
+    const am::StepLookahead wrong_seq{.seq = &other_view, .first_cell = 0, .n_tokens = 1};
+
+    SUBCASE("async reads, no read-ahead") {
+        CHECK(run(/*async=*/true, nullptr, false, 0) == ref);
+        CHECK(q.lookahead_hits() == 0);
+    }
+    SUBCASE("the read-ahead serves the next chunk") {
+        CHECK(run(/*async=*/true, &chunk2, false, 1) == ref);
+        CHECK(q.lookahead_hits() == 1);
+    }
+    SUBCASE("a decode step in between keeps the read-ahead") {
+        CHECK(run(/*async=*/true, &chunk2, true, 1) == ref);
+        CHECK(q.lookahead_hits() == 1);
+    }
+    SUBCASE("blocking steps consume a read-ahead too") {
+        CHECK(run(/*async=*/false, &chunk2, false, 1) == ref);
+        CHECK(q.lookahead_hits() == 1);
+    }
+    SUBCASE("a read-ahead of another chunk is not used") {
+        CHECK(run(/*async=*/true, &wrong_n, false, 0) == ref);
+        CHECK(run(/*async=*/true, &wrong_seq, false, 0) == ref);
+        CHECK(q.lookahead_hits() == 0);
+    }
+}
+
 TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk and eager decode") {
     TinyFixture fx;
     // Prompt of 95 tokens:
@@ -679,11 +782,17 @@ TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk 
     const std::vector<int32_t> prompt = prompt_of(95, 11);
     const std::vector<int32_t> second = prompt_of(45, 29);
 
+    // Every chunk after the first must come from the read-ahead its predecessor started: a missed one only costs a
+    // synchronous read, so the tokens alone cannot tell.
     const auto run_single = [&](const std::vector<int32_t>& p, int max_chunk, bool graphs) {
-        Running r(fx.create({.max_seqs = 2, .max_context = 512, .max_chunk = max_chunk, .decode_graphs = graphs}));
+        const WatchingLoader loader;
+        Running r(fx.create({.max_seqs = 2, .max_context = 512, .max_chunk = max_chunk, .decode_graphs = graphs},
+                            loader));
         const Output out = collect(*r.submit(greedy(p, 20)));
         CHECK(out.finish.reason == am::FinishReason::Length);
         CHECK(out.tokens.size() == 20);
+        const int n_chunks = (int(p.size()) + max_chunk - 1) / max_chunk;
+        CHECK(loader.rank0->lookahead_hits() == uint64_t(n_chunks - 1));
         return out.tokens;
     };
 
@@ -696,11 +805,16 @@ TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk 
     // Concurrent multi-chunk prefill interleaved with decode steps: read-ahead must survive decode interleaving
     // and produce bit-identical tokens to eager.
     const auto run_concurrent = [&](bool graphs) {
+        const WatchingLoader loader;
         Running r(fx.create(
-            {.max_seqs = 2, .max_context = 512, .max_chunk = 16, .concurrent_max_chunk = 16, .decode_graphs = graphs}));
+            {.max_seqs = 2, .max_context = 512, .max_chunk = 16, .concurrent_max_chunk = 16, .decode_graphs = graphs},
+            loader));
         auto a = r.submit(greedy(prompt, 16));
         auto b = r.submit(greedy(second, 16));
-        return std::pair{collect(*a).tokens, collect(*b).tokens};
+        auto out = std::pair{collect(*a).tokens, collect(*b).tokens};
+        // 6 + 3 chunks; a decode step between two chunks keeps the read-ahead.
+        CHECK(loader.rank0->lookahead_hits() >= 6);
+        return out;
     };
     const auto [ea, eb] = run_concurrent(/*graphs=*/false);
     const auto [ga, gb] = run_concurrent(/*graphs=*/true);

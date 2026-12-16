@@ -328,22 +328,6 @@ inline void log_decode_final(const Sequence& s, const char* state) {
                  s.decode_speed.tokens, s.decode_speed.ms / 1000.0, extra);
 }
 
-struct PleReadAhead {
-    bool valid = false;
-    bool in_flight = false;
-    uint64_t seq_id = 0;
-    int64_t start_tok = 0;
-    int n_tokens = 0;
-    int buf_idx = 0;
-};
-
-struct NextPleAhead {
-    const Sequence* seq = nullptr;
-    int64_t start_tok = 0;
-    int n_tokens = 0;
-    int buf_idx = 0;
-};
-
 } // namespace engine_detail
 
 struct Engine::Impl {
@@ -384,10 +368,6 @@ struct Engine::Impl {
     size_t cache_cap_bytes = 0;   // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
     size_t image_rows_in_use = 0; // rows of the per-GPU vision headroom held by admitted image requests
     std::string dump_dir;         // --debug dump: served steps only, not the warm-up
-    // ple_ready and ple_ahead_buf outlive ple_rows so ~RowStore() joins I/O workers before freeing them.
-    std::optional<gpu::Doorbell> ple_ready;
-    std::array<std::optional<gpu::PinnedBuffer>, 2> ple_ahead_buf;
-    std::optional<RowStore> ple_rows;
     // cpu_pools (one per rank over that rank's sliced store) and tp outlive ranks (~MoeExecutor
     // unbinds from its pool; models reference tp). Indexed by rank; all-or-none across ranks.
     std::vector<std::optional<CpuMoePool>> cpu_pools;
@@ -518,9 +498,8 @@ struct Engine::Impl {
     ElasticSnapshot snapshot;
 
     // Engine thread only.
-    uint64_t ple_seq = 0;
+    uint64_t step_seq = 0; // the doorbell sequence of the last step (ModelRuntime::step_seq)
     uint64_t next_seq_id = 0;
-    engine_detail::PleReadAhead ple_ahead;
     std::vector<engine_detail::Sequence> running; // oldest first
     bool last_was_prefill = false;
     int cur_prefill_tokens = 0;
@@ -536,30 +515,23 @@ struct Engine::Impl {
     std::vector<kernels::SamplingParams> step_params;
     StepPlan step_plan;
 
-    ModelRuntime runtime(size_t r, uint64_t ple_wait_seq = 0, const void* ple_prefetched_raw = nullptr,
-                         bool verify = false) {
+    ModelRuntime runtime(size_t r, uint64_t seq = 0, bool verify = false) {
         Rank& rk = ranks[r];
-        const void* ple_ptr = ple_prefetched_raw;
-        if (r > 0 && ple_ptr == nullptr && ple_rows.has_value())
-            ple_ptr = r0().model->ple_raw_ptr();
         return {.moe = rk.moe ? &*rk.moe : nullptr,
                 .kv = rk.kv ? &*rk.kv : nullptr,
                 .states = rk.states ? &*rk.states : nullptr,
-                .ple_rows = ple_rows ? &*ple_rows : nullptr,
-                .ple_ready = (ple_ready && ple_wait_seq > 0) ? &*ple_ready : nullptr,
-                .ple_wait_seq = ple_wait_seq,
-                .ple_prefetched_raw = ple_ptr,
+                .step_seq = seq,
                 .tp = tp ? &*tp : nullptr,
                 .tp_b = tp_b ? &*tp_b : nullptr,
                 .stream_b = rk.stream_b ? rk.stream_b->get() : nullptr,
                 .verify_scratch = (verify && rk.verify_scratch) ? &*rk.verify_scratch : nullptr};
     }
-    // The drafters' services on every rank: no PLE read-ahead and no verify scratch.
+    // The drafters' services on every rank: no doorbell (step_seq 0) and no verify scratch.
     std::vector<ModelRuntime> draft_runtimes() {
         std::vector<ModelRuntime> rts;
         rts.reserve(ranks.size());
         for (size_t r = 0; r < ranks.size(); ++r)
-            rts.push_back(runtime(r, 0, nullptr, /*verify=*/false));
+            rts.push_back(runtime(r, 0, /*verify=*/false));
         return rts;
     }
     StepLimits decode_limits(int max_seqs, int max_context) const {
@@ -626,7 +598,8 @@ struct Engine::Impl {
         });
     }
     // Fence the step's staging and record its done event on every rank; sync_step_done waits for them and closes the
-    // MoeExecutor step. Split so run_step can start the next PLE read-ahead while the GPU finishes.
+    // MoeExecutor step. Split so run_step can await the models' input reads and hint the next step while the GPU
+    // finishes.
     void record_step_done() {
         for (Rank& rk : ranks) {
             rk.model->fence_staging(rk.stream->get());
@@ -649,13 +622,13 @@ struct Engine::Impl {
     Status enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump, const ModelRuntime& rt);
     Status enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt);
     Status capture_decode_graphs(int max_context);
-    Status drain_ple_ahead();
-    void cancel_ple_ahead();
-    void start_ple_ahead(const engine_detail::NextPleAhead& next);
+    // Awaits every rank's input reads (outside the timed region); a failure only logs, the step reads its own.
+    void await_step_io();
+    // Awaits every rank's input reads after enqueue; the first failure fails the step.
+    Status await_enqueued_io();
     Result<std::span<const int32_t>> run_step(const StepPlan& step, std::span<const kernels::SamplingParams> params,
                                               bool decode, int max_context, bool served = true,
-                                              const void* ple_prefetched_raw = nullptr,
-                                              const engine_detail::NextPleAhead* next_ahead = nullptr);
+                                              const StepLookahead* next = nullptr);
     Status warm_up(int max_context, int warm_prefill, bool warm_stream);
     void prefill_step(engine_detail::Sequence& s);
     void decode_step();

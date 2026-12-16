@@ -20,6 +20,7 @@
 #include "kernels/rope.h"
 #include "kernels/router.h"
 #include "model/qwen4/ple_hash.h"
+#include "model/qwen4/ple_io.h"
 #include "model/qwen4/step_history.h"
 #include "model/qwen4/vision/vision.h"
 
@@ -276,8 +277,6 @@ struct StepScratch {
     std::optional<gpu::PinnedBuffer> pipeline_meta_host;
     std::vector<gpu::Event> layer_events; // per-rank: A's layer l done, B's layer l waits
     std::optional<gpu::Event> pipeline_done; // B's stream, joined into the step stream
-    std::vector<int64_t> ple_row_ids;
-    std::vector<int32_t> ple_prev; // one slice's PLE predecessors (ple_ngram - 1)
     // Image rows to copy into the step's token embeddings after get_rows: prompt row dst_row <- image row src_row.
     struct ImageCopy {
         int64_t dst_row = 0;
@@ -313,6 +312,11 @@ struct StepMeta {
     const int32_t* d_page_table = nullptr;
     int snapshot_slot = -1;
     int64_t snapshot_tokens = -1;
+    // The PLE rows the step reads (pinned host memory, possibly the peer rank's) and, when an async read fills them,
+    // the doorbell value the first PLE layer waits for.
+    const void* ple_src = nullptr;
+    const gpu::Doorbell* ple_wait = nullptr;
+    uint64_t ple_wait_seq = 0;
 };
 
 // Matmul workspaces cover every call with up to n_tokens tokens (kernels.h).
@@ -331,6 +335,15 @@ Status check_limits(const StepLimits& L);
 
 inline int64_t max_pages_of(const StepLimits& L) {
     return (L.max_context + L.page_tokens - 1) / L.page_tokens;
+}
+
+inline PleHashConfig ple_hash_config(const Qwen4Config& c) {
+    return {.ngram_size = c.ple_ngram,
+            .heads_per_ngram = c.ple_heads_per_ngram,
+            .eos_token_id = c.ple_eos_token,
+            .multipliers = c.ple_multipliers,
+            .head_vocab_sizes = c.ple_head_vocab,
+            .head_offsets = c.ple_head_offsets};
 }
 
 inline uint64_t ple_row_bytes_of(const Qwen4Weights& w) {
@@ -353,6 +366,9 @@ struct Qwen4::Impl {
     std::optional<gpu::DeviceBuffer> arena;
     std::optional<vision::Model> vision;
     qwen4_detail::StepScratch scratch;
+    // After scratch, so it goes first: its I/O workers write scratch's pinned staging. Rank 0 with PLE layers only.
+    std::unique_ptr<qwen4_detail::PleIo> ple_io;
+    const Impl* ple_peer = nullptr; // rank > 0: rank 0, whose PLE staging and read-ahead this rank reads
     const float* last_residual_dev = nullptr;
     // DFlash2 target taps: one scratch on rank 0, [window][layers][n_embd], plus the layer -> tap index map.
     std::vector<int32_t> tap_layers;
@@ -378,7 +394,14 @@ struct Qwen4::Impl {
 
     Result<const qwen4_detail::StepBuffers*> select_buffers(const StepShape& shape, bool need_logits) const;
     Result<StepShape> stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits, bool skip_ple = false);
-    qwen4_detail::StepMeta upload_meta(const qwen4_detail::StepBuffers& b, const StepShape& shape, cudaStream_t stream);
+    // The rank whose PleIo serves this rank's PLE layers (itself on rank 0), null without one.
+    const Impl* ple_owner() const {
+        return ple_io ? this : (ple_peer != nullptr && ple_peer->ple_io ? ple_peer : nullptr);
+    }
+    Status check_staging_set(const StepShape& shape) const;
+    // `step_seq`: the doorbell value an async PLE read of staging set 0 rings (0 = the rows are already there).
+    qwen4_detail::StepMeta upload_meta(const qwen4_detail::StepBuffers& b, const StepShape& shape, uint64_t step_seq,
+                                       cudaStream_t stream);
     Result<const float*> enqueue_pipelined(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream);
     void run_ple(const qwen4_detail::StepBuffers& b, int il, int ple_idx, const ModelRuntime& rt, const qwen4_detail::StepMeta& meta,
                  float* residual, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper);

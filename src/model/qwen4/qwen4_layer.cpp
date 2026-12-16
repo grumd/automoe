@@ -28,10 +28,9 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     const int64_t hc_dim = hc * c.n_embd;
     const int n_heads = c.ple_n_heads();
 
-    if (ple_idx == 0 && rt.ple_ready != nullptr)
-        rt.ple_ready->gpu_wait(stream, rt.ple_wait_seq);
-    const void* ple_src = rt.ple_prefetched_raw != nullptr ? rt.ple_prefetched_raw : b.ple_raw;
-    kernels::get_rows(weights.global.ple_table->type, ple_src, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
+    if (ple_idx == 0 && meta.ple_wait != nullptr)
+        meta.ple_wait->gpu_wait(stream, meta.ple_wait_seq);
+    kernels::get_rows(weights.global.ple_table->type, meta.ple_src, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
                       T * n_heads, b.ple_embd, stream);
     if (dumper != nullptr)
         dumper->write_f32("ple_embd", b.ple_embd, {int64_t(n_heads) * c.ple_head_dim, T, 1, 1}, stream);

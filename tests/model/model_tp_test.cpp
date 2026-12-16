@@ -143,6 +143,7 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     am::TpComm comm = must(am::TpComm::create(devs, am::TpComm::kStageElems, /*broadcast_bytes=*/8 * 256 * 4));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
+    must(q1.read_step_inputs_from(q0));
     must(q0.reserve(lim));
     must(q1.reserve(lim));
     comm.set_rank0_logits(q0.logits_ptr());
@@ -348,6 +349,7 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     am::TpComm comm_b = must(am::TpComm::create(devs));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
+    must(q1.read_step_inputs_from(q0));
     // DFlash taps: two blocks and a window in (half, 2*half), so the A half keeps only its tail (a nonzero source
     // offset) and the B half lands at a nonzero scratch row. Only rank 0 owns the scratch.
     constexpr int kTapWindow = 3 * half / 2;
@@ -555,6 +557,18 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
                                 << snap_abs);
             CHECK(snap_rms < 1e-3);
         }
+    }
+
+    // A read-ahead of the whole chunk serves both pipeline halves on both ranks: rank 1 reads rank 0's buffer, and
+    // each half reads its own offset into it.
+    {
+        const std::vector<float> pipe_ref = run(N, /*split=*/true, {N}, -1);
+        const uint64_t hits = q0.lookahead_hits();
+        q0.prefetch({.seq = &view, .first_cell = 0, .n_tokens = N});
+        const std::vector<float> pipe_ahead = run(N, /*split=*/true, {N}, -1);
+        CHECK(q0.lookahead_hits() == hits + 1);
+        CHECK(q1.lookahead_hits() == 0);
+        CHECK(std::memcmp(pipe_ahead.data(), pipe_ref.data(), pipe_ref.size() * sizeof(float)) == 0);
     }
 
     q0.release_elastic();

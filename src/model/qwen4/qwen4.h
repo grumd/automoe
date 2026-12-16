@@ -7,6 +7,7 @@
 #include "model/qwen4/qwen4_weights.h"
 #include "model/qwen4/vision/vision.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -71,6 +72,13 @@ public:
     bool has_ple() const override;
     Status ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n,
                            std::span<int64_t> row_ids) const override;
+    // Rank > 0 in TP: this rank's PLE layers read rank 0's PLE rows (its staging and read-ahead, over PCIe) and wait
+    // on its doorbell. The loader calls it once both are loaded; `rank0` must outlive this model.
+    Status read_step_inputs_from(const Qwen4& rank0);
+    Status await_io(std::chrono::milliseconds timeout) override;
+    // Starts reading the PLE rows of `next` (a prefill chunk) into the read-ahead buffer the current step leaves free.
+    void prefetch(const StepLookahead& next) override;
+    uint64_t lookahead_hits() const; // prefill steps prepare() served from a read-ahead (rank 0)
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)
     uint64_t pipelined_steps_for_test() const; // steps served by the two-chunk prefill pipeline

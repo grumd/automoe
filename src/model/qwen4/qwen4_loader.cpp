@@ -45,6 +45,8 @@ public:
                                         req.page_tokens, req.kv_type));
             ranks.push_back(std::make_unique<Qwen4>(std::move(q)));
         }
+        for (int r = 1; r < tp_size; ++r)
+            AM_CHECK(ranks[size_t(r)]->read_step_inputs_from(*ranks[0]));
         LoadedModel out;
         if (want_mtp != nullptr) {
             std::vector<MtpDraft::Rank> views;

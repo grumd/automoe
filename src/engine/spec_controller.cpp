@@ -52,19 +52,14 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                        .kv_pages = s.pages,
                        .seq = &step_views[0]}};
 
-    const bool async_ple = ple_rows.has_value();
-    if (async_ple) {
-        if (Status st = drain_ple_ahead(); !st)
-            log_warn("engine: PLE read-ahead drain failed: {}", st.error().message);
-    }
+    await_step_io();
     const Stopwatch sw;
-    const uint64_t seq = ++ple_seq;
-    const uint64_t wait_seq = async_ple ? seq : 0;
+    const uint64_t seq = ++step_seq;
     std::vector<ModelRuntime> rts;
     rts.reserve(ranks.size());
     StepShape shape{};
     for (size_t r = 0; r < ranks.size(); ++r) {
-        rts.push_back(runtime(r, wait_seq, nullptr, /*verify=*/true));
+        rts.push_back(runtime(r, seq, /*verify=*/true));
         AM_TRY(const StepShape sh, ranks[r].model->prepare(step_plan, rts[r]));
         if (r == 0)
             shape = sh;
@@ -94,9 +89,10 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     }
 
     Status enqueued;
-    // A table verify step runs eagerly: the captured graph has pool_pos null and would rotate at a cell.
-    const bool graphed =
-        use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty() && !shape.position_table;
+    // A table verify step runs eagerly: the captured graph has pool_pos null and would rotate at a cell. So does one
+    // whose inputs are in another staging set than the one graphs read.
+    const bool graphed = use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty() &&
+                         !shape.position_table && shape.staging_set == 0;
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
@@ -105,17 +101,16 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                                                                 : rk.verify_graphs[size_t(W - 2)][bucket];
         });
     } else {
-        const StepShape launch_shape = shape.position_table ? shape : verify_shape(W, plan.max_context);
+        StepShape launch_shape = shape.position_table ? shape : verify_shape(W, plan.max_context);
+        launch_shape.staging_set = shape.staging_set;
         enqueued = launch_eager_ranks(launch_shape, use_cpu,
                                       [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
     }
     record_step_done();
-    Status ple_io;
-    if (async_ple)
-        ple_io = ple_rows->wait_async(kPleWatchdogTimeout);
+    const Status io = await_enqueued_io();
     sync_step_done();
     AM_CHECK(enqueued);
-    AM_CHECK(ple_io);
+    AM_CHECK(io);
 
     const int L = std::clamp(spec_n_acc_host[0], 1, W);
     on_accepted(L);

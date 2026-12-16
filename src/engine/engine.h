@@ -188,7 +188,7 @@ class Engine {
 public:
     // Loads the model on options.device, pins the experts, builds the memory plan (measured with a warm-up step)
     // and logs it. Fails on anything the plan can't fit, naming the reserve when a budget is the cause.
-    // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore.
+    // `model` must outlive the Engine.
     static Result<Engine> create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options);
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
