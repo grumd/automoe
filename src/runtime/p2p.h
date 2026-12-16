@@ -15,17 +15,17 @@ namespace am {
 // - 1-CTA LL inbox (2 parity slots of 65,536 floats = 1 MiB/GPU) for low-latency graph-capturable decode all-reduce
 // - 2-slot FP16 staging buffer + 1-slot local FP16 send buffer (12 MiB/GPU at 2M elems) for prefill all-reduce
 // - 2-slot one-way signal flags for LM head logits gather to rank 0
-// - an optional one-way rank 0 -> rank 1 hidden slot and its event for the DFlash draft head
+// - an optional one-way rank 0 -> rank 1 broadcast slot and its event (e.g. a drafter's rows for the shared LM head)
 class TpComm {
 public:
     static constexpr int64_t kLlSlotLines = 65536;    // 32 tokens x 2048 floats (512 KiB/slot, 1 MiB/GPU)
     static constexpr int64_t kStageElems = 2 << 20;   // fallback stage size: 2M floats = 8 MiB/slot, 16 MiB/GPU
 
     // `stage_elems` is the largest tensor one all_reduce_f32 call may hand over (one per parity slot).
-    // `hidden_elems` allocates the fixed one-way rank 0 -> rank 1 hidden slot used by the DFlash draft head;
-    // 0 allocates nothing.
+    // `broadcast_bytes` sizes the fixed one-way rank 0 -> rank 1 broadcast slot; 0 allocates nothing. The slot is
+    // allocated on both ranks (rank 0's stays unused) so both GPUs' fixed P2P footprint stays symmetric.
     static Result<TpComm> create(std::span<const int> devices, int64_t stage_elems = kStageElems,
-                                 int64_t hidden_elems = 0);
+                                 size_t broadcast_bytes = 0);
     TpComm(TpComm&&) noexcept;
     TpComm& operator=(TpComm&&) noexcept;
     ~TpComm();
@@ -57,10 +57,11 @@ public:
     void gather_logits_f32(int rank, const float* local_logits, int64_t n_rows, int64_t local_vocab,
                            int64_t vocab_offset, int64_t full_vocab, cudaStream_t stream) const;
 
-    // DFlash draft head: rank 0 peer-copies its `h` [n_elems] into rank 1's fixed hidden slot and records the
-    // one-way event; rank 1 waits for it and gets its local copy. Returns rank 0's `h`, or rank 1's slot. The calls
-    // are ordered: rank 0's must be enqueued before rank 1's (the engine drives the ranks in lockstep).
-    Result<const float*> share_hidden_f32(int rank, const float* h, int64_t n_elems, cudaStream_t stream) const;
+    // Rank 0 peer-copies `bytes` of `src` into rank 1's fixed slot and records an event; rank 1 waits and reads its
+    // slot (its `src` is ignored). Returns rank 0's `src`, or rank 1's slot. Rank 0's call must be enqueued first, and
+    // successive broadcasts must be ordered after rank 1's consumer (e.g. by the gather_logits signal). Uses a
+    // cross-device event, so it is not graph-capturable.
+    Result<const void*> broadcast(int rank, const void* src, size_t bytes, cudaStream_t stream) const;
 
 private:
     struct Impl;

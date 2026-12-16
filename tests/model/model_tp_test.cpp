@@ -139,7 +139,7 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
 
     // --- 2-GPU TP=2 ---
     const std::array<int, 2> devs = {0, 1};
-    am::TpComm comm = must(am::TpComm::create(devs, am::TpComm::kStageElems, /*hidden_elems=*/8 * 256));
+    am::TpComm comm = must(am::TpComm::create(devs, am::TpComm::kStageElems, /*broadcast_bytes=*/8 * 256 * 4));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
     must(q0.reserve(lim));

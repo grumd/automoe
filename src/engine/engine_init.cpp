@@ -199,9 +199,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
         // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
         const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(sp.n_embd);
-        // The draft head's fixed rank 0 -> rank 1 hidden slot is 8 x n_embd; only rank 0 runs the draft block.
-        const int64_t hidden_elems = m.use_dflash ? int64_t(m.dflash_block_size) * int64_t(sp.n_embd) : 0;
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, hidden_elems));
+        // The draft head's fixed rank 0 -> rank 1 broadcast slot holds one block of fp32 hidden rows; only rank 0
+        // runs the draft block.
+        const size_t broadcast_bytes =
+            m.use_dflash ? size_t(m.dflash_block_size) * size_t(sp.n_embd) * sizeof(float) : 0;
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, broadcast_bytes));
         m.tp.emplace(std::move(comm));
         if (split) {
             AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));

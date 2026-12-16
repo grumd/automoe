@@ -445,8 +445,9 @@ Result<const float*> Qwen4::project_logits(const float* h, int n_tokens, const M
     if (m.tp_rank == 0 && (m.scratch.b.logits == nullptr || rt.tp->rank0_logits() == nullptr ||
                            static_cast<float*>(m.scratch.b.logits) != rt.tp->rank0_logits()))
         return make_error("Qwen4::project_logits: TpComm does not write rank 0's logits buffer");
-    AM_TRY(const float* local_h,
-           rt.tp->share_hidden_f32(m.tp_rank, h, int64_t(n_tokens) * c.n_embd, stream));
+    AM_TRY(const void* shared_h, rt.tp->broadcast(m.tp_rank, m.tp_rank == 0 ? h : nullptr,
+                                                  size_t(n_tokens) * size_t(c.n_embd) * sizeof(float), stream));
+    const auto* local_h = static_cast<const float*>(shared_h);
     kernels::matmul(out.view(), local_h, m.scratch.b.local_logits, n_tokens, ws, stream);
     rt.tp->gather_logits_f32(m.tp_rank, m.scratch.b.local_logits, n_tokens, m.local_vocab, m.vocab_offset, c.n_vocab,
                              stream);
