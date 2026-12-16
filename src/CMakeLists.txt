@@ -4,10 +4,9 @@ automoe_module(base SOURCES base/cpu.cpp base/host_memory.cpp base/log.cpp base/
 automoe_module(gguf SOURCES gguf/companion.cpp gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
-  SOURCES kernels/activations.cu kernels/expert_cache.cu kernels/matmul.cu kernels/moe_combine.cu kernels/norm.cu
-    kernels/p2p.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu kernels/sampler_spec.cu
-    kernels/arch/dflash.cu kernels/arch/gdn.cu kernels/arch/hc.cu kernels/arch/ple.cu
-    kernels/arch/qsa.cu kernels/arch/qsa_attend.cu kernels/arch/qsa_indexer.cu kernels/arch/vision.cu
+  SOURCES kernels/activations.cu kernels/commit_rows.cu kernels/expert_cache.cu kernels/kv_tier.cu kernels/matmul.cu
+    kernels/moe_combine.cu kernels/norm.cu kernels/p2p.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
+    kernels/sampler_spec.cu
     kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu
     kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu
     kernels/quant/mmvq.cu kernels/quant/quantize.cu
@@ -20,6 +19,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 endif()
 # ggml-cuda builds with fast math; the same flag keeps results bit-identical to the oracle.
 target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
+# Model-architecture kernels: linkable only by model families and the tests/tools that drive them directly.
+automoe_module(kernels_arch
+  SOURCES kernels/arch/arch.cu kernels/arch/dflash.cu kernels/arch/gdn.cu kernels/arch/hc.cu kernels/arch/ple.cu
+    kernels/arch/qsa_attend.cu kernels/arch/qsa_indexer.cu kernels/arch/vision.cu
+  DEPS base gguf gpu kernels CUDA)
+target_compile_options(automoe_kernels_arch PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/host_tier.cpp
     runtime/kv_pool.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp runtime/moe_planner.cpp runtime/moe_stream.cpp
     runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp runtime/tuner.cpp
@@ -37,7 +42,7 @@ automoe_module(model_qwen4 SOURCES
     model/qwen4/qwen4_weights.cpp
     model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
     model/qwen4/vision/vision_weights.cpp
-  DEPS base gguf gpu kernels runtime model)
+  DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp engine/spec_controller.cpp

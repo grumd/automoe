@@ -10,6 +10,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/gdn.h"
 #include "kernels/kernels.h"
 #include "matmul_test_util.h"
@@ -102,6 +103,7 @@ void l2_normalize_rows(std::vector<float>& x, int64_t head_dim) {
 TEST_CASE("gdn_gates matches ggml sigmoid / softplus * ssm_a at n_v_heads=32, T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_v_heads = 32;
@@ -169,6 +171,7 @@ TEST_CASE("gdn_gates matches ggml sigmoid / softplus * ssm_a at n_v_heads=32, T 
 TEST_CASE("gdn_conv_silu matches ggml_ssm_conv + ggml_silu at conv_dim=8192, d_conv=4, T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t conv_dim = 8192;
@@ -255,6 +258,7 @@ TEST_CASE("gdn_conv_silu matches ggml_ssm_conv + ggml_silu at conv_dim=8192, d_c
 TEST_CASE("gdn_recurrent matches ggml_gated_delta_net_ext at real shapes") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_v_heads = 32;

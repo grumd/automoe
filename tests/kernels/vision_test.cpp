@@ -7,6 +7,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/vision.h"
 #include "matmul_test_util.h"
 
@@ -113,6 +114,7 @@ void poison_vision_shared(int blocks, cudaStream_t stream);
 TEST_CASE("vision kernels handle zero tokens cleanly") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     kernels::layer_norm(nullptr, nullptr, nullptr, nullptr, 0, 1152, 1e-6f, stream.get());
     kernels::gelu_tanh(nullptr, nullptr, 0, stream.get());
@@ -127,6 +129,7 @@ TEST_CASE("vision kernels handle zero tokens cleanly") {
 TEST_CASE("vision layer_norm and GELU cover the edge shapes and run in place") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("layer_norm: one row, odd columns, in place, no bias") {
@@ -193,6 +196,7 @@ TEST_CASE("vision layer_norm and GELU cover the edge shapes and run in place") {
 TEST_CASE("vision patch embed covers one token, short patches and chunk boundaries") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {
@@ -266,6 +270,7 @@ TEST_CASE("vision patch embed covers one token, short patches and chunk boundari
 TEST_CASE("vision add_bias and the patch merge reorder are exact") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     SUBCASE("add_bias adds the row to every token") {
         constexpr int64_t kRows = 7, kCols = 96;
@@ -312,6 +317,7 @@ TEST_CASE("vision add_bias and the patch merge reorder are exact") {
 TEST_CASE("vision position resize covers 1x1, odd grids and the identity") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     constexpr int64_t kGrid = 48;
     for (const auto [nx, ny] : {std::pair<int64_t, int64_t>{1, 1}, {7, 13}, {3, 1}, {48, 48}}) {
@@ -355,6 +361,7 @@ TEST_CASE("vision position resize covers 1x1, odd grids and the identity") {
 TEST_CASE("vision RoPE covers one token, one head and in place") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     for (const auto [n_tokens, n_heads, head_dim] :
          {std::tuple<int64_t, int64_t, int64_t>{1, 1, 4}, {1, 16, 72}, {33, 1, 72}, {7, 2, 128}}) {
@@ -392,6 +399,7 @@ TEST_CASE("vision RoPE covers one token, one head and in place") {
 TEST_CASE("vision attention covers one token, one head, odd token counts and 128-wide heads") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     struct Case {
         int64_t n_tokens, n_heads, head_dim;
@@ -427,6 +435,7 @@ TEST_CASE("vision attention covers one token, one head, odd token counts and 128
 TEST_CASE("vision attention ignores stale shared memory on a partial first tile") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     // The staging writes only the rows of the current tile. 36 tokens are one partial 64-row tile (the smallest
     // 96x96 image is 6x6 patches), so the rows behind the last staged one are whatever the previous launch left in
@@ -471,6 +480,7 @@ TEST_CASE("vision attention ignores stale shared memory on a partial first tile"
 TEST_CASE("vision attention at the largest image's shape stays workspace-free and bounded") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     // 16,224 patch tokens (the 4,056-image-token image), one head here so the test is quick: the kernel allocates
     // nothing (no workspace argument, shared memory only) and makes no host call, so the shape that would need a
@@ -503,6 +513,7 @@ TEST_CASE("vision attention at the largest image's shape stays workspace-free an
 TEST_CASE("F16 float matmul takes every dispatch path and the 4304-wide K tail") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     struct Shape {
         int64_t n_in, n_out;
@@ -594,6 +605,7 @@ std::vector<float> attention_row_f16(const std::vector<uint16_t>& q, const std::
 TEST_CASE("vision tensor-core attention matches an fp64 reference over F16 q/k/v") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
@@ -656,6 +668,7 @@ TEST_CASE("vision tensor-core attention matches an fp64 reference over F16 q/k/v
 TEST_CASE("vision tensor-core attention is CUDA-graph capturable") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");
@@ -688,6 +701,7 @@ TEST_CASE("vision tensor-core attention is CUDA-graph capturable") {
 TEST_CASE("vision attention: the tensor-core kernel against the fp32 kernel at the largest image's shape") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     if (!kernels::vision_tc_supported()) {
         MESSAGE("[SKIP] the tensor-core attention needs SM 8.0+");

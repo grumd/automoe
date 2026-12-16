@@ -9,6 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/vision.h"
 #include "model/qwen4/vision/vision.h"
 #include "model/vision_image.h"
@@ -159,6 +160,7 @@ struct Capture {
 
 TEST_CASE("the vision tower matches llama.cpp per tensor for 5 images x 3 mmprojs") {
     must(am::kernels::init());
+    must(am::kernels::arch_init());
     const auto root = am::test::data_dir("vision");
     if (!root) {
         am::test::skip("the vision fixtures are not present");

@@ -7,6 +7,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
@@ -94,6 +95,7 @@ std::vector<uint8_t> random_q8_0(int64_t n_rows, int64_t n_per_row, uint64_t see
 TEST_CASE("HC producers' q8_1 copies are bit-identical to quantize_row_q8_1") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("hc_down_silu, contiguous and in-place") {
@@ -218,6 +220,7 @@ TEST_CASE("HC producers' q8_1 copies are bit-identical to quantize_row_q8_1") {
 TEST_CASE("swiglu, sigmoid_mul and rms_norm q8_1 copies are bit-identical to quantize_row_q8_1") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("swiglu separate and merged") {
@@ -354,6 +357,7 @@ TEST_CASE("swiglu, sigmoid_mul and rms_norm q8_1 copies are bit-identical to qua
 TEST_CASE("a marked-filled q8_1 copy gives the same matmul, pair and ids results as the consumer's own quantize") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {
@@ -472,6 +476,7 @@ TEST_CASE("a marked-filled q8_1 copy gives the same matmul, pair and ids results
 TEST_CASE("rms_norm_pair matches two rms_norm calls bit-identically") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("GDN q/k L2 shape: grouped, strided, scale-only") {

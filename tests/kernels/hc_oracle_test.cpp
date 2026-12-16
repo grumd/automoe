@@ -6,6 +6,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
 #include "matmul_test_util.h"
@@ -72,6 +73,7 @@ std::vector<T> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::Strea
 TEST_CASE("hc_pre_gated matches ggml dsv4_hc_pre_gated at n_embd=2048, hc=4, T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_embd = 2048;
@@ -138,6 +140,7 @@ TEST_CASE("hc_pre_gated matches ggml dsv4_hc_pre_gated at n_embd=2048, hc=4, T =
 TEST_CASE("hc_post matches ggml dsv4_hc_post at n_embd=2048, hc=4, T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_embd = 2048;

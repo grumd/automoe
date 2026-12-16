@@ -10,6 +10,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/gdn.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
@@ -321,6 +322,7 @@ void check_qsa_layer(const DumpReader& dump, const GgufModel& model, int il, con
 TEST_CASE("ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
@@ -399,6 +401,7 @@ TEST_CASE("ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)"
 TEST_CASE("HC ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QSA)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
@@ -512,6 +515,7 @@ TEST_CASE("HC ops match short activation dump on layers 0 (GDN), 3 (QSA), 39 (QS
 TEST_CASE("GDN ops match short activation dump on layers 0, 1, 38") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");
@@ -733,6 +737,7 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
 
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const int64_t T = dump.n_tokens(); // 54
@@ -873,6 +878,7 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
 TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const std::optional<std::filesystem::path> dump_dir = am::test::fixture_dump_dir("short");

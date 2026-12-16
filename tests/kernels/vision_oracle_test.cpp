@@ -12,6 +12,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/vision.h"
 #include "matmul_test_util.h"
 
@@ -83,6 +84,7 @@ struct Device {
     Device() : stream(must(gpu::Stream::create(0))) {
         gpu::set_device(0);
         must(kernels::init());
+        must(kernels::arch_init());
     }
 };
 

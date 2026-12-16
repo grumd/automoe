@@ -1,8 +1,13 @@
-#include "kernels/arch/qsa_internal.cuh"
+// KV RAM tier: a block cache in VRAM over pinned host K/V (resolve plan + fetch, layer staging, page invalidation).
+
+#include "base/log.h"
+#include "gpu/device.h"
+#include "kernels/kv_tier.h"
+#include "kernels/quant/common.cuh"
+
+#include <algorithm>
 
 namespace am::kernels {
-
-using namespace qsa_detail;
 
 namespace {
 
@@ -12,12 +17,14 @@ constexpr int kFetchThreads = 256;
 constexpr int kStageUnroll = 4;
 constexpr int64_t kStageChunkWords = int64_t(kFetchThreads) * kStageUnroll; // 1024 uint4 = 16 KiB per K/V slab
 
-__global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
-    const int32_t* __restrict__ sel_pos, const int32_t* __restrict__ seq_ids, const int32_t* __restrict__ page_table,
-    int64_t page_table_stride, int32_t* __restrict__ block_to_slot, int32_t* __restrict__ slot_block,
-    int32_t* __restrict__ slot_stamp, int32_t* __restrict__ slot_ref, int32_t* __restrict__ ctl,
-    int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot, int32_t* __restrict__ sel_pos_cache,
-    int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens, int64_t compress_ratio, int64_t n_cache_slots) {
+__global__ void __launch_bounds__(kPlanThreads)
+    k_kv_tier_plan(const int32_t* __restrict__ sel_pos, const int32_t* __restrict__ seq_ids,
+                   const int32_t* __restrict__ page_table, int64_t page_table_stride,
+                   int32_t* __restrict__ block_to_slot, int32_t* __restrict__ slot_block,
+                   int32_t* __restrict__ slot_stamp, int32_t* __restrict__ slot_ref, int32_t* __restrict__ ctl,
+                   int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot,
+                   int32_t* __restrict__ sel_pos_cache, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
+                   int64_t block_tokens, int64_t n_cache_slots) {
     __shared__ int32_t s_nmiss;
     __shared__ int32_t s_epoch;
     __shared__ int32_t s_hand;
@@ -36,7 +43,7 @@ __global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
     }
     __syncthreads();
     const int32_t epoch = s_epoch;
-    const int64_t blocks_per_page = page_tokens / compress_ratio;
+    const int64_t blocks_per_page = page_tokens / block_tokens;
 
     // 1. Lookup every selected block once; stamp hits and claim misses once.
     // Contiguous positions within the same block (the common output of qsa_indexer_select) are deduplicated inline.
@@ -49,11 +56,11 @@ __global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
                 continue;
             if (i > 0) {
                 const int32_t prev = row[i - 1];
-                if (prev >= 0 && (prev / int32_t(compress_ratio)) == (pos / int32_t(compress_ratio)))
+                if (prev >= 0 && (prev / int32_t(block_tokens)) == (pos / int32_t(block_tokens)))
                     continue;
             }
             const int64_t pp = int64_t(page_table[seq * page_table_stride + pos / page_tokens]);
-            const int64_t b = pp * blocks_per_page + (pos % page_tokens) / compress_ratio;
+            const int64_t b = pp * blocks_per_page + (pos % page_tokens) / block_tokens;
             const int32_t s = block_to_slot[b];
             if (s >= 0) {
                 slot_stamp[s] = epoch;
@@ -160,9 +167,9 @@ __global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
                 dst[i] = -1;
             } else {
                 const int64_t pp = int64_t(page_table[seq * page_table_stride + pos / page_tokens]);
-                const int64_t b = pp * blocks_per_page + (pos % page_tokens) / compress_ratio;
+                const int64_t b = pp * blocks_per_page + (pos % page_tokens) / block_tokens;
                 const int32_t s = block_to_slot[b];
-                dst[i] = s >= 0 ? (s * int32_t(compress_ratio) + (pos % int32_t(compress_ratio))) : -1;
+                dst[i] = s >= 0 ? (s * int32_t(block_tokens) + (pos % int32_t(block_tokens))) : -1;
             }
         }
     }
@@ -171,11 +178,12 @@ __global__ void __launch_bounds__(kPlanThreads) k_kv_tier_plan(
 constexpr int kFetchBlockThreads = 128;
 
 // Multi-CTA vectorized H2D fetch of missed blocks across all SMs (4 CTAs/SM for high PCIe concurrency).
-__global__ void __launch_bounds__(kFetchBlockThreads) k_kv_tier_fetch(
-    const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes, const uint8_t* __restrict__ v_host,
-    int64_t v_page_stride_bytes, const int32_t* __restrict__ ctl, const int32_t* __restrict__ miss_block,
-    const int32_t* __restrict__ miss_slot, uint8_t* __restrict__ k_vram, uint8_t* __restrict__ v_vram,
-    int64_t blocks_per_page, int64_t block_bytes) {
+__global__ void __launch_bounds__(kFetchBlockThreads)
+    k_kv_tier_fetch(const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes, const uint8_t* __restrict__ v_host,
+                    int64_t v_page_stride_bytes, const int32_t* __restrict__ ctl,
+                    const int32_t* __restrict__ miss_block, const int32_t* __restrict__ miss_slot,
+                    uint8_t* __restrict__ k_vram, uint8_t* __restrict__ v_vram, int64_t blocks_per_page,
+                    int64_t block_bytes) {
     const int32_t nmiss = ctl[2];
     if (nmiss <= 0)
         return;
@@ -213,10 +221,11 @@ __global__ void __launch_bounds__(kFetchBlockThreads) k_kv_tier_fetch(
 }
 
 // Multi-CTA unrolled H2D staging of `n_pages` of one layer from pinned host RAM into a contiguous VRAM staging buffer.
-__global__ void __launch_bounds__(kFetchThreads) k_kv_tier_stage_layer(
-    const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes, const uint8_t* __restrict__ v_host,
-    int64_t v_page_stride_bytes, uint8_t* __restrict__ stage_k, uint8_t* __restrict__ stage_v,
-    int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_u4, int64_t chunks_per_page) {
+__global__ void __launch_bounds__(kFetchThreads)
+    k_kv_tier_stage_layer(const uint8_t* __restrict__ k_host, int64_t k_page_stride_bytes,
+                          const uint8_t* __restrict__ v_host, int64_t v_page_stride_bytes,
+                          uint8_t* __restrict__ stage_k, uint8_t* __restrict__ stage_v, int64_t stage_page_stride_bytes,
+                          int64_t n_pages, int64_t page_u4, int64_t chunks_per_page) {
     const int64_t total_chunks = n_pages * chunks_per_page;
     for (int64_t c = int64_t(blockIdx.x); c < total_chunks; c += int64_t(gridDim.x)) {
         const int64_t p = c / chunks_per_page;
@@ -262,43 +271,42 @@ __global__ void k_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page,
 
 } // namespace
 
-void qsa_kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
-                         int64_t v_page_stride_bytes, const int32_t* sel_pos, const int32_t* seq_ids,
-                         const int32_t* page_table, int64_t page_table_stride, int32_t* block_to_slot,
-                         int32_t* slot_block, int32_t* slot_stamp, int32_t* slot_ref, int32_t* ctl,
-                         int32_t* miss_block, int32_t* miss_slot, void* k_vram, void* v_vram, int32_t* sel_pos_cache,
-                         int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens, int64_t compress_ratio,
-                         int64_t n_cache_slots, int64_t n_kv_heads, int64_t kv_row_bytes, cudaStream_t stream) {
+void kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void* v_host, int64_t v_page_stride_bytes,
+                     const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
+                     int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
+                     int32_t* slot_ref, int32_t* ctl, int32_t* miss_block, int32_t* miss_slot, void* k_vram,
+                     void* v_vram, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
+                     int64_t block_tokens, int64_t n_cache_slots, int64_t n_kv_heads, int64_t kv_row_bytes,
+                     cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
-    const int64_t blocks_per_page = page_tokens / compress_ratio;
-    const int64_t block_bytes = compress_ratio * n_kv_heads * kv_row_bytes;
+    const int64_t blocks_per_page = page_tokens / block_tokens;
+    const int64_t block_bytes = block_tokens * n_kv_heads * kv_row_bytes;
     if ((block_bytes & 15) != 0)
-        fatal("qsa_kv_tier_resolve: block_bytes ({}) must be 16-byte aligned", block_bytes);
+        fatal("kv_tier_resolve: block_bytes ({}) must be 16-byte aligned", block_bytes);
 
-    k_kv_tier_plan<<<1, kPlanThreads, 0, stream>>>(sel_pos, seq_ids, page_table, page_table_stride, block_to_slot,
-                                                   slot_block, slot_stamp, slot_ref, ctl, miss_block, miss_slot,
-                                                   sel_pos_cache, n_tokens, n_sel_max, page_tokens, compress_ratio,
-                                                   n_cache_slots);
-    gpu::check_last_error("qsa_kv_tier_plan");
+    k_kv_tier_plan<<<1, kPlanThreads, 0, stream>>>(
+        sel_pos, seq_ids, page_table, page_table_stride, block_to_slot, slot_block, slot_stamp, slot_ref, ctl,
+        miss_block, miss_slot, sel_pos_cache, n_tokens, n_sel_max, page_tokens, block_tokens, n_cache_slots);
+    gpu::check_last_error("kv_tier_plan");
 
     const int n_ctas = std::max(1, gpu::current_device_info().sm_count) * 4;
     k_kv_tier_fetch<<<unsigned(n_ctas), kFetchBlockThreads, 0, stream>>>(
         static_cast<const uint8_t*>(k_host), k_page_stride_bytes, static_cast<const uint8_t*>(v_host),
         v_page_stride_bytes, ctl, miss_block, miss_slot, static_cast<uint8_t*>(k_vram), static_cast<uint8_t*>(v_vram),
         blocks_per_page, block_bytes);
-    gpu::check_last_error("qsa_kv_tier_fetch");
+    gpu::check_last_error("kv_tier_fetch");
 }
 
-void qsa_kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
-                             int64_t v_page_stride_bytes, void* stage_k, void* stage_v,
-                             int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads,
-                             int64_t kv_row_bytes, cudaStream_t stream) {
+void kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
+                         int64_t v_page_stride_bytes, void* stage_k, void* stage_v, int64_t stage_page_stride_bytes,
+                         int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads, int64_t kv_row_bytes,
+                         cudaStream_t stream) {
     if (n_pages <= 0)
         return;
     const int64_t page_bytes = page_tokens * n_kv_heads * kv_row_bytes;
     if ((page_bytes & 15) != 0)
-        fatal("qsa_kv_tier_stage_layer: page_bytes ({}) must be 16-byte aligned", page_bytes);
+        fatal("kv_tier_stage_layer: page_bytes ({}) must be 16-byte aligned", page_bytes);
     const int64_t page_u4 = page_bytes / 16;
     const int64_t chunks_per_page = (page_u4 + kStageChunkWords - 1) / kStageChunkWords;
     const int64_t total_chunks = n_pages * chunks_per_page;
@@ -308,16 +316,16 @@ void qsa_kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, co
         static_cast<const uint8_t*>(k_host), k_page_stride_bytes, static_cast<const uint8_t*>(v_host),
         v_page_stride_bytes, static_cast<uint8_t*>(stage_k), static_cast<uint8_t*>(stage_v), stage_page_stride_bytes,
         n_pages, page_u4, chunks_per_page);
-    gpu::check_last_error("qsa_kv_tier_stage_layer");
+    gpu::check_last_error("kv_tier_stage_layer");
 }
 
-void qsa_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page, int32_t* block_to_slot, int32_t* slot_block,
-                                 cudaStream_t stream) {
+void kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page, int32_t* block_to_slot, int32_t* slot_block,
+                             cudaStream_t stream) {
     if (page < 0 || blocks_per_page <= 0)
         return;
     const unsigned blocks = unsigned((blocks_per_page + 127) / 128);
     k_kv_tier_invalidate_page<<<blocks, 128, 0, stream>>>(page, blocks_per_page, block_to_slot, slot_block);
-    gpu::check_last_error("qsa_kv_tier_invalidate_page");
+    gpu::check_last_error("kv_tier_invalidate_page");
 }
 
 } // namespace am::kernels

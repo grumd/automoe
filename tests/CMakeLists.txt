@@ -48,10 +48,10 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_
     kernels/hc_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
     kernels/q8_1_fusion_test.cu
-  DEPS kernels LABELS gpu)
+  DEPS kernels kernels_arch LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)
-automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime LABELS gpu)
+automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime kernels_arch LABELS gpu)
 automoe_test(p2p_multigpu SOURCES runtime/p2p_test.cpp DEPS runtime LABELS gpu multigpu)
 set_tests_properties(p2p_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime model_qwen4 LABELS gpu parity)
@@ -118,7 +118,7 @@ if(AUTOMOE_BUILD_ORACLE)
     SOURCES kernels/matmul_oracle_test.cpp kernels/ops_oracle_test.cpp kernels/hc_oracle_test.cpp
       kernels/gdn_oracle_test.cpp kernels/qsa_oracle_test.cpp kernels/cpu_quant_oracle_test.cpp
       kernels/vision_oracle_test.cpp kernels/dflash_oracle_test.cpp
-    DEPS kernels LABELS gpu oracle)
+    DEPS kernels kernels_arch LABELS gpu oracle)
   target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
   set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600
     ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/oracle/lsan.supp:print_suppressions=0")

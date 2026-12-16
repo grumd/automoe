@@ -9,6 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/dflash.h"
 #include "kernels/arch/gdn.h"
 #include "kernels/arch/hc.h"

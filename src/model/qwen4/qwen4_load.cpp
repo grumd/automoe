@@ -29,6 +29,9 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                           int page_tokens, KvType kv_type) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("Qwen4::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
+    // Arch kernels' one-time setup, on the device this rank loads on (the vision tower below reads its properties).
+    gpu::set_device(device);
+    AM_CHECK(kernels::arch_init());
     auto impl = std::make_unique<Impl>();
     impl->device = device;
     impl->tp_rank = tp_rank;
@@ -306,7 +309,6 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     sp.n_embd = lc.n_embd;
     sp.page_tokens = page_tokens;
     sp.prev_token_window = n_ple > 0 ? lc.ple_ngram - 1 : 0;
-    sp.multimodal_positions = true;
     sp.kv = lc.kv_geometry(page_tokens, impl->weights.has_mtp, kv_type);
     sp.state = lc.state_layout();
     sp.moe_layers = impl->weights.moe;

@@ -13,6 +13,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/rope.h"
@@ -121,6 +122,7 @@ ggml_tensor* build_upstream_conv(ggml_context* ctx, ggml_tensor* hidden, ggml_te
 TEST_CASE("dflash_conv matches llama.cpp's build_dflash2_conv graph for both sides") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Shape {
@@ -177,6 +179,7 @@ TEST_CASE("dflash_conv matches llama.cpp's build_dflash2_conv graph for both sid
 TEST_CASE("get_rows dequantizes Q4_K (and Q6_K, Q8_0) like ggml_get_rows") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const ggml_type types[] = {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
@@ -223,6 +226,7 @@ TEST_CASE("get_rows dequantizes Q4_K (and Q6_K, Q8_0) like ggml_get_rows") {
 TEST_CASE("dflash_selector_score matches a ggml get_rows + mul_mat reference for Q8_0, Q4_K and Q6_K tables") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const ggml_type types[] = {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K};
@@ -308,6 +312,7 @@ TEST_CASE("dflash_selector_score matches a ggml get_rows + mul_mat reference for
 TEST_CASE("dflash_top_k selects the same candidate set as ggml_top_k at the draft vocabulary") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_vocab = 248320;
@@ -356,6 +361,7 @@ TEST_CASE("dflash_top_k selects the same candidate set as ggml_top_k at the draf
 TEST_CASE("rope_neox at 128 dims matches ggml MROPE with sections {64,0,0,0}") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t T = 9;
@@ -394,6 +400,7 @@ TEST_CASE("rope_neox at 128 dims matches ggml MROPE with sections {64,0,0,0}") {
 TEST_CASE("dflash_conv over a quantized conv_proj projection matches CPU fp64 with the dequantized weights") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_tokens = 8 * 8;

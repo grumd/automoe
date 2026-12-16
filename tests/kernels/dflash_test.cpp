@@ -6,6 +6,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/dflash.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
@@ -187,6 +188,7 @@ constexpr float kRopeBase = 1e7f;
 TEST_CASE("dflash kernels handle zero tokens cleanly") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     kernels::dflash_tap_mean(nullptr, nullptr, 0, 8, 4, 128, stream.get());
@@ -204,6 +206,7 @@ TEST_CASE("dflash kernels handle zero tokens cleanly") {
 TEST_CASE("dflash_tap_mean averages the streams in ascending order and keeps the tail rows") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Shape {
@@ -257,6 +260,7 @@ TEST_CASE("dflash_tap_mean averages the streams in ascending order and keeps the
 TEST_CASE("dflash_conv matches the build_dflash2_conv formula for both sides") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Shape {
@@ -307,6 +311,7 @@ TEST_CASE("dflash_conv matches the build_dflash2_conv formula for both sides") {
 TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the block") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const AttnCase cases[] = {
@@ -482,6 +487,7 @@ TEST_CASE("dflash_attn matches a CPU fp64 causal GQA over the ring plus the bloc
 TEST_CASE("dflash_ring_write rounds to f16 and wraps by absolute position") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t kRing = 16;
@@ -534,6 +540,7 @@ struct TopKCase {
 TEST_CASE("dflash_top_k selects ties to the lower id and writes ids ascending") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const TopKCase cases[] = {
@@ -605,6 +612,7 @@ TEST_CASE("dflash_top_k selects ties to the lower id and writes ids ascending") 
 TEST_CASE("dflash_selector_score matches the score_run formula with bf16 tables") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {

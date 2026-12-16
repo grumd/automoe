@@ -9,6 +9,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/qsa.h"
 #include "matmul_test_util.h"
 
@@ -115,6 +116,7 @@ std::vector<float> cpu_gqa_fp64(const std::vector<float>& q, const std::vector<f
 TEST_CASE("QSA indexer scoring oracle against ggml_lightning_indexer") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_idx_heads = 4;
@@ -220,6 +222,7 @@ TEST_CASE("QSA indexer scoring oracle against ggml_lightning_indexer") {
 TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -332,6 +335,7 @@ TEST_CASE("QSA dense equivalence for context <= 2051 against CPU fp64 causal GQA
 TEST_CASE("QSA sparse selection and attention at deep context (8192 tokens -> top 512 blocks + tail)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t ctx = 8192;
@@ -516,6 +520,7 @@ std::vector<float> cpu_indexer_scores(const std::vector<float>& q, const std::ve
 TEST_CASE("QSA indexer score tiling, tails and multi-sequence batch against fp64") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -635,6 +640,7 @@ TEST_CASE("QSA indexer score skips whole token tiles before the first live tile"
     // write race the previous tile's read.
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_tokens = 8192;
@@ -763,6 +769,7 @@ TEST_CASE("QSA indexer score skips whole token tiles before the first live tile"
 TEST_CASE("QSA indexer score replays a graph captured at depth 0 at a deep context") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;

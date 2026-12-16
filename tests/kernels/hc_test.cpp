@@ -4,6 +4,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
 #include "kernels/p2p.h"
@@ -72,6 +73,7 @@ std::vector<T> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::Strea
 TEST_CASE("hc kernels handle zero tokens cleanly") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     kernels::hc_init(nullptr, nullptr, 2048, 4, 0, stream.get());
@@ -86,6 +88,7 @@ TEST_CASE("hc kernels handle zero tokens cleanly") {
 TEST_CASE("hc_init broadcasts embeddings across hc streams") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Shape {
@@ -122,6 +125,7 @@ TEST_CASE("hc_init broadcasts embeddings across hc streams") {
 TEST_CASE("hc_down_silu matches CPU fp64 reference for contiguous, in-place, and strided inputs") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {
@@ -178,6 +182,7 @@ TEST_CASE("hc_down_silu matches CPU fp64 reference for contiguous, in-place, and
 TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-identically") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {
@@ -253,6 +258,7 @@ TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-ident
 TEST_CASE("hc_post_rms_norm matches hc_post + rms_norm bit-identically across shapes and alignments") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     struct Case {
@@ -329,6 +335,7 @@ TEST_CASE("hc_post_rms_norm matches hc_post + rms_norm bit-identically across sh
 TEST_CASE("hc kernels are capturable and replayable in a CUDA graph") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_embd = 2048;

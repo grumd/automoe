@@ -7,14 +7,11 @@
 #include "kernels/float/gemm.cuh"
 #include "kernels/float/mmf.cuh"
 #include "kernels/float/mmvf.cuh"
-#include "kernels/arch/gdn.h"
 #include "kernels/kernels.h"
-#include "kernels/arch/qsa.h"
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
 #include "kernels/quant/quantize.cuh"
-#include "kernels/arch/vision.h"
 
 #include <algorithm>
 #include <mutex>
@@ -360,14 +357,10 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
-    AM_CHECK(gdn_init());
-    AM_CHECK(qsa_init());
-    AM_CHECK(vision_init());
     static std::once_flag logged;
     std::call_once(logged, [] {
-        log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens, QSA attention "
-                 "{} tokens",
-                 kFloatSmallMaxTokens, kFloatTcSmallMaxTokens, kQsaAttendTcMinTokens);
+        log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens",
+                 kFloatSmallMaxTokens, kFloatTcSmallMaxTokens);
     });
     return {};
 }

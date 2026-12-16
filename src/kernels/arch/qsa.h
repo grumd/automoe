@@ -21,7 +21,7 @@
 
 namespace am::kernels {
 
-// Logs once per process, from the first kernels::init() call: the indexer score kernel's tile shape, smem and
+// Logs once per process, from the first arch_init() call: the indexer score kernel's tile shape, smem and
 // occupancy, and the CTAs per SM its grid uses. Informational; the launch itself reads only n_tokens, the SM count
 // and the occupancy it measures.
 Status qsa_init();
@@ -118,29 +118,5 @@ void qsa_attend_sparse(const float* q, int64_t q_token_stride, int64_t q_head_st
                        int64_t n_sel_max, int64_t page_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
                        float scale, Workspace ws, cudaStream_t stream, AttendPath path = AttendPath::auto_select,
                        KvType kv_type = KvType::F16);
-
-// KV RAM tier: resolves selected KV cells into the per-layer VRAM block cache using a parallel CLOCK
-// policy, fetches only missed 4-token blocks from mapped pinned host K/V across all SMs, and writes
-// `sel_pos_cache` (flat token indices into k_vram/v_vram) for qsa_attend_sparse. CUDA-graph capturable.
-// `ctl` must hold at least 4 int32_t entries ([0]=epoch, [1]=hand, [2]=nmiss, [3]=reserved).
-void qsa_kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
-                         int64_t v_page_stride_bytes, const int32_t* sel_pos, const int32_t* seq_ids,
-                         const int32_t* page_table, int64_t page_table_stride, int32_t* block_to_slot,
-                         int32_t* slot_block, int32_t* slot_stamp, int32_t* slot_ref, int32_t* ctl,
-                         int32_t* miss_block, int32_t* miss_slot, void* k_vram, void* v_vram, int32_t* sel_pos_cache,
-                         int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens, int64_t compress_ratio,
-                         int64_t n_cache_slots, int64_t n_kv_heads, int64_t kv_row_bytes, cudaStream_t stream);
-
-// KV RAM tier: stages `n_pages` of one attention layer from pinned host K/V into a contiguous VRAM staging buffer
-// (`stage_page_stride_bytes` bytes between pages, K at offset 0 and V at `stage_v`) for fast prefill attention.
-void qsa_kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
-                             int64_t v_page_stride_bytes, void* stage_k, void* stage_v,
-                             int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads,
-                             int64_t kv_row_bytes, cudaStream_t stream);
-
-// KV RAM tier: drops any cached block of `page` (its host K/V no longer matches the VRAM copy). Takes the page by
-// value so callers never pass a host pointer to an async kernel.
-void qsa_kv_tier_invalidate_page(int32_t page, int64_t blocks_per_page, int32_t* block_to_slot, int32_t* slot_block,
-                                 cudaStream_t stream);
 
 } // namespace am::kernels

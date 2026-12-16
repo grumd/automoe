@@ -11,7 +11,9 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/qsa.h"
+#include "kernels/kv_tier.h"
 #include "matmul_test_util.h"
 
 #include <algorithm>
@@ -106,6 +108,7 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 TEST_CASE("QSA kernels T=0 guards") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     CHECK(kernels::qsa_indexer_workspace_bytes(0, 8192, 4, 2048) == 0);
@@ -128,6 +131,7 @@ TEST_CASE("QSA kernels T=0 guards") {
 TEST_CASE("QSA indexer tail edge cases (pos % 4 == 0, 1, 2, 3), tie-breaking, and chunked workspace") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -228,6 +232,7 @@ TEST_CASE("QSA indexer tail edge cases (pos % 4 == 0, 1, 2, 3), tie-breaking, an
 TEST_CASE("QSA cells drive pages, visibility, pooling and gathering; rotation uses the block-first position") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -403,6 +408,7 @@ TEST_CASE("QSA cells drive pages, visibility, pooling and gathering; rotation us
 TEST_CASE("QSA strided Q ([q|gate]) and split-K vs single-block consistency") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -493,6 +499,7 @@ TEST_CASE("QSA strided Q ([q|gate]) and split-K vs single-block consistency") {
 TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, GQA groups, split-K)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     if (!kernels::qsa_attend_tensor_core_supported()) {
         MESSAGE("this build and device have no tensor-core attention kernel; the SIMT path covers them");
@@ -623,6 +630,7 @@ TEST_CASE("QSA tensor-core attention matches the SIMT path (full tiles, tails, G
 TEST_CASE("QSA decode CUDA graph capture and replay (n_seqs = 1..8)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -766,7 +774,7 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     const int64_t k_page_stride_bytes = k_page_stride * int64_t(sizeof(uint16_t));
     const int64_t row_bytes = int64_t(kv_row_bytes(KvType::F16, head_dim));
     const auto resolve = [&] {
-        kernels::qsa_kv_tier_resolve(
+        kernels::kv_tier_resolve(
             d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
             static_cast<const int32_t*>(d_sel_pos.data()), nullptr, static_cast<const int32_t*>(d_page_table.data()), 2,
             static_cast<int32_t*>(d_b2s.data()), static_cast<int32_t*>(d_slot_block.data()),
@@ -799,7 +807,7 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     // Stage all pages into a contiguous staging buffer and verify exact copy.
     const int64_t stage_stride = 2 * k_page_stride;
     auto d_stage = must(gpu::DeviceBuffer::create(0, size_t(n_pages * stage_stride) * sizeof(uint16_t)));
-    kernels::qsa_kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
+    kernels::kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
                                      d_stage.data(), static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes,
                                      stage_stride * int64_t(sizeof(uint16_t)), n_pages, page_tokens, n_kv_heads,
                                      row_bytes, stream.get());
@@ -812,7 +820,7 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
 
     // Invalidating page 0 drops the mapping and frees the slot for reuse.
     for (int32_t page : {0})
-        kernels::qsa_kv_tier_invalidate_page(page, blocks_per_page, static_cast<int32_t*>(d_b2s.data()),
+        kernels::kv_tier_invalidate_page(page, blocks_per_page, static_cast<int32_t*>(d_b2s.data()),
                                              static_cast<int32_t*>(d_slot_block.data()), stream.get());
     const auto b2s_inv = download<int32_t>(d_b2s, b2s.size(), stream);
     const auto slot_block_inv = download<int32_t>(d_slot_block, size_t(n_slots), stream);
@@ -824,6 +832,7 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
 TEST_CASE("QSA multi-CTA top-k matches single-CTA radix on long context and exact ties") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t page_tokens = 64;
@@ -889,6 +898,7 @@ TEST_CASE("QSA multi-CTA top-k matches single-CTA radix on long context and exac
 TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, split-K, zeros, outliers, multi-seq, tier)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     CHECK(kv_row_bytes(KvType::Q8_0, 64) == 80);
@@ -1189,7 +1199,7 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         const std::vector<int32_t> sel_pos{4, 5, 6, 7};
         auto d_sel = upload(sel_pos, stream);
         auto d_sel_cache = upload(sel_pos, stream);
-        kernels::qsa_kv_tier_resolve(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
+        kernels::kv_tier_resolve(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
                                      as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
                                      as<int32_t>(d_b2s.data()), as<int32_t>(d_slot_block.data()),
                                      as<int32_t>(d_slot_stamp.data()), as<int32_t>(d_slot_ref.data()),
@@ -1206,7 +1216,7 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         // Stage layer with Q8_0 row_bytes and verify exact byte copy.
         const int64_t stage_stride_bytes = 2 * k_page_stride_bytes;
         auto d_stage = must(gpu::DeviceBuffer::create(0, size_t(n_pages * stage_stride_bytes)));
-        kernels::qsa_kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
+        kernels::kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
                                          d_stage.data(),
                                          static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes,
                                          stage_stride_bytes, n_pages, page_tokens, n_kv_heads, row_bytes, stream.get());

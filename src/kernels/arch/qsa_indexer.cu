@@ -1,6 +1,6 @@
 #include "gpu/memory.h"
 #include "kernels/arch/qsa_internal.cuh"
-#include "kernels/arch/rope_mrope.cuh"
+#include "kernels/rope_mrope.cuh"
 #include "kernels/quant/mma.cuh"
 
 #include <mutex>

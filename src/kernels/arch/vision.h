@@ -16,7 +16,7 @@
 
 namespace am::kernels {
 
-// Logs once per process, from the first kernels::init() call: whether the current device has the vision tower's
+// Logs once per process, from the first arch_init() call: whether the current device has the vision tower's
 // tensor cores. The launches read vision_tc_supported().
 Status vision_init();
 

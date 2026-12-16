@@ -9,6 +9,7 @@
 #include "gpu/doorbell.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/gdn.h"
 #include "kernels/kernels.h"
 #include "kernels/arch/ple.h"
@@ -181,6 +182,7 @@ TEST_CASE("StateSlots allocate, release, exhaustion, reset, and copy") {
 TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matches step-by-step execution") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int n_seqs = 3;
@@ -349,6 +351,7 @@ TEST_CASE("Non-mutating verify (W=4, n_seqs=3, mixed L={0,2,4}) + commit(L) matc
 TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 and rejects out-of-range L") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int n_seqs = 3;
@@ -407,6 +410,7 @@ TEST_CASE("StateSlots::commit handles W < scratch.max_width() with n_seqs > 1 an
 TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-sequence page table") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // Invalid creation arguments return errors.
@@ -548,6 +552,7 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 TEST_CASE("StateSlots::commit(L) with ple_conv_silu verify (W=4, L={0,2,4}) matches step-by-step") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int n_seqs = 3;
@@ -1059,6 +1064,7 @@ TEST_CASE("StateSlots and VerifyScratch support empty StateLayout as a 0-byte no
 TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRAM cache") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     const KvGeometry f16_geom{

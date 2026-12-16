@@ -10,7 +10,9 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/gdn.h"
+#include "kernels/commit_rows.h"
 #include "kernels/kernels.h"
 #include "kernels/arch/ple.h"
 #include "matmul_test_util.h"
@@ -198,6 +200,7 @@ void ple_conv_silu_ref(const std::vector<float>& x, const std::vector<uint16_t>&
 TEST_CASE("ple_gate: CPU fp64 parity, edge cases (s==0, |s|<1e-6, negative), and T=0,1,7,512") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // T == 0 is a no-op.
@@ -280,6 +283,7 @@ TEST_CASE("ple_gate: CPU fp64 parity, edge cases (s==0, |s|<1e-6, negative), and
 TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, verify+commit, and CUDA graph") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // T == 0 is a no-op.
@@ -433,7 +437,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
 
         // Now capture commit in a CUDA graph and replay it.
         gpu::Graph::begin_capture(stream);
-        kernels::gdn_commit_verify(as<float>(d_stash.data()), stash_stride, W, as<float>(d_state.data()), slot_stride,
+        kernels::select_commit_rows(as<float>(d_stash.data()), stash_stride, W, as<float>(d_state.data()), slot_stride,
                                    as<int32_t>(d_slots.data()), as<int32_t>(d_L.data()), n_seqs, W, H * C,
                                    stream.get());
         gpu::Graph graph = must(gpu::Graph::end_capture(stream));
@@ -507,6 +511,7 @@ TEST_CASE("ple_conv_silu: single-shot vs multi-chunk, multi-seq, fused add, veri
 TEST_CASE("ple_conv_silu: BF16 weights (fp64 reference, fast and general kernels)") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     // K=4, D=3 is the Qwen4 PLE shape (fast path); K=3, D=2 takes the general fallback.
@@ -554,6 +559,7 @@ TEST_CASE("ple_conv_silu: BF16 weights (fp64 reference, fast and general kernels
 TEST_CASE("ple_conv_silu snapshot at P is bit-identical to the history after a chunk ending at P") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_seqs = 2;

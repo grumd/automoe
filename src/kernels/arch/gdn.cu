@@ -1,4 +1,4 @@
-// Gated Delta Net (GDN) kernels: gdn_gates, gdn_conv_silu, gdn_recurrent, gdn_prefill_recurrent, gdn_commit_verify.
+// Gated Delta Net (GDN) kernels: gdn_gates, gdn_conv_silu, gdn_recurrent, gdn_prefill_recurrent.
 //
 // gdn_recurrent's warp-sharded state recurrence (4 V-columns per warp, 8 lanes per column) and softplus/silu
 // formulas are adapted from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit
@@ -1482,28 +1482,6 @@ void launch_gdn_wy_segment(const float* q, int64_t q_s, const float* k, int64_t 
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// gdn_commit_verify
-
-__global__ void k_gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, int64_t scratch_max_width,
-                                    float* dst_base, int64_t dst_slot_stride, const int32_t* __restrict__ slot_ids_dev,
-                                    const int32_t* __restrict__ n_accepted_dev, int64_t max_accepted, int64_t n_elems) {
-    const int64_t seq = blockIdx.y;
-    const int32_t accepted = n_accepted_dev[seq];
-    if (accepted <= 0 || int64_t(accepted) > max_accepted)
-        return;
-
-    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= n_elems)
-        return;
-
-    const int64_t slot = int64_t(slot_ids_dev[seq]);
-    const int64_t w = int64_t(accepted - 1);
-    const float* src = scratch_base + (seq * scratch_max_width + w) * scratch_entry_stride;
-    float* dst = dst_base + slot * dst_slot_stride;
-    dst[idx] = src[idx];
-}
-
 } // namespace
 
 void gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride, const float* ssm_dt, const float* ssm_a,
@@ -1764,22 +1742,6 @@ Status gdn_init() {
         }
     });
     return {};
-}
-
-void gdn_commit_verify(const float* scratch_base, int64_t scratch_entry_stride, int64_t scratch_max_width,
-                       float* dst_base, int64_t dst_slot_stride, const int32_t* slot_ids_dev,
-                       const int32_t* n_accepted_dev, int64_t n_seqs, int64_t max_accepted, int64_t n_elems,
-                       cudaStream_t stream) {
-    if (n_seqs <= 0 || n_elems <= 0)
-        return;
-    if (scratch_max_width <= 0 || max_accepted <= 0 || max_accepted > scratch_max_width)
-        fatal("gdn_commit_verify: invalid max_accepted={} / scratch_max_width={}", max_accepted, scratch_max_width);
-
-    const dim3 grid{unsigned((n_elems + kGdnBlockSize - 1) / kGdnBlockSize), unsigned(n_seqs)};
-    k_gdn_commit_verify<<<grid, kGdnBlockSize, 0, stream>>>(scratch_base, scratch_entry_stride, scratch_max_width,
-                                                            dst_base, dst_slot_stride, slot_ids_dev, n_accepted_dev,
-                                                            max_accepted, n_elems);
-    gpu::check_last_error("gdn_commit_verify");
 }
 
 } // namespace am::kernels

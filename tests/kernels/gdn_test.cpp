@@ -8,7 +8,9 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/arch/arch.h"
 #include "kernels/arch/gdn.h"
+#include "kernels/commit_rows.h"
 #include "kernels/kernels.h"
 #include "matmul_test_util.h"
 
@@ -71,6 +73,7 @@ void l2_normalize_rows(std::vector<float>& x, int64_t head_dim) {
 TEST_CASE("gdn_prefill_recurrent is bit-identical to gdn_recurrent at prefill token counts") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_v_heads = 16;
@@ -154,6 +157,7 @@ TEST_CASE("gdn_prefill_recurrent is bit-identical to gdn_recurrent at prefill to
 TEST_CASE("gdn_prefill_recurrent state snapshot at any position matches a prefix-only run") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_seqs = 2;
@@ -236,6 +240,7 @@ TEST_CASE("gdn_prefill_recurrent state snapshot at any position matches a prefix
 TEST_CASE("gdn_prefill_recurrent snapshot at 199 of 200 matches a prefix-only run") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_seqs = 1;
@@ -306,6 +311,7 @@ TEST_CASE("gdn_prefill_recurrent snapshot at 199 of 200 matches a prefix-only ru
 TEST_CASE("gdn_conv_silu snapshot at P is bit-identical to the history after a chunk ending at P") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     constexpr int64_t n_seqs = 2;
@@ -374,6 +380,7 @@ TEST_CASE("gdn_conv_silu snapshot at P is bit-identical to the history after a c
 TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
     gpu::set_device(0);
     must(kernels::init());
+    must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     kernels::gdn_gates(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0, 32, stream.get());
@@ -387,6 +394,6 @@ TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
                                    -1, nullptr, 0, 1, 0, 8, 4, 64, stream.get());
     kernels::gdn_prefill_recurrent(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
                                    -1, nullptr, 0, 0, 64, 8, 4, 64, stream.get());
-    kernels::gdn_commit_verify(nullptr, 0, 4, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
+    kernels::select_commit_rows(nullptr, 0, 4, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
     stream.sync();
 }

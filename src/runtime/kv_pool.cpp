@@ -3,7 +3,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
-#include "kernels/arch/qsa.h"
+#include "kernels/kv_tier.h"
 #include "runtime/pool_internal.h"
 
 #include <algorithm>
@@ -544,9 +544,8 @@ void KvPool::invalidate_pages(std::span<const int32_t> pages, cudaStream_t strea
     for (int l = 0; l < impl_->geometry.n_attn_layers; ++l) {
         std::byte* mb = impl_->tier_meta_base(l);
         for (int32_t page : pages)
-            kernels::qsa_kv_tier_invalidate_page(page, blocks_per_page,
-                                                 reinterpret_cast<int32_t*>(mb + tl.b2s_off),
-                                                 reinterpret_cast<int32_t*>(mb + tl.slot_block_off), stream);
+            kernels::kv_tier_invalidate_page(page, blocks_per_page, reinterpret_cast<int32_t*>(mb + tl.b2s_off),
+                                             reinterpret_cast<int32_t*>(mb + tl.slot_block_off), stream);
     }
 }
 
@@ -620,7 +619,7 @@ void KvPool::tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t*
     std::byte* mb = impl_->tier_meta_base(attn_layer);
     const TierCacheLayout& tl = impl_->tier_layout;
     const KvGeometry& g = impl_->geometry;
-    kernels::qsa_kv_tier_resolve(
+    kernels::kv_tier_resolve(
         k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer), v_page_stride_bytes(), sel_pos, seq_ids,
         page_table, page_table_stride, reinterpret_cast<int32_t*>(mb + tl.b2s_off),
         reinterpret_cast<int32_t*>(mb + tl.slot_block_off), reinterpret_cast<int32_t*>(mb + tl.slot_stamp_off),
@@ -651,10 +650,9 @@ void KvPool::tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream, 
     std::byte* stage_k = impl_->tier_stage_base(slot, n_slots);
     std::byte* stage_v = stage_k + impl_->off.v_off_bytes;
     const KvGeometry& g = impl_->geometry;
-    kernels::qsa_kv_tier_stage_layer(k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer),
-                                     v_page_stride_bytes(), stage_k, stage_v, impl_->off.kv_layer_stride_bytes, n_pages,
-                                     g.page_tokens, g.n_kv_heads, int64_t(kv_row_bytes(g.kv_type, g.head_dim)), stream);
+    kernels::kv_tier_stage_layer(k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer), v_page_stride_bytes(),
+                                 stage_k, stage_v, impl_->off.kv_layer_stride_bytes, n_pages, g.page_tokens,
+                                 g.n_kv_heads, int64_t(kv_row_bytes(g.kv_type, g.head_dim)), stream);
 }
-
 
 } // namespace am

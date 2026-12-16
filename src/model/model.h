@@ -134,7 +134,6 @@ struct ModelSpec {
     int n_embd = 0;
     int page_tokens = 64;
     int prev_token_window = 0;         // e.g. ple_ngram - 1 for Qwen4 PLE; 0 for models without it
-    bool multimodal_positions = false; // 4D M-RoPE vs standard 1D positions
     KvGeometry kv;
     StateLayout state;
     std::vector<MoeLayerDesc> moe_layers; // empty for dense models

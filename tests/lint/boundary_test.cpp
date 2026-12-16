@@ -30,8 +30,7 @@ const std::set<std::string> kGeneric = {"base", "gguf", "gpu", "kernels", "runti
 
 // Files that still break an include rule. The migration removes them; these lists only shrink.
 const std::set<std::string> kFamilyIncludeExceptions = {"engine/spec_controller.cpp", "model/model_factory.cpp"};
-const std::set<std::string> kArchIncludeExceptions = {"kernels/matmul.cu", "kernels/rope.cu", "runtime/kv_pool.cpp",
-                                                      "runtime/state_slots.cpp"};
+const std::set<std::string> kArchIncludeExceptions = {};
 
 struct SourceFile {
     std::string rel; // relative to src/, '/'-separated

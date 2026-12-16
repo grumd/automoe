@@ -2,7 +2,7 @@
 
 #include "base/log.h"
 #include "gpu/memory.h"
-#include "kernels/arch/gdn.h"
+#include "kernels/commit_rows.h"
 #include "runtime/pool_internal.h"
 
 #include <algorithm>
@@ -377,9 +377,9 @@ void StateSlots::commit(const int32_t* slot_ids_dev, const int32_t* n_accepted_d
     if (!impl_->buf || impl_->off.slot_stride == 0)
         return;
 
-    kernels::gdn_commit_verify(scratch.raw_base(), scratch.entry_stride(), scratch.max_width(),
-                               static_cast<float*>(impl_->buf->data()), impl_->off.slot_stride, slot_ids_dev,
-                               n_accepted_dev, n_seqs, max_width, impl_->off.slot_stride, stream.get());
+    kernels::select_commit_rows(scratch.raw_base(), scratch.entry_stride(), scratch.max_width(),
+                                static_cast<float*>(impl_->buf->data()), impl_->off.slot_stride, slot_ids_dev,
+                                n_accepted_dev, n_seqs, max_width, impl_->off.slot_stride, stream.get());
 }
 
 } // namespace am

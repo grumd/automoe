@@ -7,7 +7,7 @@
 #include "gpu/device.h"
 #include "kernels/quant/common.cuh"
 #include "kernels/rope.h"
-#include "kernels/arch/rope_mrope.cuh"
+#include "kernels/rope_mrope.cuh"
 
 #include <algorithm>
 #include <cmath>
