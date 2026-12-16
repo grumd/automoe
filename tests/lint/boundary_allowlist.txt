@@ -1,11 +1,11 @@
 # Feature identifiers per generic src/ file (tests/lint/boundary_test.cpp). Counts only go down.
-# Regenerate with AUTOMOE_LINT_UPDATE=1 build/release/bin/boundary_lint. Total: 138
+# Regenerate with AUTOMOE_LINT_UPDATE=1 build/release/bin/boundary_lint. Total: 135
 app/cli.cpp 16
 engine/engine_init.cpp 13
 engine/engine_internal.h 27
 engine/sequence_manager.cpp 2
-engine/spec_controller.cpp 9
-engine/step_runner.cpp 43
+engine/spec_controller.cpp 8
+engine/step_runner.cpp 41
 gguf/companion.cpp 4
 model/model.h 9
 runtime/kv_pool.cpp 14

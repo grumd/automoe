@@ -69,7 +69,7 @@ public:
     const TensorInfo* ple_table_tensor() const override;
     int64_t ple_n_heads() const override;
     bool has_ple() const override;
-    Status ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
+    Status ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n,
                            std::span<int64_t> row_ids) const override;
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)

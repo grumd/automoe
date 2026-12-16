@@ -30,23 +30,17 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     step_tokens.clear();
     step_tokens.push_back(s.tokens[size_t(s.n_done)]);
     step_tokens.insert(step_tokens.end(), window.begin(), window.end());
-    // A table request stages every verify cell's position and the block-first tuple for its indexer block. Text
-    // (empty prompt_positions) keeps the old path: no table, rope_neox, null pool positions.
+    // A table request stages every verify cell's position. Text (empty prompt_positions) keeps the old path: no
+    // table, rope_neox.
     std::vector<int32_t> positions;
-    std::vector<int32_t> pool_positions;
     if (!s.prompt_positions.empty()) {
-        const int ratio = std::max(1, r0().model->spec().kv.compress_ratio);
         positions.resize(size_t(4 * W));
-        pool_positions.resize(size_t(4 * W));
         for (int j = 0; j < W; ++j) {
-            const int64_t cell = s.n_done + j;
-            const auto p4 = s.pos4_of_cell(cell);
-            const auto b4 = s.pos4_of_cell((cell / ratio) * ratio);
+            const auto p4 = s.pos4_of_cell(s.n_done + j);
             std::copy(p4.begin(), p4.end(), positions.begin() + 4 * j);
-            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * j);
         }
     }
-    step_prev.resize(size_t(n_prev));
+    step_views.assign(1, s.view());
     step_plan.tokens = step_tokens;
     step_plan.all_logits = true;
     step_plan.seqs = {{.state_slot = s.slot,
@@ -55,9 +49,9 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                        .start_pos = s.next_pos,
                        .start_tok = s.n_done,
                        .positions = positions,
-                       .pool_positions = pool_positions,
                        .kv_pages = s.pages,
-                       .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
+                       .ple_prev_tokens = {},
+                       .seq = &step_views[0]}};
 
     const bool async_ple = ple_rows.has_value();
     if (async_ple) {
@@ -176,7 +170,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         // Plain W = 1 decode step.
         ++s.spec_stats.plain;
         step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
-        step_prev.resize(size_t(n_prev));
+        step_views.assign(1, s.view());
         step_params.assign(1, sampling_of(s));
         step_plan.all_logits = false;
         step_plan.tokens = step_tokens;
@@ -186,7 +180,8 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .start_pos = s.next_pos,
                            .start_tok = s.n_done,
                            .kv_pages = s.pages,
-                           .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data())}};
+                           .ple_prev_tokens = {},
+                           .seq = &step_views[0]}};
         auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
         if (!ids) {
             log_error("engine: decode step failed: {}", ids.error().message);

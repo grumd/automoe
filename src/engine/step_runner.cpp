@@ -236,10 +236,7 @@ void Engine::Impl::start_ple_ahead(const NextPleAhead& next) {
         buf.emplace(std::move(created).value());
     }
     std::vector<int64_t> row_ids(size_t(next.n_tokens) * size_t(n_heads));
-    ahead_prev.resize(size_t(n_prev));
-    const auto tok_span = std::span(next.seq->tokens).subspan(size_t(next.start_tok), size_t(next.n_tokens));
-    const auto prev_span = predecessors(*next.seq, next.start_tok, ahead_prev.data());
-    if (Status st = r0().model->ple_hash_tokens(tok_span, prev_span, row_ids); !st) {
+    if (Status st = r0().model->ple_hash_tokens(next.seq->view(), next.start_tok, next.n_tokens, row_ids); !st) {
         log_warn("engine: PLE read-ahead hash failed: {}", st.error().message);
         return;
     }
@@ -392,7 +389,6 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
 
     const int n = std::min(warm_prefill, mapped_pages * kPageTokens);
     std::vector<int32_t> tokens(size_t(std::max(n, n_seqs)), 0);
-    const std::vector<int32_t> prev(size_t(n_prev), 0);
     std::vector<kernels::SamplingParams> sampling(static_cast<size_t>(n_seqs));
     for (size_t i = 0; i < sampling.size(); i += 2)
         sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
@@ -409,7 +405,8 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                .n_tokens = n,
                .start_pos = 0,
                .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
-               .ple_prev_tokens = {}}};
+               .ple_prev_tokens = {},
+               .seq = nullptr}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
     // The drafters warm their own kernels while the prefill workspace is mapped.
@@ -435,7 +432,8 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                               .n_tokens = 1,
                               .start_pos = max_context - 1 - i,
                               .kv_pages = pages,
-                              .ple_prev_tokens = prev});
+                              .ple_prev_tokens = {},
+                              .seq = nullptr});
         if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, max_context,
                               /*served=*/false);
             !r)
@@ -455,7 +453,8 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .n_tokens = W,
                     .start_pos = 0,
                     .kv_pages = std::span(pages).first(1),
-                    .ple_prev_tokens = prev}};
+                    .ple_prev_tokens = {},
+                    .seq = nullptr}};
         params_host[0] = sampling[0];
         const DraftStaging staging = draft_staging();
         for (int j = 0; j < W - 1; ++j)
@@ -557,19 +556,11 @@ void Engine::Impl::prefill_step(Sequence& s) {
         }
     }
 
-    // A request with a position table stages its chunk's 4-tuples (AoS) plus, for each token, the 4-tuple of the
-    // block-first cell that qsa_pool_keys rotates the completed block with. Text stages neither: cell == position.
+    // A request with a position table stages its chunk's 4-tuples (AoS); text stages none: cell == position.
     std::span<const int32_t> positions;
-    std::vector<int32_t> pool_positions;
-    if (table) {
-        const auto* prompt_pos = reinterpret_cast<const int32_t*>(s.prompt_positions.data());
-        positions = {prompt_pos + 4 * start, size_t(4 * n)};
-        const int ratio = std::max(1, r0().model->spec().kv.compress_ratio);
-        pool_positions.resize(size_t(4 * n));
-        for (int64_t j = 0; j < n; ++j)
-            std::copy_n(prompt_pos + 4 * (((start + j) / ratio) * ratio), 4, pool_positions.begin() + 4 * j);
-    }
-    step_prev.resize(size_t(n_prev));
+    if (table)
+        positions = {reinterpret_cast<const int32_t*>(s.prompt_positions.data()) + 4 * start, size_t(4 * n)};
+    step_views.assign(1, s.view());
     step_plan.all_logits = false;
     step_plan.tokens = std::span(s.tokens).subspan(size_t(start), size_t(n));
     step_plan.seqs = {{.state_slot = s.slot,
@@ -578,9 +569,9 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .start_pos = s.next_pos,
                        .start_tok = start,
                        .positions = positions,
-                       .pool_positions = pool_positions,
                        .kv_pages = s.pages,
-                       .ple_prev_tokens = predecessors(s, start, step_prev.data()),
+                       .ple_prev_tokens = {},
+                       .seq = &step_views[0],
                        .snapshot_slot = hook ? s.tip_slot : -1,
                        .snapshot_tok = hook ? s.tip : -1,
                        .images = s.image_slices}};
@@ -659,24 +650,19 @@ void Engine::Impl::decode_step() {
         return;
     }
     // If any sequence in this step carries a position table, every sequence stages one: a table can complete an
-    // indexer block whose first cell is in an earlier step, which stage() cannot derive from the step alone. Text
-    // slices get equal positions and their block-first cell's position, so IMROPE is bit-identical to rope_neox.
+    // indexer block whose first cell is in an earlier step, which the model derives from each slice's history. Text
+    // slices get equal positions, so IMROPE is bit-identical to rope_neox.
     const bool table = std::ranges::any_of(batch, [](const Sequence* s) { return !s->prompt_positions.empty(); });
     std::vector<int32_t> positions;
-    std::vector<int32_t> pool_positions;
     if (table) {
-        const int ratio = std::max(1, r0().model->spec().kv.compress_ratio);
         positions.resize(4 * batch.size());
-        pool_positions.resize(4 * batch.size());
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto p4 = batch[i]->pos4_of_cell(batch[i]->n_done);
-            const auto b4 = batch[i]->pos4_of_cell((batch[i]->n_done / ratio) * ratio);
             std::copy(p4.begin(), p4.end(), positions.begin() + 4 * std::ptrdiff_t(i));
-            std::copy(b4.begin(), b4.end(), pool_positions.begin() + 4 * std::ptrdiff_t(i));
         }
     }
     step_tokens.clear();
-    step_prev.resize(batch.size() * size_t(n_prev));
+    step_views.resize(batch.size());
     step_params.clear();
     step_plan.all_logits = false;
     step_plan.seqs.clear();
@@ -684,6 +670,7 @@ void Engine::Impl::decode_step() {
         const Sequence& s = *batch[i];
         step_tokens.push_back(s.tokens[size_t(s.n_done)]);
         step_params.push_back(sampling_of(s));
+        step_views[i] = s.view();
         step_plan.seqs.push_back(
             {.state_slot = s.slot,
              .first_token = int(i),
@@ -691,10 +678,9 @@ void Engine::Impl::decode_step() {
              .start_pos = s.next_pos,
              .start_tok = s.n_done,
              .positions = table ? std::span<const int32_t>(positions).subspan(4 * i, 4) : std::span<const int32_t>{},
-             .pool_positions =
-                 table ? std::span<const int32_t>(pool_positions).subspan(4 * i, 4) : std::span<const int32_t>{},
              .kv_pages = s.pages,
-             .ple_prev_tokens = predecessors(s, s.n_done, step_prev.data() + i * size_t(n_prev))});
+             .ple_prev_tokens = {},
+             .seq = &step_views[i]});
     }
     step_plan.tokens = step_tokens;
     const Stopwatch step_sw;

@@ -286,16 +286,15 @@ struct Sequence {
 
     bool prefilling() const { return n_done < n_prompt; }
 
-    // The one place that knows the sequence's positions: text is (cell, cell, cell, cell); a vision prompt cell reads
-    // its table; a generated (text) cell advances from gen_pos0.
-    std::array<int32_t, 4> pos4_of_cell(int64_t cell) const {
-        if (prompt_positions.empty())
-            return {int32_t(cell), int32_t(cell), int32_t(cell), int32_t(cell)};
-        if (cell < int64_t(prompt_positions.size()))
-            return prompt_positions[size_t(cell)];
-        const int64_t t = gen_pos0 + cell - n_prompt;
-        return {int32_t(t), int32_t(t), int32_t(t), int32_t(t)};
+    // The history a step's SeqSlice carries. Rebuilt every step: take_token may reallocate tokens.
+    SequenceView view() const {
+        return {.id = id,
+                .tokens = tokens,
+                .prompt_positions = prompt_positions,
+                .n_prompt = n_prompt,
+                .gen_pos0 = gen_pos0};
     }
+    std::array<int32_t, 4> pos4_of_cell(int64_t cell) const { return view().pos4(cell); }
 };
 
 inline void log_prefill(const Sequence& s) {
@@ -376,7 +375,6 @@ struct Engine::Impl {
     MemoryPlan plan;
     SamplingDefaults sampling_defaults;
     int64_t n_vocab = 0;
-    int n_prev = 0; // PLE n-gram predecessors per token
     int n_expert = 0;
     int n_expert_used = 0;
     int concurrent_max_chunk = 0;
@@ -523,7 +521,6 @@ struct Engine::Impl {
     uint64_t ple_seq = 0;
     uint64_t next_seq_id = 0;
     engine_detail::PleReadAhead ple_ahead;
-    std::vector<int32_t> ahead_prev;
     std::vector<engine_detail::Sequence> running; // oldest first
     bool last_was_prefill = false;
     int cur_prefill_tokens = 0;
@@ -535,7 +532,7 @@ struct Engine::Impl {
     const float* last_logits = nullptr; // rank 0's logits row from the last eager step
     std::vector<engine_detail::Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
-    std::vector<int32_t> step_prev;
+    std::vector<SequenceView> step_views; // step_plan.seqs[i].seq; resized before any address is taken
     std::vector<kernels::SamplingParams> step_params;
     StepPlan step_plan;
 
@@ -711,7 +708,6 @@ struct Engine::Impl {
     void shrink_at_idle();
 
     // sequence_manager.cpp
-    std::span<const int32_t> predecessors(const engine_detail::Sequence& s, int64_t start_cell, int32_t* out) const;
     void finish(engine_detail::Sequence& s, FinishReason reason, std::string error = {});
     void take_token(engine_detail::Sequence& s, int32_t id);
     kernels::SamplingParams sampling_of(const engine_detail::Sequence& s) const;

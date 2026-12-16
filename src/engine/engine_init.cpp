@@ -161,7 +161,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const bool has_state = !sp.state.empty();
     m.sampling_defaults = sp.sampling_defaults;
     m.n_vocab = sp.n_vocab;
-    m.n_prev = sp.prev_token_window;
     if (has_moe) {
         m.n_expert = sp.moe_layers[0].n_expert;
         m.n_expert_used = sp.moe_layers[0].top_k;
@@ -426,7 +425,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));
     m.step_tokens.reserve(size_t(decode_max_tok));
-    m.step_prev.reserve(size_t(cap) * size_t(m.n_prev));
+    m.step_views.reserve(size_t(cap));
     m.step_params.reserve(size_t(cap));
     m.use_graphs = o.decode_graphs && o.dump_dir.empty();
     m.pipeline_enabled = o.prefill_pipeline;

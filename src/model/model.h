@@ -182,10 +182,12 @@ public:
     virtual const TensorInfo* ple_table_tensor() const { return nullptr; }
     virtual int64_t ple_n_heads() const { return 0; }
     virtual bool has_ple() const { return false; }
-    virtual Status ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
+    // PLE rows of cells [first_cell, first_cell + n) of `seq`, token-major into row_ids [n, ple_n_heads()].
+    virtual Status ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n,
                                    std::span<int64_t> row_ids) const {
-        (void)tokens;
-        (void)prev;
+        (void)seq;
+        (void)first_cell;
+        (void)n;
         (void)row_ids;
         return make_error("model does not support PLE");
     }

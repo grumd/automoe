@@ -265,7 +265,7 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
     }
 
     // The trunk chunk's cells and positions: text has one equal position per cell; a position table (image-like
-    // prefill) is sliced with each piece.
+    // prefill) is sliced with each piece, and each piece carries the trunk's history.
     const SeqSlice& src = chunk.seqs[0];
     const int64_t start_tok = src.start_tok < 0 ? start : src.start_tok;
     const auto pos_at = [&](int64_t off) {
@@ -275,10 +275,6 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
         return src.positions.empty() ? std::span<const int32_t>{}
                                      : src.positions.subspan(size_t(4 * off), size_t(4 * len));
     };
-    const auto pool_for = [&](int64_t off, int64_t len) {
-        return src.pool_positions.empty() ? std::span<const int32_t>{}
-                                          : src.pool_positions.subspan(size_t(4 * off), size_t(4 * len));
-    };
     StepPlan p1;
     p1.tokens = chunk.tokens.first(1);
     p1.seqs = {{.state_slot = src.state_slot,
@@ -287,9 +283,9 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                 .start_pos = pos_at(0),
                 .start_tok = start_tok,
                 .positions = positions_for(0, 1),
-                .pool_positions = pool_for(0, 1),
                 .kv_pages = src.kv_pages,
-                .ple_prev_tokens = {}}};
+                .ple_prev_tokens = {},
+                .seq = src.seq}};
     AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
     if (n > 1) {
@@ -307,9 +303,9 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
                         .start_pos = pos_at(off),
                         .start_tok = start_tok + off,
                         .positions = positions_for(off, len),
-                        .pool_positions = pool_for(off, len),
                         .kv_pages = src.kv_pages,
-                        .ple_prev_tokens = {}}};
+                        .ple_prev_tokens = {},
+                        .seq = src.seq}};
             std::vector<const float*> h_piece(ranks_.size());
             for (size_t r = 0; r < ranks_.size(); ++r)
                 h_piece[r] = h_rest[r] + size_t(off - 1) * size_t(hc_dim_);

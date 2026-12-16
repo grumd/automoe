@@ -10,16 +10,6 @@ namespace am {
 
 using namespace engine_detail;
 
-std::span<const int32_t> Engine::Impl::predecessors(const Sequence& s, int64_t start_cell, int32_t* out) const {
-    if (start_cell == 0 || n_prev == 0)
-        return {};
-    for (int k = 0; k < n_prev; ++k) {
-        const int64_t cell = start_cell - n_prev + k;
-        out[k] = cell < 0 ? -1 : s.tokens[size_t(cell)];
-    }
-    return {out, size_t(n_prev)};
-}
-
 // Stop, Length and Cancelled give the cache the request's tip, if prefill wrote it: its tokens and pages up
 // to T and the snapshot there, as a VRAM tip. The tip the request resumed from becomes an older snapshot: into RAM
 // when it is far enough past the previous one, else discarded. Then everything the cache didn't take is freed.

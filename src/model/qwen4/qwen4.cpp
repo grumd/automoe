@@ -487,8 +487,7 @@ bool Qwen4::has_ple() const {
     return std::ranges::any_of(impl_->config.layers, &LayerConfig::ple);
 }
 
-Status Qwen4::ple_hash_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev,
-                              std::span<int64_t> row_ids) const {
+Status Qwen4::ple_hash_tokens(const SequenceView& seq, int64_t first_cell, int n, std::span<int64_t> row_ids) const {
     const Qwen4Config& c = impl_->config;
     const PleHashConfig hcfg{
         .ngram_size = c.ple_ngram,
@@ -498,7 +497,12 @@ Status Qwen4::ple_hash_tokens(std::span<const int32_t> tokens, std::span<const i
         .head_vocab_sizes = c.ple_head_vocab,
         .head_offsets = c.ple_head_offsets,
     };
-    return am::ple_hash_tokens(hcfg, tokens, prev, row_ids);
+    if (first_cell < 0 || n < 0 || first_cell + n > int64_t(seq.tokens.size()))
+        return make_error("Qwen4::ple_hash_tokens: cells [{}, {}) are outside the {}-cell history", first_cell,
+                          first_cell + n, seq.tokens.size());
+    std::vector<int32_t> prev(size_t(std::max(0, c.ple_ngram - 1)));
+    return am::ple_hash_tokens(hcfg, seq.tokens.subspan(size_t(first_cell), size_t(n)),
+                               ple_predecessors(&seq, first_cell, prev), row_ids);
 }
 
 const float* Qwen4::residual_ptr() const {
