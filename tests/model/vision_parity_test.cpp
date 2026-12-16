@@ -60,9 +60,9 @@ constexpr std::array<Projector, 3> kProjectors{{
 // The attention is llama.cpp's own fattn-mma-f16, bit-identical to the dumps' kqv_out. What remains in
 // this envelope is not attention but the accumulation class of the rest:
 // - The F16 projector's matmuls accumulate in f16 in the reference (CUBLAS_COMPUTE_16F, 3.5e-3 per matmul per the kernel
-//   oracle); ours accumulate in fp32. The Q8_0 projector's 1152-wide matmuls are int8 MMQ in the reference, which
-//   quantizes its activations to q8_1, while our loader runs those weights as F16. BF16 matches ours (bf16 inputs,
-//   f32 accumulate), so its rows are the patch seed alone.
+//   oracle); ours accumulate in fp32. The Q8_0 projector's 1152-wide matmuls are int8 MMQ on both sides (the same
+//   kernel, bit-identical per op), but they quantize their activations to q8_1, which amplifies the patch seed more
+//   than the float projectors do. BF16 matches ours (bf16 inputs, f32 accumulate), so its rows are the patch seed alone.
 // The patch bound is the measured 1.05e-3 + 30%. The block, post-LN and merger stages and the final embeddings use the
 // worst measured value per image and projector plus 30%, rounded up to two digits (the per-image `downstream` and
 // `image_embd` values this test prints); they still catch structural errors by 10-100x. kernels_oracle is where the
@@ -74,9 +74,9 @@ struct ImageBound {
 };
 
 constexpr std::array<ImageBound, 3> kImages{{
-    {"san_juan_valley", {1.2e-2, 4.5e-2, 6.0e-2}, {1.1e-2, 2.8e-2, 5.1e-2}},
-    {"tornado_count_2019", {2.9e-2, 3.2e-2, 5.2e-2}, {1.6e-2, 2.0e-2, 3.3e-2}},
-    {"kinsey_mess_hall", {1.8e-2, 2.2e-2, 4.7e-2}, {1.6e-2, 1.7e-2, 4.3e-2}},
+    {"san_juan_valley", {1.2e-2, 4.5e-2, 7.5e-2}, {1.1e-2, 2.8e-2, 4.4e-2}},
+    {"tornado_count_2019", {2.9e-2, 3.2e-2, 7.9e-2}, {1.6e-2, 2.0e-2, 3.6e-2}},
+    {"kinsey_mess_hall", {1.8e-2, 2.2e-2, 5.2e-2}, {1.6e-2, 1.7e-2, 4.6e-2}},
 }};
 
 struct Metrics {

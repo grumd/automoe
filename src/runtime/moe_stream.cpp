@@ -68,6 +68,7 @@ void MoeExecutor::Impl::launch_stream_load(int layer_idx, int buf_idx) {
         const auto* host_base = static_cast<const std::byte*>(lm[i]->data);
         auto* stage_base = buf_base + pool.stream_offsets[i];
         const uint64_t mb = lm[i]->matrix_bytes;
+        const uint64_t tail = kernels::matmul_tail_bytes(lm[i]->type, lm[i]->n_in);
         int e = 0;
         while (e < pool.n_expert) {
             while (e < pool.n_expert && layer_slots[e] >= 0)
@@ -77,7 +78,10 @@ void MoeExecutor::Impl::launch_stream_load(int layer_idx, int buf_idx) {
             const int e0 = e;
             while (e < pool.n_expert && layer_slots[e] < 0)
                 ++e;
-            const size_t run_bytes = size_t(e - e0) * size_t(mb);
+            // The copy runs on over the matmuls' tail (kernels.h): the start of the next expert, which is cached
+            // and so never read from here, or the host bank's zero tail. Without it the bytes after the run would be
+            // whatever an earlier layer, maybe of another type, left in the buffer.
+            const size_t run_bytes = size_t(e - e0) * size_t(mb) + size_t(tail);
             gpu::copy_async(stage_base + size_t(e0) * mb, host_base + size_t(e0) * mb, run_bytes, *copy_stream);
         }
     }

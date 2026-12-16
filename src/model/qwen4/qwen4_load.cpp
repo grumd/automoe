@@ -193,7 +193,8 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         total = (total + kTensorAlign - 1) / kTensorAlign * kTensorAlign;
         offsets.push_back(total);
         byte_sizes.push_back(nb);
-        total += nb;
+        // The matmuls' zero tail (kernels.h), zeroed after the upload below.
+        total += nb + kernels::matmul_tail_bytes(w->tensor->type, n_in);
         tensor_bytes += nb;
     }
 
@@ -279,6 +280,8 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
             gpu::copy_async(dst_dev, dst, byte_sizes[i], stream);
         }
         w->data = dst_dev;
+        if (const uint64_t tail = kernels::matmul_tail_bytes(w->tensor->type, w->n_in); tail > 0)
+            gpu::memset_async(dst_dev + byte_sizes[i], 0, tail, stream);
     }
     stream.sync();
     const double upload_ms = upload.elapsed_ms();

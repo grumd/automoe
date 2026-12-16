@@ -134,7 +134,9 @@ TEST_CASE("dense weights upload byte for byte and experts are pinned") {
             CHECK(view->matrix_bytes * 8 == t->bytes);
             CHECK(reinterpret_cast<uintptr_t>(view->data) % 256 == 0);
             CHECK(std::memcmp(view->data, t->data, t->bytes) == 0);
-            bank_bytes += t->bytes;
+            // Banks start 256-aligned and carry the zero tail that matmul may read past their last matrix.
+            bank_bytes = (bank_bytes + 255) / 256 * 256;
+            bank_bytes += t->bytes + am::kernels::matmul_tail_bytes(view->type, view->n_in);
         }
     }
     CHECK(store.bytes() == bank_bytes);

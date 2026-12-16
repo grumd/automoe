@@ -69,7 +69,23 @@ std::vector<std::byte> make_random_quant_bank(QuantType type, int64_t n_in, int6
             std::memcpy(blk + 2, &dmin_bits, 2);
         } else if (type == QuantType::Q6_K) {
             std::memcpy(blk + 208, &d_bits, 2);
+        } else if (type == QuantType::Q8_0 || type == QuantType::Q4_0) {
+            std::memcpy(blk, &d_bits, 2);
         }
+    }
+    return data;
+}
+
+// A Q4_K bank whose every byte but the scales is 0xff: left behind in a buffer and read as another type's fp16
+// scales, those bytes are NaN.
+std::vector<std::byte> make_saturated_q4_k_bank(int64_t n_in, int64_t n_out, int64_t n_matrices) {
+    const QuantInfo* q = quant_info(QuantType::Q4_K);
+    const size_t total_blocks = size_t(n_matrices * n_out) * size_t(n_in / q->block_elems);
+    std::vector<std::byte> data(total_blocks * q->block_bytes, std::byte{0xff});
+    const uint16_t d_bits = 0x2000, dmin_bits = 0x1c00;
+    for (size_t b = 0; b < total_blocks; ++b) {
+        std::memcpy(data.data() + b * q->block_bytes, &d_bits, 2);
+        std::memcpy(data.data() + b * q->block_bytes + 2, &dmin_bits, 2);
     }
     return data;
 }
@@ -679,6 +695,70 @@ TEST_CASE("MoeExecutor streamed prefill matches oracle bit-for-bit, mixes hit-D2
         CHECK(same_bits(got, oracle(store.host_banks(0), in, T, true, stream)));
     }
     exec.set_prefill_streamed(false);
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+}
+
+// Expert rows of 704 values (not a multiple of 256) in the down projection: MMQ reads them 256 values at a time, so
+// past each expert's last row it reads kernels::matmul_tail_bytes() that must decode to finite values (kernels.h). The
+// cache, routed and streamed paths must match the zero-copy kernels on the host banks, which end in the store's zero
+// tail. Layer 0 is another layout whose bytes are mostly 0xff: it runs first in the streaming buffer that layer 2
+// reuses, so a streamed run of layer 2's experts that stopped at the matrix end would leave NaN scales behind it
+// where a cached expert (not staged) follows.
+TEST_CASE("MoeExecutor runs down projections whose rows are not a multiple of 256 values (the zero tail)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 512, n_ff = 704, n_ff_b = 1024;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int kStreamTokens = MoeExecutor::kDefaultStreamCutoff + 32;
+    Banks banks(9);
+    {
+        const TensorInfo* g = banks.add(make_saturated_q4_k_bank(n_embd, n_ff_b, n_expert), QuantType::Q4_K, n_embd,
+                                        n_ff_b, n_expert);
+        const TensorInfo* u = banks.add(make_saturated_q4_k_bank(n_embd, n_ff_b, n_expert), QuantType::Q4_K, n_embd,
+                                        n_ff_b, n_expert);
+        const TensorInfo* d = banks.add(make_saturated_q4_k_bank(n_ff_b, n_embd, n_expert), QuantType::Q4_K, n_ff_b,
+                                        n_embd, n_expert);
+        banks.descs.push_back({.layer = 0, .n_expert = n_expert, .top_k = top_k, .gate = g, .up = u, .down = d});
+    }
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q8_0, 9100);
+    banks.separate(2, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q8_0, 9200);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CHECK(kernels::matmul_tail_bytes(QuantType::Q8_0, n_ff) > 0);
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(256) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kStreamTokens));
+    DeviceInputs in = device_inputs(kStreamTokens, top_k, n_embd);
+    const auto check_layer = [&](int l, int64_t T, const std::vector<int32_t>& ids, uint64_t seed) {
+        CAPTURE(l);
+        CAPTURE(T);
+        upload_inputs(in, ids, T, top_k, n_embd, seed, stream);
+        const auto got = run(exec, l, in, T, false, n_embd, stream);
+        // Layer 0's saturated weights overflow the fp16 partial sums of its activations; only its bits matter.
+        if (l != 0)
+            CHECK(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }));
+        CHECK(same_bits(got, oracle(store.host_banks(l), in, T, false, stream)));
+    };
+
+    // Routed prefill on the cache slots (MMQ over 704-value rows, scattered through slot offsets).
+    must(exec.resize_prefill(kStreamTokens, /*need_stream_buf=*/true));
+    std::mt19937 rng(91);
+    for (const int64_t T : {int64_t(16), int64_t(64), int64_t(256)})
+        for (int l : {1, 2})
+            check_layer(l, T, routes(T, top_k, n_expert, rng), 9400 + uint64_t(T * 4 + l));
+
+    // Decode caches experts 5, 6, 9 and 12, so layer 2's streamed runs stop right before cached experts.
+    for (int l : {0, 1, 2})
+        check_layer(l, 1, {5, 6, 9, 12}, 9300 + uint64_t(l));
+
+    // Streamed prefill: layer 0 fills buffer 0 with its 0xff bytes, then layer 2 stages its misses there.
+    exec.begin_prefill(kStreamTokens, stream.get());
+    for (int l : {0, 1, 2})
+        check_layer(l, kStreamTokens, routes(kStreamTokens, top_k, n_expert, rng), 9500 + uint64_t(l));
+    exec.end_prefill(stream.get());
+    stream.sync();
     must(exec.resize_prefill(0, /*need_stream_buf=*/false));
 }
 

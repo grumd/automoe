@@ -2,11 +2,11 @@
 
 #include "base/log.h"
 #include "gpu/stream.h"
+#include "kernels/kernels.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <cuda_fp16.h>
 #include <format>
 #include <map>
 #include <string>
@@ -151,14 +151,9 @@ Result<std::vector<Weight*>> bind_vision_weights(const GgufModel& model, const C
 namespace {
 
 constexpr uint64_t kTensorAlign = 256; // every vision tensor starts 256-byte aligned in the arena
-constexpr int64_t kQuantKTile = 256;   // kernels.h: quantized matmul requires n_in in whole 256-value K tiles
 
 uint64_t align_up(uint64_t x) {
     return (x + kTensorAlign - 1) / kTensorAlign * kTensorAlign;
-}
-
-bool float_type(QuantType type) {
-    return type == QuantType::F32 || type == QuantType::F16 || type == QuantType::BF16;
 }
 
 std::string summarize_types(const std::vector<Weight*>& order) {
@@ -171,38 +166,17 @@ std::string summarize_types(const std::vector<Weight*>& order) {
     return s;
 }
 
-// Q8_0 -> F16 for a weight whose local row width is not a whole 256-value MMQ K tile.
-void dequantize_q8_0_to_f16(const void* src, void* dst, int64_t n_values) {
-    if (n_values % 32 != 0)
-        fatal("vision: a Q8_0 weight of {} values is not whole 32-value blocks", n_values);
-    const auto* in = static_cast<const std::byte*>(src);
-    auto* out = static_cast<uint16_t*>(dst);
-    for (int64_t b = 0; b < n_values / 32; ++b) {
-        const std::byte* block = in + b * 34;
-        uint16_t d_bits = 0;
-        std::memcpy(&d_bits, block, sizeof(d_bits));
-        const float d = __half2float(*reinterpret_cast<__half*>(&d_bits));
-        for (int i = 0; i < 32; ++i) {
-            int8_t q = 0;
-            std::memcpy(&q, block + 2 + i, sizeof(q));
-            out[b * 32 + i] = __half_as_ushort(__float2half_rn(d * float(q)));
-        }
-    }
-}
-
-void copy_or_dequant(const std::byte* src, std::byte* dst, size_t dst_bytes, int64_t n_elems, bool dequant) {
-    if (!dequant)
-        std::memcpy(dst, src, dst_bytes);
-    else
-        dequantize_q8_0_to_f16(src, dst, n_elems);
-}
-
 size_t storage_bytes(const Weight& w) {
     if (w.tensor->n_dims == 1)
         return size_t(w.n_in) * sizeof(float);
     if (w.tensor->n_dims > 2)
         return w.tensor->bytes;
-    return size_t(w.n_out) * row_bytes(*quant_info(w.storage), w.n_in);
+    return size_t(w.n_out) * row_bytes(*quant_info(w.tensor->type), w.n_in);
+}
+
+// The matmuls' zero tail after a matrix (kernels.h); vectors and the patch kernels have none.
+uint64_t tail_bytes(const Weight& w) {
+    return w.tensor->n_dims == 2 ? kernels::matmul_tail_bytes(w.tensor->type, w.n_in) : 0;
 }
 
 enum class ShardKind { None, RowRange, QkvBands, ColRange };
@@ -235,24 +209,17 @@ std::unordered_map<const Weight*, Shard> make_tp_shards(const Config& c, const W
     return shards;
 }
 
-void upload_one(const Weight& w, const Shard& sh, std::byte* dst, std::vector<std::byte>& stage,
-                std::vector<uint16_t>& full_row, gpu::Stream& stream) {
+void upload_one(const Weight& w, const Shard& sh, std::byte* dst, std::vector<std::byte>& stage, gpu::Stream& stream) {
     const auto* src = static_cast<const std::byte*>(w.tensor->data);
     const bool is_1d = w.tensor->n_dims == 1;
-    const bool dequant = w.storage != w.tensor->type;
     const size_t dst_bytes = storage_bytes(w);
     const uint64_t src_rb = is_1d ? sizeof(float) : row_bytes(*quant_info(w.tensor->type), w.tensor->ne[0]);
-    const int64_t row_elems = is_1d ? 1 : w.tensor->ne[0];
+    if (const uint64_t tail = tail_bytes(w); tail > 0)
+        gpu::memset_async(dst + dst_bytes, 0, tail, stream);
 
     if (sh.kind == ShardKind::None || sh.kind == ShardKind::RowRange) {
         const std::byte* band = sh.kind == ShardKind::None ? src : src + uint64_t(sh.start) * src_rb;
-        if (!dequant) {
-            gpu::copy_async(dst, band, dst_bytes, stream);
-            return;
-        }
-        stage.resize(dst_bytes);
-        dequantize_q8_0_to_f16(band, stage.data(), w.n_in * w.n_out);
-        gpu::copy_async(dst, stage.data(), dst_bytes, stream);
+        gpu::copy_async(dst, band, dst_bytes, stream);
         return;
     }
 
@@ -261,22 +228,13 @@ void upload_one(const Weight& w, const Shard& sh, std::byte* dst, std::vector<st
         const size_t band_dst_bytes = dst_bytes / 3;
         for (int64_t b = 0; b < 3; ++b) {
             const std::byte* band = src + uint64_t(b * sh.stride + sh.start) * src_rb;
-            copy_or_dequant(band, stage.data() + size_t(b) * band_dst_bytes, band_dst_bytes, row_elems * sh.count,
-                            dequant);
+            std::memcpy(stage.data() + size_t(b) * band_dst_bytes, band, band_dst_bytes);
         }
-    } else if (!dequant) { // ColRange, raw slice
+    } else { // ColRange
         const uint64_t col_off = row_bytes(*quant_info(w.tensor->type), sh.start);
         const uint64_t local_rb = row_bytes(*quant_info(w.tensor->type), sh.count);
         for (int64_t r = 0; r < w.n_out; ++r)
             std::memcpy(stage.data() + uint64_t(r) * local_rb, src + uint64_t(r) * src_rb + col_off, local_rb);
-    } else { // ColRange, Q8_0 -> F16 row-by-row slice
-        full_row.resize(size_t(w.tensor->ne[0]));
-        auto* out_u16 = reinterpret_cast<uint16_t*>(stage.data());
-        for (int64_t r = 0; r < w.n_out; ++r) {
-            dequantize_q8_0_to_f16(src + uint64_t(r) * src_rb, full_row.data(), w.tensor->ne[0]);
-            std::memcpy(out_u16 + size_t(r) * size_t(sh.count), full_row.data() + sh.start,
-                        size_t(sh.count) * sizeof(uint16_t));
-        }
     }
     gpu::copy_async(dst, stage.data(), dst_bytes, stream);
 }
@@ -307,20 +265,10 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
             w->n_in = sh.count;
     }
 
-    size_t n_dequantized = 0;
-    for (Weight* w : order) {
-        const int64_t n_in = w->n_in;
-        w->storage = float_type(w->tensor->type) || n_in % kQuantKTile == 0 ? w->tensor->type : QuantType::F16;
-        if (w->storage == w->tensor->type)
-            continue;
-        if (w->tensor->type != QuantType::Q8_0)
-            return make_error("{}: {} is {} with a {} value row, which the matmul cannot take; only Q8_0 can be "
-                              "dequantized to F16",
-                              path, w->tensor->name, quant_info(w->tensor->type)->name, n_in);
-        if ((n_in * 2) % 16 != 0)
-            return make_error("{}: {} has a {} value row, which the float matmul cannot take", path,
-                              w->tensor->name, n_in);
-        ++n_dequantized;
+    for (const Weight* w : order) {
+        if (w->tensor->n_dims == 2 && w->n_in % int64_t(quant_info(w->tensor->type)->block_elems) != 0)
+            return make_error("{}: {} has a local row of {} values, which is not whole {} blocks", path,
+                              w->tensor->name, w->n_in, quant_info(w->tensor->type)->name);
     }
 
     std::vector<uint64_t> offsets;
@@ -330,7 +278,7 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
     for (const Weight* w : order) {
         total = align_up(total);
         offsets.push_back(total);
-        total += storage_bytes(*w);
+        total += storage_bytes(*w) + tail_bytes(*w);
         tensor_bytes += shards.contains(w) ? w->tensor->bytes / uint64_t(tp_size) : w->tensor->bytes;
     }
 
@@ -338,12 +286,11 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
     auto* base = static_cast<std::byte*>(arena.data());
     std::vector<std::byte> stage;
-    std::vector<uint16_t> full_row;
     for (size_t i = 0; i < order.size(); ++i) {
         const auto it = shards.find(order[i]);
         const Shard sh = it != shards.end() ? it->second : Shard{};
         auto* dst = base + offsets[i];
-        upload_one(*order[i], sh, dst, stage, full_row, stream);
+        upload_one(*order[i], sh, dst, stage, stream);
         order[i]->data = dst;
     }
     stream.sync();
@@ -351,8 +298,7 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
     return UploadedWeights{.weights = std::move(weights),
                            .arena = std::move(arena),
                            .tensor_bytes = tensor_bytes,
-                           .type_summary = summarize_types(order),
-                           .n_dequantized = n_dequantized};
+                           .type_summary = summarize_types(order)};
 }
 
 } // namespace am::vision

@@ -65,6 +65,16 @@ struct MatrixShape {
     bool operator==(const MatrixShape&) const = default;
 };
 
+// The zeroed bytes a buffer keeps after its last matrix of this shape (kernels::matmul_tail_bytes).
+inline uint64_t tail_bytes(const MatrixShape& s) {
+    return s.present ? kernels::matmul_tail_bytes(s.type, s.n_in) : 0;
+}
+
+// Bytes of an array of n matrices of shape s, with the tail.
+inline size_t matrix_array_bytes(size_t n, const MatrixShape& s) {
+    return checked_mul(n, s.matrix_bytes, "a matrix array") + tail_bytes(s);
+}
+
 inline MatrixShape shape_of(const kernels::BankView& b) {
     return {b.matrix_bytes > 0, b.type, b.n_in, b.n_out, b.row_bytes, b.matrix_bytes};
 }

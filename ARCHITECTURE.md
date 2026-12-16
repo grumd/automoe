@@ -39,7 +39,8 @@ Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above 
 ### Elastic VRAM & CUDA Graphs
 - Elastic regions (expert cache, KV pages, recurrent state slots, prefill scratch) use fixed virtual address ranges (`gpu::VirtualBuffer`) backed by 2 MiB `gpu::ChunkPool` physical chunks. Fixed VAs allow remapping without re-capturing decode graphs.
 - **Fenced remaps only:** all `cuMemUnmap` / resize operations run on the engine thread *between steps*, after synchronizing events on every stream of every GPU.
-- **Zero-on-recycle:** recycled chunks are zeroed before reuse (MMQ may read past slot end when `K % 128 != 0`).
+- **Zero-on-recycle:** recycled chunks are zeroed before reuse.
+- **Zero tail:** a quantized matmul whose `n_in` is not a multiple of 256 reads up to `kernels::matmul_tail_bytes()` past each matrix (MMQ steps 256 values at a time; `kernels.h`). Every buffer of weight matrices (the `ExpertStore` banks, expert slot arrays, the streaming double buffer, the dense and vision arenas) keeps that many zeroed bytes after its last matrix; a slot array only ever holds experts of its own type, and a streamed run of experts is copied on over the tail, so the bytes after every matrix decode to finite values.
 - **Fixed peer buffers:** buffers accessed over P2P live in fixed allocations outside the elastic pool.
 
 ### Step Execution

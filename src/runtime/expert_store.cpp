@@ -37,6 +37,7 @@ struct BankCopy {
     BankSliceKind kind = BankSliceKind::Full;
     int tp_rank = 0;
     int tp_size = 1;
+    uint64_t tail = 0; // zeroed bytes after the last matrix (kernels::matmul_tail_bytes)
 };
 
 void copy_expert_matrix(std::byte* dst, const BankCopy& c, int64_t e) {
@@ -69,13 +70,14 @@ void copy_expert_matrix(std::byte* dst, const BankCopy& c, int64_t e) {
 }
 
 void copy_bank_slice(std::byte* dst, const BankCopy& c) {
+    const int64_t n_exp = c.view->n_matrices;
     if (c.kind == BankSliceKind::Full) {
         std::memcpy(dst, c.src->data, c.src->bytes);
-        return;
+    } else {
+        for (int64_t e = 0; e < n_exp; ++e)
+            copy_expert_matrix(dst + uint64_t(e) * c.view->matrix_bytes, c, e);
     }
-    const int64_t n_exp = c.view->n_matrices;
-    for (int64_t e = 0; e < n_exp; ++e)
-        copy_expert_matrix(dst + uint64_t(e) * c.view->matrix_bytes, c, e);
+    std::memset(dst + uint64_t(n_exp) * c.view->matrix_bytes, 0, c.tail);
 }
 
 } // namespace
@@ -155,10 +157,11 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
             view->row_bytes = row_bytes(*quant_info(t->type), view->n_in);
             view->matrix_bytes = view->row_bytes * uint64_t(view->n_out);
             view->n_matrices = t->ne[2];
+            const uint64_t tail = kernels::matmul_tail_bytes(view->type, view->n_in);
             const uint64_t shard_total = view->matrix_bytes * uint64_t(view->n_matrices);
             total = (total + kBankAlign - 1) / kBankAlign * kBankAlign;
-            impl->copies.push_back({d.layer, part, t, view, total, kind, tp_rank, tp_size});
-            total += shard_total;
+            impl->copies.push_back({d.layer, part, t, view, total, kind, tp_rank, tp_size, tail});
+            total += shard_total + tail;
         }
     }
     impl->total_bytes = size_t(total);

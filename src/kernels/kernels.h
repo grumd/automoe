@@ -63,9 +63,18 @@ bool gpu_supports_ids(QuantType type);
 // Whether `type` has an MMQ, and with it a dense or bank path past mmvq's token limit (AM_GPU_MMQ_TYPES).
 bool gpu_has_mmq(QuantType type);
 
+// The bytes past the end of a matrix of n_in-value rows that the matmuls may read (the zero tail below), rounded up
+// to cover the 16-byte chunks that contain them; 0 for float types and for n_in a multiple of 256. A buffer holding
+// such matrices keeps this many zeroed bytes after its last matrix.
+uint64_t matmul_tail_bytes(QuantType type, int64_t n_in);
+
 // Contracts of the matmuls (violations call fatal() where checked):
-// - Quantized types: n_in is a multiple of 256, n_out is at least 4, and rows (and matrices) are whole blocks apart.
-//   The weights may be read in the 16-byte aligned chunks that contain their bytes.
+// - Quantized types: n_in is a whole number of blocks, n_out is at least 4, and rows (and matrices) are whole blocks
+//   apart. The weights may be read in the 16-byte aligned chunks that contain their bytes.
+// - Zero tail (quantized types whose n_in is not a multiple of 256): MMQ steps through every row 256 values at a
+//   time, so it reads up to matmul_tail_bytes() past the end of each row against zero activations (ggml's padding
+//   contract). Inside a matrix those bytes are the next row; past the last row of each matrix they must be readable
+//   and decode to finite values: zeros, or the next matrix of the same type in a bank.
 // - Float types (F32, F16, BF16; matmul only): n_in is a multiple of 16, any n_out, and the weights and every weight
 //   row are 16-byte aligned (checked).
 // - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).

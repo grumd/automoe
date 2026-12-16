@@ -27,7 +27,7 @@ double gib(uint64_t bytes) {
 }
 
 kernels::WeightView view_of(const Weight& w) {
-    return {w.data, w.storage, w.n_in, w.n_out, row_bytes(*quant_info(w.storage), w.n_in)};
+    return {w.data, w.tensor->type, w.n_in, w.n_out, row_bytes(*quant_info(w.tensor->type), w.n_in)};
 }
 
 // The `n_rows` rows of `v` starting at row `first`: the q, k and v bands of the fused qkv weight, whose rows are
@@ -233,9 +233,6 @@ Result<Model> Model::load(const GgufModel& model, int device, int tp_rank, int t
                  "tokens",
                  impl->path, c.block_count, c.hidden, c.ffn, c.n_head, c.head_dim, c.patch, c.position_grid,
                  c.position_grid, kMaxImageTokens);
-        if (up.n_dequantized > 0)
-            log_info("vision: {} tensors are F16 copies of Q8_0 weights whose rows are not a whole 256-value K tile",
-                     up.n_dequantized);
     }
     log_info("vision{}: {:.2f} GiB weights in the arena ({} tensor bytes), {:.2f} GiB fixed workspace, {:.2f} GiB total",
              tp_tag, gib(impl->arena.bytes()), impl->tensor_bytes, gib(impl->workspace.bytes()),

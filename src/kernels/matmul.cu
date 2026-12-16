@@ -97,8 +97,8 @@ const QuantInfo& checked_info(QuantType type, int64_t n_in, const char* what) {
     const QuantInfo* q = quant_info(type);
     if (!gpu_supports(type) || is_float(type) || q == nullptr)
         fatal("{}: no GPU kernel for this quant type", what);
-    if (n_in % MMQ_ITER_K != 0)
-        fatal("{}: n_in {} is not a multiple of {}", what, n_in, MMQ_ITER_K);
+    if (n_in <= 0 || n_in % q->block_elems != 0)
+        fatal("{}: n_in {} is not a whole number of {} blocks", what, n_in, q->name);
     return *q;
 }
 
@@ -393,6 +393,16 @@ bool gpu_has_mmq(QuantType type) {
     default:
         return false;
     }
+}
+
+uint64_t matmul_tail_bytes(QuantType type, int64_t n_in) {
+    const QuantInfo* q = quant_info(type);
+    if (is_float(type) || q == nullptr || n_in % MMQ_ITER_K == 0)
+        return 0;
+    // MMQ loads MMQ_ITER_K / block_elems blocks per step, so a row's last step reads up to the next multiple of
+    // MMQ_ITER_K; a 16-byte chunk that holds the last of those bytes may reach 15 bytes further.
+    const uint64_t over = row_bytes(*q, AM_PAD(n_in, int64_t(MMQ_ITER_K))) - row_bytes(*q, n_in);
+    return AM_PAD(over + 15, uint64_t(16));
 }
 
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.

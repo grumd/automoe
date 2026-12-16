@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cuda_fp16.h>
 #include <doctest.h>
+#include <format>
 #include <random>
 #include <string>
 
@@ -345,6 +346,155 @@ TEST_CASE("matmul_ids matches ggml mul_mat_id, from VRAM and pinned host memory"
                     CHECK(e_skip.rel_rms <= max_rel_rms(type, n_tokens));
                 }
             }
+        }
+    }
+    summary.print();
+}
+
+namespace {
+
+// Rows that are a whole number of blocks but not of 256 values (704 and 2112, an expert and a dense down projection
+// width), and a multiple of 256 that is not a power of two. MMQ reads each row 256 values at a time,
+// so it reads up to kernels::matmul_tail_bytes() past the last row against zero activations: here exactly that many
+// zero bytes follow each matrix and every other byte around the weights, and the whole workspace, is 0xff (NaN as
+// fp16 scales), so a read past the tail or of an unwritten activation byte poisons the result.
+struct TailCase {
+    QuantType type;
+    Shape shape;
+};
+constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}},
+                                   {QuantType::Q8_0, {2112, 2816}},
+                                   {QuantType::Q4_0, {704, 1024}},
+                                   {QuantType::Q4_K, {2816, 2112}}};
+constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}}, {QuantType::Q4_K, {2816, 512}}};
+constexpr int64_t kTailTokens[] = {1, 2, 3, 8, 9, 16, 17, 32, 64, 512, 2048};
+constexpr uint64_t kPoisonBytes = 512;
+
+// One device buffer of 0xff with `bytes` of `src` copied to `offset`, followed by tail zero bytes.
+void put_matrix(void* buf, size_t offset, const void* src, size_t bytes, uint64_t tail, const gpu::Stream& stream) {
+    gpu::copy_async(static_cast<char*>(buf) + offset, src, bytes, stream);
+    if (tail > 0)
+        gpu::memset_async(static_cast<char*>(buf) + offset + bytes, 0, tail, stream);
+}
+
+std::vector<float> run_poisoned(const kernels::WeightView& w, const std::vector<float>& x, int64_t n_tokens,
+                                const gpu::Stream& stream) {
+    const size_t ws = kernels::matmul_workspace_bytes(w.type, w.n_in, n_tokens);
+    test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * w.n_out), 0, ws);
+    gpu::memset_async(b.ws.data(), 0xff, b.ws.bytes(), stream);
+    gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+    kernels::matmul(w, test::as<float>(b.x.data()), test::as<float>(b.y.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                    stream.get());
+    std::vector<float> y(size_t(n_tokens * w.n_out));
+    gpu::copy_async(y.data(), b.y.data(), y.size() * sizeof(float), stream);
+    stream.sync();
+    return y;
+}
+
+std::vector<float> run_poisoned_ids(const kernels::BankView& bank, const std::vector<float>& x,
+                                    const std::vector<int32_t>& ids, int64_t n_tokens, int n_routes,
+                                    const gpu::Stream& stream) {
+    const size_t ws =
+        kernels::matmul_ids_workspace_bytes(bank.type, bank.n_in, bank.n_matrices, bank.n_matrices, n_tokens, n_routes);
+    std::vector<float> y(size_t(n_tokens * n_routes * bank.n_out));
+    test::MatmulBuffers b = test::matmul_buffers(x.size(), y.size(), ids.size(), ws);
+    gpu::memset_async(b.ws.data(), 0xff, b.ws.bytes(), stream);
+    gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+    gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    kernels::matmul_ids(bank, bank.n_matrices, test::as<float>(b.x.data()), test::as<int32_t>(b.ids.data()), n_tokens,
+                        n_routes, test::as<float>(b.y.data()), {b.ws.data(), b.ws.bytes()}, stream.get());
+    gpu::copy_async(y.data(), b.y.data(), y.size() * sizeof(float), stream);
+    stream.sync();
+    return y;
+}
+
+bool all_finite(const std::vector<float>& v) {
+    return std::all_of(v.begin(), v.end(), [](float f) { return std::isfinite(f); });
+}
+
+} // namespace
+
+TEST_CASE("matmul takes any whole number of blocks for n_in and reads only the zero tail past the weights") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 7000;
+    CHECK(kernels::matmul_tail_bytes(QuantType::Q4_K, 2816) == 0);
+    CHECK(kernels::matmul_tail_bytes(QuantType::Q8_0, 2048) == 0);
+    CHECK(kernels::matmul_tail_bytes(QuantType::BF16, 704) == 0);
+    CHECK(kernels::matmul_tail_bytes(QuantType::Q8_0, 704) >= 2 * 34); // 704 = 22 blocks, read as 24
+    for (const TailCase& c : kTailDense) {
+        const Shape s = c.shape;
+        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(c.type), s.n_out, s.n_in, seed++);
+        const uint64_t tail = kernels::matmul_tail_bytes(c.type, s.n_in);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, kPoisonBytes + q.size() + tail + kPoisonBytes));
+        gpu::memset_async(wd.data(), 0xff, wd.bytes(), dev.stream);
+        put_matrix(wd.data(), kPoisonBytes, q.data(), q.size(), tail, dev.stream);
+        const kernels::WeightView view{static_cast<char*>(wd.data()) + kPoisonBytes, c.type, s.n_in, s.n_out,
+                                       q.size() / size_t(s.n_out)};
+        for (const int64_t n_tokens : kTailTokens) {
+            INFO(std::string(name_of(c.type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
+            const oracle::Input in[] = {{ggml_of(c.type), {s.n_in, s.n_out, 1, 1}, q.data()},
+                                        {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); });
+            const std::vector<float> got = run_poisoned(view, x, n_tokens, dev.stream);
+            REQUIRE(all_finite(got));
+            const Err e = compare(got, want);
+            summary.add(std::format("matmul {}", s.n_in), c.type, e);
+            CHECK(e.rel_rms <= kMaxRelRms);
+        }
+    }
+    summary.print();
+}
+
+TEST_CASE("matmul_ids takes any whole number of blocks for n_in, contiguous and scattered matrices") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 8000;
+    std::mt19937 rng(13);
+    constexpr int64_t n_mat = 32;
+    for (const TailCase& c : kTailBanks) {
+        const Shape s = c.shape;
+        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(c.type), n_mat * s.n_out, s.n_in, seed++);
+        const size_t mb = q.size() / size_t(n_mat);
+        const uint64_t tail = kernels::matmul_tail_bytes(c.type, s.n_in);
+        // Contiguous: the zero tail only after the last matrix.
+        gpu::DeviceBuffer bank = must(gpu::DeviceBuffer::create(0, q.size() + tail + kPoisonBytes));
+        gpu::memset_async(bank.data(), 0xff, bank.bytes(), dev.stream);
+        put_matrix(bank.data(), 0, q.data(), q.size(), tail, dev.stream);
+        const kernels::BankView view{bank.data(), c.type, s.n_in, s.n_out, mb / size_t(s.n_out), mb, n_mat};
+        // Scattered through byte offsets in reverse order, like cache slots: each matrix followed by its own zero
+        // tail and then poison.
+        const size_t stride = (mb + tail + kPoisonBytes + 255) / 256 * 256;
+        gpu::DeviceBuffer slots = must(gpu::DeviceBuffer::create(0, size_t(n_mat) * stride));
+        gpu::memset_async(slots.data(), 0xff, slots.bytes(), dev.stream);
+        std::vector<int64_t> offsets(static_cast<size_t>(n_mat));
+        for (int64_t m = 0; m < n_mat; ++m) {
+            offsets[size_t(m)] = int64_t(size_t(n_mat - 1 - m) * stride);
+            put_matrix(slots.data(), size_t(offsets[size_t(m)]), q.data() + size_t(m) * mb, mb, tail, dev.stream);
+        }
+        gpu::DeviceBuffer offs = must(gpu::DeviceBuffer::create(0, offsets.size() * sizeof(int64_t)));
+        gpu::copy_async(offs.data(), offsets.data(), offsets.size() * sizeof(int64_t), dev.stream);
+        kernels::BankView scattered = view;
+        scattered.data = slots.data();
+        scattered.offsets = test::as<int64_t>(offs.data());
+
+        for (const int64_t n_tokens : kTailTokens) {
+            INFO(std::string(name_of(c.type)), " ", s.n_in, "->", s.n_out, " tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), seed++);
+            const std::vector<int32_t> ids = test::random_ids(n_tokens, n_mat, kRoutes, rng);
+            const oracle::Input in[] = {{ggml_of(c.type), {s.n_in, s.n_out, n_mat, 1}, q.data()},
+                                        {GGML_TYPE_F32, {s.n_in, 1, n_tokens, 1}, x.data()},
+                                        {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
+            const std::vector<float> got = run_poisoned_ids(view, x, ids, n_tokens, kRoutes, dev.stream);
+            REQUIRE(all_finite(got));
+            const Err e = compare(got, want);
+            summary.add(std::format("matmul_ids {}", s.n_in), c.type, e);
+            CHECK(e.rel_rms <= kMaxRelRms);
+            CHECK(run_poisoned_ids(scattered, x, ids, n_tokens, kRoutes, dev.stream) == got);
         }
     }
     summary.print();

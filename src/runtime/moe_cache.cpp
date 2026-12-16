@@ -87,8 +87,11 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         for (size_t i = 0; i < m.size(); ++i) {
             if (m[i]->matrix_bytes == 0)
                 continue;
-            const size_t max_mat_bytes = checked_mul(size_t(pool.max_slots), m[i]->matrix_bytes, "a slot array");
-            const size_t init_mat_bytes = checked_mul(size_t(pool.n_slots), m[i]->matrix_bytes, "a slot array");
+            // Each slot array keeps its matrices' zero tail after the last slot; the rest of a freshly mapped
+            // chunk is zero and a slot only ever holds an expert of the array's type, so every matrix's tail
+            // decodes to finite values (kernels.h).
+            const size_t max_mat_bytes = matrix_array_bytes(size_t(pool.max_slots), shape_of(*m[i]));
+            const size_t init_mat_bytes = matrix_array_bytes(size_t(pool.n_slots), shape_of(*m[i]));
             AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, max_mat_bytes, {device}));
             AM_CHECK(vb.resize(init_mat_bytes));
             if (vram_resident && !populate_vram)
@@ -504,7 +507,7 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
 
         for (size_t mi = 0; mi < p.vbufs.size(); ++mi) {
             if (p.vbufs[mi])
-                AM_CHECK(p.vbufs[mi]->resize(size_t(new_s) * p.slots[mi].matrix_bytes));
+                AM_CHECK(p.vbufs[mi]->resize(matrix_array_bytes(size_t(new_s), shape_of(p.slots[mi]))));
         }
         p.n_slots = new_s;
     }
@@ -526,8 +529,8 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
         for (size_t mi = 0; mi < p.vbufs.size(); ++mi) {
             if (!p.vbufs[mi])
                 continue;
-            const size_t old_bytes = size_t(old_s) * p.slots[mi].matrix_bytes;
-            const Status st = p.vbufs[mi]->resize(size_t(new_s) * p.slots[mi].matrix_bytes);
+            const size_t old_bytes = matrix_array_bytes(size_t(old_s), shape_of(p.slots[mi]));
+            const Status st = p.vbufs[mi]->resize(matrix_array_bytes(size_t(new_s), shape_of(p.slots[mi])));
             if (!st) {
                 for (const Grown& g : grown)
                     (void)impl_->pools[g.pi].vbufs[g.mi]->resize(g.old_bytes);

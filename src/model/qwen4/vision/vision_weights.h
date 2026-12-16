@@ -18,9 +18,6 @@ namespace am::vision {
 struct Weight {
     const TensorInfo* tensor = nullptr;
     const void* data = nullptr;
-    // The uploaded copy's type: tensor->type, or F16 when the loader had to dequantize a quantized weight whose rows
-    // are not a whole 256-value matmul K tile (kernels.h's quantized contract). The matmul views use this.
-    QuantType storage = QuantType::F32;
     // Local matrix dimensions after TP sharding (initialized to tensor->ne[0], tensor->ne[1]).
     int64_t n_in = 0;
     int64_t n_out = 0;
@@ -52,13 +49,12 @@ struct Weights {
 // are F32; the patch conv kernels are F32, F16 or BF16 (the F16 file stores them F16).
 Result<std::vector<Weight*>> bind_vision_weights(const GgufModel& model, const Config& config, Weights& w);
 
-// Result of binding, TP-sharding, dequantizing (if needed), and uploading all vision weights into one device arena.
+// Result of binding, TP-sharding and uploading all vision weights into one device arena.
 struct UploadedWeights {
     Weights weights;
     gpu::DeviceBuffer arena;
     uint64_t tensor_bytes = 0;
     std::string type_summary;
-    size_t n_dequantized = 0;
 };
 
 // Splits a 16-aligned dimension (such as ffn = 4304) into `tp_size` 16-aligned slices for float matmul K alignment.

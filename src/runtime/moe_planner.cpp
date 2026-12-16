@@ -100,8 +100,7 @@ size_t chunks_for_slots(const std::vector<PoolPlan>& plans, const std::vector<in
         for (const MatrixShape& sh : plans[pi].shapes) {
             if (!sh.present)
                 continue;
-            const size_t bytes = checked_mul(size_t(slots[pi]), sh.matrix_bytes, "a slot array");
-            total += ceil_div(bytes, chunk_bytes);
+            total += ceil_div(matrix_array_bytes(size_t(slots[pi]), sh), chunk_bytes);
         }
     }
     return total;
@@ -176,7 +175,7 @@ std::pair<std::array<size_t, 4>, size_t> plan_stream_layer(const PoolPlan& plan)
     for (size_t i = 0; i < plan.shapes.size(); ++i) {
         if (!plan.shapes[i].present)
             continue;
-        offsets[i] = carve.take(checked_mul(size_t(plan.n_expert), plan.shapes[i].matrix_bytes, "a stream buffer"));
+        offsets[i] = carve.take(matrix_array_bytes(size_t(plan.n_expert), plan.shapes[i]));
     }
     return {offsets, carve.total};
 }
