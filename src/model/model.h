@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "gpu/memory.h"
+#include "model/sequence_view.h"
 #include "model/vision_encoder.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
@@ -72,6 +73,9 @@ struct SeqSlice {
     std::span<const int32_t> pool_positions{};
     std::span<const int32_t> kv_pages;        // pages covering [0, start_tok + n_tokens)
     std::span<const int32_t> ple_prev_tokens; // oldest-first (prev_token_window) tokens before first_token
+    // The sequence's history. The model derives what the explicit spans above leave empty from it. Null = no history:
+    // predecessors are missing and pool positions fall back to positions.
+    const SequenceView* seq = nullptr;
     // Prefill only (prefix cache): the recurrent state after the cells before snapshot_tok also goes to snapshot_slot.
     // One sequence per step, with snapshot_tok - start_tok in (0, n_tokens]. -1 when unused.
     int snapshot_slot = -1;

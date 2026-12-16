@@ -181,19 +181,25 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     layout_meta(meta_host, T, n_seqs, pt_stride, &h_tok, &h_cells, &h_pos, &h_pool, &h_seq, &h_slot, &h_pt);
     std::memcpy(h_tok, plan.tokens.data(), size_t(T) * sizeof(int32_t));
     std::fill_n(h_pt, size_t(n_seqs * pt_stride), int32_t(0));
+    const int compress_ratio = std::max(1, c.index_compress_ratio);
     for (int64_t s_idx = 0; s_idx < n_seqs; ++s_idx) {
         const SeqSlice& sl = plan.seqs[size_t(s_idx)];
         const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
         h_slot[s_idx] = sl.state_slot;
+        const bool derive_pool = sl.pool_positions.empty() && sl.seq != nullptr;
         const std::span<const int32_t> pool = sl.pool_positions.empty() ? sl.positions : sl.pool_positions;
         for (int64_t j = 0; j < n_seq_tokens; ++j) {
             const int64_t t = sl.first_token + j;
             h_cells[t] = int32_t(start_tok + j);
             h_seq[t] = int32_t(s_idx);
             if (!sl.positions.empty()) {
+                const std::array<int32_t, 4> b4 =
+                    derive_pool ? block_first_pos4(*sl.seq, start_tok + j, compress_ratio)
+                                : std::array<int32_t, 4>{pool[size_t(4 * j)], pool[size_t(4 * j + 1)],
+                                                         pool[size_t(4 * j + 2)], pool[size_t(4 * j + 3)]};
                 for (int sec = 0; sec < 4; ++sec) {
                     h_pos[sec * T + t] = sl.positions[size_t(4 * j + sec)];
-                    h_pool[sec * T + t] = pool[size_t(4 * j + sec)];
+                    h_pool[sec * T + t] = b4[size_t(sec)];
                 }
             } else {
                 for (int sec = 0; sec < 4; ++sec) {
@@ -219,11 +225,15 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         };
         const int64_t n_heads = c.ple_n_heads();
         scratch.ple_row_ids.resize(size_t(T * n_heads));
+        scratch.ple_prev.resize(size_t(c.ple_ngram - 1));
         for (const SeqSlice& sl : plan.seqs) {
             const auto tok_span = plan.tokens.subspan(size_t(sl.first_token), size_t(sl.n_tokens));
             const auto row_span =
                 std::span(scratch.ple_row_ids).subspan(size_t(sl.first_token * n_heads), size_t(sl.n_tokens * n_heads));
-            AM_CHECK(am::ple_hash_tokens(hcfg, tok_span, sl.ple_prev_tokens, row_span));
+            const int64_t start_tok = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
+            const std::span<const int32_t> prev =
+                sl.ple_prev_tokens.empty() ? ple_predecessors(sl.seq, start_tok, scratch.ple_prev) : sl.ple_prev_tokens;
+            AM_CHECK(am::ple_hash_tokens(hcfg, tok_span, prev, row_span));
         }
         if (rt->ple_ready != nullptr) {
             AM_CHECK(rt->ple_rows->start_async(scratch.ple_row_ids, ple_raw, rt->ple_ready, rt->ple_wait_seq));

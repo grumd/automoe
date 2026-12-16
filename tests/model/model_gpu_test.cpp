@@ -368,6 +368,28 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     }
     const double rel_rms_4 = sr4 > 0.0 ? std::sqrt(sd4 / sr4) : std::sqrt(sd4);
     CHECK(rel_rms_4 < 1e-5);
+
+    // 4. The same 2 + 1 + 1 run with the predecessors derived from a SequenceView is bit-identical.
+    states.reset(slot1, stream);
+    const am::SequenceView view{.tokens = tokens, .n_prompt = T, .gen_pos0 = T};
+    std::vector<float> logits_view(size_t(4 * c.n_vocab));
+    for (const auto [pos, n] : {std::pair{0, 2}, std::pair{2, 1}, std::pair{3, 1}}) {
+        am::StepPlan p;
+        p.tokens = std::span(tokens).subspan(size_t(pos), size_t(n));
+        p.seqs = {{.state_slot = slot1,
+                   .first_token = 0,
+                   .n_tokens = n,
+                   .start_pos = pos,
+                   .kv_pages = pages1,
+                   .ple_prev_tokens = {},
+                   .seq = &view}};
+        p.all_logits = n > 1;
+        const float* d_out = must(q.forward(p, rt, stream.get()));
+        am::gpu::copy_async(logits_view.data() + size_t(pos * c.n_vocab), d_out, size_t(n * c.n_vocab) * sizeof(float),
+                            stream);
+    }
+    stream.sync();
+    CHECK(std::memcmp(logits_view.data(), logits_211.data(), logits_view.size() * sizeof(float)) == 0);
 }
 
 TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state slots") {
@@ -663,7 +685,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     am::ExpertStore store =
         must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
     am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, int(T), am::MoeExecutor::cache_floor_bytes(store)));
-    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 2));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 3));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
     const am::TensorInfo* ple = q.weights().global.ple_table;
     am::RowStore ple_rows = must(am::RowStore::open(*ple, model.files()[size_t(ple->file_index)], 1));
@@ -741,6 +763,24 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                     .images = std::span<const am::ImageSlice>(&slice, 1)}};
     must(q.forward(second, rt, stream.get(), chunk_dir.string().c_str()));
 
+    // The same two chunks with pool positions and predecessors derived from a SequenceView: bit-identical.
+    const std::filesystem::path view_dir = dir.path / "view";
+    std::filesystem::create_directories(view_dir);
+    const int page_view = kv.allocate();
+    REQUIRE(page_view >= 0);
+    states.reset(slot_full, stream);
+    const am::SequenceView view{.id = 1, .tokens = tokens, .prompt_positions = positions, .n_prompt = T, .gen_pos0 = T};
+    for (am::StepPlan* p : {&first, &second}) {
+        am::SeqSlice& sl = p->seqs[0];
+        sl.state_slot = slot_full;
+        sl.kv_pages = std::span<const int32_t>(&page_view, 1);
+        sl.pool_positions = {};
+        sl.ple_prev_tokens = {};
+        sl.seq = &view;
+    }
+    must(q.forward(first, rt, stream.get()));
+    must(q.forward(second, rt, stream.get(), view_dir.string().c_str()));
+
     const am::test::DumpReader full_dump = must(am::test::DumpReader::open(full_dir));
     const am::test::DumpReader chunk_dump = must(am::test::DumpReader::open(chunk_dir));
     const std::vector<float> full_embed = full_dump.read_f32("model.input_embed");
@@ -750,4 +790,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     // Cells 10..16 are image rows 5..11 in both dumps; they must be identical.
     CHECK(std::memcmp(full_embed.data() + 10 * c.n_embd, chunk_embed.data(), 7 * size_t(c.n_embd) * sizeof(float)) ==
           0);
+    const am::test::DumpReader view_dump = must(am::test::DumpReader::open(view_dir));
+    REQUIRE(view_dump.has("result_output"));
+    CHECK(view_dump.read_f32("result_output") == chunk_dump.read_f32("result_output"));
 }

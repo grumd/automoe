@@ -20,6 +20,7 @@
 #include "kernels/rope.h"
 #include "kernels/router.h"
 #include "model/qwen4/ple_hash.h"
+#include "model/qwen4/step_history.h"
 #include "model/qwen4/vision/vision.h"
 
 #include <algorithm>
@@ -276,6 +277,7 @@ struct StepScratch {
     std::vector<gpu::Event> layer_events; // per-rank: A's layer l done, B's layer l waits
     std::optional<gpu::Event> pipeline_done; // B's stream, joined into the step stream
     std::vector<int64_t> ple_row_ids;
+    std::vector<int32_t> ple_prev; // one slice's PLE predecessors (ple_ngram - 1)
     // Image rows to copy into the step's token embeddings after get_rows: prompt row dst_row <- image row src_row.
     struct ImageCopy {
         int64_t dst_row = 0;
