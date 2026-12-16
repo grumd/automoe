@@ -1,5 +1,7 @@
 # Module layering (AGENTS.md): a module may link only modules earlier in this list.
-set(AUTOMOE_LAYERS base gguf gpu kernels runtime model engine text server app)
+# model is the family-neutral model API; model_qwen4 is a family. engine still links the family until the
+# ModelLoader lands (v2 migration step 3); then families move below app only.
+set(AUTOMOE_LAYERS base gguf gpu kernels runtime model model_qwen4 engine text server app)
 
 # automoe_module(<name> SOURCES ... [DEPS ...] [CUDA])
 function(automoe_module name)

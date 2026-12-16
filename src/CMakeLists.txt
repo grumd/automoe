@@ -24,25 +24,25 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
     runtime/kv_pool.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp runtime/moe_planner.cpp runtime/moe_stream.cpp
     runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
-automoe_module(model SOURCES
+automoe_module(model SOURCES model/vision_image.cpp DEPS base gguf gpu kernels runtime)
+# stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
+# own warnings don't fail the build.
+target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+automoe_module(model_qwen4 SOURCES
     model/model_factory.cpp
     model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_weights.cpp
     model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp
     model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
     model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_prefill.cpp
     model/qwen4/qwen4_weights.cpp
-    model/vision_image.cpp
     model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
     model/qwen4/vision/vision_weights.cpp
-  DEPS base gguf gpu kernels runtime)
-# stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
-# own warnings don't fail the build.
-target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+  DEPS base gguf gpu kernels runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp engine/spec_controller.cpp
     engine/step_runner.cpp
-  DEPS base gguf gpu kernels runtime model)
+  DEPS base gguf gpu kernels runtime model model_qwen4)
 automoe_module(text
   SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/qwen_output.cpp text/tokenizer.cpp
     text/unicode.cpp text/unicode_data.cpp

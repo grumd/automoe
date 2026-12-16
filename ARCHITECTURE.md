@@ -17,7 +17,7 @@ One engine thread avoids multi-rank consensus overhead: decode is graphed (one l
 
 ## 2. Module Layering
 
-Enforced by CMake (`cmake/module.cmake`). Each layer may link only layers above it:
+Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above it. The include rules CMake cannot see are enforced by the `boundary_lint` unit test (`tests/lint/`): family headers (`model/<family>/`) are included only inside their family, `kernels/arch/` only from `kernels/arch/` and families, and feature identifiers in generic code are capped per file by `tests/lint/boundary_allowlist.txt`, a ratchet that only goes down.
 
 | Module | Owns |
 |---|---|
@@ -26,7 +26,8 @@ Enforced by CMake (`cmake/module.cmake`). Each layer may link only layers above 
 | `gpu` | Sole CUDA runtime/driver wrapper: `Device`, `Stream`, `Event`, `Graph`, `ChunkPool`, `VirtualBuffer`, `PinnedBuffer`, `Doorbell`, peer copy |
 | `kernels` | Generic GPU & CPU compute ops (`quant/` with `quant_blocks.cuh`/`quant_codebooks.cuh`/`quant_traits.cuh`, `float/`, `cpu/` runtime ISA dispatch, `norm`, `rope`, `sampler`/`sampler_spec`, `router`, `moe_combine`, `p2p`) plus architecture-specific kernels isolated under `kernels/arch/` (`qsa`, `gdn`, `hc`, `ple`, `dflash`, `vision`) |
 | `runtime` | Strictly model-agnostic execution services: `HostTier` (pinned host RAM slabs), spec-driven paged `KvPool` (optional indexer slabs), opaque region-based `StateSlots` + `VerifyScratch`, generic disk `RowStore`, `ExpertStore` + `MoeExecutor` (`moe_planner`, `moe_cache`, `moe_stream`, `moe_executor`), `Tuner`, P2P transport |
-| `model` | `Model`, `ModelSpec`, `Drafter`, `VisionEncoder`, and `load_model()` factory; concrete families live in subdirectories (e.g. `model/qwen4/` with MoE & Dense FFN support, PLE `RowStore` ownership, `MtpDrafter`, `DflashDrafter`, and `qwen4/vision/`) |
+| `model` | The family-neutral model API: `Model`, `ModelSpec`, `Drafter`, `VisionEncoder`, image decoding |
+| `model_qwen4` | The Qwen4 family (`model/qwen4/`: MoE & dense FFN, PLE `RowStore` ownership, `MtpDraft`, `DflashDraft`, `qwen4/vision/`) and, for now, the `load_model()` factory (`model/model_factory.cpp`) |
 | `engine` | Model-agnostic orchestration split into `engine.cpp` (facade/loop), `engine_init.cpp` (budgeting & startup), `memory_planner.cpp` (elastic VRAM policy), `sequence_manager.cpp` (admission & radix `PrefixCache`), `step_runner.cpp` (prefill/decode plans, CUDA graphs, sampling), `spec_controller.cpp` (generic `Drafter` verify/commit) |
 | `text` | BPE `Tokenizer`, `PreTokenizer` registry, Jinja `ChatTemplate`, `OutputParser` interface (`QwenOutputParser` selected by architecture), and `TextPipeline` bundle |
 | `server` | OpenAI-compatible HTTP + SSE endpoints driven by `Engine` + `TextPipeline` |
