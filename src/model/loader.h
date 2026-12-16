@@ -2,6 +2,7 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
+#include "model/drafter.h"
 #include "model/model.h"
 
 #include <memory>
@@ -14,9 +15,9 @@ namespace am {
 // What the engine asks of a family: the model, sharded over one CUDA device per TP rank.
 struct LoadRequest {
     std::span<const int> devices; // one per TP rank, rank order
-    bool load_mtp = false;
     int page_tokens = 64;
     KvType kv_type = KvType::F16;
+    std::span<const DraftConfig> drafts; // the family's drafters (the engine keeps "ngram"); unknown kinds fail
 };
 
 // What a family returns: one model per TP rank, in `devices` order.

@@ -1161,13 +1161,11 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
-                               .spec_mtp = false,
-                               .spec_ngram = false,
                                .kv_ram_offload = am::KvRamOffload::Off};
     am::EngineOptions ngram_opt = base_opt;
-    ngram_opt.spec_ngram = true;
+    ngram_opt.drafts = {{.kind = "ngram", .n_max = 8}};
     am::EngineOptions kv_tier_opt = base_opt;
-    kv_tier_opt.spec_ngram = true;
+    kv_tier_opt.drafts = {{.kind = "ngram", .n_max = 8}};
     kv_tier_opt.kv_ram_offload = am::KvRamOffload::On;
 
     const auto run_with = [&](const am::EngineOptions& opt) {
@@ -1212,18 +1210,17 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
-                               .spec_mtp = false,
-                               .spec_ngram = false,
                                .kv_ram_offload = am::KvRamOffload::Off};
     am::EngineOptions mtp_opt = base_opt;
-    mtp_opt.spec_mtp = true;
-    mtp_opt.spec_mtp_n_max = 2;
+    mtp_opt.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f}};
     am::EngineOptions both_opt = mtp_opt;
-    both_opt.spec_ngram = true;
-    am::EngineOptions gated_opt = mtp_opt;
-    gated_opt.spec_mtp_p_min = 1.0f; // every draft below p = 1 is dropped; the round falls back to a plain step
-    am::EngineOptions ungated_opt = mtp_opt;
-    ungated_opt.spec_mtp_p_min = 0.0f; // the tiny head rarely clears 0.5: keep every draft so rounds verify
+    both_opt.drafts.push_back({.kind = "ngram", .n_max = 8});
+    am::EngineOptions gated_opt = base_opt;
+    // every draft below p = 1 is dropped; the round falls back to a plain step
+    gated_opt.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 1.0f}};
+    am::EngineOptions ungated_opt = base_opt;
+    // the tiny head rarely clears 0.5: keep every draft so rounds verify
+    ungated_opt.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
 
     am::SpecTotals totals;
     const auto run_with = [&](const am::EngineOptions& opt) {
@@ -1269,10 +1266,8 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
                           .autotune = false,
                           .probe_min_h2d_s = 0.0,
                           .prefix_cache = true,
-                          .spec_mtp = true,
-                          .spec_ngram = false,
-                          .spec_mtp_n_max = 2,
-                          .spec_mtp_p_min = 0.0f, // keep every draft so rounds verify by rejection sampling
+                          // keep every draft so rounds verify by rejection sampling
+                          .drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}},
                           .kv_ram_offload = am::KvRamOffload::Off};
 
     am::SpecTotals sampled_totals;
@@ -1332,18 +1327,18 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
-                               .spec_mtp = false,
-                               .spec_ngram = false,
                                .kv_ram_offload = am::KvRamOffload::Off};
-    am::EngineOptions dflash_opt = base_opt;
-    dflash_opt.spec_dflash = true;
-    dflash_opt.spec_dflash_n_max = 7;
-    dflash_opt.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random, not the real one
+    // p_min 0 exercises every proposal; the tiny draft is random, not the real one.
+    const auto with_draft = [&](const am::GgufModel* draft) {
+        am::EngineOptions o = base_opt;
+        o.drafts = {{.kind = "dflash", .n_max = 7, .p_min = 0.0f, .model = draft}};
+        return o;
+    };
+    const am::EngineOptions dflash_opt = with_draft(&dflash);
 
     am::SpecTotals totals;
-    const auto run_with = [&](const am::EngineOptions& opt, const am::GgufModel* draft,
-                              am::kernels::SamplingParams sampling = {}) {
-        auto eng = am::Engine::create(target, am::qwen4_loader(), opt, draft);
+    const auto run_with = [&](const am::EngineOptions& opt, am::kernels::SamplingParams sampling = {}) {
+        auto eng = am::Engine::create(target, am::qwen4_loader(), opt);
         REQUIRE_MESSAGE(eng.ok(), eng.error().message);
         std::thread th([&] { eng.value().run(); });
         am::Request r1 = greedy(prompt, 32);
@@ -1358,8 +1353,8 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
         return std::pair{first, second};
     };
 
-    const auto [ref1, ref2] = run_with(base_opt, nullptr);
-    const auto [df1, df2] = run_with(dflash_opt, &dflash);
+    const auto [ref1, ref2] = run_with(base_opt);
+    const auto [df1, df2] = run_with(dflash_opt);
     check_totals(totals, {.rounds = 51, .plain = 2, .drafted = 315, .accepted = 1});
     CHECK(df1.tokens == ref1.tokens);
     CHECK(df2.tokens == ref2.tokens);
@@ -1368,8 +1363,8 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
 
     // Sampled DFlash (rejection sampling over the selector's candidates) is reproducible; pinned from step 3.
     const am::kernels::SamplingParams sampled{.temperature = 1.0f, .top_p = 0.95f, .seed = 7};
-    const auto [sa1, sa2] = run_with(dflash_opt, &dflash, sampled);
-    const auto [sb1, sb2] = run_with(dflash_opt, &dflash, sampled);
+    const auto [sa1, sa2] = run_with(dflash_opt, sampled);
+    const auto [sb1, sb2] = run_with(dflash_opt, sampled);
     CHECK(sa1.tokens == sb1.tokens);
     CHECK(sa2.tokens == sb2.tokens);
     const std::vector<int32_t> pinned1 = {12, 9, 27, 2, 19, 0, 16, 11, 26, 22, 3,  19, 30, 0, 21, 8,
@@ -1382,14 +1377,23 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
 
     // Misuse fails at startup, before any allocation.
     {
-        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, nullptr);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), with_draft(nullptr));
         REQUIRE(!eng);
         CHECK(eng.error().message.find("needs --draft-model") != std::string::npos);
     }
     {
-        const auto eng = am::Engine::create(target, am::qwen4_loader(), base_opt, &dflash);
+        am::EngineOptions o = base_opt;
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &dflash}};
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), o);
         REQUIRE(!eng);
         CHECK(eng.error().message.find("only valid with --spec dflash") != std::string::npos);
+    }
+    {
+        am::EngineOptions o = base_opt;
+        o.drafts = {{.kind = "eagle", .n_max = 4}};
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), o);
+        REQUIRE(!eng);
+        CHECK(eng.error().message.find("not a drafter") != std::string::npos);
     }
     {
         TinyDraft bad = tiny;
@@ -1397,7 +1401,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
         const std::string path = bad.write(dir, "dflash_bad_layer.gguf");
         const std::vector<std::string> paths{path};
         am::GgufModel bad_model = must(am::GgufModel::open(paths));
-        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, &bad_model);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), with_draft(&bad_model));
         REQUIRE(!eng);
         CHECK(eng.error().message.find("outside the target's") != std::string::npos);
     }
@@ -1410,7 +1414,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
         const std::string path = bad.write(dir, "dflash_bad_vocab.gguf");
         const std::vector<std::string> paths{path};
         am::GgufModel bad_model = must(am::GgufModel::open(paths));
-        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, &bad_model);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), with_draft(&bad_model));
         REQUIRE(!eng);
         CHECK(eng.error().message.find("tokenizer differs") != std::string::npos);
     }
@@ -1423,7 +1427,7 @@ TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
                           .max_chunk = 128,
                           .autotune = false,
                           .probe_min_h2d_s = 0.0,
-                          .spec_mtp = true};
+                          .drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f}}};
     const auto eng = am::Engine::create(*fx.model, am::qwen4_loader(), opt);
     REQUIRE(!eng);
     CHECK(eng.error().message.find("no MTP") != std::string::npos);

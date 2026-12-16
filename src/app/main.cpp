@@ -90,6 +90,7 @@ int run(int argc, char** argv) {
     }
     // The draft is its own GGUF, opened beside the target and kept alive for the engine's lifetime.
     std::optional<am::GgufModel> draft_model;
+    am::EngineOptions engine_options = cfg.engine;
     if (!cfg.draft_model.empty()) {
         const std::vector<std::string> draft_paths{cfg.draft_model};
         am::Result<am::GgufModel> draft = am::GgufModel::open(draft_paths);
@@ -98,6 +99,9 @@ int run(int argc, char** argv) {
             return 1;
         }
         draft_model.emplace(std::move(draft).value());
+        for (am::DraftConfig& d : engine_options.drafts)
+            if (d.kind == "dflash")
+                d.model = &*draft_model;
     }
 
     am::Result<const am::ModelLoader*> loader = am::find_model_loader(model.value());
@@ -105,8 +109,7 @@ int run(int argc, char** argv) {
         am::log_error("{}", loader.error().message);
         return 1;
     }
-    am::Result<am::Engine> engine =
-        am::Engine::create(model.value(), *loader.value(), cfg.engine, draft_model ? &*draft_model : nullptr);
+    am::Result<am::Engine> engine = am::Engine::create(model.value(), *loader.value(), engine_options);
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

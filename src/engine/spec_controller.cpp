@@ -32,9 +32,10 @@ void SpecStateDeleter::operator()(SpecState* p) const {
 
 } // namespace engine_detail
 
-Status Engine::Impl::init_dflash_draft(const GgufModel& model, const GgufModel& dflash_gguf, const EngineOptions& o) {
+Status Engine::Impl::init_dflash_draft(const GgufModel& model, const DraftConfig& cfg) {
     if (!spec)
         spec.reset(new SpecState());
+    const GgufModel& dflash_gguf = *cfg.model;
     const ModelSpec& sp = r0().model->spec();
     // The draft is its own GGUF: load it after the target, validate it against the target's tables,
     // then enable the target taps it consumes. Tap scratch joins dense_bytes(), so this happens before reserve.
@@ -64,8 +65,8 @@ Status Engine::Impl::init_dflash_draft(const GgufModel& model, const GgufModel& 
     }
     AM_CHECK(r0().model->enable_dflash_taps(dc.target_layers, dc.n_swa));
     use_dflash = true;
-    dflash_k = o.spec_dflash_n_max;
-    dflash_p_min = o.spec_dflash_p_min;
+    dflash_k = cfg.n_max;
+    dflash_p_min = cfg.p_min;
     dflash_block_size = dc.block_size;
     dflash_n_swa = dc.n_swa;
     spec->dflash_config = dc;

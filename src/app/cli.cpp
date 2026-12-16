@@ -1,8 +1,11 @@
 #include "app/cli.h"
 
+#include <algorithm>
 #include <charconv>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace am {
 
@@ -128,6 +131,12 @@ const char* cli_usage() {
 
 Result<AppConfig> parse_cli(int argc, char** argv) {
     AppConfig cfg;
+    // --spec kinds in order; the per-kind flags may come before or after --spec.
+    std::vector<std::string> spec_kinds;
+    DraftConfig spec_mtp{.kind = "mtp", .n_max = 2, .p_min = 0.5f};
+    DraftConfig spec_ngram{.kind = "ngram", .n_max = 8, .p_min = 0.0f};
+    DraftConfig spec_dflash{.kind = "dflash", .n_max = 7, .p_min = 0.0f};
+    const auto has_kind = [&](std::string_view k) { return std::ranges::find(spec_kinds, k) != spec_kinds.end(); };
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -210,27 +219,21 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             else
                 return make_error("--kv-ram-offload {}: expected auto, on or off", value);
         } else if (arg == "--spec") {
-            cfg.engine.spec_mtp = false;
-            cfg.engine.spec_ngram = false;
-            cfg.engine.spec_dflash = false;
+            spec_kinds.clear();
             if (value == "off")
                 continue;
             for (size_t pos = 0; pos < value.size();) {
                 const size_t comma = value.find(',', pos);
                 const std::string_view item = value.substr(pos, comma == std::string_view::npos ? comma : comma - pos);
-                if (item == "mtp")
-                    cfg.engine.spec_mtp = true;
-                else if (item == "ngram")
-                    cfg.engine.spec_ngram = true;
-                else if (item == "dflash")
-                    cfg.engine.spec_dflash = true;
-                else
+                if (item != "mtp" && item != "ngram" && item != "dflash")
                     return make_error("--spec {}: expected off, mtp, ngram, mtp,ngram, or dflash", value);
+                if (!has_kind(item))
+                    spec_kinds.emplace_back(item);
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;
             }
-            if (cfg.engine.spec_dflash && (cfg.engine.spec_mtp || cfg.engine.spec_ngram))
+            if (has_kind("dflash") && spec_kinds.size() > 1)
                 return make_error("--spec {}: dflash cannot be combined with mtp or ngram", value);
         } else if (arg == "--draft-model") {
             cfg.draft_model = value;
@@ -238,27 +241,27 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 7)
                 return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", value);
-            cfg.engine.spec_dflash_n_max = *n;
+            spec_dflash.n_max = *n;
         } else if (arg == "--spec-dflash-p-min") {
             const std::optional<float> p = to_number<float>(value);
             if (!p || *p < 0.0f || *p > 1.0f)
                 return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", value);
-            cfg.engine.spec_dflash_p_min = *p;
+            spec_dflash.p_min = *p;
         } else if (arg == "--spec-mtp-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 8)
                 return make_error("--spec-mtp-n-max {}: expected an integer in [1, 8]", value);
-            cfg.engine.spec_mtp_n_max = *n;
+            spec_mtp.n_max = *n;
         } else if (arg == "--spec-ngram-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 16)
                 return make_error("--spec-ngram-n-max {}: expected an integer in [1, 16]", value);
-            cfg.engine.spec_ngram_n_max = *n;
+            spec_ngram.n_max = *n;
         } else if (arg == "--spec-mtp-p-min") {
             const std::optional<float> p = to_number<float>(value);
             if (!p || *p < 0.0f || *p > 1.0f)
                 return make_error("--spec-mtp-p-min {}: expected a float in [0, 1]", value);
-            cfg.engine.spec_mtp_p_min = *p;
+            spec_mtp.p_min = *p;
         } else if (arg == "--debug") {
             AM_CHECK(parse_debug(value, cfg.engine));
         } else {
@@ -271,10 +274,12 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
         return make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cfg.gpus.size());
     if (cfg.gpus.size() == 2 && cfg.gpus[0] == cfg.gpus[1])
         return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
-    if (cfg.engine.spec_dflash && cfg.draft_model.empty())
+    if (has_kind("dflash") && cfg.draft_model.empty())
         return make_error("--spec dflash needs --draft-model PATH (see --help)");
-    if (!cfg.engine.spec_dflash && !cfg.draft_model.empty())
+    if (!has_kind("dflash") && !cfg.draft_model.empty())
         return make_error("--draft-model is only valid with --spec dflash (see --help)");
+    for (const std::string& k : spec_kinds)
+        cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : spec_dflash);
 
     cfg.engine.device = cfg.gpus.front();
     cfg.engine.devices = cfg.gpus;

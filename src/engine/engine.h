@@ -115,14 +115,9 @@ struct EngineOptions {
     std::optional<uint64_t> prefix_cache_ram_bytes = uint64_t(8192) << 20;
     int older_snapshot_spacing = 8192;   // older snapshots in RAM are this many tokens apart (tests lower it)
     uint64_t max_pool_bytes = 0;         // caps the elastic VRAM pool (tests: pressure on a tiny model); 0 = no cap
-    bool spec_mtp = false;     // --spec mtp: MTP draft tokens (inline nextn block); needs a checkpoint that has one
-    bool spec_ngram = false;   // --spec ngram: prompt-lookup (suffix) drafts; needs no extra weights
-    int spec_mtp_n_max = 2;    // --spec-mtp-n-max: MTP drafts per round (verify width is this + 1)
-    int spec_ngram_n_max = 8;  // --spec-ngram-n-max: n-gram drafts per round (verify width is this + 1)
-    float spec_mtp_p_min = 0.5f; // --spec-mtp-p-min: drop an MTP draft whose proposal probability is below this
-    bool spec_dflash = false;     // --spec dflash: DFlash2 draft model; needs the --draft-model GgufModel
-    int spec_dflash_n_max = 7;    // --spec-dflash-n-max: DFlash2 proposals per round (verify width is this + 1)
-    float spec_dflash_p_min = 0.0f; // --spec-dflash-p-min: drop a proposal whose selected probability is below this (0 = off)
+    // --spec: one config per drafter kind (empty = off). "ngram" (prompt lookup) is the engine's own; every other
+    // kind goes to the model family's loader. A config's model (--draft-model) must outlive the Engine.
+    std::vector<DraftConfig> drafts = {};
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
     KvType kv_type = KvType::F16;                     // --kv-cache-type f16|q8_0
 };
@@ -193,10 +188,8 @@ class Engine {
 public:
     // Loads the model on options.device, pins the experts, builds the memory plan (measured with a warm-up step)
     // and logs it. Fails on anything the plan can't fit, naming the reserve when a budget is the cause.
-    // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore. `draft` is the
-    // DFlash2 draft model, required with options.spec_dflash and rejected otherwise; it must outlive the Engine too.
-    static Result<Engine> create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options,
-                                 const GgufModel* draft = nullptr);
+    // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore.
+    static Result<Engine> create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options);
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
     // Finishes every request still queued or running with Error. Stop and join the run() thread first.

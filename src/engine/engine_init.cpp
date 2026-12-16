@@ -1,12 +1,13 @@
-#include "engine/engine_internal.h"
-
 #include "base/cpu.h"
 #include "base/host_memory.h"
+#include "engine/engine_internal.h"
 
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,23 +15,45 @@ namespace am {
 
 using namespace engine_detail;
 
-Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options,
-                              const GgufModel* dflash_gguf) {
+namespace {
+
+const DraftConfig* find_draft(std::span<const DraftConfig> drafts, std::string_view kind) {
+    for (const DraftConfig& d : drafts)
+        if (d.kind == kind)
+            return &d;
+    return nullptr;
+}
+
+} // namespace
+
+Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options) {
     const EngineOptions& o = options;
     if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
         o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
         return make_error("Engine::create: invalid limits: {} sequences, {}-token chunks, {} max_context, {} kv_step",
                           o.max_seqs, o.max_chunk, o.max_context, o.kv_step_tokens);
-    if (o.spec_dflash && dflash_gguf == nullptr)
+    // Speculation is opt-in (--spec): one config per drafter kind.
+    for (size_t i = 0; i < o.drafts.size(); ++i) {
+        const DraftConfig& d = o.drafts[i];
+        if (find_draft(std::span(o.drafts).first(i), d.kind) != nullptr)
+            return make_error("--spec {}: listed twice", d.kind);
+        if (d.n_max < 1)
+            return make_error("--spec {}: {} drafts per round, expected at least 1", d.kind, d.n_max);
+        if (d.p_min < 0.0f || d.p_min > 1.0f)
+            return make_error("--spec {}: p_min {} is outside [0, 1]", d.kind, d.p_min);
+    }
+    const DraftConfig* want_mtp = find_draft(o.drafts, "mtp");
+    const DraftConfig* want_ngram = find_draft(o.drafts, "ngram");
+    const DraftConfig* want_dflash = find_draft(o.drafts, "dflash");
+    if (want_dflash && want_dflash->model == nullptr)
         return make_error("--spec dflash needs --draft-model PATH");
-    if (!o.spec_dflash && dflash_gguf != nullptr)
-        return make_error("--draft-model is only valid with --spec dflash");
-    if (o.spec_dflash && (o.spec_mtp || o.spec_ngram))
+    for (const DraftConfig& d : o.drafts)
+        if (d.model != nullptr && &d != want_dflash)
+            return make_error("--draft-model is only valid with --spec dflash");
+    if (want_dflash && (want_mtp || want_ngram))
         return make_error("--spec dflash cannot be combined with mtp or ngram");
-    if (o.spec_dflash_n_max < 1 || o.spec_dflash_n_max > 7)
-        return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", o.spec_dflash_n_max);
-    if (o.spec_dflash_p_min < 0.0f || o.spec_dflash_p_min > 1.0f)
-        return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", o.spec_dflash_p_min);
+    if (want_dflash && want_dflash->n_max > 7)
+        return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", want_dflash->n_max);
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
     const std::vector<int> devs = o.devices.empty() ? std::vector<int>{o.device} : o.devices;
     if (devs.empty() || devs.size() > 2)
@@ -115,20 +138,21 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
              gib(int64_t(o.keep_free_ram_bytes)), gib(int64_t(ram_budget)));
 
     // 2. The model, its experts in pinned RAM and the PLE rows on disk.
-    // Speculation is opt-in (--spec). Dumps are per-step, so they disable it; warn rather than surprise.
-    const bool want_mtp = o.spec_mtp;
-    const bool want_ngram = o.spec_ngram;
-    const bool want_dflash = o.spec_dflash;
-    if (!o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash))
+    // Dumps are per-step, so they disable speculation; warn rather than surprise.
+    if (!o.dump_dir.empty() && !o.drafts.empty())
         log_warn("speculative decoding is disabled while --debug dump is on (dumps are per-step)");
-    const bool spec = o.dump_dir.empty() && (want_mtp || want_ngram || want_dflash);
+    const bool spec = o.dump_dir.empty() && !o.drafts.empty();
+    std::vector<DraftConfig> family_drafts;
+    for (const DraftConfig& d : o.drafts)
+        if (spec && &d != want_ngram)
+            family_drafts.push_back(d);
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
     AM_TRY(LoadedModel loaded, loader.load(model, LoadRequest{.devices = devs,
-                                                              .load_mtp = spec && want_mtp,
                                                               .page_tokens = kPageTokens,
-                                                              .kv_type = o.kv_type}));
+                                                              .kv_type = o.kv_type,
+                                                              .drafts = family_drafts}));
     if (loaded.ranks.size() != devs.size())
         return make_error("Engine::create: the {} loader returned {} ranks for {} GPUs", loader.arch(),
                           loaded.ranks.size(), devs.size());
@@ -152,15 +176,15 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     }
     m.use_mtp = m.r0().model->has_mtp();
     m.use_ngram = spec && want_ngram;
-    m.mtp_k = m.use_mtp ? o.spec_mtp_n_max : 0;
-    m.mtp_p_min = o.spec_mtp_p_min;
-    m.ngram_k = m.use_ngram ? std::clamp(o.spec_ngram_n_max, 1, kMaxNgramDraft) : 0;
+    m.mtp_k = m.use_mtp ? want_mtp->n_max : 0;
+    m.mtp_p_min = want_mtp ? want_mtp->p_min : 0.0f;
+    m.ngram_k = m.use_ngram ? std::clamp(want_ngram->n_max, 1, kMaxNgramDraft) : 0;
     if (spec && want_dflash)
-        AM_CHECK(m.init_dflash_draft(model, *dflash_gguf, o));
+        AM_CHECK(m.init_dflash_draft(model, *want_dflash));
     m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
                                m.use_dflash ? m.dflash_k + 1 : 1});
     m.draft_policy = DraftPolicy(m.verify_max_w);
-    if (o.spec_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
+    if (want_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();
     // 3. Validate KV geometry and explicit --max-context against model limits.
@@ -1028,6 +1052,5 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     }
     return Engine(std::move(impl));
 }
-
 
 } // namespace am

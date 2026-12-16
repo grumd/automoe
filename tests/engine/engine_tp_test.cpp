@@ -124,9 +124,7 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     am::EngineOptions plain2 = base;
     plain2.devices = {0, 1};
     am::EngineOptions mtp1 = base;
-    mtp1.spec_mtp = true;
-    mtp1.spec_mtp_n_max = 2;
-    mtp1.spec_mtp_p_min = 0.0f; // the tiny head rarely clears 0.5: keep every draft so rounds verify
+    mtp1.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}}; // the tiny head rarely clears 0.5: keep every draft
     am::EngineOptions mtp2 = mtp1;
     mtp2.devices = {0, 1};
 
@@ -189,15 +187,13 @@ TEST_CASE("Engine TP=2: DFlash speculation matches plain decode on both GPU coun
     am::EngineOptions plain2 = base;
     plain2.devices = {0, 1};
     am::EngineOptions df1 = base;
-    df1.spec_dflash = true;
-    df1.spec_dflash_n_max = 7;
-    df1.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random
+    df1.drafts = {{.kind = "dflash", .n_max = 7, .p_min = 0.0f, .model = &draft}}; // p_min 0: every proposal
     am::EngineOptions df2 = df1;
     df2.devices = {0, 1};
 
     am::Engine eng_p2 = must(am::Engine::create(gguf, am::qwen4_loader(), plain2));
-    am::Engine eng_d1 = must(am::Engine::create(gguf, am::qwen4_loader(), df1, &draft));
-    am::Engine eng_d2 = must(am::Engine::create(gguf, am::qwen4_loader(), df2, &draft));
+    am::Engine eng_d1 = must(am::Engine::create(gguf, am::qwen4_loader(), df1));
+    am::Engine eng_d2 = must(am::Engine::create(gguf, am::qwen4_loader(), df2));
     std::thread tp([&] { eng_p2.run(); });
     std::thread t1([&] { eng_d1.run(); });
     std::thread t2([&] { eng_d2.run(); });

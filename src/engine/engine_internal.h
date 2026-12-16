@@ -726,7 +726,7 @@ struct Engine::Impl {
     void step();
 
     // spec_controller.cpp
-    Status init_dflash_draft(const GgufModel& model, const GgufModel& dflash_gguf, const EngineOptions& o);
+    Status init_dflash_draft(const GgufModel& model, const DraftConfig& cfg);
     Status init_dflash_model(int max_seqs);
     Status init_mtp_drafter(int cap, int decode_max_tok);
     Status init_dflash_head();
