@@ -7,7 +7,9 @@ set of server configurations, and compares two recordings bit-for-bit.
 
 Needs the environment of .env (AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_VISION_IMAGES). Takes /tmp/automoe-gpu.lock for
 the whole record run. Every config writes DIR/<config>.json and DIR/<config>.log (server log, including the
-speculative accept stats, which are part of the golden record). Standard library only.
+speculative accept stats, which are part of the golden record). `compare` checks the accept-stat counters parsed from
+the per-request speculate lines (timings excluded) and the startup `memory plan:` / `speculative decoding:` lines
+(ms values masked). Standard library only.
 """
 import argparse
 import concurrent.futures
@@ -41,6 +43,11 @@ CONFIGS = {
     'mtp_ngram': {'flags': ['--gpus', '0', '--spec', 'mtp,ngram'], 'requests': 'ngram', 'deterministic': True},
     'dflash': {'flags': ['--gpus', '0', '--spec', 'dflash', '--draft-model', '{draft}'], 'requests': 'standard',
                'deterministic': True},
+    'tp2_mtp': {'flags': ['--gpus', '0,1', '--spec', 'mtp'], 'requests': 'standard', 'deterministic': True},
+    'tp2_ngram': {'flags': ['--gpus', '0,1', '--spec', 'ngram'], 'requests': 'ngram', 'deterministic': True},
+    'tp2_mtp_ngram': {'flags': ['--gpus', '0,1', '--spec', 'mtp,ngram'], 'requests': 'ngram', 'deterministic': True},
+    'tp2_dflash': {'flags': ['--gpus', '0,1', '--spec', 'dflash', '--draft-model', '{draft}'], 'requests': 'standard',
+                   'deterministic': True},
     'kvq8': {'flags': ['--gpus', '0', '--kv-cache-type', 'q8_0'], 'requests': 'standard', 'deterministic': True},
     'kvoffload': {'flags': ['--gpus', '0', '--kv-ram-offload', 'on'], 'requests': 'long', 'deterministic': True},
     'vision': {'flags': ['--gpus', '0'], 'extra_models': ['{mmproj}'], 'requests': 'vision', 'deterministic': True},
@@ -323,9 +330,64 @@ def cmd_record(args):
 
 # ---- compare -------------------------------------------------------------------------------------------------
 
-def norm_spec(line):
-    """Accept stats are golden; the per-round timings (ms) in the same log line are not."""
-    return re.sub(r', block [\d.]+ ms, selector [\d.]+ ms, verify [\d.]+ ms/round', '', line)
+SPEC_HEAD_RE = re.compile(r'speculate (\d+) rounds \((\d+) plain(?:, (\d+) n-gram)?\), (\d+) drafts, (\d+) accepted')
+SPEC_DRAFTER_RE = re.compile(r'(\w+) rounds (\d+), drafts (\d+), accepted (\d+), not ready (\d+), failed (\d+), '
+                             r'gated (\d+)')
+SPEC_OLD_DFLASH_RE = re.compile(r'; dflash rounds (\d+), gated (\d+)')
+SPEC_OLD_MTP_RE = re.compile(r'; mtp misses: ready (\d+), fail (\d+), gated (\d+)')
+SPEC_DRAFTERS = ('ngram', 'mtp', 'dflash')
+STARTUP_RE = re.compile(r'(memory plan: .*|speculative decoding: (?:off|.*W=).*)')
+
+
+def spec_counters(line):
+    """Accept-stat counters of one per-request speculate line, timings excluded. Parses both the generic line
+    ("speculate R rounds (P plain), ...; <drafter> rounds r, drafts d, accepted a, not ready n, failed f, gated g, ...")
+    and the pre-step-4 one ("(P plain, N n-gram)" plus either a dflash or an mtp-misses tail). A drafter missing from
+    a generic line counts as 0; a counter the old line does not carry is left out and so not compared."""
+    m = SPEC_HEAD_RE.search(line)
+    if not m:
+        return {'unparsed': line}
+    rounds, plain, ngram, drafts, accepted = (None if g is None else int(g) for g in m.groups())
+    c = {'rounds': rounds, 'plain': plain, 'drafts': drafts, 'accepted': accepted}
+    if ngram is None:  # generic line
+        for d in SPEC_DRAFTERS:
+            for k in ('rounds', 'not_ready', 'failed', 'gated'):
+                c[f'{d}.{k}'] = 0
+        for name, r, _d, _a, nr, f, g in SPEC_DRAFTER_RE.findall(line):
+            c.update({f'{name}.rounds': int(r), f'{name}.not_ready': int(nr), f'{name}.failed': int(f),
+                      f'{name}.gated': int(g)})
+        return c
+    c['ngram.rounds'] = ngram
+    d = SPEC_OLD_DFLASH_RE.search(line)
+    dflash_rounds = int(d.group(1)) if d else 0
+    c['dflash.rounds'] = dflash_rounds
+    c['mtp.rounds'] = rounds - plain - ngram - dflash_rounds
+    if d:
+        c['dflash.gated'] = int(d.group(2))
+    mm = SPEC_OLD_MTP_RE.search(line)
+    if mm:
+        c.update({'mtp.not_ready': int(mm.group(1)), 'mtp.failed': int(mm.group(2)), 'mtp.gated': int(mm.group(3))})
+    return c
+
+
+def same_counters(xs, ys):
+    """Per-request counter lists compared on the counters both sides carry."""
+    if len(xs) != len(ys):
+        return False
+    for x, y in zip(xs, ys):
+        cx, cy = spec_counters(x), spec_counters(y)
+        if any(cx[k] != cy[k] for k in cx.keys() & cy.keys()) or ('unparsed' in cx) != ('unparsed' in cy):
+            return False
+    return True
+
+
+def startup_lines(log_path):
+    """Startup memory plan and speculative config lines, timestamps stripped and ms values masked."""
+    try:
+        text = Path(log_path).read_text(errors='replace')
+    except FileNotFoundError:
+        return None
+    return [re.sub(r'\b\d+ ms\b', '<ms> ms', m.group(1)) for m in STARTUP_RE.finditer(text)]
 
 
 def cmd_compare(args):
@@ -355,7 +417,7 @@ def cmd_compare(args):
                 same_text = (x['text'], x['reasoning'], x['completion_tokens'], x['finish_reason']) == \
                             (y['text'], y['reasoning'], y['completion_tokens'], y['finish_reason'])
                 same_logits = x['logits'] == y['logits']
-                same_spec = [norm_spec(l) for l in x['spec_stats']] == [norm_spec(l) for l in y['spec_stats']]
+                same_spec = same_counters(x['spec_stats'], y['spec_stats'])
                 bad = (not same_text) or (logits_cmp and not same_logits) or (logits_cmp and not same_spec)
                 differs |= bad
                 lines.append(f'    {x["name"]:<10} text {"identical" if same_text else "DIFFERENT"}, '
@@ -363,7 +425,19 @@ def cmd_compare(args):
                              f'spec stats {"identical" if same_spec else "DIFFERENT"}'
                              f'{"  <-" if bad else ""}')
                 if not same_spec:
-                    lines.append(f'      A: {x["spec_stats"]}\n      B: {y["spec_stats"]}')
+                    lines.append(f'      A: {[spec_counters(l) for l in x["spec_stats"]]}\n'
+                                 f'      B: {[spec_counters(l) for l in y["spec_stats"]]}')
+            sa, sb = startup_lines(a / f'{name}.log'), startup_lines(b / f'{name}.log')
+            if sa != sb:
+                differs = True
+                lines.append('    startup lines DIFFERENT  <-')
+                for la, lb in zip(sa or [], sb or []):
+                    if la != lb:
+                        lines.append(f'      A: {la}\n      B: {lb}')
+                if len(sa or []) != len(sb or []):
+                    lines.append(f'      line counts A={len(sa or [])} B={len(sb or [])}')
+            else:
+                lines.append(f'    startup lines identical ({len(sa or [])})')
         if not differs:
             verdict = 'OK'
         elif det:
