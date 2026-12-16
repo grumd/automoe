@@ -195,14 +195,6 @@ inline size_t sampler_bytes(int n_seqs, int verify_max_w, int64_t n_vocab) {
     return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) + spec_meta + align_up(ws);
 }
 
-// A draft round's candidate distribution, in the shape the verify path stages: [n_tokens, n_cand] host rows.
-struct ProposalCandidates {
-    int n_tokens = 0;
-    const int32_t* cand_ids = nullptr;
-    const float* cand_q = nullptr;
-    int n_cand = 0;
-};
-
 // Throughput of one request's own steps: total tokens over total time, with the sample SD of the per-step rates.
 struct SpeedMeter {
     int64_t tokens = 0;
@@ -433,6 +425,12 @@ struct Engine::Impl {
     int32_t* spec_n_acc_host = nullptr;
     int32_t* spec_cand_ids_host = nullptr;
     float* spec_cand_q_host = nullptr;
+    DraftStaging draft_staging() const {
+        return {.tokens = spec_drafts_host,
+                .cand_ids = spec_cand_ids_host,
+                .cand_q = spec_cand_q_host,
+                .n_cand = std::min(kernels::kDraftCandidates, int(n_vocab))};
+    }
     bool use_mtp = false;
     bool use_ngram = false;
     int mtp_k = 0;
@@ -703,8 +701,8 @@ struct Engine::Impl {
     void mtp_after_decode(engine_detail::Sequence& s);
     void spec_on_admit(engine_detail::Sequence& s, int cached_tokens);
     void spec_on_finish(engine_detail::Sequence& s);
-    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> drafts,
-                                const engine_detail::ProposalCandidates* proposal, double& out_ms);
+    // `drafts` and their candidate rows are already in the verify staging (draft_staging()).
+    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> drafts, double& out_ms);
     void spec_decode_single(engine_detail::Sequence& s);
     // Injects one served target step's taps into the sequence's draft ring (rank 0).
     Status dflash_after_step(engine_detail::Sequence& s, int64_t pos0, int n, int64_t first_row);

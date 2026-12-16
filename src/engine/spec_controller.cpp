@@ -190,10 +190,8 @@ void Engine::Impl::spec_on_finish(Sequence& s) {
     release_dflash_slot(s);
 }
 
-Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> drafts,
-                                          const ProposalCandidates* proposal, double& out_ms) {
+Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> drafts, double& out_ms) {
     const int W = int(drafts.size()) + 1;
-    const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
     step_tokens.clear();
     step_tokens.push_back(s.tokens[size_t(s.n_done)]);
     step_tokens.insert(step_tokens.end(), drafts.begin(), drafts.end());
@@ -244,26 +242,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
             shape = sh;
     }
     params_host[0] = sampling_of(s);
-    std::copy(drafts.begin(), drafts.end(), spec_drafts_host);
     spec_slot_host[0] = s.slot;
-    if (proposal != nullptr) {
-        if (proposal->n_tokens != W - 1 || proposal->cand_ids == nullptr || proposal->cand_q == nullptr ||
-            proposal->n_cand != n_cand) {
-            return make_error("engine: proposal shape ({}, {} candidates) != verify width {} with {}",
-                              proposal->n_tokens, proposal->n_cand, W, n_cand);
-        }
-        std::copy(proposal->cand_ids, proposal->cand_ids + size_t(W - 1) * size_t(n_cand), spec_cand_ids_host);
-        std::copy(proposal->cand_q, proposal->cand_q + size_t(W - 1) * size_t(n_cand), spec_cand_q_host);
-    } else {
-        // N-gram (and any point-mass) drafts: q is one-hot on the draft token.
-        for (int j = 0; j < W - 1; ++j) {
-            for (int c = 0; c < n_cand; ++c) {
-                const size_t at = size_t(j) * size_t(n_cand) + size_t(c);
-                spec_cand_ids_host[at] = c == 0 ? drafts[size_t(j)] : -1;
-                spec_cand_q_host[at] = c == 0 ? 1.0f : 0.0f;
-            }
-        }
-    }
 
     const bool active_tuner = has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
     float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
@@ -355,8 +334,10 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     const int rem_ctx = plan.max_context - int(s.n_done) - 1;
     const int max_k = std::min({verify_max_w - 1, rem_gen - 1, rem_ctx});
 
-    std::vector<int32_t> drafts;
-    int source = -1; // s.spec_stats.by_drafter index of the drafter that drafted `drafts`
+    // The drafter that proposes writes its rows straight into the verify staging.
+    const DraftStaging staging = draft_staging();
+    int n_drafts = 0;
+    int source = -1; // s.spec_stats.by_drafter index of the drafter that staged the drafts
     int ngram_match = 0;
     const auto stats_of = [&](int index) -> DraftStats& { return s.spec_stats.by_drafter[size_t(index)]; };
 
@@ -365,7 +346,9 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         SuffixDrafter::Proposal prop = s.drafter.propose(max_k);
         const int nk = draft_policy.choose(int(prop.drafts.size()), prop.match_len);
         if (nk > 0) {
-            drafts.assign(prop.drafts.begin(), prop.drafts.begin() + nk);
+            for (int j = 0; j < nk; ++j)
+                stage_one_hot(staging, j, prop.drafts[size_t(j)]);
+            n_drafts = nk;
             source = stats_ngram;
             ngram_match = prop.match_len;
         }
@@ -378,12 +361,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     if (use_mtp && s.mtp_slot >= 0)
         mtp_rts = mtp_runtimes();
     MtpDraft::Proposal proposal;
-    ProposalCandidates proposal_view;
-    const ProposalCandidates* proposal_ptr = nullptr;
-    // DFlash rows the verify path stages: one slot per proposal row, padded to the verify candidate width.
-    std::vector<int32_t> dflash_cand_ids;
-    std::vector<float> dflash_cand_q;
-    if (drafts.empty() && use_mtp && s.mtp_slot >= 0 && max_k >= 1 && spec && spec->mtp) {
+    if (n_drafts == 0 && use_mtp && s.mtp_slot >= 0 && max_k >= 1 && spec && spec->mtp) {
         DraftStats& ds = stats_of(stats_mtp);
         if (!spec->mtp->ready(s.mtp_slot)) {
             ++ds.not_ready;
@@ -394,21 +372,23 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                 const bool drafted = spec->mtp->draft(s.mtp_slot, s.n_done, s.next_pos, mk, s.tokens, s.pages, s.slot,
                                                       sampling_of(s), mtp_p_min, proposal, mtp_rts);
                 ds.draft_ms += draft_sw.elapsed_ms();
-                if (drafted) {
-                    drafts = proposal.tokens;
-                    if (proposal.tokens.empty())
-                        ++ds.gated;
-                    else
-                        source = stats_mtp;
-                    proposal_view = {int(proposal.tokens.size()), proposal.cand_ids, proposal.cand_q, proposal.n_cand};
-                    proposal_ptr = &proposal_view;
+                if (drafted && proposal.tokens.empty()) {
+                    ++ds.gated;
+                } else if (drafted) {
+                    n_drafts = int(proposal.tokens.size());
+                    for (int j = 0; j < n_drafts; ++j) {
+                        const size_t row = size_t(j) * size_t(proposal.n_cand);
+                        stage_draft(staging, j, proposal.tokens[size_t(j)], proposal.cand_ids + row,
+                                    proposal.cand_q + row, proposal.n_cand);
+                    }
+                    source = stats_mtp;
                 } else {
                     ++ds.failed;
                 }
             }
         }
     }
-    if (drafts.empty() && use_dflash && s.dflash_slot >= 0 && max_k >= 1 && spec && spec->dflash) {
+    if (n_drafts == 0 && use_dflash && s.dflash_slot >= 0 && max_k >= 1 && spec && spec->dflash) {
         const int dk = std::min({dflash_k, max_k, dflash_block_size - 1});
         if (grow_pages(s, s.n_done + dk + 1)) {
             DraftStats& ds = stats_of(stats_dflash);
@@ -424,24 +404,20 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
             } else if (dp.tokens.empty()) {
                 ++ds.gated;
             } else {
-                drafts = dp.tokens;
-                source = stats_dflash;
-                const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
+                // The selector's top-k rows, padded to the verify candidate width.
+                n_drafts = int(dp.tokens.size());
                 const int top_k = int(dp.cand_ids.size() / dp.tokens.size());
-                dflash_cand_ids.assign(size_t(drafts.size()) * size_t(n_cand), -1);
-                dflash_cand_q.assign(size_t(drafts.size()) * size_t(n_cand), 0.0f);
-                for (size_t j = 0; j < drafts.size(); ++j)
-                    for (int c = 0; c < top_k && c < n_cand; ++c) {
-                        dflash_cand_ids[j * size_t(n_cand) + size_t(c)] =
-                            dp.cand_ids[j * size_t(top_k) + size_t(c)];
-                        dflash_cand_q[j * size_t(n_cand) + size_t(c)] = dp.cand_q[j * size_t(top_k) + size_t(c)];
-                    }
-                proposal_view = {int(drafts.size()), dflash_cand_ids.data(), dflash_cand_q.data(), n_cand};
-                proposal_ptr = &proposal_view;
+                for (int j = 0; j < n_drafts; ++j) {
+                    const size_t row = size_t(j) * size_t(top_k);
+                    stage_draft(staging, j, dp.tokens[size_t(j)], dp.cand_ids.data() + row, dp.cand_q.data() + row,
+                                top_k);
+                }
+                source = stats_dflash;
             }
         }
     }
 
+    const std::span<const int32_t> drafts(staging.tokens, size_t(n_drafts));
     if (drafts.empty()) {
         // Plain W = 1 decode step.
         ++s.spec_stats.plain;
@@ -488,7 +464,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         return;
     }
     double verify_ms = 0.0;
-    auto res = run_verify_step(s, drafts, proposal_ptr, verify_ms);
+    auto res = run_verify_step(s, drafts, verify_ms);
     if (!res) {
         log_error("engine: verify step failed: {}", res.error().message);
         finish(s, FinishReason::Error, res.error().message);

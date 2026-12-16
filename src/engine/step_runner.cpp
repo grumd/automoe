@@ -476,16 +476,10 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .kv_pages = std::span(pages).first(1),
                     .ple_prev_tokens = prev}};
         params_host[0] = sampling[0];
-        std::fill_n(spec_drafts_host, size_t(W - 1), int32_t(0));
+        const DraftStaging staging = draft_staging();
+        for (int j = 0; j < W - 1; ++j)
+            stage_one_hot(staging, j, 0);
         spec_slot_host[0] = 0;
-        const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
-        for (int j = 0; j < W - 1; ++j) {
-            for (int c = 0; c < n_cand; ++c) {
-                const size_t at = size_t(j) * size_t(n_cand) + size_t(c);
-                spec_cand_ids_host[at] = c == 0 ? 0 : -1;
-                spec_cand_q_host[at] = c == 0 ? 1.0f : 0.0f;
-            }
-        }
         std::vector<ModelRuntime> rts;
         for (size_t r = 0; r < ranks.size(); ++r) {
             rts.push_back(runtime(r, 0, nullptr, /*verify=*/true));
