@@ -34,7 +34,8 @@ automoe_module(model SOURCES model/vision_image.cpp DEPS base gguf gpu kernels r
 # own warnings don't fail the build.
 target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 automoe_module(model_qwen4 SOURCES
-    model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_weights.cpp
+    model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_drafter.cpp
+    model/qwen4/dflash_weights.cpp
     model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp
     model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
     model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_loader.cpp model/qwen4/qwen4_prefill.cpp
@@ -44,7 +45,8 @@ automoe_module(model_qwen4 SOURCES
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
-    engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp engine/spec_controller.cpp
+    engine/draft_arbiter.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
+    engine/spec_controller.cpp
     engine/spec_stats.cpp engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model model_qwen4)
 automoe_module(text

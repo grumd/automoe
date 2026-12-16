@@ -101,7 +101,7 @@ Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const Mode
         }
         kernels::speculative_accept(logits, 1, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
                                     spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
-                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/use_dflash);
+                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
         if (rk.states && rk.verify_scratch)
             rk.states->commit(spec_slot_dev, spec_n_acc_dev, 1, W, *rk.verify_scratch, *rk.stream);
         gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, sizeof(int32_t), *rk.stream);
@@ -464,7 +464,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
     }
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
-        const int W = use_mtp ? (mtp_k + 1) : (use_dflash ? dflash_k + 1 : 2);
+        const int W = use_mtp ? (mtp_k + 1) : drafts.warm_verify_width();
         std::vector<int32_t> wtoks(size_t(W), 0);
         StepPlan vp;
         vp.tokens = wtoks;
@@ -487,7 +487,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
             (void)sh;
         }
         const StepShape vsh = verify_shape(W, max_context);
-        if (use_graphs && (use_mtp || use_dflash) && !r0().verify_graphs.empty()) {
+        if (use_graphs && (use_mtp || drafts.warm_verify_graphed()) && !r0().verify_graphs.empty()) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
                 rk.verify_graphs[size_t(W - 2)][0].launch(*rk.stream, 1);
@@ -612,13 +612,6 @@ void Engine::Impl::prefill_step(Sequence& s) {
         finish(s, FinishReason::Error, ids.error().message);
         return;
     }
-    if (use_dflash) {
-        // The tap scratch keeps the step's last min(T, window) rows at row 0; both eager and pipelined prefill use
-        // that convention.
-        const int keep = std::min(n, dflash_n_swa);
-        if (Status st = dflash_after_step(s, start + n - keep, keep, 0); !st)
-            log_warn("engine: DFlash tap injection after prefill failed: {}", st.error().message);
-    }
     if (last && !logit_dump.empty() && last_logits != nullptr) {
         std::vector<float> row(static_cast<size_t>(n_vocab));
         gpu::copy_async(row.data(), last_logits, row.size() * sizeof(float), *r0().stream);
@@ -639,7 +632,21 @@ void Engine::Impl::prefill_step(Sequence& s) {
         // The last chunk's image copies are enqueued and the step is fenced: decode never carries image spans.
         release_images(s);
     }
+    const int64_t start_pos = s.next_pos;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
+    if (s.draft_slot >= 0) {
+        const std::vector<ModelRuntime> rts = draft_runtimes();
+        drafts.after_step({.kind = TargetStep::Kind::Prefill,
+                           .seq = s.draft_slot,
+                           .state_slot = s.slot,
+                           .cell = start,
+                           .pos = start_pos,
+                           .n_tokens = n,
+                           .tokens = s.tokens,
+                           .kv_pages = s.pages,
+                           .plan = &step_plan,
+                           .rts = rts});
+    }
     if (use_mtp && s.mtp_slot >= 0) {
         if (Status st = mtp_after_prefill(s, step_plan, start, n); !st)
             log_warn("engine: MTP prefill KV update failed: {}", st.error().message);
@@ -722,10 +729,22 @@ void Engine::Impl::decode_step() {
         return;
     }
     const double step_ms = step_sw.elapsed_ms();
-    // The tap scratch holds one row per step token in plan order; each sequence's row is its batch index.
+    std::vector<ModelRuntime> rts;
+    if (drafts.active())
+        rts = draft_runtimes();
     for (size_t i = 0; i < batch.size(); ++i) {
-        if (Status st = dflash_after_step(*batch[i], batch[i]->n_done, 1, int64_t(i)); !st)
-            log_warn("engine: DFlash tap injection after decode failed: {}", st.error().message);
+        const Sequence& s = *batch[i];
+        drafts.after_step({.kind = TargetStep::Kind::Decode,
+                           .seq = s.draft_slot,
+                           .state_slot = s.slot,
+                           .cell = s.n_done,
+                           .pos = s.next_pos,
+                           .n_tokens = 1,
+                           .row = int(i),
+                           .batch_rows = int(batch.size()),
+                           .tokens = s.tokens,
+                           .kv_pages = s.pages,
+                           .rts = rts});
     }
     for (size_t i = 0; i < batch.size(); ++i) {
         note_decode(*batch[i], 1, step_ms);

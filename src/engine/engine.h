@@ -132,7 +132,7 @@ struct MemoryPlan {
     uint64_t context = 0;          // the CUDA context, measured with a second one (counted in the budget)
     uint64_t budget = 0;           // min(vram_total - keep_free, context + vram_allocatable)
     uint64_t dense = 0;
-    uint64_t dflash = 0;       // DFlash2 draft fixed VRAM on rank 0: weights, ring and scratch (rank 1: 0)
+    uint64_t drafters = 0;     // the drafters' fixed VRAM (weights, rings, scratch), on rank 0 today
     uint64_t elastic_pool = 0; // the single VMM ChunkPool backing KV, states, and expert cache
     uint64_t kv = 0;           // initial mapped KV bytes inside elastic_pool
     uint64_t states = 0;       // initial mapped state slot bytes inside elastic_pool

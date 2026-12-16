@@ -20,9 +20,11 @@ struct LoadRequest {
     std::span<const DraftConfig> drafts; // the family's drafters (the engine keeps "ngram"); unknown kinds fail
 };
 
-// What a family returns: one model per TP rank, in `devices` order.
+// What a family returns: one model per TP rank, in `devices` order, and the drafters it built for `drafts`, in
+// cascade order (asked for a round after the engine's own).
 struct LoadedModel {
     std::vector<std::unique_ptr<Model>> ranks;
+    std::vector<std::unique_ptr<Drafter>> drafters;
 };
 
 // One model family's entry point. The app registry picks the loader whose arch() matches the GGUF.

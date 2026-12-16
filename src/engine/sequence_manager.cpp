@@ -256,7 +256,7 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     spec_on_admit(s, hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
-    if (!s.image_slices.empty() && (use_mtp || use_ngram || use_dflash))
+    if (!s.image_slices.empty() && (use_mtp || use_ngram || drafts.active()))
         log_info("req {}: speculation is off for this image request (position table)", s.id);
     running.push_back(std::move(s));
 }

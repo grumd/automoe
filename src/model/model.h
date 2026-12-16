@@ -174,7 +174,6 @@ public:
                                          const char* dump_dir = nullptr) = 0;
 
     // Optional model capability hooks (default no-ops for models that do not use them).
-    virtual int n_layers() const { return 0; }
     virtual void* ple_raw_ptr() const { return nullptr; }
     virtual const TensorInfo* ple_table_tensor() const { return nullptr; }
     virtual int64_t ple_n_heads() const { return 0; }
@@ -196,13 +195,6 @@ public:
         return make_error("model has no vision encoder");
     }
     virtual bool has_mtp() const { return false; }
-    virtual Status enable_dflash_taps(std::span<const int32_t> layers, int window) {
-        (void)layers;
-        (void)window;
-        return make_error("model does not support DFlash taps");
-    }
-    virtual const float* dflash_taps() const { return nullptr; }
-    virtual size_t dflash_bytes() const { return 0; }
 };
 
 } // namespace am

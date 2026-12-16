@@ -2,6 +2,7 @@
 
 #include "base/log.h"
 #include "base/time.h"
+#include "engine/draft_arbiter.h"
 #include "engine/engine.h"
 #include "engine/prefix_cache.h"
 #include "engine/spec.h"
@@ -275,10 +276,10 @@ struct Sequence {
     int64_t tip = 0;       // the turn edge T; a snapshot there when T > P
     int tip_slot = -1;     // the snapshot at T, from the prefill chunk containing T until finish
     bool tip_written = false;
-    // Speculative decoding and DFlash2.
+    // Speculative decoding.
     SuffixDrafter drafter;
-    int mtp_slot = -1;    // this sequence's MtpDraft chain, -1 when MTP is off
-    int dflash_slot = -1; // this sequence's DFlash2 draft ring, -1 when DFlash is off
+    int mtp_slot = -1;   // this sequence's MtpDraft chain, -1 when MTP is off
+    int draft_slot = -1; // this sequence's slot in the family drafters (DraftArbiter), -1 without one
     // Speculation, per request (logged at finish, then added to the session totals).
     SpecStats spec_stats;
     // Per-request speed reports.
@@ -347,7 +348,7 @@ struct NextPleAhead {
     int buf_idx = 0;
 };
 
-// Concrete drafter instances (MtpDraft, DflashDraft, DflashModel) live behind this opaque handle,
+// Concrete drafter instances (MtpDraft) live behind this opaque handle,
 // keeping model-specific drafter headers isolated to spec_controller.cpp.
 struct SpecState;
 struct SpecStateDeleter {
@@ -436,21 +437,15 @@ struct Engine::Impl {
     int mtp_k = 0;
     int ngram_k = 0;           // --spec-ngram-n-max: n-gram drafts per round
     float mtp_p_min = 0.0f;    // drop MTP drafts below this proposal probability
-    bool use_dflash = false;   // --spec dflash loaded and enabled
-    int dflash_k = 0;          // --spec-dflash-n-max
-    float dflash_p_min = 0.0f; // --spec-dflash-p-min
-    int dflash_block_size = 0;
-    int dflash_n_swa = 0;
-    std::vector<int> free_dflash_slots; // draft ring slots, one per running sequence
-    int verify_max_w = 1;               // 1 when speculation is off
+    int verify_max_w = 1;      // 1 when speculation is off
     std::unique_ptr<engine_detail::SpecState, engine_detail::SpecStateDeleter> spec;
+    DraftArbiter drafts; // the family's drafters; destroyed before the ranks whose models they read
     DraftPolicy draft_policy{DraftPolicy::kMaxWidth};
     // Session totals of the finished requests; by_drafter in cascade order, and each built-in source's index in it
     // (-1 when off).
     SpecStats spec_stats;
     int stats_ngram = -1;
     int stats_mtp = -1;
-    int stats_dflash = -1;
     bool use_graphs = false;
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
@@ -582,8 +577,8 @@ struct Engine::Impl {
                 .stream_b = rk.stream_b ? rk.stream_b->get() : nullptr,
                 .verify_scratch = (verify && rk.verify_scratch) ? &*rk.verify_scratch : nullptr};
     }
-    // The MTP block's services on every rank: no PLE read-ahead and no verify scratch.
-    std::vector<ModelRuntime> mtp_runtimes() {
+    // The drafters' services on every rank: no PLE read-ahead and no verify scratch.
+    std::vector<ModelRuntime> draft_runtimes() {
         std::vector<ModelRuntime> rts;
         rts.reserve(ranks.size());
         for (size_t r = 0; r < ranks.size(); ++r)
@@ -592,9 +587,8 @@ struct Engine::Impl {
     }
     StepLimits decode_limits(int max_seqs, int max_context) const {
         const int max_tok = std::max(max_seqs, verify_max_w);
-        // The draft block always projects its whole 8-row block through the target's LM head, even when fewer rows
-        // are proposed, so the fixed logits rows cover the block size too.
-        const int logit_rows = std::max(max_tok, use_dflash ? dflash_block_size : 0);
+        // A drafter may project more rows through the target's LM head than it proposes (a whole draft block).
+        const int logit_rows = std::max(max_tok, drafts.min_logit_rows());
         return {.max_tokens = max_tok,
                 .max_seqs = max_seqs,
                 .max_context = max_context,
@@ -691,22 +685,16 @@ struct Engine::Impl {
     void step();
 
     // spec_controller.cpp
-    Status init_dflash_draft(const GgufModel& model, const DraftConfig& cfg);
-    Status init_dflash_model(int max_seqs);
     Status init_mtp_drafter(int cap, int decode_max_tok);
-    Status init_dflash_head();
     Status mtp_warm_up_prefill(const StepPlan& mp);
     Status mtp_warm_up_decode(const StepPlan& mp);
     Status mtp_after_prefill(engine_detail::Sequence& s, const StepPlan& plan, int64_t start, int n);
     void mtp_after_decode(engine_detail::Sequence& s);
     void spec_on_admit(engine_detail::Sequence& s, int cached_tokens);
     void spec_on_finish(engine_detail::Sequence& s);
-    // `drafts` and their candidate rows are already in the verify staging (draft_staging()).
-    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> drafts, double& out_ms);
+    // `window` (the drafts) and their candidate rows are already in the verify staging (draft_staging()).
+    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> window, double& out_ms);
     void spec_decode_single(engine_detail::Sequence& s);
-    // Injects one served target step's taps into the sequence's draft ring (rank 0).
-    Status dflash_after_step(engine_detail::Sequence& s, int64_t pos0, int n, int64_t first_row);
-    void release_dflash_slot(engine_detail::Sequence& s);
 
     // memory_planner.cpp
     struct PrefillChoice {

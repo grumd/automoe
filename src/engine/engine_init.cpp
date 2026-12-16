@@ -45,16 +45,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     }
     const DraftConfig* want_mtp = find_draft(o.drafts, "mtp");
     const DraftConfig* want_ngram = find_draft(o.drafts, "ngram");
-    const DraftConfig* want_dflash = find_draft(o.drafts, "dflash");
-    if (want_dflash && want_dflash->model == nullptr)
-        return make_error("--spec dflash needs --draft-model PATH");
-    for (const DraftConfig& d : o.drafts)
-        if (d.model != nullptr && &d != want_dflash)
-            return make_error("--draft-model is only valid with --spec dflash");
-    if (want_dflash && (want_mtp || want_ngram))
-        return make_error("--spec dflash cannot be combined with mtp or ngram");
-    if (want_dflash && want_dflash->n_max > 7)
-        return make_error("--spec-dflash-n-max {}: expected an integer in [1, 7]", want_dflash->n_max);
+    // The family's loader validates its own kinds; the engine's n-gram drafter has no weights.
+    if (want_ngram && want_ngram->model != nullptr)
+        return make_error("--draft-model is not valid with --spec ngram");
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
     const std::vector<int> devs = o.devices.empty() ? std::vector<int>{o.device} : o.devices;
     if (devs.empty() || devs.size() > 2)
@@ -180,20 +173,21 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.mtp_k = m.use_mtp ? want_mtp->n_max : 0;
     m.mtp_p_min = want_mtp ? want_mtp->p_min : 0.0f;
     m.ngram_k = m.use_ngram ? std::clamp(want_ngram->n_max, 1, kMaxNgramDraft) : 0;
-    if (spec && want_dflash)
-        AM_CHECK(m.init_dflash_draft(model, *want_dflash));
+    AM_TRY(m.drafts, DraftArbiter::create(std::move(loaded.drafters)));
+    if (m.use_ngram && m.drafts.block_verify())
+        return make_error("--spec ngram cannot be combined with a block drafter");
     m.verify_max_w = std::max({1, m.use_mtp ? m.mtp_k + 1 : 1, m.use_ngram ? m.ngram_k + 1 : 1,
-                               m.use_dflash ? m.dflash_k + 1 : 1});
+                               m.drafts.verify_width()});
     m.draft_policy = DraftPolicy(m.verify_max_w);
     // Speculation stats in cascade order: n-gram first, then the model drafters.
     for (auto [on, name, index] :
-         {std::tuple{m.use_ngram, "ngram", &m.stats_ngram}, std::tuple{m.use_mtp, "mtp", &m.stats_mtp},
-          std::tuple{m.use_dflash, "dflash", &m.stats_dflash}}) {
+         {std::tuple{m.use_ngram, "ngram", &m.stats_ngram}, std::tuple{m.use_mtp, "mtp", &m.stats_mtp}}) {
         if (!on)
             continue;
         *index = int(m.spec_stats.by_drafter.size());
         m.spec_stats.by_drafter.push_back({.name = name});
     }
+    m.drafts.add_stats(m.spec_stats);
     if (want_mtp && o.dump_dir.empty() && !m.r0().model->has_mtp())
         return make_error("--spec mtp: this checkpoint has no MTP block (nextn.* tensors)");
     plan.dense = m.r0().model->dense_bytes();
@@ -234,11 +228,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
         // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
         const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(sp.n_embd);
-        // The draft head's fixed rank 0 -> rank 1 broadcast slot holds one block of fp32 hidden rows; only rank 0
-        // runs the draft block.
-        const size_t broadcast_bytes =
-            m.use_dflash ? size_t(m.dflash_block_size) * size_t(sp.n_embd) * sizeof(float) : 0;
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, broadcast_bytes));
+        // The fixed rank 0 -> rank 1 broadcast slot a drafter sends its hidden rows through (none without one).
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, m.drafts.peer_broadcast_bytes()));
         m.tp.emplace(std::move(comm));
         if (split) {
             AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
@@ -276,8 +267,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         return make_error("Engine::create: failed to size MoeExecutor");
 
     // Decide expert placement (VRAM-resident vs. RAM-backed) and KV RAM tier before pinning ExpertStore.
-    if (m.use_dflash)
-        AM_CHECK(m.init_dflash_model(o.max_seqs));
+    // The drafters' fixed VRAM goes before the pool and the sequence-cap fit, so both see the cost.
+    AM_TRY(plan.drafters,
+           m.drafts.reserve_fixed({.max_seqs = o.max_seqs, .max_prefill_tokens = m.prefill_max_tokens}));
     constexpr int kKvTierCacheBlocks = 8192; // 32,768 tokens/layer in fixed VRAM block cache (also 640 MiB prefill stage)
     const int64_t left_after_dense = engine_budget - used();
     AM_TRY(const uint64_t avail_ram_before_experts_now, available_ram_bytes());
@@ -412,9 +404,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                           "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
                           mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
-    m.free_dflash_slots.resize(size_t(cap));
-    for (int i = 0; i < cap; ++i)
-        m.free_dflash_slots[size_t(i)] = cap - 1 - i; // pop_back hands out 0, 1, ...
     const int decode_max_tok = std::max(cap, m.verify_max_w);
     // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
     const int seq_slots = has_state ? (o.prefix_cache ? 2 : 1) : 0;
@@ -447,6 +436,16 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     }
     if (m.use_mtp)
         AM_CHECK(m.init_mtp_drafter(cap, decode_max_tok));
+    {
+        std::vector<gpu::Stream*> streams;
+        for (Rank& rk : m.ranks)
+            streams.push_back(&*rk.stream);
+        AM_CHECK(m.drafts.bind({.streams = streams,
+                                .tp = m.tp ? &*m.tp : nullptr,
+                                .max_seqs = cap,
+                                .max_step_tokens = decode_max_tok,
+                                .shared_rounds = m.use_mtp || m.use_ngram}));
+    }
     m.running.reserve(size_t(cap));
     m.step_batch.reserve(size_t(cap));
     m.step_tokens.reserve(size_t(decode_max_tok));
@@ -849,8 +848,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                 AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
         }
     }
-    if (m.use_dflash)
-        AM_CHECK(m.init_dflash_head());
 
     // One line per rank: store, cache bound at the target context, residency, pool and why, cores.
     for (size_t r = 0; r < m.ranks.size() && has_moe; ++r) {
@@ -999,7 +996,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     plan.cache_mapped = has_moe ? m.r0().moe->mapped_cache_bytes() : 0;
     const int64_t used_final = used();
     plan.unaccounted =
-        used_final - int64_t(plan.dense + plan.dflash + plan.elastic_pool + plan.workspace + plan.graphs);
+        used_final - int64_t(plan.dense + plan.drafters + plan.elastic_pool + plan.workspace + plan.graphs);
     plan.left = engine_budget - used_final;
     m.record_snapshot();
 
@@ -1013,9 +1010,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                  m.has_cpu_pools() ? "plain + CPU-split" : "plain");
     else
         log_info("engine: decode eager ({})", o.decode_graphs ? "dump syncs in-step" : "--debug graphs=off");
-    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, dflash {:.2f} GiB (rank 0), workspace {:.0f} "
+    log_info("memory plan: context {:.2f} GiB, dense {:.2f} GiB/GPU, drafters {:.2f} GiB (rank 0), workspace {:.0f} "
              "MiB, graphs {:.0f} MiB",
-             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), gib(int64_t(plan.dflash)),
+             gib(int64_t(plan.context)), gib(int64_t(plan.dense)), gib(int64_t(plan.drafters)),
              mib(int64_t(plan.workspace)), mib(int64_t(plan.graphs)));
     if (plan.vision > 0)
         log_info("memory plan: vision headroom {:.0f} MiB for image embedding buffers", mib(int64_t(plan.vision)));
@@ -1045,8 +1042,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         log_info("speculative decoding: MTP {}, n-gram {}, dflash {}, W={}, scratch {:.0f} MiB/GPU",
                  m.use_mtp ? std::format("on (k={})", m.mtp_k) : std::string("off"),
                  m.use_ngram ? std::format("on (k={})", m.ngram_k) : std::string("off"),
-                 m.use_dflash ? std::format("on (k={}, p_min={:.2f}, rank 0)", m.dflash_k, m.dflash_p_min)
-                              : std::string("off"),
+                 m.drafts.find("dflash") ? std::format("on ({})", m.drafts.find("dflash")->config_text())
+                                         : std::string("off"),
                  m.verify_max_w, mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");

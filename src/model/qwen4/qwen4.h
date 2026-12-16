@@ -30,7 +30,7 @@ public:
     const ModelSpec& spec() const override;
     const Qwen4Config& config() const;
     const Qwen4Weights& weights() const;
-    int n_layers() const override;
+    int n_layers() const;
     bool has_mtp() const override;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const override;       // this rank's text arena plus vision projector, padding included
@@ -51,12 +51,12 @@ public:
     // DFlash2 target services. enable_dflash_taps allocates the tap scratch on rank 0 only; call
     // it before reserve() (the scratch is part of dflash_bytes(), which the memory plan counts). Each step writes the
     // fp32 hc-stream mean entering every tapped block for its retained rows, immediately before the block's PLE.
-    Status enable_dflash_taps(std::span<const int32_t> layers, int window) override;
+    Status enable_dflash_taps(std::span<const int32_t> layers, int window);
     // [window][layers.size()][n_embd] fp32, rank 0 only; null on rank 1. A step of T tokens packs its last
     // n = min(T, window) rows at rows [0, n): feed them with after_step(pos0 = step_start + T - n, n, first_row = 0).
     // Rows past n are stale and must never be injected.
-    const float* dflash_taps() const override;
-    size_t dflash_bytes() const override; // this rank's tap scratch (0 on rank 1), counted in the dense memory plan
+    const float* dflash_taps() const;
+    size_t dflash_bytes() const; // this rank's tap scratch (0 on rank 1), counted in the dense memory plan
     // Full token-embedding table (never TP-sharded): out[t] = token_embd[ids_dev[t]], fp32 [n_tokens, n_embd].
     void embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaStream_t stream) const;
     // The shared LM head on an arbitrary hidden [n_tokens, n_embd], raw logits before logit_scale or a softcap. Reuses
