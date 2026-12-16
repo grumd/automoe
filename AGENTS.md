@@ -10,7 +10,8 @@
 - **No hardware constants in `src/`.** Measure or query hardware properties at startup/runtime (PCIe, GPU count/P2P, VRAM, cores/SMT, CPU ISA, RAM bandwidth). CPU kernels dispatch on ISA at runtime.
 - **One implementation per concern.** Delete replaced paths; no legacy fallbacks or compat shims.
 - **Enforced module layering.** A module links only modules above it (`cmake/module.cmake`):
-  `base -> gguf -> gpu -> kernels -> runtime -> model -> engine -> text -> server -> app`
+  `base -> gguf -> gpu -> kernels -> runtime -> kernels_arch -> model -> engine -> text -> server -> model_<family> -> app`
+  (Family targets such as `model_qwen4` are linked only by `app`; `boundary_lint` enforces include boundaries.)
   (`gpu` is the only module calling CUDA runtime/driver APIs, except `<<<>>>` launches and startup `cudaFuncSetAttribute` in `kernels`.)
 - **Living docs only.** Update `ARCHITECTURE.md` in place when module boundaries or interfaces change. Do not create decision records, changelogs, or per-task status logs.
 
