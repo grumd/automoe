@@ -6,7 +6,8 @@
 // reference is its dequant+cuBLAS fallback.
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
     X(Q8_0)                                                                                                            \
-    X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M)
+    X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_1) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S)   \
+        X(IQ1_M)
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
@@ -14,13 +15,13 @@
 // and are not in this list; expert banks of those types take the routed float matmul in matmul_ids.
 #define AM_GPU_QUANT_TYPES(X) AM_GPU_MMQ_TYPES(X)
 
-// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0, the IQ1 types, IQ3_XXS and the IQ2 types have no
+// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0, Q5_1, the IQ1 types, IQ3_XXS and the IQ2 types have no
 // few-row kernel in llama.cpp (ggml_cuda_mmq_few_min_ncols returns 0), so their verify-width matmuls take MMQ; the
 // list keeps the few-row dispatch switches from instantiating a kernel that does not exist.
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
-// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0, Q5_1) has nothing else.
+// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0) has nothing else.
 #define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(Q4_K) X(IQ4_NL) X(BF16) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this

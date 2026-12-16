@@ -105,6 +105,58 @@ vec_dot_q4_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ b
     return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
 }
 
+#define VDR_Q5_1_Q8_1_MMVQ 2
+
+template <int vdr>
+static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(const int* vl, const int* vh, const int* u,
+                                                               const half2& dm5, const half2& ds8) {
+    int sumi = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        int vi0 = (vl[i] >> 0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
+        vi0 |= (vh[i] << 4) & 0x00000010;    // 0 ->  4
+        vi0 |= (vh[i] << 11) & 0x00001000;   // 1 -> 12
+        vi0 |= (vh[i] << 18) & 0x00100000;   // 2 -> 20
+        vi0 |= (vh[i] << 25) & 0x10000000;   // 3 -> 28
+        sumi = ggml_cuda_dp4a(vi0, u[2 * i + 0], sumi);
+
+        int vi1 = (vl[i] >> 4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
+        vi1 |= (vh[i] >> 12) & 0x00000010;   // 16 ->  4
+        vi1 |= (vh[i] >> 5) & 0x00001000;    // 17 -> 12
+        vi1 |= (vh[i] << 2) & 0x00100000;    // 18 -> 20
+        vi1 |= (vh[i] << 9) & 0x10000000;    // 19 -> 28
+        sumi = ggml_cuda_dp4a(vi1, u[2 * i + 1], sumi);
+    }
+
+    // ggml's FAST_FP16_AVAILABLE branch (every SM 7.5+ device): the two scale products in half precision.
+    const float2 tmp = __half22float2(__hmul2(dm5, ds8));
+    const float d5d8 = tmp.x;
+    const float m5s8 = tmp.y;
+
+    // scale second part of sum by QI5_1 / vdr to compensate for multiple threads adding it
+    return sumi * d5d8 + m5s8 / (QI5_1 / vdr);
+}
+
+static __device__ __forceinline__ float
+vec_dot_q5_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_q5_1* bq5_1 = (const block_q5_1*)vbq + kbx;
+
+    int vl[VDR_Q5_1_Q8_1_MMVQ];
+    int vh[VDR_Q5_1_Q8_1_MMVQ];
+    int u[2 * VDR_Q5_1_Q8_1_MMVQ];
+
+#pragma unroll
+    for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
+        vl[i] = get_int_b4(bq5_1->qs, iqs + i);
+        vh[i] = get_int_b4(bq5_1->qh, 0) >> (4 * (iqs + i));
+        u[2 * i + 0] = get_int_b4(bq8_1->qs, iqs + i);
+        u[2 * i + 1] = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
+    }
+
+    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+}
+
 #define VDR_Q4_K_Q8_1_MMVQ 2
 #define VDR_Q4_K_Q8_1_MMQ 8
 

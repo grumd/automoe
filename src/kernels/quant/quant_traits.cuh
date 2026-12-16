@@ -523,11 +523,29 @@ struct QuantTraits<QuantType::Q5_0> {
     }
 };
 
+// qh bit j is the fifth bit of value j (low values j < 16, high values 16 + j), as in Q5_0. Matmuls: mmvq and MMQ;
+// llama.cpp has no few-row kernel for it, so verify widths take mmvq or MMQ.
 template <>
 struct QuantTraits<QuantType::Q5_1> {
     using block = block_q5_1;
     static constexpr int qk = QK5_1;
+    static constexpr int qi = QI5_1;
+    static constexpr int vdr_mmvq = VDR_Q5_1_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
     static constexpr int qr = QR5_1;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q5_1_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q5_1<QuantType::Q5_1, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q5_1, J, fallback>(x, y, sum, k00);
+    }
 
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
         const block_q5_1* x = (const block_q5_1*)vx;

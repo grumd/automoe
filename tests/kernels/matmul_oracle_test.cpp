@@ -362,12 +362,14 @@ struct TailCase {
     QuantType type;
     Shape shape;
 };
-constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}},
-                                   {QuantType::Q8_0, {2112, 2816}},
-                                   {QuantType::Q4_0, {704, 1024}},
-                                   {QuantType::Q4_K, {2816, 2112}}};
-constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}}, {QuantType::Q4_K, {2816, 512}}};
-constexpr int64_t kTailTokens[] = {1, 2, 3, 8, 9, 16, 17, 32, 64, 512, 2048};
+constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}}, {QuantType::Q8_0, {2112, 2816}},
+                                   {QuantType::Q4_0, {704, 1024}},  {QuantType::Q4_K, {2816, 2112}},
+                                   {QuantType::Q5_1, {704, 2816}},  {QuantType::Q5_1, {2816, 704}}};
+constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}},
+                                   {QuantType::Q4_K, {2816, 512}},
+                                   {QuantType::Q5_1, {704, 2816}},
+                                   {QuantType::Q5_1, {2816, 704}}};
+constexpr int64_t kTailTokens[] = {1, 2, 3, 4, 8, 9, 16, 17, 32, 64, 512, 2048, 4096};
 constexpr uint64_t kPoisonBytes = 512;
 
 // One device buffer of 0xff with `bytes` of `src` copied to `offset`, followed by tail zero bytes.

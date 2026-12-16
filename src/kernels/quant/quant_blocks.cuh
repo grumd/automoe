@@ -55,6 +55,7 @@ namespace am::kernels {
 #define QR5_0 2
 #define QK5_1 32
 #define QR5_1 2
+#define QI5_1 (QK5_1 / (4 * QR5_1))
 
 struct block_q8_0 {
     half d;
@@ -165,7 +166,7 @@ union iq1m_scale_t {
 };
 
 
-// Gathered only (PLE table): 5-bit quants, the fifth bit in qh.
+// 5-bit quants, the fifth bit in qh: Q5_0 is gathered only (PLE table), Q5_1 (with a min) also has matmuls.
 struct block_q5_0 {
     half d;
     uint8_t qh[4];
