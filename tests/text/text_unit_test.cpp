@@ -2,7 +2,7 @@
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
-#include "text/qwen_output.h"
+#include "text/families/qwen/qwen_output.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 

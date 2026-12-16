@@ -2,6 +2,8 @@
 
 #include "text/output_parser.h"
 
+#include <memory>
+
 #include <nlohmann/json.hpp>
 #include <string_view>
 
@@ -20,5 +22,7 @@ ParsedMessage parse_qwen_output(std::string_view generated, bool reasoning_open,
 // Special tokens whose text the parser reads (<think>, <tool_call>, ...). llama-server renders only these specials
 // into the generated text, so the server drops the text of every other special token.
 bool is_qwen_output_tag(std::string_view special_text);
+
+std::unique_ptr<OutputParser> make_qwen_output_parser();
 
 } // namespace am

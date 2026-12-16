@@ -2,7 +2,6 @@
 
 #include "base/cpu.h"
 #include "base/host_memory.h"
-#include "model/model_factory.h"
 
 #include <algorithm>
 #include <format>
@@ -15,7 +14,8 @@ namespace am {
 
 using namespace engine_detail;
 
-Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& options, const GgufModel* dflash_gguf) {
+Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options,
+                              const GgufModel* dflash_gguf) {
     const EngineOptions& o = options;
     if (o.max_seqs < 1 || o.max_chunk < 1 || o.concurrent_max_chunk < 1 || o.max_context < 0 || o.kv_step_tokens < 1 ||
         o.max_context > std::numeric_limits<int>::max() - kPageTokens || o.older_snapshot_spacing < 0)
@@ -125,9 +125,13 @@ Result<Engine> Engine::create(const GgufModel& model, const EngineOptions& optio
     const CpuInfo cpu = detect_cpu();
     uint64_t ram_left = ram_budget;
     plan.ram_pinned = 0;
-    const ModelLoadOptions load_opts{.load_mtp = spec && want_mtp, .page_tokens = kPageTokens, .kv_type = o.kv_type};
     for (size_t r = 0; r < devs.size(); ++r) {
-        AM_TRY(std::unique_ptr<Model> loaded, load_model(model, devs[r], int(r), tp_size, load_opts));
+        AM_TRY(std::unique_ptr<Model> loaded, loader.load(model, LoadRequest{.device = devs[r],
+                                                                                 .tp_rank = int(r),
+                                                                                 .tp_size = tp_size,
+                                                                                 .load_mtp = spec && want_mtp,
+                                                                                 .page_tokens = kPageTokens,
+                                                                                 .kv_type = o.kv_type}));
         m.ranks[r].model = std::move(loaded);
         const auto& moe_layers = m.ranks[r].model->spec().moe_layers;
         if (!moe_layers.empty()) {

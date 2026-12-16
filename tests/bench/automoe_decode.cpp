@@ -19,6 +19,7 @@
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
 #include "model/qwen4/qwen4.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "runtime/moe.h"
 #include "runtime/kv_pool.h"
 #include "runtime/row_store.h"
@@ -59,7 +60,7 @@ double median(std::vector<double> v) {
 
 // The request through Engine: one greedy request with no stop tokens, timed as its tokens reach this thread.
 int run_engine(const am::GgufModel& gguf, int device, const std::vector<int32_t>& prompt, int n_gen, int depth) {
-    am::Engine engine = must(am::Engine::create(gguf, {.device = device, .keep_free_ram_bytes = uint64_t(2048) << 20}),
+    am::Engine engine = must(am::Engine::create(gguf, am::qwen4_loader(), {.device = device, .keep_free_ram_bytes = uint64_t(2048) << 20}),
                              "Engine::create");
     const am::MemoryPlan plan = engine.memory_plan();
     std::thread runner([&] { engine.run(); });

@@ -1,7 +1,7 @@
 // The output format and its edge cases follow llama.cpp common/parsers/qwen3-coder.cpp and the mapper in
 // common/chat-peg-parser.cpp, commit c59af87cb, https://github.com/ggml-org/llama.cpp, MIT licence, Copyright (c)
 // 2023-2026 The ggml authors. Rewritten as a hand-written parser for this one format (no PEG framework).
-#include "text/qwen_output.h"
+#include "text/families/qwen/qwen_output.h"
 
 #include <algorithm>
 #include <array>
@@ -611,6 +611,30 @@ ParsedMessage parse_qwen_output(std::string_view generated, bool reasoning_open,
 bool is_qwen_output_tag(std::string_view special_text) {
     return special_text == "<think>" || special_text == "</think>" || special_text == "<tool_call>" ||
            special_text == "</tool_call>";
+}
+
+namespace {
+
+class QwenOutputParser final : public OutputParser {
+public:
+    ParsedOutput parse(std::string_view generated, bool reasoning_open, const nlohmann::ordered_json& tools,
+                       bool complete) const override {
+        return parse_qwen_output(generated, reasoning_open, tools, complete);
+    }
+
+    bool has_reasoning() const override { return true; }
+
+    bool reasoning_open_from_prompt(std::string_view prompt_text) const override {
+        return prompt_text.ends_with("<think>");
+    }
+
+    bool is_output_tag(std::string_view special_text) const override { return is_qwen_output_tag(special_text); }
+};
+
+} // namespace
+
+std::unique_ptr<OutputParser> make_qwen_output_parser() {
+    return std::make_unique<QwenOutputParser>();
 }
 
 } // namespace am

@@ -3,6 +3,7 @@
 #include "../support/reference_model.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"
@@ -128,7 +129,7 @@ TEST_CASE("the server on UD-Q4_K_XL answers the chat API") {
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     // Disable online auto-tuning so non-streaming and streaming greedy runs execute on the same backend.
     am::Engine engine = must(
-        am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = kCap, .autotune = false}));
+        am::Engine::create(model, am::qwen4_loader(), {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = kCap, .autotune = false}));
     REQUIRE(engine.memory_plan().max_seqs == kCap);
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,

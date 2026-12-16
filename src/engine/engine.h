@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "kernels/sampler.h"
+#include "model/loader.h"
 #include "model/model.h"
 #include "model/vision_image.h"
 
@@ -186,7 +187,8 @@ public:
     // and logs it. Fails on anything the plan can't fit, naming the reserve when a budget is the cause.
     // `model` must outlive the Engine; its PLE companion file, if any, is read through a RowStore. `draft` is the
     // DFlash2 draft model, required with options.spec_dflash and rejected otherwise; it must outlive the Engine too.
-    static Result<Engine> create(const GgufModel& model, const EngineOptions& options, const GgufModel* draft = nullptr);
+    static Result<Engine> create(const GgufModel& model, const ModelLoader& loader, const EngineOptions& options,
+                                 const GgufModel* draft = nullptr);
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
     // Finishes every request still queued or running with Error. Stop and join the run() thread first.

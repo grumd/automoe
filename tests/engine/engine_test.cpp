@@ -13,6 +13,7 @@
 #include "kernels/kernels.h"
 #include "kernels/sampler.h"
 #include "model/qwen4/qwen4.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "runtime/moe.h"
 #include "runtime/kv_pool.h"
 #include "runtime/row_store.h"
@@ -96,7 +97,7 @@ struct TinyFixture {
     }
     am::Engine create(am::EngineOptions o) {
         o.probe_min_h2d_s = 0.0;
-        return must(am::Engine::create(*model, o));
+        return must(am::Engine::create(*model, am::qwen4_loader(), o));
     }
 };
 
@@ -469,7 +470,7 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
         const uint64_t floor = plan.cache_floor;
         Running r(fx.create({.cache_bytes = floor}));
         CHECK(r.engine.memory_plan().cache == floor);
-        const auto e = am::Engine::create(*fx.model, {.cache_bytes = floor - 1});
+        const auto e = am::Engine::create(*fx.model, am::qwen4_loader(), {.cache_bytes = floor - 1});
         REQUIRE(!e);
         CHECK(e.error().message.find("--debug cache-mib") != std::string::npos);
     }
@@ -482,7 +483,7 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
     const uint64_t short_budget = uint64_t(fixed) + plan.cache_floor - (uint64_t(1) << 20);
     for (const uint64_t keep_free : {total - short_budget, total - (uint64_t(1) << 20), total}) {
         CAPTURE(keep_free);
-        const auto r = am::Engine::create(*fx.model, {.keep_free_vram_bytes = keep_free, .decode_graphs = false});
+        const auto r = am::Engine::create(*fx.model, am::qwen4_loader(), {.keep_free_vram_bytes = keep_free, .decode_graphs = false});
         REQUIRE(!r);
         CHECK(r.error().message.find("--keep-free-vram-mib") != std::string::npos);
     }
@@ -493,12 +494,12 @@ TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay acros
 
     SUBCASE("--max-context validation at startup") {
         // Too small (< one page of 64 tokens).
-        const auto small = am::Engine::create(*fx.model, {.max_context = 32});
+        const auto small = am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 32});
         REQUIRE(!small);
         CHECK(small.error().message.find("--max-context") != std::string::npos);
 
         // Larger than model context_length (4096).
-        const auto big = am::Engine::create(*fx.model, {.max_context = 8192});
+        const auto big = am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 8192});
         REQUIRE(!big);
         CHECK(big.error().message.find("--max-context") != std::string::npos);
 
@@ -1153,7 +1154,7 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
     kv_tier_opt.kv_ram_offload = am::KvRamOffload::On;
 
     const auto run_with = [&](const am::EngineOptions& opt) {
-        auto eng = am::Engine::create(*fx.model, opt);
+        auto eng = am::Engine::create(*fx.model, am::qwen4_loader(), opt);
         REQUIRE(eng.ok());
         std::thread th([&] { eng.value().run(); });
         auto ch1 = eng.value().submit(greedy(prompt, 32));
@@ -1304,7 +1305,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
     dflash_opt.spec_dflash_p_min = 0.0f; // exercise every proposal; the tiny draft is random, not the real one
 
     const auto run_with = [&](const am::EngineOptions& opt, const am::GgufModel* draft, bool expect_ok = true) {
-        auto eng = am::Engine::create(target, opt, draft);
+        auto eng = am::Engine::create(target, am::qwen4_loader(), opt, draft);
         if (expect_ok)
             REQUIRE_MESSAGE(eng.ok(), eng.error().message);
         else
@@ -1328,12 +1329,12 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
 
     // Misuse fails at startup, before any allocation.
     {
-        const auto eng = am::Engine::create(target, dflash_opt, nullptr);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, nullptr);
         REQUIRE(!eng);
         CHECK(eng.error().message.find("needs --draft-model") != std::string::npos);
     }
     {
-        const auto eng = am::Engine::create(target, base_opt, &dflash);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), base_opt, &dflash);
         REQUIRE(!eng);
         CHECK(eng.error().message.find("only valid with --spec dflash") != std::string::npos);
     }
@@ -1343,7 +1344,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
         const std::string path = bad.write(dir, "dflash_bad_layer.gguf");
         const std::vector<std::string> paths{path};
         am::GgufModel bad_model = must(am::GgufModel::open(paths));
-        const auto eng = am::Engine::create(target, dflash_opt, &bad_model);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, &bad_model);
         REQUIRE(!eng);
         CHECK(eng.error().message.find("outside the target's") != std::string::npos);
     }
@@ -1356,7 +1357,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
         const std::string path = bad.write(dir, "dflash_bad_vocab.gguf");
         const std::vector<std::string> paths{path};
         am::GgufModel bad_model = must(am::GgufModel::open(paths));
-        const auto eng = am::Engine::create(target, dflash_opt, &bad_model);
+        const auto eng = am::Engine::create(target, am::qwen4_loader(), dflash_opt, &bad_model);
         REQUIRE(!eng);
         CHECK(eng.error().message.find("tokenizer differs") != std::string::npos);
     }
@@ -1370,7 +1371,7 @@ TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
                           .autotune = false,
                           .probe_min_h2d_s = 0.0,
                           .spec_mtp = true};
-    const auto eng = am::Engine::create(*fx.model, opt);
+    const auto eng = am::Engine::create(*fx.model, am::qwen4_loader(), opt);
     REQUIRE(!eng);
     CHECK(eng.error().message.find("no MTP") != std::string::npos);
 }

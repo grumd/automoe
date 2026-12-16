@@ -3,6 +3,7 @@
 #include "../model/tiny_model.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
+#include "model/qwen4/qwen4_loader.h"
 
 #include <chrono>
 #include <doctest.h>
@@ -53,8 +54,8 @@ TEST_CASE("Engine TP=2: decode graphs, 1-GPU parity, and prefix cache") {
     am::EngineOptions opt2 = opt1;
     opt2.devices = {0, 1};
 
-    am::Engine eng1 = must(am::Engine::create(gguf, opt1));
-    am::Engine eng2 = must(am::Engine::create(gguf, opt2));
+    am::Engine eng1 = must(am::Engine::create(gguf, am::qwen4_loader(), opt1));
+    am::Engine eng2 = must(am::Engine::create(gguf, am::qwen4_loader(), opt2));
     std::thread t1([&] { eng1.run(); });
     std::thread t2([&] { eng2.run(); });
 
@@ -118,9 +119,9 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
     am::EngineOptions mtp2 = mtp1;
     mtp2.devices = {0, 1};
 
-    am::Engine eng_p2 = must(am::Engine::create(gguf, plain2));
-    am::Engine eng_m1 = must(am::Engine::create(gguf, mtp1));
-    am::Engine eng_m2 = must(am::Engine::create(gguf, mtp2));
+    am::Engine eng_p2 = must(am::Engine::create(gguf, am::qwen4_loader(), plain2));
+    am::Engine eng_m1 = must(am::Engine::create(gguf, am::qwen4_loader(), mtp1));
+    am::Engine eng_m2 = must(am::Engine::create(gguf, am::qwen4_loader(), mtp2));
     std::thread tp([&] { eng_p2.run(); });
     std::thread t1([&] { eng_m1.run(); });
     std::thread t2([&] { eng_m2.run(); });
@@ -161,7 +162,7 @@ TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybri
     // store does not fit in a one-layer-per-pool cache. Uncapped it is fully resident and gets no pool.
     const uint64_t floor = [&] {
         am::Engine probe = must(am::Engine::create(
-            gguf, {.device = 0, .max_seqs = 2, .max_context = 512, .max_chunk = 128, .autotune = false}));
+            gguf, am::qwen4_loader(), {.device = 0, .max_seqs = 2, .max_context = 512, .max_chunk = 128, .autotune = false}));
         return probe.memory_plan().cache_floor;
     }();
 
@@ -182,10 +183,10 @@ TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybri
     am::EngineOptions plain2 = plain1;
     plain2.devices = {0, 1};
 
-    am::Engine eng_h1 = must(am::Engine::create(gguf, base));
-    am::Engine eng_h2 = must(am::Engine::create(gguf, hybrid2));
-    am::Engine eng_p1 = must(am::Engine::create(gguf, plain1));
-    am::Engine eng_p2 = must(am::Engine::create(gguf, plain2));
+    am::Engine eng_h1 = must(am::Engine::create(gguf, am::qwen4_loader(), base));
+    am::Engine eng_h2 = must(am::Engine::create(gguf, am::qwen4_loader(), hybrid2));
+    am::Engine eng_p1 = must(am::Engine::create(gguf, am::qwen4_loader(), plain1));
+    am::Engine eng_p2 = must(am::Engine::create(gguf, am::qwen4_loader(), plain2));
     std::thread th1([&] { eng_h1.run(); });
     std::thread th2([&] { eng_h2.run(); });
     std::thread tp1([&] { eng_p1.run(); });
@@ -246,8 +247,8 @@ TEST_CASE("Engine TP=2: pipelined prefill with KV RAM offload matches unpipeline
     am::EngineOptions nopipe = base;
     nopipe.prefill_pipeline = false;
 
-    am::Engine eng_pipe = must(am::Engine::create(gguf, base));
-    am::Engine eng_nopipe = must(am::Engine::create(gguf, nopipe));
+    am::Engine eng_pipe = must(am::Engine::create(gguf, am::qwen4_loader(), base));
+    am::Engine eng_nopipe = must(am::Engine::create(gguf, am::qwen4_loader(), nopipe));
     std::thread t_pipe([&] { eng_pipe.run(); });
     std::thread t_nopipe([&] { eng_nopipe.run(); });
 

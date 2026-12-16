@@ -34,11 +34,10 @@ automoe_module(model SOURCES model/vision_image.cpp DEPS base gguf gpu kernels r
 # own warnings don't fail the build.
 target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 automoe_module(model_qwen4 SOURCES
-    model/model_factory.cpp
     model/qwen4/dflash_config.cpp model/qwen4/dflash_draft.cpp model/qwen4/dflash_weights.cpp
     model/qwen4/mtp_draft.cpp model/qwen4/ple_hash.cpp
     model/qwen4/qwen4.cpp model/qwen4/qwen4_buffers.cpp model/qwen4/qwen4_config.cpp
-    model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_prefill.cpp
+    model/qwen4/qwen4_layer.cpp model/qwen4/qwen4_load.cpp model/qwen4/qwen4_loader.cpp model/qwen4/qwen4_prefill.cpp
     model/qwen4/qwen4_weights.cpp
     model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
     model/qwen4/vision/vision_weights.cpp
@@ -49,7 +48,8 @@ automoe_module(engine
     engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model model_qwen4)
 automoe_module(text
-  SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/qwen_output.cpp text/tokenizer.cpp
+  SOURCES text/chat_template.cpp text/output_parser.cpp text/pre_tokenizer.cpp text/tokenizer.cpp
+    text/families/registry.cpp text/families/qwen/qwen_output.cpp text/families/qwen/qwen_pre_tokenizer.cpp
     text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.
@@ -74,7 +74,7 @@ target_link_libraries(automoe_server PRIVATE automoe_json_schema_validator)
 find_package(Threads REQUIRED)
 target_link_libraries(automoe_server PUBLIC Threads::Threads)
 
-add_executable(automoe app/cli.cpp app/main.cpp)
+add_executable(automoe app/cli.cpp app/main.cpp app/registry.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(automoe PRIVATE automoe_server)
+target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4)

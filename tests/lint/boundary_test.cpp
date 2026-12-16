@@ -29,7 +29,9 @@ const fs::path kAllowlist = kRoot / "tests/lint/boundary_allowlist.txt";
 const std::set<std::string> kGeneric = {"base", "gguf", "gpu", "kernels", "runtime", "engine", "text", "server", "app"};
 
 // Files that still break an include rule. The migration removes them; these lists only shrink.
-const std::set<std::string> kFamilyIncludeExceptions = {"engine/spec_controller.cpp", "model/model_factory.cpp"};
+const std::set<std::string> kFamilyIncludeExceptions = {"engine/spec_controller.cpp"};
+// The app registry is the one generic file that lists model families, so it includes their loaders by design.
+const std::set<std::string> kFamilyRegistry = {"app/registry.cpp"};
 const std::set<std::string> kArchIncludeExceptions = {};
 
 struct SourceFile {
@@ -76,8 +78,12 @@ std::string family_of(const std::string& rel) {
     return slash == std::string::npos ? std::string() : rel.substr(6, slash - 6);
 }
 
-// Generic code: the generic modules minus kernels/arch, plus the model API (src/model/ outside any family).
+// Generic code: the generic modules minus kernels/arch, the registries and text/families/, plus the model API
+// (src/model/ outside any family).
 bool is_generic(const SourceFile& f) {
+    // The registries list families by name, and text/families/ is family code.
+    if (kFamilyRegistry.contains(f.rel) || f.rel.starts_with("text/families/"))
+        return false;
     if (f.module == "model")
         return family_of(f.rel).empty();
     return kGeneric.contains(f.module) && !f.rel.starts_with("kernels/arch/");
@@ -146,7 +152,8 @@ TEST_CASE("family-private headers are included only inside their family") {
     for (const SourceFile& f : scan_src()) {
         for (const std::string& inc : includes_of(f.text)) {
             const std::string fam = family_of(inc);
-            if (fam.empty() || !fs::is_directory(kRoot / "src/model" / fam) || kFamilyIncludeExceptions.contains(f.rel))
+            if (fam.empty() || !fs::is_directory(kRoot / "src/model" / fam) ||
+                kFamilyIncludeExceptions.contains(f.rel) || kFamilyRegistry.contains(f.rel))
                 continue;
             INFO(f.rel << " includes " << inc);
             CHECK(family_of(f.rel) == fam);

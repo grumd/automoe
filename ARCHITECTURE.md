@@ -27,12 +27,12 @@ Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above 
 | `kernels` | Generic GPU & CPU compute ops (`quant/` with `quant_blocks.cuh`/`quant_codebooks.cuh`/`quant_traits.cuh`, `float/`, `cpu/` runtime ISA dispatch, `norm`, `rope` (text and M-RoPE), `sampler`/`sampler_spec`, `router`, `moe_combine`, `p2p`, `commit_rows` (`select_commit_rows`: accepted verify entry -> committed slot), `kv_tier` (KV RAM tier block cache over pinned host K/V)). Never includes `kernels/arch/` |
 | `runtime` | Strictly model-agnostic execution services (cannot link `kernels_arch`): `HostTier` (pinned host RAM slabs), spec-driven paged `KvPool` (optional indexer slabs), opaque region-based `StateSlots` + `VerifyScratch`, generic disk `RowStore`, `ExpertStore` + `MoeExecutor` (`moe_planner`, `moe_cache`, `moe_stream`, `moe_executor`), `Tuner`, P2P transport |
 | `kernels_arch` | Model-architecture kernels under `kernels/arch/` (`qsa`, `gdn`, `hc`, `ple`, `dflash`, `vision`) in their own target, linkable only by model families and the tests/tools that drive them directly. `arch_init()` (`arch/arch.h`) does their one-time setup; the family calls it from its loader on the device it loads on |
-| `model` | The family-neutral model API: `Model`, `ModelSpec`, `VisionEncoder`, image decoding |
-| `model_qwen4` | The Qwen4 family (`model/qwen4/`: MoE & dense FFN, PLE `RowStore` ownership, `MtpDraft`, `DflashDraft`, `qwen4/vision/`) and, for now, the `load_model()` factory (`model/model_factory.cpp`) |
-| `engine` | Model-agnostic orchestration split into `engine.cpp` (facade/loop), `engine_init.cpp` (budgeting & startup), `memory_planner.cpp` (elastic VRAM policy), `sequence_manager.cpp` (admission & radix `PrefixCache`), `step_runner.cpp` (prefill/decode plans, CUDA graphs, sampling), `spec_controller.cpp` (generic draft verify/commit) |
-| `text` | BPE `Tokenizer`, `PreTokenizer` registry, Jinja `ChatTemplate`, `OutputParser` interface (`QwenOutputParser` selected by architecture), and `TextPipeline` bundle |
+| `model` | The family-neutral model API: `Model`, `ModelSpec`, `ModelLoader` / `LoadRequest` (`loader.h`), `VisionEncoder`, image decoding |
+| `model_qwen4` | The Qwen4 family (`model/qwen4/`: MoE & dense FFN, PLE `RowStore` ownership, `MtpDraft`, `DflashDraft`, `qwen4/vision/`) and its `ModelLoader` (`qwen4_loader()` in `qwen4_loader.h`) |
+| `engine` | Model-agnostic orchestration split into `engine.cpp` (facade/loop), `engine_init.cpp` (budgeting & startup), `memory_planner.cpp` (elastic VRAM policy), `sequence_manager.cpp` (admission & radix `PrefixCache`), `step_runner.cpp` (prefill/decode plans, CUDA graphs, sampling), `spec_controller.cpp` (generic draft verify/commit). `Engine::create` takes the `ModelLoader` to load each rank's shard with; it still links `model_qwen4` only for the Qwen4 drafters in `spec_controller.cpp` |
+| `text` | BPE `Tokenizer`, `PreTokenizer`, Jinja `ChatTemplate`, `OutputParser` interface, and `TextPipeline` bundle. Family text behaviour (pre-tokenizer split, extra end-of-generation token texts, output parser) lives in `text/families/<family>/` and is listed only in `text/families/registry.cpp`; the generic files resolve through it |
 | `server` | OpenAI-compatible HTTP + SSE endpoints driven by `Engine` + `TextPipeline` |
-| `app` | Grouped CLI configuration (`cli.cpp`) and startup wiring (`main.cpp`) |
+| `app` | Grouped CLI configuration (`cli.cpp`), the model family registry (`registry.cpp`: `find_model_loader` matches `general.architecture` against each family's loader; the one generic file that includes family headers), and startup wiring (`main.cpp`) |
 
 ## 3. Core Invariants
 
@@ -56,7 +56,7 @@ Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above 
 
 Adding a new model family or quantization format touches only well-defined seams:
 
-- **Model (`src/model/`):** implement `Model` (reporting `ModelSpec` with `KvGeometry`, opaque `StateLayout` regions, optional `moe_layers`, and `SamplingDefaults`) and register it in `model_factory.cpp`. Dense models leave `moe_layers` empty and `Engine` skips all MoE services automatically.
+- **Model (`src/model/`):** implement `Model` (reporting `ModelSpec` with `KvGeometry`, opaque `StateLayout` regions, optional `moe_layers`, and `SamplingDefaults`) provide a `ModelLoader` for its `general.architecture`, and add it to the list in `app/registry.cpp`. Dense models leave `moe_layers` empty and `Engine` skips all MoE services automatically.
 - **Architecture Kernels (`src/kernels/arch/`):** place model-specific CUDA kernels here (target `kernels_arch`) rather than in generic `src/kernels/`; generic layers must not include or link them.
 - **Quantization (`src/gguf/quant.h`, `src/kernels/quant/`):** `AM_QUANT_TYPES` is the single source of truth for block geometry; `quant_blocks.cuh` and `quant_traits.cuh` enforce compile-time `static_assert`s verifying every block struct size and every `AM_GPU_*_TYPES` dispatch entry has a matching `QuantTraits` specialization.
-- **Text & Server (`src/text/`):** register model-specific pre-tokenizers in `pre_tokenizer.cpp` and reasoning/tool-call parsers via `OutputParser`; `server` and `engine` remain completely model-agnostic.
+- **Text & Server (`src/text/`):** add a `text/families/<family>/` directory (pre-tokenizer split, end-of-generation token texts, `OutputParser`) and one entry in `text/families/registry.cpp`; `server` and `engine` remain completely model-agnostic.

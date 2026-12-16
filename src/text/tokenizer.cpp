@@ -4,6 +4,7 @@
 // token-to-piece. Restructured; llama.cpp's per-model special cases are dropped.
 #include "text/tokenizer.h"
 
+#include "text/families/registry.h"
 #include "text/pre_tokenizer.h"
 #include "text/unicode.h"
 
@@ -199,9 +200,11 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
     if (kind != "gpt2")
         return make_error("tokenizer: unsupported tokenizer.ggml.model '{}' (supported: gpt2)", kind);
     AM_TRY(const std::string pre, model.str("tokenizer.ggml.pre"));
-    t.pre = find_pre_tokenizer(pre);
-    if (t.pre == nullptr)
-        return make_error("tokenizer: unsupported tokenizer.ggml.pre '{}' for gpt2 (supported: qwen4)", pre);
+    const TextFamily* family = find_text_family_by_pre(pre);
+    if (family == nullptr)
+        return make_error("tokenizer: unsupported tokenizer.ggml.pre '{}' for gpt2 (supported: {})", pre,
+                          supported_pre_tokenizer_names());
+    t.pre = &family->pre;
 
     AM_TRY(t.tokens, model.strs("tokenizer.ggml.tokens"));
     const size_t n = t.tokens.size();
@@ -268,16 +271,14 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
     if (t.add_bos && !t.bos)
         return make_error("tokenizer: add_bos_token is set but tokenizer.ggml.bos_token_id is missing");
 
-    // End of generation as llama.cpp's llama_vocab sets it for this family: EOS, EOT and EOM, the ChatML ends and
-    // the FIM pad, repo and file separator tokens.
+    // End of generation as llama.cpp's llama_vocab sets it: EOS, EOT and EOM plus the family's extra token texts.
     t.eog.push_back(t.eos);
     for (const char* key : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
         AM_TRY(const std::optional<int32_t> id, token_id(key));
         if (id)
             t.eog.push_back(*id);
     }
-    for (std::string_view text :
-         {"<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|fim_repo|>", "<|repo_name|>", "<|file_sep|>"})
+    for (std::string_view text : family->eog_texts)
         if (const int32_t id = t.find(text); id >= 0)
             t.eog.push_back(id);
     std::ranges::sort(t.eog);

@@ -41,7 +41,7 @@ public:
     virtual bool is_output_tag(std::string_view special_text) const = 0;
 };
 
-// Selects an OutputParser by model architecture (e.g. "qwen4exp" -> QwenOutputParser; unknown -> plain text parser).
+// Selects an OutputParser through the text family registry by model architecture; unknown -> plain text parser.
 std::unique_ptr<OutputParser> make_output_parser(std::string_view arch);
 
 } // namespace am

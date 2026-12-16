@@ -1,5 +1,6 @@
 // automoe: thin composition root — startup sequence, hardware report, and shutdown on SIGINT/SIGTERM.
 #include "app/cli.h"
+#include "app/registry.h"
 #include "base/cpu.h"
 #include "base/log.h"
 #include "base/time.h"
@@ -99,8 +100,13 @@ int run(int argc, char** argv) {
         draft_model.emplace(std::move(draft).value());
     }
 
+    am::Result<const am::ModelLoader*> loader = am::find_model_loader(model.value());
+    if (!loader) {
+        am::log_error("{}", loader.error().message);
+        return 1;
+    }
     am::Result<am::Engine> engine =
-        am::Engine::create(model.value(), cfg.engine, draft_model ? &*draft_model : nullptr);
+        am::Engine::create(model.value(), *loader.value(), cfg.engine, draft_model ? &*draft_model : nullptr);
     if (!engine) {
         am::log_error("{}", engine.error().message);
         return 1;

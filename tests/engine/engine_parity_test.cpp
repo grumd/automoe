@@ -10,6 +10,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/qwen4/qwen4.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "runtime/moe.h"
 #include "runtime/kv_pool.h"
 #include "runtime/row_store.h"
@@ -88,7 +89,7 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
     {
         // Disable online auto-tuning so graph and eager runs both stay on the GPU-only path for exact parity.
         am::Engine engine =
-            must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20, .autotune = false}));
+            must(am::Engine::create(model, am::qwen4_loader(), {.keep_free_ram_bytes = uint64_t(2048) << 20, .autotune = false}));
         const am::MemoryPlan& plan = engine.memory_plan();
         CHECK(plan.max_seqs == 8);
         CHECK(plan.left >= 0);
@@ -140,7 +141,7 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
     // Keep 1024 MiB free on the second engine in the same process: CUDA retains destroyed plain+split graph pools
     // (~464 MiB) from the first engine.
     {
-        am::Engine eager = must(am::Engine::create(model, {.keep_free_vram_bytes = uint64_t(1024) << 20,
+        am::Engine eager = must(am::Engine::create(model, am::qwen4_loader(), {.keep_free_vram_bytes = uint64_t(1024) << 20,
                                                            .keep_free_ram_bytes = uint64_t(2048) << 20,
                                                            .decode_graphs = false,
                                                            .autotune = false}));
@@ -191,7 +192,7 @@ TEST_CASE("engine on UD-Q4_K_XL: 5-turn agent-like sessions with the prefix cach
     constexpr int kReply = 96;
     // Keep 1024 MiB free: CUDA retains the destroyed graph pools of earlier engines in this process.
     const auto create = [&](bool cache, int max_chunk) {
-        return must(am::Engine::create(model, {.keep_free_vram_bytes = uint64_t(1024) << 20,
+        return must(am::Engine::create(model, am::qwen4_loader(), {.keep_free_vram_bytes = uint64_t(1024) << 20,
                                                .keep_free_ram_bytes = uint64_t(2048) << 20,
                                                .max_chunk = max_chunk,
                                                .autotune = false,

@@ -9,6 +9,7 @@
 #include "../support/test_env.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "model/vision_image.h"
 #include "server/api.h"
 #include "server/server.h"
@@ -276,7 +277,7 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     const fs::path logit_path = fs::temp_directory_path() / "automoe_vision_0069_logits.bin";
-    am::Engine engine = must(am::Engine::create(model, {.keep_free_ram_bytes = uint64_t(2048) << 20,
+    am::Engine engine = must(am::Engine::create(model, am::qwen4_loader(), {.keep_free_ram_bytes = uint64_t(2048) << 20,
                                                         .max_seqs = 2,
                                                         .logit_dump = logit_path.string(),
                                                         .autotune = false}));
@@ -611,7 +612,7 @@ TEST_CASE("the vision API answers one image on TP=2") {
     const Json body = image_body(source.string(), "What is in this image? Answer in one sentence.");
 
     am::Engine engine = must(am::Engine::create(
-        model, {.devices = {0, 1}, .keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = 1, .autotune = false}));
+        model, am::qwen4_loader(), {.devices = {0, 1}, .keep_free_ram_bytes = uint64_t(2048) << 20, .max_seqs = 1, .autotune = false}));
     REQUIRE(engine.has_vision());
     std::unique_ptr<am::Server> server = must(am::Server::bind(
         engine, tok, tmpl,
