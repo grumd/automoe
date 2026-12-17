@@ -102,11 +102,12 @@ void Gemma4::Impl::run_layer(const StepBuffers& b, int il, const ModelRuntime& r
     kernels::matmul(lw.out.view(), b.attn, b.blk, T, ws, stream);
     kernels::rms_norm(b.blk, lw.attn_post_norm.f32(), b.blk, T, E, 1, c.rms_eps, stream);
     dump("attn_post_norm", b.blk, {E, T, 1, 1});
-    kernels::add_inplace(b.residual, b.blk, T * E, stream);
+    // Residual add + the next norm in one pass: residual becomes attn_out and xn is the MLP's normed input.
+    kernels::rms_norm_add(b.residual, b.blk, lw.ffn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream,
+                          q8.out(b.q8_1_xn, E));
     dump("attn_out", b.residual, {E, T, 1, 1});
 
     // 2. The dense GeGLU MLP
-    kernels::rms_norm(b.residual, lw.ffn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream, q8.out(b.q8_1_xn, E));
     kernels::Q8_1Activations xq_ffn = q8.make(b.xn, b.q8_1_xn, b.q8_1_xn_bytes, E);
     kernels::matmul_pair(lw.ffn_gate.view(), lw.ffn_up.view(), xq_ffn, b.mlp_gate, b.mlp_up, T, ws, stream);
     kernels::glu(kernels::GluAct::GeluTanh, b.mlp_gate, b.mlp_up, b.mlp_up, T, c.dense_ffn, stream,
@@ -116,10 +117,10 @@ void Gemma4::Impl::run_layer(const StepBuffers& b, int il, const ModelRuntime& r
     kernels::rms_norm(b.mlp, lw.post_ffw_norm_1.f32(), b.mlp, T, E, 1, c.rms_eps, stream);
     dump("ffn_mlp", b.mlp, {E, T, 1, 1});
 
-    // 3. The routed experts. The router reads rms(attn_out) / sqrt(n_embd) * its input scale, not the experts' input.
-    kernels::rms_norm(b.residual, lw.pre_ffw_norm_2.f32(), b.xn, T, E, 1, c.rms_eps, stream);
-    kernels::rms_norm(b.residual, lw.router_scale.f32(), b.blk, T, E, 1, c.rms_eps,
-                      kernels::RmsNormEpilogue{.scale = 1.0f / std::sqrt(float(E))}, stream);
+    // 3. The routed experts. The router reads rms(attn_out) / sqrt(n_embd) * its input scale, not the experts' input;
+    // both norms share one pass over attn_out.
+    kernels::rms_norm_dual(b.residual, lw.pre_ffw_norm_2.f32(), b.xn, lw.router_scale.f32(), b.blk, T, E, 1,
+                           c.rms_eps, 1.0f / std::sqrt(float(E)), stream);
     kernels::matmul(lw.router.view(), b.blk, b.router_logits, T, ws, stream);
     dump("ffn_moe_logits", b.router_logits, {c.n_expert, T, 1, 1});
     // The per-expert output scale (ffn_down_exps.scale) is folded into the routing weights.
@@ -136,8 +137,7 @@ void Gemma4::Impl::run_layer(const StepBuffers& b, int il, const ModelRuntime& r
     dump("ffn_moe", b.moe, {E, T, 1, 1});
 
     // 4. Combine, post-norm, residual and the layer's output scale
-    kernels::add_inplace(b.mlp, b.moe, T * E, stream);
-    kernels::rms_norm(b.mlp, lw.post_ffw_norm.f32(), b.blk, T, E, 1, c.rms_eps, stream);
+    kernels::rms_norm_add(b.mlp, b.moe, lw.post_ffw_norm.f32(), b.blk, T, E, 1, c.rms_eps, stream);
     dump("ffn_post_norm", b.blk, {E, T, 1, 1});
     kernels::add_inplace(b.residual, b.blk, T * E, stream);
     if (lw.out_scale != 1.0f)

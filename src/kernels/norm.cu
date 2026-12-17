@@ -131,6 +131,171 @@ void launch_rms_norm(const float* x, const float* gamma, const float* gate, floa
     gpu::check_last_error("rms_norm");
 }
 
+template <int block_size, int vpt, bool do_vec, bool do_gamma>
+__global__ void k_rms_norm_add(float* __restrict__ residual, const float* __restrict__ add,
+                               const float* __restrict__ gamma, float* __restrict__ dst, int ncols, float eps,
+                               void* q8_1, int64_t q8_1_n_in) {
+    constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
+    __shared__ float smem[smem_n];
+    const int64_t row = blockIdx.x;
+    float* rr = residual + row * ncols;
+    const float* ar = add + row * ncols;
+    float* dr = dst + row * ncols;
+    const int n4 = ncols / 4;
+    const int tid = int(threadIdx.x);
+    if constexpr (do_vec) {
+        float4* rw4 = reinterpret_cast<float4*>(rr);
+        const float4* ar4 = reinterpret_cast<const float4*>(ar);
+        float4 xs[vpt];
+#pragma unroll
+        for (int k = 0; k < vpt; ++k) {
+            const int i = tid + k * block_size;
+            if (i < n4) {
+                const float4 x = rw4[i];
+                const float4 a = ar4[i];
+                xs[k] = make_float4(x.x + a.x, x.y + a.y, x.z + a.z, x.w + a.w);
+                rw4[i] = xs[k];
+            }
+        }
+        const float scale = rms_norm_scale_vec<block_size, vpt>(xs, ncols, eps, smem);
+        rms_norm_store_vec<block_size, vpt, do_gamma, false>(
+            xs, dr, ncols, scale, do_gamma ? gamma : nullptr, nullptr, 1.0f);
+    } else {
+        float tmp = 0.0f;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float v = rr[col] + ar[col];
+            rr[col] = v;
+            tmp += v * v;
+        }
+        tmp = block_reduce_sum<block_size>(tmp, smem);
+        const float scale = rsqrtf(tmp / float(ncols) + eps);
+        for (int col = tid; col < ncols; col += block_size) {
+            float r = scale * rr[col];
+            if constexpr (do_gamma)
+                r *= gamma[col];
+            dr[col] = r;
+        }
+    }
+    if (q8_1 != nullptr) {
+        __syncthreads();
+        q8_1_store_norm_row(dr, row, ncols, q8_1_n_in, q8_1, block_size / WARP_SIZE);
+    }
+}
+
+template <int block_size, int vpt, bool do_vec>
+__global__ void k_rms_norm_dual(const float* __restrict__ x, const float* __restrict__ gamma0,
+                                const float* __restrict__ gamma1, float* __restrict__ out0, float* __restrict__ out1,
+                                int ncols, float eps, float scale1, uint3 gamma_rows_fd) {
+    constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
+    __shared__ float smem[smem_n];
+    const int64_t row = blockIdx.x;
+    const uint32_t g_row = gamma_rows_fd.z == 1 ? 0 : fastmodulo(uint32_t(row), gamma_rows_fd);
+    const float* xr = x + row * ncols;
+    const float* g0 = gamma0 + int64_t(g_row) * ncols;
+    const float* g1 = gamma1 + int64_t(g_row) * ncols;
+    float* o0 = out0 + row * ncols;
+    float* o1 = out1 + row * ncols;
+    const int n4 = ncols / 4;
+    const int tid = int(threadIdx.x);
+    if constexpr (do_vec) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        float4 xs[vpt];
+#pragma unroll
+        for (int k = 0; k < vpt; ++k) {
+            const int i = tid + k * block_size;
+            if (i < n4)
+                xs[k] = x4[i];
+        }
+        const float scale = rms_norm_scale_vec<block_size, vpt>(xs, ncols, eps, smem);
+        rms_norm_store_vec<block_size, vpt, true, false>(xs, o0, ncols, scale, g0, nullptr, 1.0f);
+        rms_norm_store_vec<block_size, vpt, true, false>(xs, o1, ncols, scale, g1, nullptr, scale1);
+    } else {
+        float tmp = 0.0f;
+        for (int col = tid; col < ncols; col += block_size)
+            tmp += xr[col] * xr[col];
+        tmp = block_reduce_sum<block_size>(tmp, smem);
+        const float scale = rsqrtf(tmp / float(ncols) + eps);
+        for (int col = tid; col < ncols; col += block_size) {
+            const float r = scale * xr[col];
+            o0[col] = r * g0[col];
+            o1[col] = (r * g1[col]) * scale1;
+        }
+    }
+}
+
+template <bool do_gamma>
+void launch_rms_norm_add(float* residual, const float* add, const float* gamma, float* out, int64_t n_rows, int ncols,
+                         float eps, cudaStream_t stream, const Q8_1Out& q8_1) {
+    const dim3 grid(unsigned(n_rows), 1, 1);
+    bool vec = (ncols % 4 == 0) && is_aligned16(residual) && is_aligned16(add) && is_aligned16(out);
+    if constexpr (do_gamma)
+        vec = vec && is_aligned16(gamma);
+
+#define AM_LAUNCH_RMS_ADD(BS, VPT, VEC)                                                                                \
+    k_rms_norm_add<BS, VPT, VEC, do_gamma><<<grid, BS, 0, stream>>>(residual, add, gamma, out, ncols, eps, q8_1.data,  \
+                                                                   q8_1.n_in)
+
+    const int n4 = ncols / 4;
+    if (vec) {
+        if (n4 <= 32)
+            AM_LAUNCH_RMS_ADD(32, 1, true);
+        else if (n4 <= 128)
+            AM_LAUNCH_RMS_ADD(128, 1, true);
+        else if (n4 <= 256)
+            AM_LAUNCH_RMS_ADD(256, 1, true);
+        else if (n4 <= 512)
+            AM_LAUNCH_RMS_ADD(512, 1, true);
+        else if (n4 <= 1024)
+            AM_LAUNCH_RMS_ADD(1024, 1, true);
+        else if (n4 <= 4096)
+            AM_LAUNCH_RMS_ADD(1024, 4, true);
+        else
+            AM_LAUNCH_RMS_ADD(1024, 1, false);
+    } else if (ncols < 1024) {
+        AM_LAUNCH_RMS_ADD(256, 1, false);
+    } else {
+        AM_LAUNCH_RMS_ADD(1024, 1, false);
+    }
+#undef AM_LAUNCH_RMS_ADD
+    gpu::check_last_error("rms_norm_add");
+}
+
+void launch_rms_norm_dual(const float* x, const float* gamma0, float* out0, const float* gamma1, float* out1,
+                          int64_t n_rows, int ncols, float eps, float scale1, uint3 gamma_rows_fd,
+                          cudaStream_t stream) {
+    const dim3 grid(unsigned(n_rows), 1, 1);
+    bool vec = (ncols % 4 == 0) && is_aligned16(x) && is_aligned16(out0) && is_aligned16(out1) && is_aligned16(gamma0) &&
+               is_aligned16(gamma1);
+
+#define AM_LAUNCH_RMS_DUAL(BS, VPT, VEC)                                                                               \
+    k_rms_norm_dual<BS, VPT, VEC><<<grid, BS, 0, stream>>>(x, gamma0, gamma1, out0, out1, ncols, eps, scale1,          \
+                                                           gamma_rows_fd)
+
+    const int n4 = ncols / 4;
+    if (vec) {
+        if (n4 <= 32)
+            AM_LAUNCH_RMS_DUAL(32, 1, true);
+        else if (n4 <= 128)
+            AM_LAUNCH_RMS_DUAL(128, 1, true);
+        else if (n4 <= 256)
+            AM_LAUNCH_RMS_DUAL(256, 1, true);
+        else if (n4 <= 512)
+            AM_LAUNCH_RMS_DUAL(512, 1, true);
+        else if (n4 <= 1024)
+            AM_LAUNCH_RMS_DUAL(1024, 1, true);
+        else if (n4 <= 4096)
+            AM_LAUNCH_RMS_DUAL(1024, 4, true);
+        else
+            AM_LAUNCH_RMS_DUAL(1024, 1, false);
+    } else if (ncols < 1024) {
+        AM_LAUNCH_RMS_DUAL(256, 1, false);
+    } else {
+        AM_LAUNCH_RMS_DUAL(1024, 1, false);
+    }
+#undef AM_LAUNCH_RMS_DUAL
+    gpu::check_last_error("rms_norm_dual");
+}
+
 template <bool do_gamma, bool do_gate>
 void launch_rms_norm_pair(const float* x0, const float* x1, const float* gamma, const float* gate, float* out0,
                           float* out1, int64_t n_rows, int ncols, int64_t x_stride, uint3 group_rows_fd,
@@ -234,6 +399,39 @@ void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, in
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
               float eps, cudaStream_t stream, const Q8_1Out& q8_1) {
     rms_norm(x, gamma, out, n_rows, row_size, gamma_rows, eps, RmsNormEpilogue{}, stream, q8_1);
+}
+
+void rms_norm_add(float* residual, const float* add, const float* gamma, float* out, int64_t n_rows,
+                  int64_t row_size, int64_t gamma_rows, float eps, cudaStream_t stream, const Q8_1Out& q8_1) {
+    if (n_rows <= 0)
+        return;
+    if (row_size <= 0 || row_size > INT32_MAX)
+        fatal("rms_norm_add: invalid row_size {}", row_size);
+    if (eps < 0.0f)
+        fatal("rms_norm_add: negative eps {}", eps);
+    if (gamma_rows <= 0)
+        fatal("rms_norm_add: gamma_rows {} must be >= 1", gamma_rows);
+    if (q8_1.data != nullptr &&
+        (q8_1.n_in <= 0 || q8_1.n_in % row_size != 0 || (n_rows * row_size) % q8_1.n_in != 0 ||
+         row_size % QK8_1 != 0))
+        fatal("rms_norm_add: q8_1 row width {} does not tile {} rows of {}", q8_1.n_in, n_rows, row_size);
+    if (gamma_rows != 1)
+        fatal("rms_norm_add: gamma_rows {} > 1 is not supported", gamma_rows);
+    launch_rms_norm_add<true>(residual, add, gamma, out, n_rows, int(row_size), eps, stream, q8_1);
+}
+
+void rms_norm_dual(const float* x, const float* gamma0, float* out0, const float* gamma1, float* out1, int64_t n_rows,
+                   int64_t row_size, int64_t gamma_rows, float eps, float scale1, cudaStream_t stream) {
+    if (n_rows <= 0)
+        return;
+    if (row_size <= 0 || row_size > INT32_MAX)
+        fatal("rms_norm_dual: invalid row_size {}", row_size);
+    if (eps < 0.0f)
+        fatal("rms_norm_dual: negative eps {}", eps);
+    if (gamma_rows <= 0)
+        fatal("rms_norm_dual: gamma_rows {} must be >= 1", gamma_rows);
+    const uint3 gamma_rows_fd = gamma_rows == 1 ? make_uint3(1, 0, 1) : init_fastdiv_values(uint64_t(gamma_rows));
+    launch_rms_norm_dual(x, gamma0, out0, gamma1, out1, n_rows, int(row_size), eps, scale1, gamma_rows_fd, stream);
 }
 
 void rms_norm_pair(const float* x0, const float* x1, const float* gamma, float* out0, float* out1, int64_t n_rows,

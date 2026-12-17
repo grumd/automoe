@@ -38,6 +38,16 @@ void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, in
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
               float eps, const RmsNormEpilogue& epilogue, cudaStream_t stream, const Q8_1Out& q8_1 = {});
 
+// Residual add + RMS norm in one pass: residual[r, c] += add[r, c], then out = rms_norm(residual) * gamma, with an
+// optional q8_1 copy of out. Bit-identical to add_inplace(residual, add) followed by rms_norm.
+void rms_norm_add(float* residual, const float* add, const float* gamma, float* out, int64_t n_rows,
+                  int64_t row_size, int64_t gamma_rows, float eps, cudaStream_t stream, const Q8_1Out& q8_1 = {});
+// Two RMS norms of the same x with different gamma vectors: out0 = norm(x) * gamma0, out1 = norm(x) * gamma1 *
+// scale1. Bit-identical to two rms_norm calls (the second with RmsNormEpilogue{.scale = scale1}).
+void rms_norm_dual(const float* x, const float* gamma0, float* out0, const float* gamma1, float* out1,
+                   int64_t n_rows, int64_t row_size, int64_t gamma_rows, float eps, float scale1,
+                   cudaStream_t stream);
+
 // Two norms of the same shape and epilogue in one launch (the GDN q and k L2 norms): out0 = norm(x0), out1 = norm(x1).
 void rms_norm_pair(const float* x0, const float* x1, const float* gamma, float* out0, float* out1, int64_t n_rows,
                    int64_t row_size, int64_t gamma_rows, float eps, const RmsNormEpilogue& epilogue,

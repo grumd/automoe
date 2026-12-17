@@ -848,3 +848,72 @@ TEST_CASE("moe_combine matches ggml oracle at T = 1, 7, 512, 4096") {
     std::printf("[oracle] moe_comb  8x2048+sh     worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", worst.rel_rms,
                 worst.max_abs, worst.exact_mismatches);
 }
+
+TEST_CASE("rms_norm_add and rms_norm_dual are bit-identical to the unfused kernels") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    for (const int64_t row_size : {64, 2816}) {
+        for (const int64_t n_rows : {1, 7, 512}) {
+            CAPTURE(row_size);
+            CAPTURE(n_rows);
+            auto res = random_floats(size_t(n_rows * row_size), 11 + uint64_t(n_rows));
+            auto add = random_floats(size_t(n_rows * row_size), 12 + uint64_t(n_rows));
+            auto gamma = random_floats(size_t(row_size), 13 + uint64_t(row_size));
+            auto gamma1 = random_floats(size_t(row_size), 14 + uint64_t(row_size));
+            const auto d_add = upload(add, stream);
+            const auto d_gamma = upload(gamma, stream);
+            const auto d_gamma1 = upload(gamma1, stream);
+            const size_t q8_bytes = kernels::q8_1_bytes(row_size, n_rows);
+            for (const bool with_q8 : {false, true}) {
+                auto d_res_f = upload(res, stream);
+                auto d_out_f = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                auto d_q8_f = must(gpu::DeviceBuffer::create(0, std::max<size_t>(q8_bytes, 16)));
+                gpu::memset_async(d_q8_f.data(), 0, d_q8_f.bytes(), stream);
+                kernels::rms_norm_add(as<float>(d_res_f.data()), as<float>(d_add.data()), as<float>(d_gamma.data()),
+                                      as<float>(d_out_f.data()), n_rows, row_size, 1, kRmsEps, stream.get(),
+                                      with_q8 ? kernels::Q8_1Out{d_q8_f.data(), row_size} : kernels::Q8_1Out{});
+                auto d_res_r = upload(res, stream);
+                auto d_out_r = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                auto d_q8_r = must(gpu::DeviceBuffer::create(0, std::max<size_t>(q8_bytes, 16)));
+                gpu::memset_async(d_q8_r.data(), 0, d_q8_r.bytes(), stream);
+                kernels::add_inplace(as<float>(d_res_r.data()), as<float>(d_add.data()),
+                                     int64_t(res.size()), stream.get());
+                kernels::rms_norm(as<float>(d_res_r.data()), as<float>(d_gamma.data()),
+                                  as<float>(d_out_r.data()), n_rows, row_size, 1, kRmsEps, stream.get(),
+                                  with_q8 ? kernels::Q8_1Out{d_q8_r.data(), row_size} : kernels::Q8_1Out{});
+                const auto h_res_f = download<float>(d_res_f, res.size(), stream);
+                const auto h_res_r = download<float>(d_res_r, res.size(), stream);
+                const auto h_out_f = download<float>(d_out_f, res.size(), stream);
+                const auto h_out_r = download<float>(d_out_r, res.size(), stream);
+                CHECK(std::memcmp(h_res_f.data(), h_res_r.data(), res.size() * sizeof(float)) == 0);
+                CHECK(std::memcmp(h_out_f.data(), h_out_r.data(), res.size() * sizeof(float)) == 0);
+                if (with_q8) {
+                    const auto q_f = download<uint8_t>(d_q8_f, q8_bytes, stream);
+                    const auto q_r = download<uint8_t>(d_q8_r, q8_bytes, stream);
+                    CHECK(std::memcmp(q_f.data(), q_r.data(), q8_bytes) == 0);
+                }
+            }
+            for (const float scale1 : {1.0f, 0.0185f}) {
+                const auto d_x = upload(res, stream);
+                auto d_o0_f = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                auto d_o1_f = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                kernels::rms_norm_dual(as<float>(d_x.data()), as<float>(d_gamma.data()), as<float>(d_o0_f.data()),
+                                       as<float>(d_gamma1.data()), as<float>(d_o1_f.data()), n_rows, row_size, 1,
+                                       kRmsEps, scale1, stream.get());
+                auto d_o0_r = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                auto d_o1_r = must(gpu::DeviceBuffer::create(0, res.size() * sizeof(float)));
+                kernels::rms_norm(as<float>(d_x.data()), as<float>(d_gamma.data()), as<float>(d_o0_r.data()), n_rows,
+                                  row_size, 1, kRmsEps, stream.get());
+                kernels::rms_norm(as<float>(d_x.data()), as<float>(d_gamma1.data()), as<float>(d_o1_r.data()), n_rows,
+                                  row_size, 1, kRmsEps, kernels::RmsNormEpilogue{.scale = scale1}, stream.get());
+                const auto h_o0_f = download<float>(d_o0_f, res.size(), stream);
+                const auto h_o0_r = download<float>(d_o0_r, res.size(), stream);
+                const auto h_o1_f = download<float>(d_o1_f, res.size(), stream);
+                const auto h_o1_r = download<float>(d_o1_r, res.size(), stream);
+                CHECK(std::memcmp(h_o0_f.data(), h_o0_r.data(), res.size() * sizeof(float)) == 0);
+                CHECK(std::memcmp(h_o1_f.data(), h_o1_r.data(), res.size() * sizeof(float)) == 0);
+            }
+        }
+    }
+}
