@@ -33,18 +33,36 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     std::vector<int32_t> dups;
     if (cache && s.cache_this_request && reason != FinishReason::Error && s.tip_written) {
         const size_t n_tip = size_t(s.tip / kPageTokens);
-        PrefixCache::Inserted r = cache->insert_tip(std::span(s.tokens).first(size_t(s.tip)),
-                                                    s.pages.table(0).first(n_tip), s.tip_slot, s.lock);
+        std::span<const int32_t> path_pages;
+        if (cache_full_table >= 0)
+            path_pages = s.pages.table(size_t(cache_full_table)).first(n_tip);
+        std::vector<std::vector<int32_t>> window_in(kv_layout.size());
+        for (size_t t = 0; t < kv_layout.size(); ++t) {
+            if (kv_layout[t].window <= 0)
+                continue;
+            const size_t first = size_t(table_first_live_page(kv_layout, t, s.tip));
+            const size_t end = size_t(table_pages_for(kv_layout, t, s.tip));
+            window_in[t].assign(s.pages.table(t).begin() + long(first), s.pages.table(t).begin() + long(end));
+        }
+        PrefixCache::Inserted r = cache->insert_tip(std::span(s.tokens).first(size_t(s.tip)), path_pages,
+                                                    s.tip_slot, s.lock, window_in);
         give_back(r.freed);
         if (r.took_slot)
             s.tip_slot = -1;
         dups = std::move(r.dups);
+        for (size_t t = 0; t < kv_layout.size() && t < r.window_taken.size(); ++t)
+            if (!r.window_taken[t].empty())
+                s.pages.forget(t, r.window_taken[t]);
         own_from = n_tip;
         if (cache->keeps(s.resumed)) {
             const PrefixCache::Snapshot old = cache->snapshot(s.resumed);
             // The node is on this sequence's locked path, so dropping RAM entries for room never touches it.
-            const int host_slot = (old.at == PageLocation::Vram) ? retire_snapshot_to_ram(old.slot) : -1;
-            give_back(cache->retire(s.resumed, host_slot));
+            int host_slot = -1;
+            std::vector<std::vector<int32_t>> host_window;
+            if (snapshot_to_ram(old, host_slot, host_window))
+                give_back(cache->retire(s.resumed, host_slot, host_window));
+            else
+                give_back(cache->retire(s.resumed, -1));
         } else if (cache->snapshot(s.resumed).tip) {
             give_back(cache->retire(s.resumed, -1));
         }
@@ -53,9 +71,11 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         cache->release(s.lock);
     s.lock = nullptr;
     s.resumed = nullptr;
-    s.pages.release_own(own_from, [&](size_t t, int32_t page) { release_kv_page(t, page); });
+    const size_t path_table = cache_full_table >= 0 ? size_t(cache_full_table) : kv_layout.size();
+    s.pages.release_own_from(path_table, own_from, [&](size_t t, int32_t page) { release_kv_page(t, page); });
     for (int32_t page : dups)
-        release_kv_page(0, page);
+        if (cache_full_table >= 0)
+            release_kv_page(size_t(cache_full_table), page);
     for (int slot : {s.slot, s.tip_slot})
         if (slot >= 0)
             release_state_slot(slot);
@@ -174,7 +194,7 @@ Engine::Impl::AdmitResult Engine::Impl::try_admit(Pending& cand) {
     PrefixCache::Match hit =
         cache && cand.request.prompt_positions.empty() ? cache->match(cand.request.prompt) : PrefixCache::Match{};
     // The hit stays locked while room is made, so it can't be evicted for it.
-    if (!reserve_for_admission(int64_t(cand.request.prompt.size()), int(hit.pages.size()))) {
+    if (!reserve_for_admission(int64_t(cand.request.prompt.size()), hit)) {
         if (cache)
             cache->release(hit.lock);
         if (running.empty()) {
@@ -227,14 +247,28 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     else if (has_state())
         reset_state_slot(s.slot);
     s.pages.reset(kv_layout.size());
-    s.pages.assign_cached(std::move(hit.pages));
+    if (hit.tokens > 0) {
+        if (cache_full_table >= 0 && !hit.pages.empty())
+            s.pages.assign_cached_table(size_t(cache_full_table), hit.pages);
+        for (size_t t = 0; t < kv_layout.size(); ++t) {
+            if (kv_layout[t].window <= 0)
+                continue;
+            const int32_t* pages = t < hit.window_pages.size() && !hit.window_pages[t].empty()
+                                       ? hit.window_pages[t].data()
+                                       : nullptr;
+            const size_t n = pages != nullptr ? hit.window_pages[t].size() : 0;
+            s.pages.assign_cached_window(t, kv_layout, hit.tokens, std::span<const int32_t>(pages, n));
+        }
+    }
     s.n_done = hit.tokens;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
     s.cached_tokens = hit.tokens;
     s.channel->admitted(hit.tokens);
     s.lock = s.resumed = hit.lock;
-    if (cache && s.cache_this_request)
+    if (cache && s.cache_this_request) {
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
+        s.pages.protect_window(kv_layout, s.tip);
+    }
     // v1: a position-table (image) request runs as a plain batched decode, so it holds no draft state at all.
     spec_on_admit(s, hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.

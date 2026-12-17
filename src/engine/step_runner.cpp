@@ -508,8 +508,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .positions = positions,
                        .kv_pages = s.pages.spans(),
                        .seq = &step_views[0],
-                       .snapshot_slot = hook ? s.tip_slot : -1,
-                       .snapshot_tok = hook ? s.tip : -1,
+                       .snapshot_slot = hook && s.tip_slot >= 0 ? s.tip_slot : -1,
+                       .snapshot_tok = hook && s.tip_slot >= 0 ? s.tip : -1,
                        .images = s.image_slices}};
     // The chunk the scheduler would pick next, if nothing changes meanwhile: the models may start reading its inputs.
     StepLookahead next;

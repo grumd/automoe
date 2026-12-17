@@ -360,6 +360,7 @@ struct Engine::Impl {
     int concurrent_max_chunk = 0;
     int prefill_max_tokens = 0;
     KvLayout kv_layout; // ModelSpec::kv: the page tables, one KvPool each per rank
+    int cache_full_table = -1; // the table whose pages are on the prefix-cache radix path (window 0)
     int kv_step_pages = 0;
     int initial_kv_pages = 0;
     size_t cache_cap_bytes = 0;   // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
@@ -683,13 +684,18 @@ struct Engine::Impl {
     bool ensure_elastic_capacity(const engine_detail::TablePages& needed_pages, int needed_slots);
     bool make_room(const engine_detail::TablePages& pages, int slots);
     bool make_room_slots(int slots) { return make_room(engine_detail::TablePages(kv_layout.size(), 0), slots); }
-    bool reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages);
+    bool reserve_for_admission(int64_t prompt_tokens, const PrefixCache::Match& hit);
     bool grow_pages(engine_detail::Sequence& s, int64_t end_tok);
     // Frees the pages behind each windowed table's window after a committed step (cells [0, s.n_done)).
     void reclaim_kv_pages(engine_detail::Sequence& s);
     bool spill_one();
-    bool take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot);
-    int retire_snapshot_to_ram(int vram_slot);
+    bool take_ram_pages(size_t table, int pages, std::vector<int32_t>& host_pages);
+    void free_ram_pages(size_t table, const std::vector<int32_t>& host_pages);
+    bool take_ram_slot(int& host_slot);
+    void free_ram_slot(int host_slot);
+    // Copies a kept older snapshot (state slot and window pages in VRAM) into RAM ids; false on RAM exhaustion.
+    bool snapshot_to_ram(const PrefixCache::Snapshot& snap, int& host_slot,
+                         std::vector<std::vector<int32_t>>& host_window);
     void restore_cached_prefix(PrefixCache::Match& hit, int live_slot);
     void shrink_states_to_held();
     int take_slot();

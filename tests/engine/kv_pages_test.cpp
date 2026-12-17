@@ -119,8 +119,8 @@ TEST_CASE("SeqPages grows, trims and releases every table in lockstep") {
     CHECK(s.size(1) == 4);
     CHECK(pools.used == std::vector<int>{4, 4});
 
-    const std::vector<SeqHold> holds{{.pages = &s, .cached_pages = 0, .n_done = 256}};
-    CHECK(kv_accounting_error(layout, pools.used, 0, holds).empty());
+    const std::vector<SeqHold> holds{{.pages = &s, .n_done = 256}};
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{0, 0}, holds).empty());
 
     // Finish: the sequence's own pages go back; table 0's first `from` pages are the prefix cache's.
     s.release_own(1, release);
@@ -141,25 +141,25 @@ TEST_CASE("kv_accounting_error catches drift per table") {
     b.assign_cached({pools.alloc(0), pools.alloc(0)});
     a.grow(layout, 100, alloc);
     b.grow(layout, 300, alloc);
-    std::vector<SeqHold> holds{{.pages = &a, .cached_pages = 0, .n_done = 100},
-                               {.pages = &b, .cached_pages = 2, .n_done = 128}};
-    CHECK(kv_accounting_error(layout, pools.used, 2, holds).empty());
+    std::vector<SeqHold> holds{{.pages = &a, .n_done = 100},
+                               {.pages = &b, .n_done = 128}};
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{2, 0}, holds).empty());
 
     // A leaked page in the windowed table.
     std::vector<int> leaked = pools.used;
     ++leaked[1];
-    CHECK(kv_accounting_error(layout, leaked, 2, holds).find("table 1") != std::string::npos);
+    CHECK(kv_accounting_error(layout, leaked, std::vector<int>{2, 0}, holds).find("table 1") != std::string::npos);
     // The cache's pages miscounted.
-    CHECK(!kv_accounting_error(layout, pools.used, 1, holds).empty());
+    CHECK(!kv_accounting_error(layout, pools.used, std::vector<int>{1, 0}, holds).empty());
     // Written cells past the mapped pages.
     holds[0].n_done = 129;
-    CHECK(kv_accounting_error(layout, pools.used, 2, holds).find("written cells") != std::string::npos);
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{2, 0}, holds).find("written cells") != std::string::npos);
     holds[0].n_done = 100;
     // A sequence whose tables don't match the layout.
     SeqPages c;
     c.reset(1);
-    holds.push_back({.pages = &c, .cached_pages = 0, .n_done = 0});
-    CHECK(kv_accounting_error(layout, pools.used, 2, holds).find("page tables") != std::string::npos);
+    holds.push_back({.pages = &c, .n_done = 0});
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{2, 0}, holds).find("page tables") != std::string::npos);
 }
 
 TEST_CASE("windowed table demand counts live pages") {
@@ -194,8 +194,8 @@ TEST_CASE("SeqPages reclaims pages behind a sliding window and keeps the logical
     CHECK(s.table(1)[15] == -1);
     CHECK(s.table(1)[16] >= 0);
     CHECK(s.table(0)[0] >= 0);
-    std::vector<SeqHold> holds{{.pages = &s, .cached_pages = 0, .n_done = 2048}};
-    CHECK(kv_accounting_error(layout, pools.used, 0, holds).empty());
+    std::vector<SeqHold> holds{{.pages = &s, .n_done = 2048}};
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{0, 0}, holds).empty());
 
     // A verify step grows a tail for rejected tokens; trim returns only the new pages and keeps the hole.
     s.grow(layout, 2240, alloc);
@@ -209,14 +209,14 @@ TEST_CASE("SeqPages reclaims pages behind a sliding window and keeps the logical
     // After 2240 committed cells the next window pages go; the accounting check requires it when window_free is on
     // and permits the dead pages only with window_free off.
     s.grow(layout, 2240, alloc);
-    CHECK(kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/false).empty());
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{0, 0}, holds, /*window_free=*/false).empty());
     holds[0].n_done = 2240;
-    CHECK(!kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/true).empty());
+    CHECK(!kv_accounting_error(layout, pools.used, std::vector<int>{0, 0}, holds, /*window_free=*/true).empty());
     s.reclaim(layout, 2240, release);
     CHECK(pools.used == std::vector<int>{35, 16});
     CHECK(s.live(1) == 16);
     CHECK(s.table(1)[19] >= 0);
-    CHECK(kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/true).empty());
+    CHECK(kv_accounting_error(layout, pools.used, std::vector<int>{0, 0}, holds, /*window_free=*/true).empty());
 
     s.release_own(0, release);
     CHECK(pools.used == std::vector<int>{0, 0});

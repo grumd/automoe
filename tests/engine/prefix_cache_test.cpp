@@ -63,6 +63,117 @@ PrefixCache::Freed spill(PrefixCache& c, int& next_host) {
 
 } // namespace
 
+
+// A two-table tree: table 0 is full context, table 1 has an 8-token sliding window.
+PrefixCache::Inserted tip_window(PrefixCache& c, const std::vector<int32_t>& t, const std::vector<int32_t>& pages,
+                                 const std::vector<std::vector<int32_t>>& window, int slot) {
+    PrefixCache::Node* lock = nullptr;
+    PrefixCache::Inserted r = c.insert_tip(t, pages, slot, lock, window);
+    c.release(lock);
+    c.check();
+    return r;
+}
+
+TEST_CASE("prefix cache: windowed snapshots hold window pages and share them across tips") {
+    PrefixCache c(kPage, kSpacing, {0, 8});
+    std::vector<std::vector<int32_t>> win(2);
+    win[1] = {20, 21}; // at 16 tokens, the 8-token window [9, 16) covers logical pages 2 and 3
+    const PrefixCache::Inserted r = tip_window(c, toks(16), ids(10, 4), win, -1);
+    CHECK(r.shared_tokens == 0);
+    CHECK(r.window_taken.size() == 2);
+    CHECK(r.window_taken[0].empty());
+    CHECK(r.window_taken[1] == ids(20, 2));
+    CHECK(c.pages(kVram, 0) == 4);
+    CHECK(c.pages(kVram, 1) == 2);
+    CHECK(c.pages(kVram) == 6);
+    CHECK(c.snapshots(kVram) == 1);
+    CHECK(c.max_page(0) == 13);
+    CHECK(c.max_page(1) == 21);
+    CHECK(c.max_page() == 21);
+
+    PrefixCache::Match m = c.match(toks(20));
+    CHECK(m.tokens == 16);
+    CHECK(m.snapshot_slot == -1);
+    CHECK(m.pages == ids(10, 4));
+    CHECK(m.window_pages.size() == 2);
+    CHECK(m.window_pages[1] == ids(20, 2));
+    CHECK(m.window_host_pages[1].empty());
+    PrefixCache::Node* old = m.lock;
+    PrefixCache::Node* lock = m.lock;
+    // A tip at 20 tokens resumes at 16: the window [13, 20) covers logical page 3 (borrowed, id 20) and page 4 (new,
+    // id 22). The tree holds page 20 for both snapshots (refcount 2).
+    std::vector<std::vector<int32_t>> win2(2);
+    win2[1] = {20, 22};
+    const PrefixCache::Inserted r2 = c.insert_tip(toks(20), ids(10, 5), -1, lock, win2);
+    CHECK(r2.shared_tokens == 16);
+    CHECK(r2.window_taken[1] == std::vector<int32_t>{20, 22});
+    CHECK(c.pages(kVram, 1) == 3); // 20, 21, 22
+    c.release(lock);
+    c.check();
+    // Retiring the old tip frees only the page the new tip doesn't share.
+    const PrefixCache::Freed dropped = c.retire(old, -1);
+    CHECK(dropped.window_pages.size() == 2);
+    CHECK(dropped.window_pages[1] == std::vector<int32_t>{21});
+    CHECK(c.pages(kVram, 1) == 2); // 20, 22
+    c.check();
+    // Spilling the new tip moves its window pages to RAM, then restore updates the snapshot in place.
+    const PrefixCache::Spill sp = c.spill_lru_tip();
+    REQUIRE(sp.node != nullptr);
+    std::vector<std::vector<int32_t>> host_window(2);
+    host_window[1] = {50, 51};
+    std::vector<int32_t> host_pages(sp.pages.size());
+    std::iota(host_pages.begin(), host_pages.end(), 100);
+    const PrefixCache::Freed moved = c.spilled(sp, host_pages, sp.slot >= 0 ? 60 : -1, host_window);
+    CHECK(sorted(moved.window_pages[1]) == std::vector<int32_t>{20, 22});
+    CHECK(c.pages(kVram) == 0);
+    CHECK(c.pages(kHost, 1) == 2);
+    c.check();
+    m = c.match(toks(24));
+    CHECK(m.tokens == 20);
+    CHECK(m.window_pages[1].empty());
+    CHECK(m.window_host_pages[1] == ids(50, 2));
+    std::vector<int32_t> new_path(sp.pages.size());
+    std::iota(new_path.begin(), new_path.end(), 200);
+    const PrefixCache::Freed back = c.restored(m.lock, new_path);
+    CHECK(sorted(back.host_pages) == ids(100, int(sp.pages.size())));
+    std::vector<std::vector<int32_t>> new_window(2);
+    new_window[1] = {60, 61};
+    const PrefixCache::Freed wback = c.restored_windows(m.lock, new_window);
+    CHECK(wback.window_host_pages.size() == 2);
+    CHECK(wback.window_host_pages[1] == ids(50, 2));
+    c.release(m.lock);
+    c.check();
+    CHECK(c.pages(kVram, 1) == 2);
+    m = c.match(toks(24));
+    CHECK(m.tokens == 20);
+    CHECK(m.window_pages[1] == ids(60, 2));
+    c.release(m.lock);
+    c.check();
+}
+
+TEST_CASE("prefix cache: dropping a RAM window snapshot returns its window pages") {
+    PrefixCache c(kPage, kSpacing, {0, 8});
+    std::vector<std::vector<int32_t>> win(2);
+    win[1] = {20, 21};
+    tip_window(c, toks(16), ids(10, 4), win, -1);
+    const PrefixCache::Spill sp = c.spill_lru_tip();
+    REQUIRE(sp.node != nullptr);
+    std::vector<std::vector<int32_t>> host_window(2);
+    host_window[1] = {50, 51};
+    std::vector<int32_t> host_pages(sp.pages.size());
+    std::iota(host_pages.begin(), host_pages.end(), 100);
+    c.spilled(sp, host_pages, -1, host_window);
+    c.check();
+    const PrefixCache::Freed d = c.drop_lru_ram();
+    CHECK(sorted(d.host_pages) == ids(100, int(sp.pages.size())));
+    CHECK(d.window_host_pages.size() == 2);
+    CHECK(d.window_host_pages[1] == ids(50, 2));
+    CHECK(c.pages(kHost) == 0);
+    CHECK(c.pages(kVram) == 0);
+    CHECK(c.snapshots(kHost) == 0);
+    c.check();
+}
+
 TEST_CASE("prefix cache: the turn edge is the last page boundary at least 16 tokens before the prompt end") {
     CHECK(PrefixCache::turn_edge(0, 64) == 0);
     CHECK(PrefixCache::turn_edge(16, 64) == 0);

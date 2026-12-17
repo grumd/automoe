@@ -176,9 +176,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         return make_error("Engine::create: {}", st.error().message);
     m.kv_layout = sp.kv;
     const size_t n_kv_tables = sp.kv.size();
-    const bool windowed_kv = std::ranges::any_of(sp.kv, [](const KvGeometry& g) { return g.window > 0; });
-    // A snapshot is the recurrent state at a page boundary; window pages are not part of one yet.
-    const bool use_prefix_cache = o.prefix_cache && has_state && !windowed_kv;
+    for (size_t t = 0; t < n_kv_tables; ++t)
+        if (sp.kv[t].window == 0)
+            m.cache_full_table = int(t);
+    // A snapshot is the optional recurrent state plus every windowed table's window pages at a page boundary.
+    const bool use_prefix_cache = o.prefix_cache;
     const int model_max_pages =
         int(std::min<int64_t>(sp.n_ctx_train, std::numeric_limits<int>::max() - kPageTokens) / kPageTokens);
     if (model_max_pages < 1)
@@ -807,18 +809,29 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
         plan.ram_tier =
             o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
-        // The cache holds table 0's pages: a layout with a prefix cache has one table.
-        const size_t page_bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : table_page_bytes[0];
+        // The cache's blocks hold one unit of every table's pages and of the state slot: a multiple of the largest
+        // page size (and at least the slot).
+        size_t max_page = 0;
+        for (size_t t = 0; t < n_kv_tables; ++t) {
+            const size_t bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : table_page_bytes[t];
+            max_page = std::max(max_page, bytes);
+        }
+        max_page = std::max<size_t>(max_page, 1);
         const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
-        const size_t block = std::max<size_t>(1, ceil_div(st_b, page_bytes)) * page_bytes;
+        const size_t block = std::max(max_page, ceil_div(st_b, max_page) * max_page);
         const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
         for (Rank& rk : m.ranks) {
             rk.host_tier.emplace(per_rank_ram, block);
-            rk.kv[0].attach_host(*rk.host_tier);
+            for (KvPool& kv : rk.kv)
+                kv.attach_host(*rk.host_tier);
             if (rk.states)
                 rk.states->attach_host(*rk.host_tier);
         }
-        m.cache.emplace(kPageTokens, o.older_snapshot_spacing);
+        std::vector<int> windows;
+        windows.reserve(n_kv_tables);
+        for (const KvGeometry& g : sp.kv)
+            windows.push_back(g.window);
+        m.cache.emplace(kPageTokens, o.older_snapshot_spacing, std::move(windows));
     }
 
     if (has_moe) {

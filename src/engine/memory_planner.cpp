@@ -159,7 +159,7 @@ Result<Engine::Impl::PrefillStepPlan> Engine::Impl::prepare_prefill_step(Sequenc
     const PrefillChoice c = choose_prefill_chunk(start, end_cap, others_decoding, allow_split, /*allow_probe=*/true);
     AM_CHECK(prepare_prefill_workspace(c.tokens, c.streamed, c.split));
 
-    const bool hook = tip_in_cap && s.tip <= start + c.tokens && s.tip_slot >= 0;
+    const bool hook = tip_in_cap && s.tip <= start + c.tokens && (!has_state() || s.tip_slot >= 0);
     return PrefillStepPlan{.tokens = c.tokens, .hook_tip = hook};
 }
 
@@ -414,18 +414,33 @@ bool Engine::Impl::make_room(const TablePages& pages, int slots) {
 
 // Reserves elastic VRAM for admitting a prompt with `prompt_tokens` tokens (`cached_vram_pages` of table 0 already in
 // VRAM), accounting for unallocated prompt pages of currently running sequences plus one live state slot.
-bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages) {
+bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, const PrefixCache::Match& hit) {
     TablePages pages(kv_layout.size(), 0);
     TablePages missing;
     // A windowed table needs only the pages live during a prefill chunk, not one per prompt page.
     for (size_t t = 0; t < kv_layout.size(); ++t) {
-        if (!window_free || kv_layout[t].window <= 0) {
-            pages[t] = table_pages_for(kv_layout, t, prompt_tokens) - (t == 0 ? cached_vram_pages : 0);
+        const bool full = kv_layout[t].window <= 0 || !window_free;
+        if (full) {
+            const int cached = [&] {
+                if (int(t) == cache_full_table)
+                    return int(hit.pages.size());
+                if (kv_layout[t].window > 0 && t < hit.window_pages.size())
+                    return int(hit.window_pages[t].size());
+                return 0;
+            }();
+            pages[t] = std::max(0, table_pages_for(kv_layout, t, prompt_tokens) - cached);
         } else {
-            const int64_t chunk = std::min<int64_t>(prompt_tokens, plan.max_chunk);
-            pages[t] = std::min(table_pages_for(kv_layout, t, prompt_tokens),
-                                table_pages_for(kv_layout, t, chunk) -
-                                    int(table_first_live_page(kv_layout, t, 0)));
+            const int64_t cached = std::max<int64_t>(0, std::min<int64_t>(hit.tokens, prompt_tokens));
+            const int64_t chunk = std::min<int64_t>(std::max<int64_t>(0, prompt_tokens - cached), plan.max_chunk);
+            if (chunk <= 0) {
+                pages[t] = 0;
+            } else {
+                const int64_t peak = table_pages_for(kv_layout, t, cached + chunk) -
+                                     table_first_live_page(kv_layout, t, cached);
+                const int borrowed =
+                    cached > 0 && t < hit.window_pages.size() ? int(hit.window_pages[t].size()) : 0;
+                pages[t] = std::max(0, int(peak) - borrowed);
+            }
         }
     }
     for (const Sequence& s : running) {
@@ -471,18 +486,45 @@ bool Engine::Impl::spill_one() {
         const PrefixCache::Spill sp = cache->spill_lru_tip();
         if (sp.node == nullptr)
             return false;
+        const size_t n_tables = kv_layout.size();
+        bool window_move = false;
+        for (const auto& v : sp.window_pages)
+            window_move = window_move || !v.empty();
         std::vector<int32_t> host_pages;
         int host_slot = -1;
-        if (take_ram(int(sp.pages.size()), (has_state() && sp.slot >= 0) ? 1 : 0, host_pages, host_slot)) {
+        std::vector<std::vector<int32_t>> host_window(n_tables);
+        bool ok = true;
+        if (cache_full_table >= 0 && !sp.pages.empty())
+            ok = take_ram_pages(size_t(cache_full_table), int(sp.pages.size()), host_pages);
+        else if (!sp.pages.empty())
+            ok = false;
+        if (ok && sp.slot >= 0)
+            ok = has_state() && take_ram_slot(host_slot);
+        for (size_t t = 0; ok && t < n_tables; ++t)
+            if (t < sp.window_pages.size() && !sp.window_pages[t].empty())
+                ok = take_ram_pages(t, int(sp.window_pages[t].size()), host_window[t]);
+        if (ok) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
-                rk.kv[0].copy_to_host(sp.pages, host_pages, *rk.stream);
-                if (rk.states && sp.slot >= 0)
+                if (cache_full_table >= 0 && !sp.pages.empty())
+                    rk.kv[size_t(cache_full_table)].copy_to_host(sp.pages, host_pages, *rk.stream);
+                if (sp.slot >= 0)
                     rk.states->copy_to_host(sp.slot, host_slot, *rk.stream);
+                for (size_t t = 0; t < n_tables; ++t)
+                    if (t < sp.window_pages.size() && !sp.window_pages[t].empty())
+                        rk.kv[t].copy_to_host(sp.window_pages[t], host_window[t], *rk.stream);
             }
-            give_back(cache->spilled(sp, host_pages, host_slot)); // stream order fences the VRAM ids' reuse
+            give_back(cache->spilled(sp, host_pages, host_slot, host_window)); // stream order fences VRAM reuse
             return true;
         }
+        // Allocation failed: return any RAM ids acquired for this attempt, then evict RAM entries instead.
+        if (!host_pages.empty())
+            free_ram_pages(size_t(cache_full_table), host_pages);
+        if (host_slot >= 0)
+            free_ram_slot(host_slot);
+        for (size_t t = 0; t < n_tables; ++t)
+            if (!host_window[t].empty())
+                free_ram_pages(t, host_window[t]);
         if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty()) {
             give_back(f);
             continue; // the drop may have changed what moves
@@ -493,97 +535,157 @@ bool Engine::Impl::spill_one() {
     }
 }
 
-// RAM tier ids for `pages` pages and `slots` (0 or 1) slots, all or none (in lockstep across ranks).
-bool Engine::Impl::take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot) {
+// RAM tier ids for `pages` pages of `table`, all or none (lockstep across ranks).
+bool Engine::Impl::take_ram_pages(size_t table, int pages, std::vector<int32_t>& host_pages) {
     host_pages.clear();
-    host_slot = -1;
-    bool ok = true;
     for (int i = 0; i < pages; ++i) {
-        int h = -1;
+        int32_t id = -1;
+        size_t done = 0;
+        bool ok = true;
         for (size_t r = 0; r < ranks.size(); ++r) {
-            const int hr = ranks[r].kv[0].allocate_host();
-            if (hr < 0) {
-                for (size_t j = 0; j < r; ++j)
-                    ranks[j].kv[0].release_host(h);
+            const int hr = ranks[r].kv[table].allocate_host();
+            if (r == 0)
+                id = hr;
+            if (hr < 0 || (r > 0 && hr != id)) {
+                if (hr >= 0)
+                    ranks[r].kv[table].release_host(hr);
+                for (size_t j = 0; j < done; ++j)
+                    ranks[j].kv[table].release_host(id);
                 ok = false;
                 break;
             }
-            if (r == 0)
-                h = hr;
-            else if (hr != h)
-                fatal("Engine: HostTier KV page allocation diverged across TP ranks");
+            ++done;
         }
-        if (!ok)
-            break;
-        host_pages.push_back(h);
-    }
-    if (ok && slots > 0 && has_state()) {
-        int hs = -1;
-        for (size_t r = 0; r < ranks.size(); ++r) {
-            const int hr = ranks[r].states->allocate_host();
-            if (hr < 0) {
-                for (size_t j = 0; j < r; ++j)
-                    ranks[j].states->release_host(hs);
-                ok = false;
-                break;
-            }
-            if (r == 0)
-                hs = hr;
-            else if (hr != hs)
-                fatal("Engine: HostTier state slot allocation diverged across TP ranks");
+        if (!ok) {
+            free_ram_pages(table, host_pages);
+            host_pages.clear();
+            return false;
         }
-        if (ok)
-            host_slot = hs;
+        host_pages.push_back(id);
     }
-    if (ok)
-        return true;
-    for (int32_t h : host_pages)
-        for (Rank& rk : ranks)
-            rk.kv[0].release_host(h);
-    host_pages.clear();
-    host_slot = -1;
-    return false;
+    return true;
 }
 
-// Moves a locked VRAM snapshot into the RAM tier, dropping LRU RAM entries if needed. Returns the host slot id, or -1
-// when the RAM tier cannot hold a snapshot.
-int Engine::Impl::retire_snapshot_to_ram(int vram_slot) {
-    if (!cache || !has_state() || vram_slot < 0)
-        return -1;
-    std::vector<int32_t> none;
-    int host_slot = -1;
-    while (!take_ram(0, 1, none, host_slot)) {
-        if (const PrefixCache::Freed f = cache->drop_lru_ram(); !f.empty())
-            give_back(f);
-        else
-            return -1;
+void Engine::Impl::free_ram_pages(size_t table, const std::vector<int32_t>& host_pages) {
+    for (int32_t id : host_pages)
+        for (Rank& rk : ranks)
+            rk.kv[table].release_host(id);
+}
+
+bool Engine::Impl::take_ram_slot(int& host_slot) {
+    host_slot = -1;
+    if (!has_state())
+        return false;
+    int id = -1;
+    size_t done = 0;
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        const int hr = ranks[r].states->allocate_host();
+        if (r == 0)
+            id = hr;
+        if (hr < 0 || (r > 0 && hr != id)) {
+            if (hr >= 0)
+                ranks[r].states->release_host(hr);
+            for (size_t j = 0; j < done; ++j)
+                ranks[j].states->release_host(id);
+            return false;
+        }
+        ++done;
+    }
+    host_slot = id;
+    return true;
+}
+
+void Engine::Impl::free_ram_slot(int host_slot) {
+    if (host_slot < 0)
+        return;
+    for (Rank& rk : ranks)
+        rk.states->release_host(host_slot);
+}
+
+// Copies a kept older snapshot (the VRAM state slot and/or window pages) into RAM ids. Returns false (after freeing
+// any ids acquired) when the RAM tier cannot take it.
+bool Engine::Impl::snapshot_to_ram(const PrefixCache::Snapshot& snap, int& host_slot,
+                                   std::vector<std::vector<int32_t>>& host_window) {
+    host_slot = -1;
+    host_window.assign(kv_layout.size(), {});
+    const bool slot_vram = snap.snap && snap.slot >= 0 && snap.at == PageLocation::Vram;
+    bool win_vram = false;
+    for (size_t t = 0; t < kv_layout.size(); ++t) {
+        const size_t n = snap.window.size() > t ? snap.window[t].size() : 0;
+        if (kv_layout[t].window > 0 && n > 0 && snap.window_at == PageLocation::Vram)
+            win_vram = true;
+    }
+    if (slot_vram && !take_ram_slot(host_slot))
+        return false;
+    if (win_vram) {
+        for (size_t t = 0; t < kv_layout.size(); ++t) {
+            const size_t n = snap.window.size() > t ? snap.window[t].size() : 0;
+            if (kv_layout[t].window > 0 && n > 0 &&
+                !take_ram_pages(t, int(n), host_window[t])) {
+                if (host_slot >= 0)
+                    free_ram_slot(host_slot);
+                for (size_t j = 0; j < t; ++j)
+                    free_ram_pages(j, host_window[j]);
+                return false;
+            }
+        }
     }
     for (Rank& rk : ranks) {
         gpu::set_device(rk.device);
-        rk.states->copy_to_host(vram_slot, host_slot, *rk.stream);
+        if (slot_vram)
+            rk.states->copy_to_host(snap.slot, host_slot, *rk.stream);
+        if (win_vram) {
+            for (size_t t = 0; t < kv_layout.size(); ++t)
+                if (kv_layout[t].window > 0 && t < snap.window.size() && !snap.window[t].empty())
+                    rk.kv[t].copy_to_host(snap.window[t], host_window[t], *rk.stream);
+        }
     }
-    return host_slot;
+    return true;
 }
 
 // Restores a prefix-cache hit's RAM-tier KV pages and snapshot into VRAM (reserve_for_admission already ensured
-// sufficient free VRAM pages for `hit.host_pages`).
+// sufficient free VRAM pages for `hit.host_pages` and `hit.window_host_pages`).
 void Engine::Impl::restore_cached_prefix(PrefixCache::Match& hit, int live_slot) {
+    const int full = cache_full_table;
     if (!hit.host_pages.empty()) {
+        if (full < 0)
+            fatal("Engine: prefix-cache path pages without a full KV table");
         std::vector<int32_t> pages;
         pages.reserve(hit.host_pages.size());
         for (size_t i = 0; i < hit.host_pages.size(); ++i) {
-            pages.push_back(alloc_kv_page(0));
+            pages.push_back(alloc_kv_page(size_t(full)));
             if (pages.back() < 0)
                 fatal("Engine: no free KV page to restore a cached prefix into");
         }
         for (Rank& rk : ranks) {
             gpu::set_device(rk.device);
-            rk.kv[0].copy_to_vram(hit.host_pages, pages, *rk.stream);
+            rk.kv[size_t(full)].copy_to_vram(hit.host_pages, pages, *rk.stream);
         }
         give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
         hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
     }
-    if (has_state()) {
+    bool window_host = false;
+    for (size_t t = 0; t < hit.window_host_pages.size(); ++t)
+        window_host = window_host || !hit.window_host_pages[t].empty();
+    if (window_host) {
+        std::vector<std::vector<int32_t>> vram(kv_layout.size());
+        for (size_t t = 0; t < kv_layout.size(); ++t) {
+            if (t >= hit.window_host_pages.size() || hit.window_host_pages[t].empty())
+                continue;
+            for (size_t i = 0; i < hit.window_host_pages[t].size(); ++i) {
+                vram[t].push_back(alloc_kv_page(t));
+                if (vram[t].back() < 0)
+                    fatal("Engine: no free KV page to restore a cached prefix window into");
+            }
+            for (Rank& rk : ranks) {
+                gpu::set_device(rk.device);
+                rk.kv[t].copy_to_vram(hit.window_host_pages[t], vram[t], *rk.stream);
+            }
+        }
+        give_back(cache->restored_windows(hit.lock, vram));
+        hit.window_pages = std::move(vram);
+    }
+    if (has_state() && hit.snapshot_slot >= 0) {
         if (hit.snapshot_at == PageLocation::Host) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
@@ -641,13 +743,28 @@ int Engine::Impl::take_slot() {
 }
 
 void Engine::Impl::give_back(const PrefixCache::Freed& f) {
+    const int full = cache_full_table;
     for (Rank& rk : ranks) {
         gpu::set_device(rk.device);
-        rk.kv[0].invalidate_pages(f.pages, rk.stream->get());
-        for (int32_t page : f.pages)
-            rk.kv[0].release(page);
-        for (int32_t page : f.host_pages)
-            rk.kv[0].release_host(page);
+        if (full >= 0) {
+            if (!f.pages.empty())
+                rk.kv[size_t(full)].invalidate_pages(f.pages, rk.stream->get());
+            for (int32_t page : f.pages)
+                rk.kv[size_t(full)].release(page);
+            for (int32_t page : f.host_pages)
+                rk.kv[size_t(full)].release_host(page);
+        } else if (!f.pages.empty() || !f.host_pages.empty()) {
+            fatal("Engine: prefix-cache path pages without a full KV table");
+        }
+        for (size_t t = 0; t < f.window_pages.size() && t < rk.kv.size(); ++t) {
+            if (!f.window_pages[t].empty())
+                rk.kv[t].invalidate_pages(f.window_pages[t], rk.stream->get());
+            for (int32_t page : f.window_pages[t])
+                rk.kv[t].release(page);
+        }
+        for (size_t t = 0; t < f.window_host_pages.size() && t < rk.kv.size(); ++t)
+            for (int32_t page : f.window_host_pages[t])
+                rk.kv[t].release_host(page);
         if (rk.states) {
             for (int slot : f.slots)
                 rk.states->release(slot);
@@ -663,10 +780,12 @@ void Engine::Impl::give_back(const PrefixCache::Freed& f) {
 void Engine::Impl::shrink_at_idle() {
     return_prefill_workspace();
     check_kv_accounting();
-    // The prefix cache holds table 0's pages only (a layout with a cache has one table).
+    // The prefix cache may hold VRAM pages of any table; idle shrinking must keep them mapped.
     const size_t n_tables = r0().kv.size();
     TablePages kv_floor(n_tables, initial_kv_pages);
-    kv_floor[0] = std::max(initial_kv_pages, cache ? cache->max_page() + 1 : 0);
+    if (cache)
+        for (size_t t = 0; t < n_tables; ++t)
+            kv_floor[t] = std::max(initial_kv_pages, cache->max_page(t) + 1);
     const int st_floor = has_state() ? std::max(1, cache ? cache->max_slot() + 1 : 0) : 0;
     const int cur_slots = has_state() ? r0().states->n_slots() : 0;
     bool kv_shrinks = false;
@@ -730,9 +849,12 @@ void Engine::Impl::check_kv_accounting() const {
     holds.reserve(running.size());
     for (const Sequence& s : running)
         if (!s.done)
-            holds.push_back({.pages = &s.pages, .cached_pages = s.cached_tokens / kPageTokens, .n_done = s.n_done});
-    if (const std::string err =
-            kv_accounting_error(kv_layout, used, cache ? cache->pages(PageLocation::Vram) : 0, holds, window_free);
+            holds.push_back({.pages = &s.pages, .n_done = s.n_done});
+    std::vector<int> cache_pages(used.size(), 0);
+    if (cache)
+        for (size_t t = 0; t < cache_pages.size(); ++t)
+            cache_pages[t] = cache->pages(PageLocation::Vram, t);
+    if (const std::string err = kv_accounting_error(kv_layout, used, cache_pages, holds, window_free);
         !err.empty())
         fatal("Engine: KV page accounting: {}", err);
 }

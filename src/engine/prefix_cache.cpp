@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <utility>
 
 namespace am {
@@ -25,12 +27,15 @@ int tier(PageLocation at) {
 struct PrefixCache::Node {
     Node* parent = nullptr;
     std::vector<int32_t> tokens; // whole pages
-    std::vector<int32_t> pages;  // tokens.size() / page_tokens ids, in `pages_at`
+    std::vector<int32_t> pages;  // the full table's path pages, tokens.size() / page_tokens ids, in `pages_at`
     PageLocation pages_at = kVram;
-    int end = 0;   // tokens from the root to this node's end
-    int slot = -1; // snapshot of the state after `end` tokens, in `slot_at`
+    int end = 0; // tokens from the root to this node's end
+    bool snap = false;
+    int slot = -1; // optional state snapshot after `end` tokens, in `slot_at`
     PageLocation slot_at = kVram;
     bool tip = false; // the snapshot is a conversation's tip (else an older snapshot)
+    std::vector<std::vector<int32_t>> win; // per table window pages for the snapshot, in `win_at`
+    PageLocation win_at = kVram;
     std::vector<std::unique_ptr<Node>> children;
     int locks = 0;   // locks on this node and below: none of this path may move or go
     int holders = 0; // locks on this node itself
@@ -46,10 +51,88 @@ struct PrefixCache::Node {
 struct PrefixCache::Impl {
     int page = 0;
     int spacing = 0;
+    std::vector<int> windows; // per table, 0 = the table whose pages are on the radix path
+    int full = -1;            // index of the full table, -1 when all tables are windowed
     Node root;
     uint64_t tick = 0;
-    int n_snapshots[2] = {0, 0};
-    int n_pages[2] = {0, 0};
+    // Window page reference counts per tier and table (windowed tables only; other entries stay empty).
+    std::vector<std::map<int32_t, int>> win_vram, win_host;
+
+    bool windowed(size_t t) const { return t < windows.size() && windows[t] > 0; }
+    bool has_windows() const { return std::ranges::any_of(windows, [](int w) { return w > 0; }); }
+    int window_page_count(size_t t, int tokens) const {
+        const int pages = (tokens + page - 1) / page;
+        const int64_t first = std::max<int64_t>(0, int64_t(tokens) - windows[t] + 1) / page;
+        return pages - int(first);
+    }
+    bool node_windows_present(const Node& n) const {
+        return std::ranges::any_of(n.win, [](const std::vector<int32_t>& v) { return !v.empty(); });
+    }
+    bool snapshot_in_vram(const Node& n) const {
+        if (!n.snap)
+            return false;
+        return (n.slot < 0 || n.slot_at == kVram) && (!node_windows_present(n) || n.win_at == kVram);
+    }
+    bool snapshot_has_vram_window(const Node& n) const { return node_windows_present(n) && n.win_at == kVram; }
+    PageLocation snapshot_tier(const Node& n) const {
+        if (n.slot >= 0)
+            return n.slot_at;
+        if (node_windows_present(n))
+            return n.win_at;
+        return kVram;
+    }
+    std::map<int32_t, int>& win_map(PageLocation at, size_t t) {
+        return at == kVram ? win_vram[t] : win_host[t];
+    }
+
+    void give_window(Freed& out, PageLocation at, size_t t, int32_t id) const {
+        auto& v = at == kVram ? out.window_pages : out.window_host_pages;
+        if (v.size() < windows.size())
+            v.resize(windows.size());
+        v[t].push_back(id);
+    }
+    void hold_window(size_t t, PageLocation at, int32_t id) { ++win_map(at, t)[id]; }
+    void release_window(size_t t, PageLocation at, int32_t id, Freed& out) {
+        auto& mp = win_map(at, t);
+        auto it = mp.find(id);
+        if (it == mp.end())
+            fatal("PrefixCache: releasing a window page {} of table {} that is not held", id, t);
+        if (--it->second == 0) {
+            mp.erase(it);
+            give_window(out, at, t, id);
+        }
+    }
+
+    // Adds the snapshot's window refs (node.win into win_vram/host) and slot/snapshot count bookkeeping is derived.
+    void hold_node_windows(Node* n) {
+        if (n->win.size() < windows.size())
+            n->win.resize(windows.size());
+        for (size_t t = 0; t < windows.size(); ++t)
+            if (!n->win[t].empty())
+                for (int32_t id : n->win[t])
+                    hold_window(t, n->win_at, id);
+    }
+    void drop_node_windows(Node* n, Freed& out) {
+        const PageLocation at = n->win_at;
+        for (size_t t = 0; t < n->win.size(); ++t) {
+            for (int32_t id : n->win[t])
+                release_window(t, at, id, out);
+            n->win[t].clear();
+        }
+        n->win_at = kVram;
+    }
+    void clear_snapshot(Node* n, Freed& out) {
+        if (!n->snap)
+            return;
+        if (n->slot >= 0) {
+            (n->slot_at == kVram ? out.slots : out.host_slots).push_back(n->slot);
+            n->slot = -1;
+            n->slot_at = kVram;
+        }
+        drop_node_windows(n, out);
+        n->snap = false;
+        n->tip = false;
+    }
 
     bool page_matches(const Node& child, std::span<const int32_t> tokens, size_t pos, size_t page_idx) const {
         const size_t off = page_idx * size_t(page);
@@ -86,7 +169,8 @@ struct PrefixCache::Impl {
             --n->locks;
     }
 
-    // Splits `n` after its first `n_head` pages: the new parent takes them (same tier), `n` keeps the rest.
+    // Splits `n` after its first `n_head` pages: the new parent takes them (same tier), `n` keeps the rest (and its
+    // snapshot).
     Node* split(Node* n, size_t n_head) {
         auto mid = std::make_unique<Node>();
         const size_t n_tok = n_head * size_t(page);
@@ -97,6 +181,7 @@ struct PrefixCache::Impl {
         mid->end = n->end - int(n->tokens.size() - n_tok);
         mid->locks = n->locks;
         mid->last_used = n->last_used;
+        mid->win.resize(windows.size());
         n->tokens.erase(n->tokens.begin(), n->tokens.begin() + long(n_tok));
         n->pages.erase(n->pages.begin(), n->pages.begin() + long(n_head));
         Node* raw = mid.get();
@@ -148,37 +233,18 @@ struct PrefixCache::Impl {
         v.insert(v.end(), pages.begin(), pages.end());
     }
 
-    void set_slot(Node* n, int slot, PageLocation at, bool tip) {
-        if (n->slot >= 0)
-            --n_snapshots[tier(n->slot_at)];
-        n->slot = slot;
-        n->slot_at = at;
-        n->tip = slot >= 0 && tip;
-        if (slot >= 0)
-            ++n_snapshots[tier(at)];
-    }
-
-    void drop_slot(Node* n, Freed& out) {
-        if (n->slot < 0)
-            return;
-        give(out, n->slot_at, n->slot);
-        set_slot(n, -1, kVram, false);
-    }
-
     void set_pages(Node* n, std::vector<int32_t> pages, PageLocation at) {
-        n_pages[tier(n->pages_at)] -= int(n->pages.size());
         n->pages = std::move(pages);
         n->pages_at = at;
-        n_pages[tier(at)] += int(n->pages.size());
     }
 
     // Unlinks an unlocked leaf and gives back its pages and snapshot. Returns its parent.
     Node* remove_leaf(Node* n, Freed& out) {
         if (!n->leaf() || n->locks != 0 || n == &root)
             fatal("PrefixCache: evicting a node that is locked or has children");
-        drop_slot(n, out);
-        give(out, n->pages_at, n->pages);
-        n_pages[tier(n->pages_at)] -= int(n->pages.size());
+        clear_snapshot(n, out);
+        if (!n->pages.empty())
+            give(out, n->pages_at, n->pages);
         Node* parent = n->parent;
         std::erase_if(parent->children, [n](const std::unique_ptr<Node>& c) { return c.get() == n; });
         return parent;
@@ -187,29 +253,65 @@ struct PrefixCache::Impl {
     // Coupled eviction: a leaf, then every ancestor it leaves as a leaf without a snapshot.
     void evict_leaf(Node* n, Freed& out) {
         Node* p = remove_leaf(n, out);
-        while (p != &root && p->leaf() && p->slot < 0 && p->locks == 0)
+        while (p != &root && p->leaf() && !p->snap && p->locks == 0)
             p = remove_leaf(p, out);
     }
 
     // The end of the nearest snapshot above `n` (0 when none: the start counts as one).
     int previous_snapshot_end(const Node* n) const {
         for (const Node* p = n->parent; p != &root; p = p->parent)
-            if (p->slot >= 0)
+            if (p->snap)
                 return p->end;
         return 0;
     }
 };
 
-PrefixCache::PrefixCache(int page_tokens, int older_spacing) : impl_(std::make_unique<Impl>()) {
+bool PrefixCache::Freed::empty() const {
+    if (!pages.empty() || !host_pages.empty() || !slots.empty() || !host_slots.empty())
+        return false;
+    for (const auto& v : window_pages)
+        if (!v.empty())
+            return false;
+    for (const auto& v : window_host_pages)
+        if (!v.empty())
+            return false;
+    return true;
+}
+
+PrefixCache::PrefixCache(int page_tokens, int older_spacing, std::vector<int> windows)
+    : impl_(std::make_unique<Impl>()) {
     if (page_tokens < 1 || older_spacing < 0)
         fatal("PrefixCache: invalid page size {} or spacing {}", page_tokens, older_spacing);
+    if (windows.empty())
+        windows = {0};
+    int fulls = 0;
+    for (size_t t = 0; t < windows.size(); ++t) {
+        if (windows[t] < 0)
+            fatal("PrefixCache: negative window {} for table {}", windows[t], t);
+        if (windows[t] == 0) {
+            if (++fulls > 1)
+                fatal("PrefixCache: more than one table without a window");
+            impl_->full = int(t);
+        }
+    }
     impl_->page = page_tokens;
     impl_->spacing = older_spacing;
+    impl_->windows = std::move(windows);
+    impl_->win_vram.resize(impl_->windows.size());
+    impl_->win_host.resize(impl_->windows.size());
 }
 
 PrefixCache::PrefixCache(PrefixCache&&) noexcept = default;
 PrefixCache& PrefixCache::operator=(PrefixCache&&) noexcept = default;
 PrefixCache::~PrefixCache() = default;
+
+const std::vector<int>& PrefixCache::windows() const {
+    return impl_->windows;
+}
+
+int PrefixCache::full_table() const {
+    return impl_->full;
+}
 
 PrefixCache::Match PrefixCache::match(std::span<const int32_t> prompt) {
     Impl& m = *impl_;
@@ -226,7 +328,7 @@ PrefixCache::Match PrefixCache::match(std::span<const int32_t> prompt) {
             break;
         node = c;
         pos += c->tokens.size();
-        if (node->slot >= 0)
+        if (node->snap)
             best = node;
     }
     if (best == nullptr)
@@ -234,8 +336,14 @@ PrefixCache::Match PrefixCache::match(std::span<const int32_t> prompt) {
     Match out;
     out.tokens = best->end;
     out.snapshot_slot = best->slot;
-    out.snapshot_at = best->slot_at;
+    out.snapshot_at = best->slot >= 0 ? best->slot_at : kVram;
     out.lock = best;
+    out.window_pages.assign(m.windows.size(), {});
+    out.window_host_pages.assign(m.windows.size(), {});
+    if (m.node_windows_present(*best)) {
+        auto& dst = best->win_at == kVram ? out.window_pages : out.window_host_pages;
+        dst = best->win;
+    }
     std::vector<const Node*> path;
     for (const Node* n = best; n != &m.root; n = n->parent)
         path.push_back(n);
@@ -271,18 +379,56 @@ PrefixCache::Freed PrefixCache::restored(Node* lock, std::span<const int32_t> pa
     return out;
 }
 
+PrefixCache::Freed PrefixCache::restored_windows(Node* lock, std::span<const std::vector<int32_t>> vram_window_pages) {
+    Impl& m = *impl_;
+    Freed out;
+    if (lock == nullptr || lock->holders == 0 || !lock->snap || !m.node_windows_present(*lock) ||
+        lock->win_at != kHost)
+        fatal("PrefixCache::restored_windows: the locked node has no RAM window snapshot");
+    if (vram_window_pages.size() != m.windows.size())
+        fatal("PrefixCache::restored_windows: {} tables, the layout has {}", vram_window_pages.size(),
+              m.windows.size());
+    for (size_t t = 0; t < m.windows.size(); ++t) {
+        if (lock->win[t].size() != vram_window_pages[t].size())
+            fatal("PrefixCache::restored_windows: table {} gets {} pages for {}", t, vram_window_pages[t].size(),
+                  lock->win[t].size());
+    }
+    for (size_t t = 0; t < m.windows.size(); ++t) {
+        for (int32_t id : lock->win[t])
+            m.release_window(t, kHost, id, out);
+        lock->win[t].assign(vram_window_pages[t].begin(), vram_window_pages[t].end());
+    }
+    lock->win_at = kVram;
+    for (size_t t = 0; t < m.windows.size(); ++t)
+        for (int32_t id : lock->win[t])
+            m.hold_window(t, kVram, id);
+    return out;
+}
+
 PrefixCache::Inserted PrefixCache::insert_tip(std::span<const int32_t> tokens, std::span<const int32_t> pages,
-                                              int snapshot_slot, Node*& lock) {
+                                              int snapshot_slot, Node*& lock,
+                                              std::span<const std::vector<int32_t>> window_pages) {
     Impl& m = *impl_;
     const size_t page = size_t(m.page);
     const int lock_end = lock != nullptr ? lock->end : 0;
-    if (tokens.empty() || tokens.size() % page != 0 || pages.size() != tokens.size() / page ||
-        int64_t(tokens.size()) <= lock_end || snapshot_slot < 0 ||
-        tokens.size() > size_t(std::numeric_limits<int>::max()))
-        fatal("PrefixCache::insert_tip: {} tokens, {} pages, slot {} past a lock at {}", tokens.size(), pages.size(),
-              snapshot_slot, lock_end);
+    if (tokens.empty() || tokens.size() % page != 0 || int64_t(tokens.size()) <= lock_end ||
+        snapshot_slot < -1 || tokens.size() > size_t(std::numeric_limits<int>::max()))
+        fatal("PrefixCache::insert_tip: {} tokens, slot {}, lock at {}", tokens.size(), snapshot_slot, lock_end);
+    const size_t n_pages = tokens.size() / page;
+    if (m.full >= 0 ? pages.size() != n_pages : !pages.empty())
+        fatal("PrefixCache::insert_tip: {} pages for {} tokens (full table {})", pages.size(), tokens.size(), m.full);
+    if (!window_pages.empty() && window_pages.size() != m.windows.size())
+        fatal("PrefixCache::insert_tip: {} window tables, the layout has {}", window_pages.size(), m.windows.size());
+    for (size_t t = 0; t < m.windows.size(); ++t) {
+        const size_t want = m.windowed(t) ? size_t(m.window_page_count(t, int(tokens.size()))) : 0;
+        const size_t got = window_pages.empty() ? 0 : window_pages[t].size();
+        if (got != want)
+            fatal("PrefixCache::insert_tip: table {} has {} window pages for {} tokens, expected {}", t, got,
+                  tokens.size(), want);
+    }
     ++m.tick;
     Inserted out;
+    out.window_taken.assign(m.windows.size(), {});
     Node* node = &m.root;
     size_t pos = 0;
     while (pos < tokens.size()) {
@@ -290,20 +436,23 @@ PrefixCache::Inserted PrefixCache::insert_tip(std::span<const int32_t> tokens, s
         if (c == nullptr)
             break;
         size_t matched = 1;
-        const size_t avail = std::min(c->pages.size(), (tokens.size() - pos) / page);
+        const size_t child_pages = c->tokens.size() / page;
+        const size_t avail = std::min(child_pages, (tokens.size() - pos) / page);
         while (matched < avail && m.page_matches(*c, tokens, pos, matched))
             ++matched;
-        if (matched < c->pages.size())
+        if (matched < child_pages)
             c = m.split(c, matched);
-        const std::span<const int32_t> mine = pages.subspan(pos / page, c->pages.size());
-        if (c->pages_at == kHost) {
-            // The caller computed these pages in VRAM: the node takes them, so nothing in RAM is above VRAM.
-            Impl::give(out.freed, kHost, c->pages);
-            m.set_pages(c, std::vector<int32_t>(mine.begin(), mine.end()), kVram);
-        } else {
-            for (size_t i = 0; i < mine.size(); ++i)
-                if (mine[i] != c->pages[i])
-                    out.dups.push_back(mine[i]);
+        if (m.full >= 0) {
+            const std::span<const int32_t> mine = pages.subspan(pos / page, c->pages.size());
+            if (c->pages_at == kHost) {
+                // The caller computed these pages in VRAM: the node takes them, so nothing in RAM is above VRAM.
+                Impl::give(out.freed, kHost, c->pages);
+                m.set_pages(c, std::vector<int32_t>(mine.begin(), mine.end()), kVram);
+            } else {
+                for (size_t i = 0; i < mine.size(); ++i)
+                    if (mine[i] != c->pages[i])
+                        out.dups.push_back(mine[i]);
+            }
         }
         node = c;
         pos += matched * page;
@@ -314,17 +463,33 @@ PrefixCache::Inserted PrefixCache::insert_tip(std::span<const int32_t> tokens, s
         leaf->parent = node;
         leaf->tokens.assign(tokens.begin() + long(pos), tokens.end());
         leaf->end = int(tokens.size());
+        leaf->win.resize(m.windows.size());
         Node* raw = leaf.get();
         node->children.push_back(std::move(leaf));
-        m.set_pages(raw, std::vector<int32_t>(pages.begin() + long(pos / page), pages.end()), kVram);
+        if (m.full >= 0)
+            m.set_pages(raw, std::vector<int32_t>(pages.begin() + long(pos / page), pages.end()), kVram);
         node = raw;
     }
-    if (node->slot >= 0 && node->slot_at == kVram) {
-        node->tip = true; // another conversation's tip already here: the caller keeps its slot
+    if (m.node_windows_present(*node))
+        node->win.resize(m.windows.size());
+    if (m.snapshot_in_vram(*node)) {
+        node->tip = true; // another conversation's VRAM snapshot is already here: the caller keeps its ids
     } else {
-        m.drop_slot(node, out.freed); // an older or spilled snapshot in RAM: the new VRAM tip replaces it
-        m.set_slot(node, snapshot_slot, kVram, true);
-        out.took_slot = true;
+        m.clear_snapshot(node, out.freed);
+        node->snap = true;
+        node->tip = true;
+        node->slot = snapshot_slot >= 0 ? snapshot_slot : -1;
+        node->slot_at = kVram;
+        if (snapshot_slot >= 0)
+            out.took_slot = true;
+        node->win.resize(m.windows.size());
+        if (!window_pages.empty()) {
+            for (size_t t = 0; t < m.windows.size(); ++t)
+                node->win[t].assign(window_pages[t].begin(), window_pages[t].end());
+            node->win_at = kVram;
+            m.hold_node_windows(node);
+            out.window_taken = node->win;
+        }
     }
     bool on_path = lock == nullptr;
     for (const Node* n = node; !on_path && n != &m.root; n = n->parent)
@@ -340,37 +505,78 @@ PrefixCache::Inserted PrefixCache::insert_tip(std::span<const int32_t> tokens, s
 }
 
 PrefixCache::Snapshot PrefixCache::snapshot(const Node* node) const {
-    if (node == nullptr || node->slot < 0)
+    if (node == nullptr || !node->snap)
         return {};
-    return {.slot = node->slot, .at = node->slot_at, .tip = node->tip};
+    return {.snap = true,
+            .slot = node->slot,
+            .at = node->slot_at,
+            .tip = node->tip,
+            .window = node->win,
+            .window_at = node->win_at};
 }
 
 bool PrefixCache::keeps(const Node* node) const {
-    return node != nullptr && node->slot >= 0 && node->tip &&
+    return node != nullptr && node->snap && node->tip &&
            node->end - impl_->previous_snapshot_end(node) >= impl_->spacing;
 }
 
-PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot) {
+PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
+                                      std::span<const std::vector<int32_t>> host_window_pages) {
     Impl& m = *impl_;
     Freed out;
-    if (node == nullptr || node->slot < 0 || !node->tip) {
+    if (node == nullptr || !node->snap || !node->tip) {
         if (host_slot >= 0)
             fatal("PrefixCache::retire: a RAM slot for a node without a tip");
         return out;
     }
     const bool keep = keeps(node);
-    if (keep && node->slot_at == kHost) {
-        node->tip = false;
-    } else if (keep && host_slot >= 0) {
-        Impl::give(out, kVram, node->slot);
-        m.set_slot(node, host_slot, kHost, false);
-    } else {
-        if (host_slot >= 0)
-            fatal("PrefixCache::retire: a RAM slot for a snapshot that isn't kept in VRAM");
-        m.drop_slot(node, out);
-        if (node->leaf() && node->locks == 0)
-            m.evict_leaf(node, out);
+    const bool slot_vram = node->slot >= 0 && node->slot_at == kVram;
+    const bool win_vram = m.snapshot_has_vram_window(*node);
+    bool can_move = true;
+    if (keep && slot_vram && host_slot < 0)
+        can_move = false;
+    if (keep && win_vram) {
+        if (host_window_pages.size() != m.windows.size())
+            can_move = false;
+        else
+            for (size_t t = 0; t < m.windows.size(); ++t)
+                if (node->win[t].size() != host_window_pages[t].size())
+                    can_move = false;
     }
+    if (keep && (!slot_vram && !win_vram)) {
+        node->tip = false; // already an empty or all-RAM snapshot
+        return out;
+    }
+    if (keep && can_move) {
+        if (slot_vram) {
+            Impl::give(out, kVram, node->slot);
+            node->slot = host_slot;
+            node->slot_at = kHost;
+        }
+        if (win_vram) {
+            for (size_t t = 0; t < m.windows.size(); ++t) {
+                for (int32_t id : node->win[t])
+                    m.release_window(t, kVram, id, out);
+                node->win[t].assign(host_window_pages[t].begin(), host_window_pages[t].end());
+            }
+            node->win_at = kHost;
+            for (size_t t = 0; t < m.windows.size(); ++t)
+                for (int32_t id : node->win[t])
+                    m.hold_window(t, kHost, id);
+        }
+        node->tip = false;
+        return out;
+    }
+    if (keep && host_slot >= 0 && !slot_vram)
+        fatal("PrefixCache::retire: a RAM slot for a snapshot that isn't kept in VRAM");
+    bool any_host_window = false;
+    for (const auto& v : host_window_pages)
+        any_host_window = any_host_window || !v.empty();
+    if (keep && !win_vram && any_host_window)
+        fatal("PrefixCache::retire: RAM window pages for a snapshot that isn't kept in VRAM");
+    m.clear_snapshot(node, out);
+    if (node->leaf() && node->locks == 0)
+        m.evict_leaf(node, out);
     return out;
 }
 
@@ -388,17 +594,23 @@ PrefixCache::Spill PrefixCache::spill_lru_tip() const {
             continue;
         Spill s;
         s.node = n;
-        s.slot = n->slot >= 0 && n->slot_at == kVram ? n->slot : -1;
+        s.window_pages.assign(m.windows.size(), {});
+        s.slot = n->snap && n->slot >= 0 && n->slot_at == kVram ? n->slot : -1;
+        if (n->snap && m.snapshot_has_vram_window(*n))
+            s.window_pages = n->win;
         // Pages go up the path while nothing else in VRAM (a snapshot, a lock, another branch) needs them.
         std::vector<const Node*> path;
         const Node* from = nullptr;
         for (const Node* p = n; p != &m.root; from = p, p = p->parent) {
-            const bool snapshot_stays = p != n && p->slot >= 0 && p->slot_at == kVram;
+            const bool snapshot_stays = p != n && p->snap && m.snapshot_tier(*p) == kVram;
             if (p->pages_at != kVram || p->locks != 0 || snapshot_stays || !p->all_children_in_ram(from))
                 break;
             path.push_back(p);
         }
-        if (s.slot < 0 && path.empty())
+        bool any_window = false;
+        for (const auto& v : s.window_pages)
+            any_window = any_window || !v.empty();
+        if (s.slot < 0 && path.empty() && !any_window)
             continue;
         for (auto it = path.rbegin(); it != path.rend(); ++it)
             s.pages.insert(s.pages.end(), (*it)->pages.begin(), (*it)->pages.end());
@@ -408,7 +620,8 @@ PrefixCache::Spill PrefixCache::spill_lru_tip() const {
     return best;
 }
 
-PrefixCache::Freed PrefixCache::spilled(const Spill& spill, std::span<const int32_t> host_pages, int host_slot) {
+PrefixCache::Freed PrefixCache::spilled(const Spill& spill, std::span<const int32_t> host_pages, int host_slot,
+                                        std::span<const std::vector<int32_t>> host_window_pages) {
     Impl& m = *impl_;
     Node* n = spill.node;
     if (n == nullptr || n->locks != 0 || host_pages.size() != spill.pages.size() ||
@@ -416,19 +629,50 @@ PrefixCache::Freed PrefixCache::spilled(const Spill& spill, std::span<const int3
         fatal("PrefixCache::spilled: {} RAM pages for {}, RAM slot {} for VRAM slot {}", host_pages.size(),
               spill.pages.size(), host_slot, spill.slot);
     Freed out;
+    bool window_move = false;
+    for (const auto& v : spill.window_pages)
+        window_move = window_move || !v.empty();
+    if (window_move) {
+        if (host_window_pages.size() != m.windows.size() || spill.window_pages.size() != m.windows.size())
+            fatal("PrefixCache::spilled: {} window tables for {}", host_window_pages.size(), m.windows.size());
+        for (size_t t = 0; t < m.windows.size(); ++t)
+            if (spill.window_pages[t].size() != host_window_pages[t].size())
+                fatal("PrefixCache::spilled: table {} gets {} RAM pages for {}", t, host_window_pages[t].size(),
+                      spill.window_pages[t].size());
+    }
     if (spill.slot >= 0) {
         Impl::give(out, kVram, n->slot);
-        m.set_slot(n, host_slot, kHost, n->tip);
+        n->slot = host_slot;
+        n->slot_at = kHost;
+    }
+    if (window_move) {
+        for (size_t t = 0; t < m.windows.size(); ++t) {
+            if (spill.window_pages[t].empty())
+                continue;
+            for (int32_t id : spill.window_pages[t])
+                m.release_window(t, kVram, id, out);
+            n->win[t].assign(host_window_pages[t].begin(), host_window_pages[t].end());
+        }
+        n->win_at = kHost;
+        for (size_t t = 0; t < m.windows.size(); ++t) {
+            if (spill.window_pages[t].empty())
+                continue;
+            for (int32_t id : n->win[t])
+                m.hold_window(t, kHost, id);
+        }
     }
     // The moving nodes, deepest first; their pages are the tail of spill.pages.
     size_t end = spill.pages.size();
-    for (Node* p = n; end > 0; p = p->parent) {
-        const size_t k = p->pages.size();
-        if (k > end || !std::equal(p->pages.begin(), p->pages.end(), spill.pages.begin() + long(end - k)))
-            fatal("PrefixCache::spilled: the tree changed since spill_lru_tip()");
-        Impl::give(out, kVram, p->pages);
-        m.set_pages(p, std::vector<int32_t>(host_pages.begin() + long(end - k), host_pages.begin() + long(end)), kHost);
-        end -= k;
+    if (end > 0) {
+        for (Node* p = n; end > 0; p = p->parent) {
+            const size_t k = p->pages.size();
+            if (k > end || !std::equal(p->pages.begin(), p->pages.end(), spill.pages.begin() + long(end - k)))
+                fatal("PrefixCache::spilled: the tree changed since spill_lru_tip()");
+            Impl::give(out, kVram, p->pages);
+            m.set_pages(p, std::vector<int32_t>(host_pages.begin() + long(end - k), host_pages.begin() + long(end)),
+                        kHost);
+            end -= k;
+        }
     }
     return out;
 }
@@ -438,7 +682,7 @@ PrefixCache::Freed PrefixCache::drop(const Spill& spill) {
     Node* n = spill.node;
     if (n == nullptr || n->locks != 0)
         fatal("PrefixCache::drop: no unlocked node");
-    impl_->drop_slot(n, out);
+    impl_->clear_snapshot(n, out);
     if (n->leaf())
         impl_->evict_leaf(n, out);
     return out;
@@ -447,8 +691,15 @@ PrefixCache::Freed PrefixCache::drop(const Spill& spill) {
 PrefixCache::Freed PrefixCache::drop_lru_ram() {
     Impl& m = *impl_;
     Node* victim = nullptr;
+    const auto has_ram_snapshot = [&](const Node* n) {
+        if (!n->snap)
+            return false;
+        if (n->slot >= 0 && n->slot_at == kHost)
+            return true;
+        return m.node_windows_present(*n) && n->win_at == kHost;
+    };
     for (Node* n : m.nodes()) {
-        if (n->locks != 0 || n->slot < 0 || n->slot_at != kHost)
+        if (n->locks != 0 || !has_ram_snapshot(n))
             continue;
         // Leaves first (they free their KV too), then least recently used.
         const auto key = [](const Node* x) { return std::pair{!x->leaf(), x->last_used}; };
@@ -458,34 +709,73 @@ PrefixCache::Freed PrefixCache::drop_lru_ram() {
     Freed out;
     if (victim == nullptr)
         return out;
-    m.drop_slot(victim, out);
+    m.clear_snapshot(victim, out);
     if (victim->leaf())
         m.evict_leaf(victim, out);
     return out;
 }
 
 int PrefixCache::snapshots(PageLocation at) const {
-    return impl_->n_snapshots[tier(at)];
+    int n = 0;
+    impl_->for_each([&](const Node& node) {
+        if (node.snap && impl_->snapshot_tier(node) == at)
+            ++n;
+    });
+    return n;
+}
+
+int PrefixCache::pages(PageLocation at, size_t table) const {
+    const Impl& m = *impl_;
+    if (table >= m.windows.size())
+        fatal("PrefixCache::pages: no table {}", table);
+    if (int(table) == m.full) {
+        int n = 0;
+        m.for_each([&](const Node& node) {
+            if (node.pages_at == at)
+                n += int(node.pages.size());
+        });
+        return n;
+    }
+    if (!m.windowed(table))
+        return 0;
+    return int((at == kVram ? m.win_vram[table] : m.win_host[table]).size());
 }
 
 int PrefixCache::pages(PageLocation at) const {
-    return impl_->n_pages[tier(at)];
+    int n = 0;
+    for (size_t t = 0; t < impl_->windows.size(); ++t)
+        n += pages(at, t);
+    return n;
+}
+
+int PrefixCache::max_page(size_t table) const {
+    const Impl& m = *impl_;
+    if (table >= m.windows.size())
+        fatal("PrefixCache::max_page: no table {}", table);
+    int top = -1;
+    if (int(table) == m.full) {
+        m.for_each([&](const Node& n) {
+            if (n.pages_at == kVram)
+                for (int32_t p : n.pages)
+                    top = std::max(top, int(p));
+        });
+    } else if (m.windowed(table) && !m.win_vram[table].empty()) {
+        top = m.win_vram[table].rbegin()->first;
+    }
+    return top;
 }
 
 int PrefixCache::max_page() const {
     int top = -1;
-    impl_->for_each([&](const Node& n) {
-        if (n.pages_at == kVram)
-            for (int32_t p : n.pages)
-                top = std::max(top, int(p));
-    });
+    for (size_t t = 0; t < impl_->windows.size(); ++t)
+        top = std::max(top, max_page(t));
     return top;
 }
 
 int PrefixCache::max_slot() const {
     int top = -1;
     impl_->for_each([&](const Node& n) {
-        if (n.slot_at == kVram)
+        if (n.snap && n.slot >= 0 && n.slot_at == kVram)
             top = std::max(top, n.slot);
     });
     return top;
@@ -493,22 +783,57 @@ int PrefixCache::max_slot() const {
 
 void PrefixCache::check() const {
     const Impl& m = *impl_;
-    int n_snapshots[2] = {0, 0};
-    int n_pages[2] = {0, 0};
-    std::vector<int32_t> page_ids[2];
+    std::vector<int32_t> path_ids[2];
     std::vector<int> slot_ids[2];
+    std::vector<std::map<int32_t, int>> win_vram(m.windows.size()), win_host(m.windows.size());
     m.for_each([&](const Node& n) {
-        if (n.leaf() && n.slot < 0)
+        const size_t npages = size_t(m.page);
+        if (n.leaf() && !n.snap)
             fatal("PrefixCache: a leaf at {} without a snapshot", n.end);
+        if (!n.snap && (n.slot >= 0 || m.node_windows_present(n) || n.tip))
+            fatal("PrefixCache: a node at {} without a snapshot holds snapshot state", n.end);
         if (n.pages_at == kHost && !n.all_children_in_ram())
             fatal("PrefixCache: VRAM pages below RAM pages at {}", n.end);
-        if (n.slot >= 0 && n.slot_at == kVram && n.pages_at != kVram)
+        if (n.snap && n.slot >= 0 && n.slot_at == kVram && m.full >= 0 && n.pages_at != kVram)
             fatal("PrefixCache: a VRAM snapshot at {} with its pages in RAM", n.end);
-        if (n.slot >= 0 && !n.tip && n.slot_at != kHost)
+        if (n.snap && !n.tip && n.slot >= 0 && n.slot_at != kHost)
             fatal("PrefixCache: an older snapshot at {} in VRAM", n.end);
-        if (n.tokens.empty() || n.tokens.size() != n.pages.size() * size_t(m.page) ||
+        if (n.tokens.empty() || n.tokens.size() % npages != 0 ||
             n.end != n.parent->end + int(n.tokens.size()))
-            fatal("PrefixCache: node at {} has {} tokens and {} pages", n.end, n.tokens.size(), n.pages.size());
+            fatal("PrefixCache: node at {} has {} tokens", n.end, n.tokens.size());
+        if (m.full >= 0) {
+            if (n.tokens.size() != n.pages.size() * npages)
+                fatal("PrefixCache: node at {} has {} tokens and {} pages", n.end, n.tokens.size(), n.pages.size());
+        } else if (!n.pages.empty()) {
+            fatal("PrefixCache: no full table but node at {} holds {} path pages", n.end, n.pages.size());
+        }
+        if (n.win.size() > m.windows.size())
+            fatal("PrefixCache: node at {} has {} window tables, the layout has {}", n.end, n.win.size(),
+                  m.windows.size());
+        for (size_t t = 0; t < m.windows.size(); ++t) {
+            const std::vector<int32_t> empty;
+            const std::vector<int32_t>& v = t < n.win.size() ? n.win[t] : empty;
+            if (!m.windowed(t)) {
+                if (!v.empty())
+                    fatal("PrefixCache: node at {} has window pages for full table {}", n.end, t);
+                continue;
+            }
+            if (n.snap) {
+                const size_t want = size_t(m.window_page_count(t, n.end));
+                if (v.size() != want)
+                    fatal("PrefixCache: node at {} table {} has {} window pages, expected {}", n.end, t, v.size(),
+                          want);
+            } else if (!v.empty()) {
+                fatal("PrefixCache: node at {} without snapshot has window pages", n.end);
+            }
+            auto copy = v;
+            std::ranges::sort(copy);
+            if (std::ranges::adjacent_find(copy) != copy.end())
+                fatal("PrefixCache: node at {} table {} holds a window page twice", n.end, t);
+            auto& mp = n.win_at == kVram ? win_vram[t] : win_host[t];
+            for (int32_t id : v)
+                ++mp[id];
+        }
         int child_locks = 0;
         for (size_t i = 0; i < n.children.size(); ++i) {
             child_locks += n.children[i]->locks;
@@ -519,21 +844,23 @@ void PrefixCache::check() const {
         if (n.locks != n.holders + child_locks || n.holders < 0)
             fatal("PrefixCache: node at {} has {} locks, {} holders and {} below", n.end, n.locks, n.holders,
                   child_locks);
-        n_pages[tier(n.pages_at)] += int(n.pages.size());
-        page_ids[tier(n.pages_at)].insert(page_ids[tier(n.pages_at)].end(), n.pages.begin(), n.pages.end());
-        if (n.slot >= 0) {
-            ++n_snapshots[tier(n.slot_at)];
+        path_ids[tier(n.pages_at)].insert(path_ids[tier(n.pages_at)].end(), n.pages.begin(), n.pages.end());
+        if (n.snap && n.slot >= 0)
             slot_ids[tier(n.slot_at)].push_back(n.slot);
-        }
     });
     for (int t = 0; t < 2; ++t) {
-        std::ranges::sort(page_ids[t]);
+        std::ranges::sort(path_ids[t]);
         std::ranges::sort(slot_ids[t]);
-        if (n_snapshots[t] != m.n_snapshots[t] || n_pages[t] != m.n_pages[t] ||
-            std::ranges::adjacent_find(page_ids[t]) != page_ids[t].end() ||
-            std::ranges::adjacent_find(slot_ids[t]) != slot_ids[t].end())
-            fatal("PrefixCache: tier {}: {} snapshots and {} pages counted, {} and {} held, or an id held twice", t,
-                  m.n_snapshots[t], m.n_pages[t], n_snapshots[t], n_pages[t]);
+        if (std::ranges::adjacent_find(path_ids[t]) != path_ids[t].end())
+            fatal("PrefixCache: tier {}: a path page id is held twice", t);
+        if (std::ranges::adjacent_find(slot_ids[t]) != slot_ids[t].end())
+            fatal("PrefixCache: tier {}: a slot id is held twice", t);
+    }
+    for (size_t t = 0; t < m.windows.size(); ++t) {
+        if (win_vram[t] != m.win_vram[t])
+            fatal("PrefixCache: table {} VRAM window refs do not match the nodes", t);
+        if (win_host[t] != m.win_host[t])
+            fatal("PrefixCache: table {} RAM window refs do not match the nodes", t);
     }
 }
 

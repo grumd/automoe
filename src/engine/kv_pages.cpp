@@ -1,5 +1,7 @@
 #include "engine/kv_pages.h"
 
+#include "base/log.h"
+
 #include <algorithm>
 #include <format>
 #include <set>
@@ -81,13 +83,45 @@ void SeqPages::reset(size_t n_tables) {
     tables_.assign(n_tables, {});
     views_.clear();
     freed_.assign(n_tables, 0);
+    borrowed_begin_.assign(n_tables, 0);
+    borrowed_end_.assign(n_tables, 0);
+    retained_begin_.assign(n_tables, 0);
+    retained_end_.assign(n_tables, 0);
+}
+
+void SeqPages::assign_cached_table(size_t table, std::span<const int32_t> pages) {
+    if (borrowed_begin_.size() != tables_.size()) {
+        freed_.assign(tables_.size(), 0);
+        borrowed_begin_.assign(tables_.size(), 0);
+        borrowed_end_.assign(tables_.size(), 0);
+    }
+    tables_[table].assign(pages.begin(), pages.end());
+    borrowed_begin_[table] = 0;
+    borrowed_end_[table] = pages.size();
+    freed_[table] = 0;
 }
 
 void SeqPages::assign_cached(std::vector<int32_t> pages) {
-    tables_[0] = std::move(pages);
-    if (freed_.empty())
+    assign_cached_table(0, pages);
+}
+
+void SeqPages::assign_cached_window(size_t table, const KvLayout& layout, int64_t tokens,
+                                    std::span<const int32_t> pages) {
+    if (borrowed_begin_.size() != tables_.size()) {
         freed_.assign(tables_.size(), 0);
-    freed_[0] = 0;
+        borrowed_begin_.assign(tables_.size(), 0);
+        borrowed_end_.assign(tables_.size(), 0);
+    }
+    const int64_t first = table_first_live_page(layout, table, tokens);
+    const size_t n = size_t(table_pages_for(layout, table, tokens));
+    tables_[table].assign(n, -1);
+    if (n < size_t(first) + pages.size())
+        fatal("SeqPages::assign_cached_window: table {} has {} pages, {} from index {}", table, n, pages.size(), first);
+    for (size_t i = 0; i < pages.size(); ++i)
+        tables_[table][size_t(first) + i] = pages[i];
+    borrowed_begin_[table] = size_t(first);
+    borrowed_end_[table] = size_t(first) + pages.size();
+    freed_[table] = size_t(first);
 }
 
 int SeqPages::live(size_t t) const {
@@ -95,6 +129,43 @@ int SeqPages::live(size_t t) const {
     for (int32_t page : tables_[t])
         n += page >= 0 ? 1 : 0;
     return n;
+}
+
+int SeqPages::borrowed_live(size_t t) const {
+    int n = 0;
+    const size_t end = std::min(borrowed_end_[t], tables_[t].size());
+    for (size_t i = borrowed_begin_[t]; i < end; ++i)
+        n += tables_[t][i] >= 0 ? 1 : 0;
+    return n;
+}
+
+void SeqPages::forget(size_t t, std::span<const int32_t> pages) {
+    for (int32_t id : pages)
+        for (int32_t& entry : tables_[t])
+            if (entry == id)
+                entry = -1;
+}
+
+void SeqPages::protect_window(const KvLayout& layout, int64_t tip_tokens) {
+    if (retained_begin_.size() != tables_.size()) {
+        freed_.assign(tables_.size(), 0);
+        borrowed_begin_.assign(tables_.size(), 0);
+        borrowed_end_.assign(tables_.size(), 0);
+        retained_begin_.assign(tables_.size(), 0);
+        retained_end_.assign(tables_.size(), 0);
+    }
+    for (size_t t = 0; t < tables_.size(); ++t) {
+        if (layout[t].window <= 0 || tip_tokens <= 0) {
+            retained_begin_[t] = retained_end_[t] = 0;
+            continue;
+        }
+        retained_begin_[t] = size_t(table_first_live_page(layout, t, tip_tokens));
+        retained_end_[t] = size_t(table_pages_for(layout, t, tip_tokens));
+    }
+}
+
+bool SeqPages::is_retained(size_t t, size_t i) const {
+    return t < retained_begin_.size() && i >= retained_begin_[t] && i < retained_end_[t];
 }
 
 KvPageTables SeqPages::spans() const {
@@ -138,19 +209,18 @@ size_t kv_chunks_for(std::span<const int> pages, std::span<const size_t> page_by
     return chunks;
 }
 
-std::string kv_accounting_error(const KvLayout& layout, std::span<const int> used_pages, int cache_vram_pages,
-                                std::span<const SeqHold> seqs, bool window_free) {
+std::string kv_accounting_error(const KvLayout& layout, std::span<const int> used_pages,
+                                std::span<const int> cache_vram_pages, std::span<const SeqHold> seqs,
+                                bool window_free) {
     TablePages held(layout.size(), 0);
-    held[0] = cache_vram_pages;
+    for (size_t t = 0; t < layout.size(); ++t)
+        held[t] = t < cache_vram_pages.size() ? cache_vram_pages[t] : 0;
     for (size_t i = 0; i < seqs.size(); ++i) {
         const SeqHold& h = seqs[i];
         if (h.pages->n_tables() == 0)
             continue; // finished: holds nothing
         if (h.pages->n_tables() != layout.size())
             return std::format("sequence {} has {} page tables, the layout {}", i, h.pages->n_tables(), layout.size());
-        if (h.cached_pages < 0 || size_t(h.cached_pages) > h.pages->size(0))
-            return std::format("sequence {} has {} cached pages but {} in table 0", i, h.cached_pages,
-                               h.pages->size(0));
         for (size_t t = 0; t < layout.size(); ++t) {
             if (h.pages->size(t) != h.pages->size(0))
                 return std::format("sequence {}: table {} has {} pages, table 0 {}", i, t, h.pages->size(t),
@@ -161,20 +231,20 @@ std::string kv_accounting_error(const KvLayout& layout, std::span<const int> use
             if (window_free) {
                 const int64_t first_live = table_first_live_page(layout, t, h.n_done);
                 for (int64_t p = 0; p < first_live; ++p)
-                    if (h.pages->table(t)[size_t(p)] >= 0)
+                    if (h.pages->table(t)[size_t(p)] >= 0 && !h.pages->is_retained(t, size_t(p)))
                         return std::format("sequence {}: table {} page {} is behind the window but still allocated",
                                            i, t, p);
                 for (int64_t p = first_live; p < int64_t(h.pages->size(t)); ++p)
                     if (h.pages->table(t)[size_t(p)] < 0)
                         return std::format("sequence {}: table {} live page {} is freed", i, t, p);
             }
-            held[t] += h.pages->live(t) - (t == 0 ? h.cached_pages : 0);
+            held[t] += h.pages->live(t) - h.pages->borrowed_live(t);
         }
     }
     for (size_t t = 0; t < layout.size(); ++t)
         if (used_pages[t] != held[t])
-            return std::format("table {}: {} pages allocated, {} held (sequences{})", t, used_pages[t], held[t],
-                               t == 0 ? std::format(" and {} prefix-cache pages", cache_vram_pages) : "");
+            return std::format("table {}: {} pages allocated, {} held (sequences and {} prefix-cache pages)", t,
+                               used_pages[t], held[t], t < cache_vram_pages.size() ? cache_vram_pages[t] : 0);
     return {};
 }
 
