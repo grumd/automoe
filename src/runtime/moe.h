@@ -25,12 +25,16 @@ struct MoeLayerDesc {
     int n_expert = 0;
     int top_k = 0;
     // Either gate and up as separate banks, or one fused gate_up bank (GGUF files use both forms).
+    // An ungated FFN sets ungated = true and provides up (projection to the hidden width) and down, with gate and
+    // gate_up null; up then feeds down through the unary activation unary_act.
     const TensorInfo* gate = nullptr;
     const TensorInfo* up = nullptr;
     const TensorInfo* gate_up = nullptr;
     const TensorInfo* down = nullptr;
     // The activation on the gate half: act(gate) * up feeds down (SwiGLU unless the model says otherwise).
     kernels::GluAct act = kernels::GluAct::Silu;
+    bool ungated = false;
+    kernels::UnaryAct unary_act = kernels::UnaryAct::ClampedSqrRelu;
 };
 
 // Where every routed expert's bytes live: either pinned in host RAM (default when experts don't all stay in VRAM),
@@ -60,6 +64,8 @@ public:
     struct LayerBanks {
         int top_k = 0;
         kernels::GluAct act = kernels::GluAct::Silu; // MoeLayerDesc::act
+        bool ungated = false;                        // MoeLayerDesc::ungated
+        kernels::UnaryAct unary_act = kernels::UnaryAct::ClampedSqrRelu;
         kernels::BankView gate, up, gate_up, down; // views into pinned host memory (data == nullptr if not pinned)
     };
     bool is_pinned() const;
@@ -95,8 +101,8 @@ struct MoeCacheStats {
 // Computes one MoE layer's routed experts, wherever they live:
 //   out[t] = sum_j topk_weights[t, j] * down_e(act(gate_e(x[t])) * up_e(x[t])),  e = topk_ids[t, j]
 //          + sigmoid(shared_gate_logits[t * shared_gate_stride]) * shared_out[t]  (when shared_out != nullptr)
-// act is the layer's MoeLayerDesc::act (kernels::GluAct), the same on every path: cache slots, streamed prefill and
-// the CPU pool.
+// Gated layers use act (kernels::GluAct); ungated layers use down_e(unary_act(up_e(x[t]))). Either is the same on
+// every path: cache slots, streamed prefill and the CPU pool.
 // Experts are computed from a fixed-size VRAM cache (ARCHITECTURE.md section 4). There is one slot pool per
 // expert layout; each call classifies its routes on the GPU, fetches the misses from the ExpertStore's pinned banks
 // into least recently used slots, then multiplies on the slots. No host sync, so run() is graph-capturable.

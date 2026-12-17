@@ -11,8 +11,8 @@
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
-// device functions (ARCHITECTURE.md section 3, variation points). F32, F16 and BF16 have their own float matmul path
-// and are not in this list; expert banks of those types take the routed float matmul in matmul_ids.
+// device functions (ARCHITECTURE.md section 3, variation points). F32, F16, BF16 and MXFP4 have their own matmul
+// paths and are not in this list: the float types take the float matmul, MXFP4 the kernels in quant/mxfp4.cu.
 #define AM_GPU_QUANT_TYPES(X) AM_GPU_MMQ_TYPES(X)
 
 // The quant types that have the few-row MMQ (mmq_few.cu). Q4_0, Q5_1, the IQ1 types, IQ3_XXS and the IQ2 types have no
@@ -25,5 +25,6 @@
 #define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(Q4_K) X(IQ4_NL) X(BF16) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
-// list. BF16 is a float type: its kernel widens the stored values, it has no block layout.
-#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_1) X(BF16)
+// list. BF16 is a float type: its kernel widens the stored values, it has no block layout. MXFP4 is dispatched on
+// its own path on GPU (quant/mxfp4.cu) and is not an MMQ type.
+#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_1) X(BF16) X(MXFP4)

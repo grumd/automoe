@@ -113,17 +113,25 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
             return make_error("ExpertStore: layer {} has invalid n_expert {}", d.layer, d.n_expert);
         if (d.top_k < 1 || d.top_k > d.n_expert)
             return make_error("ExpertStore: layer {} has invalid top_k {} (n_expert {})", d.layer, d.top_k, d.n_expert);
-        const bool has_sep = d.gate != nullptr || d.up != nullptr;
-        const bool has_fused = d.gate_up != nullptr;
-        if (has_sep == has_fused || (has_sep && (d.gate == nullptr || d.up == nullptr)) || d.down == nullptr)
-            return make_error("ExpertStore: layer {} must provide either (gate, up, down) or (gate_up, down)", d.layer);
-        if (has_sep) {
-            if (d.gate->ne[0] != d.up->ne[0] || d.gate->ne[1] != d.up->ne[1] || d.down->ne[0] != d.gate->ne[1])
-                return make_error("ExpertStore: layer {} gate/up/down shapes do not match", d.layer);
+        if (d.ungated) {
+            if (d.gate != nullptr || d.gate_up != nullptr || d.up == nullptr || d.down == nullptr)
+                return make_error("ExpertStore: layer {} ungated FFN must provide exactly (up, down)", d.layer);
+            if (d.up->ne[0] != d.down->ne[1] || d.down->ne[0] != d.up->ne[1])
+                return make_error("ExpertStore: layer {} up/down shapes do not match", d.layer);
         } else {
-            if (d.gate_up->ne[1] != 2 * d.down->ne[0])
-                return make_error("ExpertStore: layer {} gate_up n_out {} != 2 * down n_in {}", d.layer,
-                                  d.gate_up->ne[1], d.down->ne[0]);
+            const bool has_sep = d.gate != nullptr || d.up != nullptr;
+            const bool has_fused = d.gate_up != nullptr;
+            if (has_sep == has_fused || (has_sep && (d.gate == nullptr || d.up == nullptr)) || d.down == nullptr)
+                return make_error("ExpertStore: layer {} must provide either (gate, up, down) or (gate_up, down)",
+                                  d.layer);
+            if (has_sep) {
+                if (d.gate->ne[0] != d.up->ne[0] || d.gate->ne[1] != d.up->ne[1] || d.down->ne[0] != d.gate->ne[1])
+                    return make_error("ExpertStore: layer {} gate/up/down shapes do not match", d.layer);
+            } else {
+                if (d.gate_up->ne[1] != 2 * d.down->ne[0])
+                    return make_error("ExpertStore: layer {} gate_up n_out {} != 2 * down n_in {}", d.layer,
+                                      d.gate_up->ne[1], d.down->ne[0]);
+            }
         }
         if (tp_size > 1) {
             const int64_t ffn = d.down->ne[0];
@@ -136,6 +144,8 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
         banks.top_k = d.top_k;
         banks.act = d.act;
+        banks.ungated = d.ungated;
+        banks.unary_act = d.unary_act;
         const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
             {0, d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
             {1, d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
@@ -204,7 +214,9 @@ Status ExpertStore::pin(const CpuInfo& cpu, uint64_t ram_budget_bytes) {
     for (const auto& l : impl_->layers) {
         if (!l)
             continue;
-        const kernels::BankView& gu = l->gate_up.matrix_bytes > 0 ? l->gate_up : l->gate;
+        const kernels::BankView& gu = l->gate_up.matrix_bytes > 0 ? l->gate_up
+                                      : l->gate.matrix_bytes > 0  ? l->gate
+                                                                  : l->up;
         const uint64_t per_expert =
             l->gate.matrix_bytes + l->up.matrix_bytes + l->gate_up.matrix_bytes + l->down.matrix_bytes;
         auto& [bytes, n] = layouts[std::format("{}/{}", quant_info(gu.type)->name, quant_info(l->down.type)->name)];

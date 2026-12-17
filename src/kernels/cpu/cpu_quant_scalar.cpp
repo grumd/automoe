@@ -271,6 +271,36 @@ void gemm_bf16_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, 
     }
 }
 
+void gemm_mxfp4_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 32;
+    for (int t0 = 0; t0 < n_tokens; t0 += kTileTokens) {
+        const int nt = std::min(kTileTokens, n_tokens - t0);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const uint8_t* row = weights + uint64_t(r) * row_bytes;
+            float acc[kTileTokens] = {};
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + b * 17;
+                const float scale = e8m0_to_fp32_half_scalar(blk[0]);
+                const uint8_t* qs = blk + 1;
+                const int64_t off = b * 32;
+                for (int k = 0; k < nt; ++k) {
+                    const float* x = x_ptrs[t0 + k] + off;
+                    float sum = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        sum += float(kMxfp4Values[qs[j] & 0x0F]) * x[j];
+                        sum += float(kMxfp4Values[qs[j] >> 4]) * x[j + 16];
+                    }
+                    acc[k] += scale * sum;
+                }
+            }
+            const int64_t out_r = r - row_begin;
+            for (int k = 0; k < nt; ++k)
+                out[int64_t(t0 + k) * out_stride + out_r] = acc[k];
+        }
+    }
+}
+
 } // namespace
 
 const CpuQuantOps& ops_scalar() {
@@ -282,6 +312,7 @@ const CpuQuantOps& ops_scalar() {
         .q4_0 = gemm_q4_0_scalar,
         .q5_1 = gemm_q5_1_scalar,
         .bf16 = gemm_bf16_scalar,
+        .mxfp4 = gemm_mxfp4_scalar,
     };
     return kOps;
 }

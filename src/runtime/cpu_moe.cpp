@@ -38,6 +38,20 @@ void glu_rows(const float* gate, const float* up, float* dst, int64_t rows) {
     }
 }
 
+// Host forms of kernels::UnaryAct, matching the device expressions.
+template <kernels::UnaryAct act>
+void unary_rows(const float* src, float* dst, int64_t rows) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float x = src[r];
+        if constexpr (act == kernels::UnaryAct::ClampedSqrRelu) {
+            const float t = std::max(16.0f * std::tanh(x * (1.0f / 16.0f)), 0.0f);
+            dst[r] = t * t;
+        } else {
+            static_assert(act == kernels::UnaryAct::ClampedSqrRelu, "unsupported UnaryAct");
+        }
+    }
+}
+
 constexpr int64_t kHotWindowNs = 50'000'000;           // 50 ms hot spin after last task (ARCHITECTURE.md 2)
 constexpr int64_t kWatchdogTimeoutNs = 10'000'000'000; // 10 s hung-CPU watchdog (ARCHITECTURE.md 9)
 
@@ -188,6 +202,20 @@ struct CpuMoePool::Impl {
             for (const ExpertGroup& g : groups) {
                 const int nt = g.count;
                 const float* const* xp = x_ptrs.data() + g.offset;
+                if (b.ungated) {
+                    const uint8_t* up = static_cast<const uint8_t*>(b.up.data) + uint64_t(g.expert) * b.up.matrix_bytes;
+                    kernels::cpu_quant_gemm(b.up.type, up, b.up.row_bytes, H, i0, i1, xp, nt, gbuf, rows);
+                    for (int k = 0; k < nt; ++k) {
+                        float* dst = inter_buf.data() + int64_t(g.offset + k) * I + i0;
+                        const float* gs = gbuf + int64_t(k) * rows;
+                        switch (b.unary_act) {
+                        case kernels::UnaryAct::ClampedSqrRelu:
+                            unary_rows<kernels::UnaryAct::ClampedSqrRelu>(gs, dst, rows);
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if (b.gate_up.data != nullptr) {
                     const uint8_t* ep =
                         static_cast<const uint8_t*>(b.gate_up.data) + uint64_t(g.expert) * b.gate_up.matrix_bytes;
@@ -483,7 +511,10 @@ Result<CpuMoePool> CpuMoePool::create(const ExpertStore& store, const CpuInfo& c
         if (!store.has_layer(l))
             continue;
         const ExpertStore::LayerBanks& b = store.host_banks(l);
-        if (b.gate_up.data != nullptr) {
+        if (b.ungated) {
+            if (!kernels::cpu_supports(b.up.type))
+                return make_error("CpuMoePool::create: unsupported CPU quant type for layer {} up", l);
+        } else if (b.gate_up.data != nullptr) {
             if (!kernels::cpu_supports(b.gate_up.type))
                 return make_error("CpuMoePool::create: unsupported CPU quant type for layer {} gate_up", l);
         } else {

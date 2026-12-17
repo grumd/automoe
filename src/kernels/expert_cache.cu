@@ -317,6 +317,31 @@ __global__ void __launch_bounds__(kFetchThreads)
     }
 }
 
+// Fallback for matrices whose bytes or base pointers are not 16-byte aligned (e.g. odd MXFP4 matrix sizes):
+// copies bytes in the same chunk layout.
+constexpr uint64_t kByteChunk = 16384;
+
+__global__ void __launch_bounds__(kFetchThreads)
+    k_expert_cache_fetch_bytes(FetchArgs a, const int32_t* __restrict__ slots, const int32_t* __restrict__ experts,
+                               const int32_t* __restrict__ count) {
+    const uint64_t n_chunks = uint64_t(*count) * a.chunks_per_expert;
+    for (uint64_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+        const uint64_t i = c / a.chunks_per_expert;
+        uint64_t chunk = c % a.chunks_per_expert;
+        int p = 0;
+        while (chunk >= a.chunks[p]) {
+            chunk -= a.chunks[p];
+            ++p;
+        }
+        const ExpertMatrixCopy& m = a.m[p];
+        const auto* src = static_cast<const uint8_t*>(m.src) + uint64_t(experts[i]) * m.bytes;
+        auto* dst = static_cast<uint8_t*>(m.dst) + uint64_t(slots[i]) * m.bytes;
+        const uint64_t b0 = chunk * kByteChunk;
+        for (uint64_t b = threadIdx.x; b < kByteChunk && b0 + b < m.bytes; b += kFetchThreads)
+            dst[b0 + b] = src[b0 + b];
+    }
+}
+
 } // namespace
 
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
@@ -350,15 +375,24 @@ void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const 
     if (n_matrices < 1 || n_matrices > kMaxExpertMatrices || n_blocks < 1)
         fatal("expert_cache_fetch: {} matrices, {} blocks", n_matrices, n_blocks);
     FetchArgs a{};
+    bool aligned = true;
     for (int p = 0; p < n_matrices; ++p) {
         const ExpertMatrixCopy& m = matrices[p];
-        if (m.bytes == 0 || m.bytes % 16 != 0 || uintptr_t(m.src) % 16 != 0 || uintptr_t(m.dst) % 16 != 0)
-            fatal("expert_cache_fetch: matrix {} of {} B is not in 16-byte words", p, m.bytes);
+        if (m.bytes == 0)
+            fatal("expert_cache_fetch: matrix {} has zero bytes", p);
+        if (m.bytes % 16 != 0 || uintptr_t(m.src) % 16 != 0 || uintptr_t(m.dst) % 16 != 0)
+            aligned = false;
         a.m[p] = m;
-        a.chunks[p] = (m.bytes / 16 + kChunkWords - 1) / kChunkWords;
+    }
+    for (int p = 0; p < n_matrices; ++p) {
+        const uint64_t b = matrices[p].bytes;
+        a.chunks[p] = aligned ? (b / 16 + kChunkWords - 1) / kChunkWords : (b + kByteChunk - 1) / kByteChunk;
         a.chunks_per_expert += a.chunks[p];
     }
-    k_expert_cache_fetch<<<n_blocks, kFetchThreads, 0, stream>>>(a, fetch.slots, fetch.experts, fetch.count);
+    if (aligned)
+        k_expert_cache_fetch<<<n_blocks, kFetchThreads, 0, stream>>>(a, fetch.slots, fetch.experts, fetch.count);
+    else
+        k_expert_cache_fetch_bytes<<<n_blocks, kFetchThreads, 0, stream>>>(a, fetch.slots, fetch.experts, fetch.count);
     gpu::check_last_error("expert_cache_fetch");
 }
 

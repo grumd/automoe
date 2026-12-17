@@ -2,6 +2,7 @@
 
 // Everything the matmul kernels need to know about a weight type, in one place per type (quant_types.h lists them).
 // The device functions are ported from llama.cpp c59af87cb (vecdotq.cuh, mmq_tiles.cuh, dequantize.cuh).
+// MXFP4 is not listed there (its 17-byte packed blocks have their own on-the-fly decode kernels in quant/mxfp4.cu).
 
 #include "kernels/quant/mmq_few_dot.cuh"
 #include "kernels/quant/mmq_tiles.cuh"

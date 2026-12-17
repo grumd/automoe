@@ -8,6 +8,11 @@
 
 namespace am::kernels {
 
+// MXFP4 E2M1 magnitudes doubled (0..12) and signed by the high nibble bit, as ggml's kvalues_mxfp4.
+static __device__ const int8_t kMxfp4Values[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 // The IQ3 codebooks: 4 signed-byte values per entry (the odd values 2*L+1). iq3_xxs indexes the 256 entries
 // directly; iq3_s has 512 and takes the ninth index bit from qh. One table for mmvq, MMQ and the few-row MMQ.
 static __device__ const uint32_t iq3xxs_grid[256] = {

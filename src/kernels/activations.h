@@ -15,6 +15,10 @@ namespace am::kernels {
 // - GeluTanh: gelu(g) = 0.5 g (1 + tanh(sqrt(2 / pi) g (1 + 0.044715 g^2))) (GeGLU with the tanh GELU, ggml_geglu).
 enum class GluAct : uint8_t { Silu, GeluTanh };
 
+// Unary activations for ungated FFNs (no gate half to multiply).
+// - ClampedSqrRelu: relu(16 * tanh(x / 16))^2.
+enum class UnaryAct : uint8_t { ClampedSqrRelu };
+
 // out[r, c] = act(gate[r, c]) * up[r, c].
 // Separate contiguous [n_rows, row_size] inputs (out may alias up: each element is read before it is written):
 void glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
@@ -22,6 +26,9 @@ void glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_r
 // Merged [n_rows, 2 * row_size] input laid out as [gate | up] per row:
 void glu(GluAct act, const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
          const Q8_1Out& q8_1 = {});
+
+// out[i] = act(x[i]) over n contiguous elements (out may alias x).
+void unary_act(UnaryAct act, const float* x, float* out, int64_t n, cudaStream_t stream, const Q8_1Out& q8_1 = {});
 
 // out[i] = x[i] * sigmoid(gate[i]), where sigmoid(g) = 1 / (1 + exp(-g)).
 // Flat contiguous form over n elements (out may alias x):

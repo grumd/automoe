@@ -74,9 +74,16 @@ std::vector<std::byte> make_random_quant_bank(QuantType type, int64_t n_in, int6
             std::memcpy(blk + 208, &d_bits, 2);
         } else if (type == QuantType::Q8_0 || type == QuantType::Q4_0) {
             std::memcpy(blk, &d_bits, 2);
+        } else if (type == QuantType::MXFP4) {
+            blk[0] = std::byte{0x7c}; // E8M0 2^-3, finite E2M1 values
         }
     }
     return data;
+}
+
+inline float clamped_sqr_relu_host(float x) {
+    const float t = std::max(16.0f * std::tanh(x * (1.0f / 16.0f)), 0.0f);
+    return t * t;
 }
 
 // A Q4_K bank whose every byte but the scales is 0xff: left behind in a buffer and read as another type's fp16
@@ -145,6 +152,20 @@ struct Banks {
         const TensorInfo* d =
             add(make_random_quant_bank(dn, n_ff, n_embd, n_expert, seed + 2), dn, n_ff, n_embd, n_expert);
         descs.push_back({.layer = layer, .n_expert = n_expert, .top_k = top_k, .gate = g, .up = u, .down = d});
+    }
+    // A layer with ungated up/down banks (clamped squared-ReLU).
+    void ungated(int layer, int n_expert, int top_k, int64_t n_embd, int64_t n_ff, QuantType type, uint64_t seed) {
+        const TensorInfo* u =
+            add(make_random_quant_bank(type, n_embd, n_ff, n_expert, seed), type, n_embd, n_ff, n_expert);
+        const TensorInfo* d =
+            add(make_random_quant_bank(type, n_ff, n_embd, n_expert, seed + 1), type, n_ff, n_embd, n_expert);
+        descs.push_back({.layer = layer,
+                         .n_expert = n_expert,
+                         .top_k = top_k,
+                         .up = u,
+                         .down = d,
+                         .ungated = true,
+                         .unary_act = kernels::UnaryAct::ClampedSqrRelu});
     }
     // A layer with fused gate_up made from another layer's gate and up bytes, and that layer's down.
     void fused_from(int layer, const MoeLayerDesc& src) {
@@ -218,7 +239,10 @@ std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& 
     const auto* x = as<const float>(in.x.data());
     const auto* ids = as<const int32_t>(in.ids.data());
     const cudaStream_t s = stream.get();
-    if (fused) {
+    if (b.ungated) {
+        kernels::matmul_ids(b.up, b.up.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
+        kernels::unary_act(b.unary_act, as<float>(gate.data()), as<float>(act.data()), n_rows * n_ff, s);
+    } else if (fused) {
         kernels::matmul_ids(b.gate_up, b.gate_up.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
         kernels::glu(b.act, as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s);
     } else {
@@ -247,25 +271,34 @@ std::vector<float> host_reference(const ExpertStore::LayerBanks& b, const std::v
         const float* xp = x.data() + t * n_embd;
         for (int j = 0; j < top_k; ++j) {
             const int32_t e = ids[size_t(t * top_k + j)];
-            if (b.gate_up.data != nullptr) {
-                const auto* m = static_cast<const uint8_t*>(b.gate_up.data) + uint64_t(e) * b.gate_up.matrix_bytes;
-                kernels::cpu_quant_gemm(b.gate_up.type, m, b.gate_up.row_bytes, n_embd, 0, n_ff, &xp, 1, gate.data(),
-                                        n_ff);
-                kernels::cpu_quant_gemm(b.gate_up.type, m, b.gate_up.row_bytes, n_embd, n_ff, 2 * n_ff, &xp, 1,
-                                        up.data(), n_ff);
-            } else {
-                const auto* g = static_cast<const uint8_t*>(b.gate.data) + uint64_t(e) * b.gate.matrix_bytes;
+            if (b.ungated) {
                 const auto* u = static_cast<const uint8_t*>(b.up.data) + uint64_t(e) * b.up.matrix_bytes;
-                kernels::cpu_quant_gemm(b.gate.type, g, b.gate.row_bytes, n_embd, 0, n_ff, &xp, 1, gate.data(), n_ff);
                 kernels::cpu_quant_gemm(b.up.type, u, b.up.row_bytes, n_embd, 0, n_ff, &xp, 1, up.data(), n_ff);
-            }
-            for (int64_t i = 0; i < n_ff; ++i) {
-                const double g = gate[size_t(i)];
-                const double a =
-                    b.act == kernels::GluAct::Silu
-                        ? g / (1.0 + std::exp(-g))
-                        : 0.5 * g * (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) * g * (1.0 + 0.044715 * g * g)));
-                act[size_t(i)] = float(a * double(up[size_t(i)]));
+                for (int64_t i = 0; i < n_ff; ++i)
+                    act[size_t(i)] = clamped_sqr_relu_host(up[size_t(i)]);
+            } else {
+                if (b.gate_up.data != nullptr) {
+                    const auto* m = static_cast<const uint8_t*>(b.gate_up.data) + uint64_t(e) * b.gate_up.matrix_bytes;
+                    kernels::cpu_quant_gemm(b.gate_up.type, m, b.gate_up.row_bytes, n_embd, 0, n_ff, &xp, 1,
+                                            gate.data(), n_ff);
+                    kernels::cpu_quant_gemm(b.gate_up.type, m, b.gate_up.row_bytes, n_embd, n_ff, 2 * n_ff, &xp, 1,
+                                            up.data(), n_ff);
+                } else {
+                    const auto* g = static_cast<const uint8_t*>(b.gate.data) + uint64_t(e) * b.gate.matrix_bytes;
+                    const auto* u = static_cast<const uint8_t*>(b.up.data) + uint64_t(e) * b.up.matrix_bytes;
+                    kernels::cpu_quant_gemm(b.gate.type, g, b.gate.row_bytes, n_embd, 0, n_ff, &xp, 1, gate.data(),
+                                            n_ff);
+                    kernels::cpu_quant_gemm(b.up.type, u, b.up.row_bytes, n_embd, 0, n_ff, &xp, 1, up.data(), n_ff);
+                }
+                for (int64_t i = 0; i < n_ff; ++i) {
+                    const double g = gate[size_t(i)];
+                    const double a =
+                        b.act == kernels::GluAct::Silu
+                            ? g / (1.0 + std::exp(-g))
+                            : 0.5 * g *
+                                  (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) * g * (1.0 + 0.044715 * g * g)));
+                    act[size_t(i)] = float(a * double(up[size_t(i)]));
+                }
             }
             const float* ap = act.data();
             const auto* d = static_cast<const uint8_t*>(b.down.data) + uint64_t(e) * b.down.matrix_bytes;
@@ -897,6 +930,70 @@ TEST_CASE("MoeExecutor and CpuMoePool apply each layer's GLU activation on the c
     std::printf("[moe] glu act: GPU vs host reference worst rel_rms=%.3e, CPU pool vs host worst rel_rms=%.3e, "
                 "GeLU vs SiLU min rel diff=%.3e\n",
                 worst_gpu, worst_cpu, min_act_diff);
+}
+
+// Ungated (up, down) FFNs with clamped squared-ReLU on MXFP4 expert banks: the cache, routed, streamed and CPU
+// paths all match the zero-copy kernels bit for bit, and the CPU pool and GPU agree with the host reference.
+TEST_CASE("MoeExecutor and CpuMoePool run ungated MXFP4 experts on cache, streamed and CPU paths") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 320; // 408/544-byte-ish MXFP4 rows: 136 B and 170 B, not 16-byte multiples
+    constexpr int n_expert = 8, top_k = 2;
+    constexpr int kStreamTokens = MoeExecutor::kDefaultStreamCutoff + 32;
+    Banks banks(9);
+    for (int l = 0; l < 3; ++l)
+        banks.ungated(l, n_expert, top_k, n_embd, n_ff, QuantType::MXFP4, 12000 + 10 * uint64_t(l));
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    const ExpertStore::LayerBanks& b0 = store.host_banks(0);
+    CHECK(b0.ungated);
+    CHECK(b0.unary_act == kernels::UnaryAct::ClampedSqrRelu);
+    CHECK(b0.gate.data == nullptr);
+    CHECK(b0.gate_up.data == nullptr);
+    CHECK(b0.up.matrix_bytes == uint64_t(136 * 320));
+    CHECK(b0.down.matrix_bytes == uint64_t(170 * 256));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kStreamTokens));
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(256) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kStreamTokens));
+    DeviceInputs in = device_inputs(kStreamTokens, top_k, n_embd);
+    double worst_gpu = 0.0, worst_cpu = 0.0;
+    const auto check_layer = [&](int l, int64_t T, const std::vector<int32_t>& ids, uint64_t seed) {
+        CAPTURE(l);
+        CAPTURE(T);
+        upload_inputs(in, ids, T, top_k, n_embd, seed, stream);
+        const auto got = run(exec, l, in, T, false, n_embd, stream);
+        CHECK(same_bits(got, oracle(store.host_banks(l), in, T, false, stream)));
+        if (T > 64)
+            return;
+        std::vector<float> hx(size_t(T * n_embd)), hw(size_t(T * top_k)), cpu(size_t(T * n_embd));
+        gpu::copy_async(hx.data(), in.x.data(), hx.size() * sizeof(float), stream);
+        gpu::copy_async(hw.data(), in.w.data(), hw.size() * sizeof(float), stream);
+        stream.sync();
+        const auto ref = host_reference(store.host_banks(l), hx, ids, hw, T);
+        cpu_pool.run_layer_sync(l, hx.data(), ids.data(), hw.data(), int(T), cpu.data());
+        const double e_gpu = rel_rms_of(got, ref), e_cpu = rel_rms_of(cpu, ref);
+        worst_gpu = std::max(worst_gpu, e_gpu);
+        worst_cpu = std::max(worst_cpu, e_cpu);
+        CHECK(e_gpu <= 5e-3);
+        CHECK(e_cpu <= 1e-4);
+    };
+
+    must(exec.resize_prefill(kStreamTokens, /*need_stream_buf=*/true));
+    std::mt19937 rng(123);
+    for (const int64_t T : {int64_t(1), int64_t(4), int64_t(64), int64_t(256)})
+        for (int l : {0, 1, 2})
+            check_layer(l, T, routes(T, top_k, n_expert, rng), 13000 + uint64_t(T * 4 + l));
+    exec.begin_prefill(kStreamTokens, stream.get());
+    for (int l : {0, 1, 2})
+        check_layer(l, kStreamTokens, routes(kStreamTokens, top_k, n_expert, rng), 14000 + uint64_t(l));
+    exec.end_prefill(stream.get());
+    stream.sync();
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+    std::printf("[moe] ungated MXFP4: GPU vs host reference worst rel_rms=%.3e, CPU pool worst rel_rms=%.3e\n",
+                worst_gpu, worst_cpu);
 }
 
 TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUDA graphs") {

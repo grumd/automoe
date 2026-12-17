@@ -79,6 +79,8 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
                 store_u16(blk + 2, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q6_K) {
                 store_u16(blk + 208, f32_to_f16(scale_dist(rng)));
+            } else if (type == QuantType::MXFP4) {
+                blk[0] = uint8_t(120 + int(rng() % 9));
             }
         }
     }

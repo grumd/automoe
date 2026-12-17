@@ -494,7 +494,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                 cpu_unsupported = std::format("rank {} layer {} {} type {} has no CPU kernel", r, l, what,
                                               q != nullptr ? std::string(q->name) : std::string("unknown"));
             };
-            if (b.gate_up.data != nullptr) {
+            if (b.ungated) {
+                if (!kernels::cpu_supports(b.up.type))
+                    unsupported("up", b.up.type);
+            } else if (b.gate_up.data != nullptr) {
                 if (!kernels::cpu_supports(b.gate_up.type))
                     unsupported("gate_up", b.gate_up.type);
             } else if (!kernels::cpu_supports(b.gate.type)) {

@@ -54,6 +54,8 @@ cpu_detail::GemmFn pick_fn(const cpu_detail::CpuQuantOps& ops, QuantType type) {
         return ops.q5_1;
     case QuantType::BF16:
         return ops.bf16;
+    case QuantType::MXFP4:
+        return ops.mxfp4;
     default:
         return nullptr;
     }

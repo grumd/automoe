@@ -13,6 +13,7 @@
 #include "kernels/router.h"
 #include "matmul_test_util.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <doctest.h>
@@ -54,11 +55,38 @@ TEST_CASE("small ops handle zero tokens cleanly") {
     kernels::rope_neox(nullptr, nullptr, nullptr, 0, 16, 256, 64, 1e7f, stream.get());
     kernels::glu(kernels::GluAct::Silu, nullptr, nullptr, nullptr, 0, 512, stream.get());
     kernels::glu(kernels::GluAct::Silu, nullptr, nullptr, 0, 512, stream.get());
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, nullptr, nullptr, 0, stream.get());
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, stream.get());
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, 256, 512, stream.get());
     kernels::router_topk(nullptr, nullptr, nullptr, 0, 256, 8, 257, stream.get());
     kernels::moe_combine(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0, 8, 2048, stream.get());
     stream.sync();
+}
+
+TEST_CASE("unary_act ClampedSqrRelu matches the tanh-clamped squared-ReLU reference") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    std::vector<float> x = random_floats(1003, 111);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] *= 20.0f;
+    x[0] = 0.0f;
+    x[1] = -1e-3f;
+    x[2] = 1e3f;
+    auto d_x = upload(x, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, as<float>(d_x.data()), as<float>(d_out.data()),
+                       int64_t(x.size()), stream.get());
+    const auto got = download<float>(d_out, x.size(), stream);
+    for (size_t i = 0; i < x.size(); ++i) {
+        const float t = std::max(16.0f * std::tanh(x[i] * (1.0f / 16.0f)), 0.0f);
+        CHECK(got[i] == doctest::Approx(t * t).epsilon(1e-4));
+    }
+    // In-place use is safe and bit-identical.
+    auto d_inout = upload(x, stream);
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, as<float>(d_inout.data()), as<float>(d_inout.data()),
+                       int64_t(x.size()), stream.get());
+    CHECK(download<float>(d_inout, x.size(), stream) == got);
 }
 
 TEST_CASE("router_topk breaks ties to lower expert id and supports non-power-of-2 experts") {
@@ -194,6 +222,8 @@ TEST_CASE("all kernels are CUDA-graph capturable") {
 
     auto d_gu = upload(random_floats(size_t(T * 8 * 1024), 205), stream);
     auto d_glu_out = must(gpu::DeviceBuffer::create(0, size_t(T * 8 * 512) * sizeof(float)));
+    auto d_unary_in = upload(random_floats(size_t(T * 2048), 209), stream);
+    auto d_unary_out = must(gpu::DeviceBuffer::create(0, size_t(T * 2048) * sizeof(float)));
 
     auto d_logits = upload(random_floats(size_t(T * 257), 206), stream);
     auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(T * 8) * sizeof(int32_t)));
@@ -210,6 +240,8 @@ TEST_CASE("all kernels are CUDA-graph capturable") {
     kernels::rope_neox(as<float>(d_q.data()), as<int32_t>(d_pos.data()), as<float>(d_q.data()), T, 16, 256, 64, 1e7f,
                        stream.get());
     kernels::glu(kernels::GluAct::Silu, as<float>(d_gu.data()), as<float>(d_glu_out.data()), T * 8, 512, stream.get());
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, as<float>(d_unary_in.data()), as<float>(d_unary_out.data()),
+                       T * 2048, stream.get());
     kernels::sigmoid_mul(as<float>(d_norm_out.data()), as<float>(d_gate.data()), as<float>(d_norm_out.data()), T * 2048,
                          stream.get());
     kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_weights.data()), T, 256, 8,

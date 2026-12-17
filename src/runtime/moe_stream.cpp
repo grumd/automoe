@@ -168,7 +168,10 @@ void MoeExecutor::Impl::run_streamed(int layer, const float* x, const int32_t* t
                 kernels::matmul_ids(bank, pool.n_expert, x_t, ids, nt, top_k, dst, ws, stream);
         };
 
-        if (gate_up.data != nullptr) {
+        if (b.ungated) {
+            gate_up_mm(up, ids_t, sc.gate_buf);
+            kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
+        } else if (gate_up.data != nullptr) {
             gate_up_mm(gate_up, ids_t, sc.gate_buf);
             kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream);
         } else {

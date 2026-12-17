@@ -112,15 +112,19 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ2_S   ? Layout{256, 82, {0}}
                      : type == QuantType::IQ1_S   ? Layout{256, 50, {0}}
                      : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
+                     : type == QuantType::MXFP4  ? Layout{32, 17, {}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
     for (uint8_t& b : data)
         b = uint8_t(rng());
     const __half d = __float2half(0.001f);
-    for (size_t at = 0; at < data.size(); at += l.bytes)
+    for (size_t at = 0; at < data.size(); at += l.bytes) {
         for (size_t s : l.scales)
             std::memcpy(data.data() + at + s, &d, sizeof(d));
+        if (type == QuantType::MXFP4)
+            data[at] = 0x7c; // E8M0 2^-3, small finite E2M1 values
+    }
     if (type == QuantType::IQ1_M) {
         // No separate d: its four nibbles are the top nibbles of the four scale words (bytes 1, 3, 5 and 7 of the
         // 8-byte scales array). 0x1000 is 2^-11; the low bits stay random scales.
@@ -136,6 +140,73 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
 }
 
 } // namespace
+
+TEST_CASE("MXFP4 dense and routed matmuls are graph-capturable and honor scattered bank offsets") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_in = 768, n_out = 128, n_matrices = 16;
+    constexpr int n_routes = 4;
+    const std::vector<uint8_t> q = random_blocks(QuantType::MXFP4, size_t(n_matrices * n_out * n_in), 11);
+    const uint64_t row_bytes = q.size() / size_t(n_matrices * n_out);
+    const uint64_t matrix_bytes = row_bytes * uint64_t(n_out);
+    gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+    gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+    const kernels::WeightView w{wd.data(), QuantType::MXFP4, n_in, n_out, row_bytes};
+    const kernels::BankView bank{wd.data(), QuantType::MXFP4, n_in, n_out, row_bytes, matrix_bytes, n_matrices};
+
+    // Scattered slot layout with reverse order byte offsets and unaligned per-slot strides.
+    const size_t stride = (matrix_bytes + 77 + 255) / 256 * 256;
+    gpu::DeviceBuffer slots = must(gpu::DeviceBuffer::create(0, size_t(n_matrices) * stride));
+    gpu::memset_async(slots.data(), 0, slots.bytes(), stream);
+    std::vector<int64_t> offsets(static_cast<size_t>(n_matrices), 0);
+    for (int64_t m = 0; m < n_matrices; ++m) {
+        offsets[size_t(m)] = int64_t(size_t(n_matrices - 1 - m) * stride);
+        gpu::copy_async(static_cast<char*>(slots.data()) + offsets[size_t(m)], q.data() + size_t(m) * matrix_bytes,
+                        matrix_bytes, stream);
+    }
+    gpu::DeviceBuffer offs = must(gpu::DeviceBuffer::create(0, offsets.size() * sizeof(int64_t)));
+    gpu::copy_async(offs.data(), offsets.data(), offsets.size() * sizeof(int64_t), stream);
+    kernels::BankView scattered = bank;
+    scattered.data = slots.data();
+    scattered.offsets = as<int64_t>(offs.data());
+
+    std::mt19937 rng(3);
+    for (const int64_t n_tokens : {int64_t(1), int64_t(4), int64_t(160)}) {
+        CAPTURE(n_tokens);
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
+        const std::vector<int32_t> ids = test::random_ids(n_tokens, n_matrices, n_routes, rng);
+        const auto eager = test::run_matmul(w, x, n_tokens, stream);
+        const auto eager_ids = test::run_matmul_ids(bank, x, ids, n_tokens, n_routes, stream);
+        const auto scattered_ids = test::run_matmul_ids(scattered, x, ids, n_tokens, n_routes, stream);
+        CHECK(scattered_ids == eager_ids);
+
+        const size_t y_floats = size_t(n_tokens * n_out), y_ids_floats = y_floats * n_routes;
+        const size_t ws_bytes = std::max(
+            kernels::matmul_workspace_bytes(QuantType::MXFP4, n_in, n_tokens),
+            kernels::matmul_ids_workspace_bytes(QuantType::MXFP4, n_in, n_matrices, n_matrices, n_tokens, n_routes));
+        test::MatmulBuffers b = test::matmul_buffers(x.size(), y_floats + y_ids_floats, ids.size(), ws_bytes);
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+        gpu::memset_async(b.y.data(), 0, (y_floats + y_ids_floats) * sizeof(float), stream);
+        float* y = as<float>(b.y.data());
+        const kernels::Workspace ws{b.ws.data(), b.ws.bytes()};
+
+        gpu::Graph::begin_capture(stream);
+        kernels::matmul(w, as<float>(b.x.data()), y, n_tokens, ws, stream.get());
+        kernels::matmul_ids(bank, bank.n_matrices, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, n_routes,
+                            y + y_floats, ws, stream.get());
+        gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+        graph.launch(stream, 1);
+
+        std::vector<float> got(y_floats + y_ids_floats);
+        gpu::copy_async(got.data(), y, got.size() * sizeof(float), stream);
+        stream.sync();
+        CHECK(std::equal(eager.begin(), eager.end(), got.begin()));
+        CHECK(std::equal(eager_ids.begin(), eager_ids.end(), got.begin() + std::ptrdiff_t(y_floats)));
+    }
+}
 
 // One producer's q8_1, shared by three consumers that all take the same path: the first quantizes the buffer, the
 // rest must reuse exactly those bytes and produce exactly the per-consumer output. Checked on every dense path
@@ -367,7 +438,7 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_XS, QuantType::IQ3_XXS,
           QuantType::IQ3_S, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S,
-          QuantType::IQ1_M}) {
+          QuantType::IQ1_M, QuantType::MXFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
@@ -405,7 +476,8 @@ TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
-          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M}) {
+          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
+          QuantType::MXFP4}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);

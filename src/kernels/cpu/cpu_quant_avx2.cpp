@@ -373,6 +373,47 @@ void gemm_q6_k_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, in
         weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
 }
 
+template <int NT>
+void accum_mxfp4_16_avx2(__m128i nib, __m256 vscale, __m128i lut, const float* const* x_ptrs, int t0, int64_t off,
+                         __m256 (&acc)[NT]) {
+    const __m128i w8 = _mm_shuffle_epi8(lut, nib);
+    const __m256 w0 = _mm256_mul_ps(vscale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w8)));
+    const __m256 w1 = _mm256_mul_ps(vscale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w8, 8))));
+    for (int k = 0; k < NT; ++k) {
+        const float* x = x_ptrs[t0 + k] + off;
+        acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[k]);
+        acc[k] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_mxfp4_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 32;
+    const __m128i vmask = _mm_set1_epi8(0x0F);
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, char(-1), char(-2), char(-3), char(-4), char(-6),
+                                      char(-8), char(-12));
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 17;
+            const __m256 vscale = _mm256_set1_ps(e8m0_to_fp32_half_scalar(blk[0]));
+            const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+            const __m128i lo = _mm_and_si128(q, vmask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), vmask);
+            accum_mxfp4_16_avx2<NT>(lo, vscale, lut, x_ptrs, t0, b * 32, acc);
+            accum_mxfp4_16_avx2<NT>(hi, vscale, lut, x_ptrs, t0, b * 32 + 16, acc);
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
 // BF16 has no block layout: widen the stored values to fp32 and accumulate in fp32, 8 values per step.
 template <int NT>
 void gemm_bf16_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
@@ -399,6 +440,12 @@ void gemm_bf16_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, 
     }
 }
 
+void gemm_mxfp4_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                     const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    dispatch_tiles<gemm_mxfp4_avx2_t<1>, gemm_mxfp4_avx2_t<2>, gemm_mxfp4_avx2_t<3>, gemm_mxfp4_avx2_t<4>>(
+        weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
+}
+
 void gemm_bf16_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                     const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     dispatch_tiles<gemm_bf16_avx2_t<1>, gemm_bf16_avx2_t<2>, gemm_bf16_avx2_t<3>, gemm_bf16_avx2_t<4>>(
@@ -416,6 +463,7 @@ const CpuQuantOps& ops_avx2() {
         .q4_0 = gemm_q4_0_avx2,
         .q5_1 = gemm_q5_1_avx2,
         .bf16 = gemm_bf16_avx2,
+        .mxfp4 = gemm_mxfp4_avx2,
     };
     return kOps;
 }

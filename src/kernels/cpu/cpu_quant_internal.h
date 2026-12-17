@@ -18,6 +18,7 @@ struct CpuQuantOps {
     GemmFn q4_0 = nullptr;
     GemmFn q5_1 = nullptr;
     GemmFn bf16 = nullptr; // a float type: the stored values are widened, with no block layout
+    GemmFn mxfp4 = nullptr;
 };
 
 const CpuQuantOps& ops_scalar();
@@ -54,6 +55,19 @@ inline float fp16_to_fp32_scalar(uint16_t h) {
     std::memcpy(&f, &bits, sizeof(f));
     return f;
 }
+
+// ggml's GGML_E8M0_TO_FP32_HALF(e) = 0.5 * 2^(e - 127).
+inline float e8m0_to_fp32_half_scalar(uint8_t e) {
+    const uint32_t bits = e < 2 ? (0x00200000u << e) : (uint32_t(e - 1) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// MXFP4 E2M1 values doubled (ggml's kvalues_mxfp4), multiplied by e8m0_to_fp32_half_scalar(e).
+inline constexpr int8_t kMxfp4Values[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
 
 inline uint16_t load_u16(const uint8_t* p) {
     uint16_t v = 0;

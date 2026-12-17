@@ -57,6 +57,23 @@ namespace am::kernels {
 #define QR5_1 2
 #define QI5_1 (QK5_1 / (4 * QR5_1))
 
+// MXFP4 (17 bytes per 32 values): one E8M0 scale byte then 16 bytes of nibbles. Low nibble of qs[j] is value j,
+// high nibble is value j + 16; values are E2M1 doubled (kvalues_mxfp4). One scale covers the whole 32-value block,
+// so blocks are 17-byte packed and row starts need not be aligned to 4 bytes (e.g. 768 values -> 408 bytes).
+#define QK_MXFP4 32
+struct block_mxfp4 {
+    uint8_t e; // E8M0 scale exponent (bias 127)
+    uint8_t qs[QK_MXFP4 / 2];
+};
+static_assert(sizeof(block_mxfp4) == 1 + QK_MXFP4 / 2);
+static_assert(sizeof(block_mxfp4) == quant_block_bytes(QuantType::MXFP4));
+
+// 0.5 * 2^(e - 127): ggml's GGML_E8M0_TO_FP32_HALF(e), which with the doubled E2M1 table gives the stored value.
+static __device__ __forceinline__ float mxfp4_scale_half(uint8_t e) {
+    const uint32_t bits = e < 2 ? (0x00200000u << e) : (uint32_t(e - 1) << 23);
+    return __uint_as_float(bits);
+}
+
 struct block_q8_0 {
     half d;
     int8_t qs[QK8_0];

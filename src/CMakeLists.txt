@@ -10,7 +10,7 @@ automoe_module(kernels
     kernels/sampler_spec.cu
     kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu
     kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu
-    kernels/quant/mmvq.cu kernels/quant/quantize.cu
+    kernels/quant/mmvq.cu kernels/quant/mxfp4.cu kernels/quant/quantize.cu
     kernels/cpu/cpu_quant.cpp kernels/cpu/cpu_quant_scalar.cpp kernels/cpu/cpu_quant_avx2.cpp kernels/cpu/cpu_quant_avx512.cpp
   DEPS base gguf gpu CUDA)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")

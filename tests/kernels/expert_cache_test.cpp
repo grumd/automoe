@@ -293,6 +293,49 @@ TEST_CASE("expert_cache_fetch copies the listed experts from pinned host memory 
     }
 }
 
+TEST_CASE("expert_cache_fetch copies matrices whose size or slot offset is not a 16-byte multiple") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int E = 5, n_slots = 4;
+    // Odd byte counts (like MXFP4 matrices with an odd row count) make later expert/slot starts unaligned.
+    const uint64_t bytes[2] = {101, 16387};
+    std::vector<gpu::PinnedBuffer> banks;
+    std::vector<gpu::DeviceBuffer> slots;
+    std::vector<kernels::ExpertMatrixCopy> m;
+    std::mt19937 rng(17);
+    for (const uint64_t b : bytes) {
+        banks.push_back(must(gpu::PinnedBuffer::create(b * E)));
+        auto* h = static_cast<uint8_t*>(banks.back().host());
+        for (uint64_t i = 0; i < b * E; ++i)
+            h[i] = uint8_t(rng());
+        slots.push_back(must(gpu::DeviceBuffer::create(0, b * n_slots)));
+        gpu::memset_async(slots.back().data(), 0x5a, b * n_slots, stream);
+        m.push_back({banks.back().device_ptr(), slots.back().data(), b});
+    }
+    gpu::DeviceBuffer list = must(gpu::DeviceBuffer::create(0, 256));
+    const kernels::ExpertFetchList fetch{static_cast<int32_t*>(list.data()), static_cast<int32_t*>(list.data()) + 8,
+                                         static_cast<int32_t*>(list.data()) + 16};
+    const std::vector<int32_t> fetch_slots{3, 1, 2}, fetch_experts{4, 2, 0};
+    for (const int n_blocks : {1, 2, 8}) {
+        gpu::copy_async(fetch.slots, fetch_slots.data(), fetch_slots.size() * 4, stream);
+        gpu::copy_async(fetch.experts, fetch_experts.data(), fetch_experts.size() * 4, stream);
+        const int count = int(fetch_slots.size());
+        gpu::copy_async(fetch.count, &count, 4, stream);
+        kernels::expert_cache_fetch(m.data(), 2, fetch, n_blocks, stream.get());
+        for (size_t p = 0; p < 2; ++p) {
+            std::vector<uint8_t> want(bytes[p] * n_slots, 0x5a);
+            for (size_t i = 0; i < fetch_slots.size(); ++i)
+                std::memcpy(want.data() + size_t(fetch_slots[i]) * bytes[p],
+                            static_cast<const uint8_t*>(banks[p].host()) + size_t(fetch_experts[i]) * bytes[p],
+                            bytes[p]);
+            const auto got = download(static_cast<const uint8_t*>(slots[p].data()), want.size(), stream);
+            CHECK(got == want);
+            gpu::memset_async(slots[p].data(), 0x5a, bytes[p] * n_slots, stream);
+        }
+    }
+}
+
 TEST_CASE("expert_cache_classify: demote=true stamps misses with kPrefillUsage and evicts 0 -> 1 -> >=2") {
     gpu::set_device(0);
     must(kernels::init());

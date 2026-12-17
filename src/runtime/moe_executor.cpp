@@ -54,7 +54,6 @@ Status MoeExecutor::Impl::ensure_prefill_mailbox(int n_tokens, cudaStream_t stre
     return {};
 }
 
-
 Status MoeExecutor::attach_cpu_pool(CpuMoePool* pool) {
     if (impl_->cpu_pool != nullptr) {
         impl_->cpu_pool->bind_prefill_mailbox(nullptr);
@@ -133,7 +132,6 @@ void MoeExecutor::set_routed_use_cpu(bool use_cpu) {
     impl_->routed_use_cpu = use_cpu;
 }
 
-
 void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
     impl_->decode_use_cpu = use_cpu && impl_->cpu_pool != nullptr;
 }
@@ -174,7 +172,6 @@ void MoeExecutor::end_decode_forward(cudaStream_t stream) {
     }
     impl_->decode_async_bracket = false;
 }
-
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
                       float* out, cudaStream_t stream, const float* shared_out, const float* shared_gate_logits,
@@ -300,7 +297,10 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
             }
         }
 
-        if (gate_up.data != nullptr) {
+        if (b.ungated) {
+            slice_gate_up_mm(up, ids, sc.gate_buf);
+            kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
+        } else if (gate_up.data != nullptr) {
             slice_gate_up_mm(gate_up, ids, sc.gate_buf);
             kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream);
         } else {

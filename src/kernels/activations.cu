@@ -52,6 +52,28 @@ __global__ void k_glu(const float* __restrict__ gate, const float* __restrict__ 
         q8_1_store_flat(v, i, q8_1_n_in, q8_1);
 }
 
+template <UnaryAct act>
+__device__ __forceinline__ float unary_value(float x) {
+    if constexpr (act == UnaryAct::ClampedSqrRelu) {
+        const float t = fmaxf(16.0f * tanhf(x * (1.0f / 16.0f)), 0.0f);
+        return t * t;
+    } else {
+        static_assert(act == UnaryAct::ClampedSqrRelu, "unsupported UnaryAct");
+        return 0.0f;
+    }
+}
+
+template <UnaryAct act>
+__global__ void k_unary(const float* x, float* out, int64_t n, void* q8_1, int64_t q8_1_n_in) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    const float v = unary_value<act>(x[i]);
+    out[i] = v;
+    if (q8_1 != nullptr)
+        q8_1_store_flat(v, i, q8_1_n_in, q8_1);
+}
+
 __global__ void k_sigmoid_mul_flat(const float* x, const float* __restrict__ gate, float* out, int64_t n, void* q8_1,
                                    int64_t q8_1_n_in) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -130,6 +152,21 @@ void glu(GluAct act, const float* gate_up, float* out, int64_t n_rows, int64_t r
     if (n_rows <= 0)
         return;
     launch_glu(act, gate_up, gate_up + row_size, out, n_rows, row_size, 2 * row_size, 2 * row_size, stream, q8_1);
+}
+
+void unary_act(UnaryAct act, const float* x, float* out, int64_t n, cudaStream_t stream, const Q8_1Out& q8_1) {
+    if (n <= 0)
+        return;
+    check_q8_1(q8_1, n, "unary_act");
+    const unsigned blocks = unsigned((n + kActBlockSize - 1) / kActBlockSize);
+    switch (act) {
+    case UnaryAct::ClampedSqrRelu:
+        k_unary<UnaryAct::ClampedSqrRelu><<<blocks, kActBlockSize, 0, stream>>>(x, out, n, q8_1.data, q8_1.n_in);
+        break;
+    default:
+        fatal("unary_act: unknown activation {}", int(act));
+    }
+    gpu::check_last_error("unary_act");
 }
 
 void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n, cudaStream_t stream, const Q8_1Out& q8_1) {
