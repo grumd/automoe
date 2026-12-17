@@ -62,8 +62,7 @@ cpu_detail::GemmFn pick_fn(const cpu_detail::CpuQuantOps& ops, QuantType type) {
 void run_gemm(CpuIsa isa, QuantType type, const void* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin,
               int64_t row_end, const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     if (n_tokens < 0 || row_begin < 0 || row_end < row_begin) {
-        fatal("cpu_quant_gemm: invalid range (n_tokens=%d, rows=[%lld, %lld))", n_tokens,
-              static_cast<long long>(row_begin), static_cast<long long>(row_end));
+        fatal("cpu_quant_gemm: invalid range (n_tokens={}, rows=[{}, {}))", n_tokens, row_begin, row_end);
     }
     if (n_tokens == 0 || row_begin == row_end)
         return;
@@ -71,21 +70,18 @@ void run_gemm(CpuIsa isa, QuantType type, const void* weights, uint64_t row_byte
     const QuantInfo* qi = quant_info(type);
     const cpu_detail::GemmFn fn = pick_fn(ops_for_isa(isa), type);
     if (!qi || !fn)
-        fatal("cpu_quant_gemm: unsupported quant type %u", static_cast<unsigned>(type));
+        fatal("cpu_quant_gemm: unsupported quant type {}", static_cast<unsigned>(type));
     if (n_in <= 0 || n_in % qi->block_elems != 0) {
-        fatal("cpu_quant_gemm: n_in=%lld must be a positive multiple of %u for %s", static_cast<long long>(n_in),
-              qi->block_elems, qi->name.data());
+        fatal("cpu_quant_gemm: n_in={} must be a positive multiple of {} for {}", n_in, qi->block_elems, qi->name);
     }
     const uint64_t min_row_bytes = am::row_bytes(*qi, n_in);
     if (row_bytes < min_row_bytes) {
-        fatal("cpu_quant_gemm: row_bytes=%llu < %llu for %s", static_cast<unsigned long long>(row_bytes),
-              static_cast<unsigned long long>(min_row_bytes), qi->name.data());
+        fatal("cpu_quant_gemm: row_bytes={} < {} for {}", row_bytes, min_row_bytes, qi->name);
     }
     if (!weights || !x_ptrs || !out)
         fatal("cpu_quant_gemm: null pointer argument");
     if (out_stride < (row_end - row_begin)) {
-        fatal("cpu_quant_gemm: out_stride=%lld < rows=%lld", static_cast<long long>(out_stride),
-              static_cast<long long>(row_end - row_begin));
+        fatal("cpu_quant_gemm: out_stride={} < rows={}", out_stride, row_end - row_begin);
     }
 
     fn(static_cast<const uint8_t*>(weights), row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
