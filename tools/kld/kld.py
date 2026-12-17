@@ -63,11 +63,11 @@ UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
 # as fit on the GPUs and runs the rest from system RAM, uploading the CPU-resident layers per ubatch. To keep the
 # routed experts in CPU RAM behind llama.cpp's GPU expert cache instead, add '-cmoe', '--moe-cache-mib', '26000' to
 # GEMMA4_BF16_FLAGS / GEMMA4_GEN_FLAGS. The model paths are prepended in configure(); tune these lists here.
-GEMMA4_BF16_FLAGS = ['-ngl', '99', '-fa', 'on', '-t', '8', '-fit', 'on']
+GEMMA4_BF16_FLAGS = ['-fa', 'on', '-t', '8', '-fit', 'on']
 # UD-Q4_K_XL (16 GB) fits in VRAM; llama.cpp's default fusion.
-GEMMA4_Q4_FLAGS = ['-ngl', '99', '-fa', 'on', '-t', '8']
+GEMMA4_Q4_FLAGS = ['-fa', 'on', '-t', '8']
 # 16 concurrent chat slots of 6144 tokens, like Qwen4.
-GEMMA4_GEN_FLAGS = ['-fa', 'on', '-t', '8', '-ngl', '99', '-fit', 'on', '-c', str(16 * 6144), '-np', '16']
+GEMMA4_GEN_FLAGS = ['-fa', 'on', '-t', '8', '-fit', 'on', '-c', str(4 * 6144), '-np', '4']
 
 # Vision part (qwen4 only): the 12 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
 # The questions are in vision_prompts.json; the prompt files built from them hold the absolute image path and the

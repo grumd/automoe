@@ -93,7 +93,7 @@ target_include_directories(server_vision_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR
 # End-to-end KLD evaluation runner: standalone binary, never adds flags to automoe.
 add_executable(automoe_kld kld/automoe_kld.cpp)
 automoe_warnings(automoe_kld)
-target_link_libraries(automoe_kld PRIVATE automoe_model_qwen4 automoe_text)
+target_link_libraries(automoe_kld PRIVATE automoe_model_qwen4 automoe_model_gemma4 automoe_text)
 
 # Decode benchmark: standalone like automoe_kld.
 add_executable(automoe_decode bench/automoe_decode.cpp)
