@@ -16,23 +16,21 @@ constexpr uint64_t kGiB = 1ull << 30;
 KvTierDecisionInput make_qsa_case(int tp_size, int n_qsa_layers, int max_context, int64_t vram_after_dense,
                                   uint64_t full_expert_bytes, uint64_t avail_ram_bytes) {
     constexpr int kCacheBlocks = 8192;
-    KvGeometry kvg{};
-    kvg.n_attn_layers = n_qsa_layers;
-    kvg.page_tokens = kPageTokens;
-    kvg.n_kv_heads = 2 / tp_size;
-    kvg.head_dim = 256;
-    kvg.idx_dim = 128;
-    kvg.compress_ratio = 4;
+    const KvGeometry kvg{
+        .groups = {{.n_layers = n_qsa_layers, .n_kv_heads = 2 / tp_size, .head_dim = 256, .side_dim = 128}},
+        .page_tokens = kPageTokens,
+        .block_tokens = 4,
+    };
 
     const int pages = max_context / kPageTokens;
     const uint64_t full_kv = uint64_t(pages) * KvPool::page_stride_bytes(kvg);
-    const uint64_t idx_kv = uint64_t(pages) * KvPool::idx_page_stride_bytes(kvg);
+    const uint64_t idx_kv = uint64_t(pages) * KvPool::side_page_stride_bytes(kvg);
     const uint64_t host_kv = uint64_t(pages) * KvPool::kv_page_stride_bytes(kvg) * uint64_t(tp_size);
     const uint64_t tier_slab = KvPool::tier_vram_bytes_for(kvg, pages, kCacheBlocks);
 
     return KvTierDecisionInput{
         .mode = KvRamOffload::Auto,
-        .has_indexer = kvg.has_indexer(),
+        .tier_capable = KvPool::tier_capable(kvg),
         .vram_after_dense = vram_after_dense,
         .full_expert_bytes = full_expert_bytes,
         .fixed_vram_reserve = 1088 * kMiB, // ~2 states + workspace/graphs
@@ -97,7 +95,7 @@ TEST_CASE("should_enable_kv_tier: dense models, ample VRAM, RAM limits, no index
 
     // Model without QSA indexer: auto must never enable KV tier.
     auto no_idx = make_qsa_case(/*tp=*/1, /*layers=*/10, 1048576, int64_t(16 * kGiB), uint64_t(25 * kGiB), 64 * kGiB);
-    no_idx.has_indexer = false;
+    no_idx.tier_capable = false;
     CHECK_FALSE(should_enable_kv_tier(no_idx));
 
     // Explicit On / Off always override auto heuristics.

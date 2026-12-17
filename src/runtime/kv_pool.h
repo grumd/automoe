@@ -10,23 +10,43 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace am {
 
-// Paged KV storage for attention layers (K, V, and optional raw/pooled indexer K).
-// A page holds `page_tokens` positions of every attention layer, so one page id serves all layers.
+// Paged KV storage for attention layers: K, V, and optional per-cell F16 side rows with a pooled row per block.
+// One pool is one page table: a page holds `page_tokens` cells of every layer of every group, page-major, so one page
+// id serves all layers even when their shapes differ.
 // Pages live in VRAM or, moved out by the prefix cache, in the RAM tier, with ids of their own there.
-struct KvGeometry {
-    int n_attn_layers = 0;
-    int page_tokens = 0;        // must be positive (and a multiple of compress_ratio when idx_dim > 0)
+
+// One shape shared by `n_layers` consecutive layer caches of a pool.
+struct KvGroup {
+    int n_layers = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
-    KvType kv_type = KvType::F16;
-    int idx_dim = 0;            // 0 = standard attention (no indexer slabs)
-    int compress_ratio = 0;     // > 0 only when idx_dim > 0
-    size_t bytes_per_token = 0; // informational per-layer estimate
+    int side_dim = 0; // F16 side row per cell plus a pooled one per KvGeometry::block_tokens cells; 0 = none
 
-    bool has_indexer() const { return idx_dim > 0; }
+    bool operator==(const KvGroup&) const = default;
+};
+
+struct KvGeometry {
+    std::vector<KvGroup> groups; // layer l of the pool is the running index over groups
+    int page_tokens = 0;         // must be positive (and a multiple of block_tokens when a group has side rows)
+    KvType kv_type = KvType::F16;
+    int block_tokens = 0;        // cells pooled per side-row block; > 0 iff some group has side_dim > 0
+
+    int n_layers() const {
+        int n = 0;
+        for (const KvGroup& g : groups)
+            n += g.n_layers;
+        return n;
+    }
+    bool has_side_rows() const {
+        for (const KvGroup& g : groups)
+            if (g.side_dim > 0)
+                return true;
+        return false;
+    }
     bool operator==(const KvGeometry&) const = default;
 };
 
@@ -38,14 +58,18 @@ public:
     static Result<KvPool> create(int device, const KvGeometry& geometry, int n_pages);
     // Elastic pool backed by `pool`: reserves VA for `max_pages` and maps `initial_pages`. `pool` must outlive KvPool.
     static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
-    // Tiered KV RAM pool: indexer keys live in elastic VRAM (`pool`), K/V live in mapped pinned host RAM
+    // Tiered KV RAM pool: side rows live in elastic VRAM (`pool`), K/V live in mapped pinned host RAM
     // (`max_pages`), and a fixed VRAM block cache of `cache_blocks_per_layer` blocks per layer serves decode/verify.
+    // Requires one group, with side rows (the cache is keyed by side-row block).
     static Result<KvPool> create_tiered(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages,
                                         int initial_pages, int cache_blocks_per_layer);
-    // Bytes per page across all attention layers for `geometry` (full VRAM, or indexer-only when tiered).
+    // Bytes per page across all layers for `geometry`: everything in VRAM, or (tiered) the VRAM side rows and the
+    // pinned host K/V.
     static size_t page_stride_bytes(const KvGeometry& geometry);
-    static size_t idx_page_stride_bytes(const KvGeometry& geometry);
+    static size_t side_page_stride_bytes(const KvGeometry& geometry);
     static size_t kv_page_stride_bytes(const KvGeometry& geometry);
+    // Whether create_tiered accepts `geometry`.
+    static bool tier_capable(const KvGeometry& geometry);
     static size_t tier_vram_bytes_for(const KvGeometry& geometry, int max_pages, int cache_blocks_per_layer);
     KvPool(KvPool&&) noexcept;
     KvPool& operator=(KvPool&&) noexcept;
@@ -55,8 +79,7 @@ public:
     int n_pages() const;              // currently mapped/usable pages
     int max_pages() const;            // VA capacity in pages
     int used_pages() const;           // currently allocated pages
-    size_t page_bytes() const;        // total allocated bytes per page per layer
-    size_t page_stride_bytes() const; // bytes per page across all attention layers
+    size_t page_stride_bytes() const; // bytes per page across all layers
     size_t mapped_bytes() const;      // physical bytes mapped in the underlying VirtualBuffer
 
     // Grows or shrinks the mapped prefix within [0, max_pages()]. Shrinking fails without mutating if any page
@@ -64,18 +87,19 @@ public:
     // Shrinking invalidates the dropped pages' VRAM tier cache entries when `stream` is given.
     Status resize(int n_pages, cudaStream_t stream = nullptr);
 
-    // Per-layer base pointers and page strides.
+    // Per-layer base pointers and page strides; the stride is one value for every layer of the pool.
     // K/V slabs use byte pointers and byte strides (format determined by geometry().kv_type):
     //   page p of layer l starts at static_cast<std::byte*>(*_base(l)) + int64_t(p) * *_page_stride_bytes().
-    // Indexer slabs are always F16 (uint16_t* with F16-element strides); nullptr / 0 when geometry().idx_dim == 0.
+    // Side-row slabs are always F16 (uint16_t* with F16-element strides); the base is nullptr for a layer whose group
+    // has no side rows, and the stride is 0 when no group has them.
     void* k_base(int attn_layer) const;
     int64_t k_page_stride_bytes() const;
     void* v_base(int attn_layer) const;
     int64_t v_page_stride_bytes() const;
-    uint16_t* idx_raw_base(int attn_layer) const;
-    int64_t idx_raw_page_stride() const;
-    uint16_t* idx_pool_base(int attn_layer) const;
-    int64_t idx_pool_page_stride() const;
+    uint16_t* side_raw_base(int attn_layer) const;
+    int64_t side_raw_page_stride() const;
+    uint16_t* side_pool_base(int attn_layer) const;
+    int64_t side_pool_page_stride() const;
 
     int allocate(); // the lowest free page, -1 when full
     void release(int page);

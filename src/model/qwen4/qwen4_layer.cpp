@@ -241,16 +241,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         void* tier_v = tier_b2s != nullptr ? rt.kv->tier_v_vram(qsa_idx) : nullptr;
         kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride_bytes(),
-                               rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), rt.kv->idx_raw_base(qsa_idx),
-                               rt.kv->idx_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
+                               rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), rt.kv->side_raw_base(qsa_idx),
+                               rt.kv->side_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
                                stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio, kv_type);
-        kernels::qsa_pool_keys(rt.kv->idx_raw_base(qsa_idx), rt.kv->idx_raw_page_stride(), qw.index_k_norm.f32(),
+        kernels::qsa_pool_keys(rt.kv->side_raw_base(qsa_idx), rt.kv->side_raw_page_stride(), qw.index_k_norm.f32(),
                                c.rms_eps, c.rope_dims, c.rope_base, meta.d_cells, seq_ids_arg, meta.d_page_table,
-                               meta.page_table_stride, rt.kv->idx_pool_base(qsa_idx), rt.kv->idx_pool_page_stride(), T,
+                               meta.page_table_stride, rt.kv->side_pool_base(qsa_idx), rt.kv->side_pool_page_stride(), T,
                                page_tokens, c.index_head_dim, c.index_compress_ratio,
                                meta.mrope ? meta.d_pool_pos[0] : nullptr, meta.mrope ? T : 0,
                                meta.mrope ? c.rope_sections.data() : nullptr, stream);
-        kernels::qsa_indexer_select(b.qsa_idx_q, rt.kv->idx_pool_base(qsa_idx), rt.kv->idx_pool_page_stride(),
+        kernels::qsa_indexer_select(b.qsa_idx_q, rt.kv->side_pool_base(qsa_idx), rt.kv->side_pool_page_stride(),
                                     meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                     b.qsa_sel_pos, b.qsa_sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);

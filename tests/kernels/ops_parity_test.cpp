@@ -753,12 +753,9 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
     const int64_t n_complete = T / compress_ratio; // 13
 
     const KvGeometry geom{
-        .n_attn_layers = 1,
+        .groups = {{.n_layers = 1, .n_kv_heads = int(n_kv_heads), .head_dim = int(head_dim), .side_dim = int(idx_dim)}},
         .page_tokens = int(page_tokens),
-        .n_kv_heads = int(n_kv_heads),
-        .head_dim = int(head_dim),
-        .idx_dim = int(idx_dim),
-        .compress_ratio = int(compress_ratio),
+        .block_tokens = int(compress_ratio),
     };
     KvPool pool = must(KvPool::create(0, geom, 2));
     const int page0 = pool.allocate();
@@ -802,17 +799,17 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik_raw.data()),
                                as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1, pool.k_base(0),
                                pool.k_page_stride_bytes(), pool.v_base(0), pool.v_page_stride_bytes(),
-                               pool.idx_raw_base(0), pool.idx_raw_page_stride(), T, page_tokens, n_kv_heads, head_dim,
+                               pool.side_raw_base(0), pool.side_raw_page_stride(), T, page_tokens, n_kv_heads, head_dim,
                                idx_dim, stream.get());
 
         // 2. Pool completed blocks -> verify against indexer_pool_k_new and indexer_k (first 13 blocks).
-        kernels::qsa_pool_keys(pool.idx_raw_base(0), pool.idx_raw_page_stride(), as<float>(d_k_norm.data()), kRmsEps,
+        kernels::qsa_pool_keys(pool.side_raw_base(0), pool.side_raw_page_stride(), as<float>(d_k_norm.data()), kRmsEps,
                                64, kRopeBase, as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
-                               pool.idx_pool_base(0), pool.idx_pool_page_stride(), T, page_tokens, idx_dim,
+                               pool.side_pool_base(0), pool.side_pool_page_stride(), T, page_tokens, idx_dim,
                                compress_ratio, nullptr, 0, nullptr, stream.get());
 
         std::vector<uint16_t> pool_h(size_t(n_complete * idx_dim));
-        gpu::copy_async(pool_h.data(), pool.idx_pool_base(0) + int64_t(page0) * pool.idx_pool_page_stride(),
+        gpu::copy_async(pool_h.data(), pool.side_pool_base(0) + int64_t(page0) * pool.side_pool_page_stride(),
                         pool_h.size() * sizeof(uint16_t), stream);
         stream.sync();
         std::vector<float> got_pool(pool_h.size());
@@ -831,7 +828,7 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         CHECK(mp_k.rel_rms < 1e-5);
 
         // 3. Indexer scoring -> verify against indexer_score on all visible complete blocks.
-        kernels::qsa_indexer_score(as<float>(d_iq.data()), pool.idx_pool_base(0), pool.idx_pool_page_stride(),
+        kernels::qsa_indexer_score(as<float>(d_iq.data()), pool.side_pool_base(0), pool.side_pool_page_stride(),
                                    as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
                                    as<float>(d_scores.data()), T, n_complete, page_tokens, n_idx_heads, idx_dim,
                                    compress_ratio, stream.get());
@@ -850,7 +847,7 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
         CHECK(ms.rel_rms < 1e-4);
 
         // 4. Selection + sparse GQA attention -> verify selected cells and attn_pregate.
-        kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.idx_pool_base(0), pool.idx_pool_page_stride(),
+        kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.side_pool_base(0), pool.side_pool_page_stride(),
                                     as<int32_t>(d_pos.data()), nullptr, as<int32_t>(d_pt.data()), 1,
                                     as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, T, page_tokens,
                                     n_idx_heads, idx_dim, compress_ratio, top_k, {}, stream.get());

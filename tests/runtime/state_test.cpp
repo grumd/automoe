@@ -90,6 +90,16 @@ constexpr int kRegState = 0;
 constexpr int kRegConv = 1;
 constexpr int kRegPle = 2;
 
+// One-group geometry (every layer the same shape), the shape every pool had before groups.
+KvGeometry geom1(int n_layers, int page_tokens, int n_kv_heads, int head_dim, KvType kv_type = KvType::F16,
+                 int side_dim = 0, int block_tokens = 0) {
+    return KvGeometry{.groups = {{.n_layers = n_layers, .n_kv_heads = n_kv_heads, .head_dim = head_dim,
+                                  .side_dim = side_dim}},
+                      .page_tokens = page_tokens,
+                      .kv_type = kv_type,
+                      .block_tokens = block_tokens};
+}
+
 StateLayout make_layout(int n_gdn, int64_t gdn_state, int64_t gdn_conv, int n_ple, int64_t ple_conv) {
     return StateLayout{.regions = {
                            StateRegionSpec{.n_layers = n_gdn, .elems_per_layer = gdn_state},
@@ -415,48 +425,43 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 
     // Invalid creation arguments return errors.
     CHECK(!KvPool::create(0, KvGeometry{}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 256, KvType::F16, 128, 4, 0}, 0).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 65, 2, 256, KvType::F16, 128, 4, 0}, 4).ok()); // page_tokens % compress_ratio != 0
-    CHECK(!KvPool::create(0, KvGeometry{0, 64, 2, 256, KvType::F16, 128, 4, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 0, 256, KvType::F16, 128, 4, 0}, 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 256, KvType::F16, 128, 4), 0).ok());
+    CHECK(!KvPool::create(0, geom1(2, 65, 2, 256, KvType::F16, 128, 4), 4).ok()); // page_tokens % block_tokens != 0
+    CHECK(!KvPool::create(0, geom1(0, 64, 2, 256, KvType::F16, 128, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 0, 256, KvType::F16, 128, 4), 4).ok());
 
     // Overflowing dimensions return errors rather than wrapping.
     constexpr int kMaxInt = std::numeric_limits<int>::max();
-    CHECK(!KvPool::create(0, KvGeometry{kMaxInt, kMaxInt, kMaxInt, kMaxInt, KvType::F16, 128, 1, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{1000000, 64, 1000000, 1000000, KvType::F16, 128, 4, 0}, 1000000).ok());
+    CHECK(!KvPool::create(0, geom1(kMaxInt, kMaxInt, kMaxInt, kMaxInt, KvType::F16, 128, 1), 4).ok());
+    CHECK(!KvPool::create(0, geom1(1000000, 64, 1000000, 1000000, KvType::F16, 128, 4), 1000000).ok());
 
-    const KvGeometry geom{
-        .n_attn_layers = 2,
-        .page_tokens = 16,
-        .n_kv_heads = 2,
-        .head_dim = 64,
-        .idx_dim = 32,
-        .compress_ratio = 4,
-    };
+    const KvGeometry geom = geom1(2, 16, 2, 64, KvType::F16, 32, 4);
+    const KvGroup& grp = geom.groups[0];
     KvPool pool = must(KvPool::create(0, geom, 6));
     CHECK(pool.n_pages() == 6);
     CHECK(pool.geometry() == geom);
-    CHECK(pool.page_bytes() >= size_t(16 * 2 * 64 * 2 + 16 * 32 + 4 * 32) * sizeof(uint16_t));
+    CHECK(pool.page_stride_bytes() / 2 >= size_t(16 * 2 * 64 * 2 + 16 * 32 + 4 * 32) * sizeof(uint16_t));
 
     // Every per-layer slab base is 256-byte aligned and non-overlapping within page 0, and page_stride covers all
     // layers of a page.
-    CHECK(pool.page_stride_bytes() == pool.page_bytes() * size_t(geom.n_attn_layers));
+    CHECK(size_t(static_cast<const std::byte*>(pool.k_base(1)) - static_cast<const std::byte*>(pool.k_base(0))) * 2 ==
+          pool.page_stride_bytes());
     for (int l = 0; l < 2; ++l) {
         CHECK((reinterpret_cast<uintptr_t>(pool.k_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(pool.v_base(l)) & 255u) == 0);
-        CHECK((reinterpret_cast<uintptr_t>(pool.idx_raw_base(l)) & 255u) == 0);
-        CHECK((reinterpret_cast<uintptr_t>(pool.idx_pool_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(pool.side_raw_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(pool.side_pool_base(l)) & 255u) == 0);
         CHECK(static_cast<const std::byte*>(pool.v_base(l)) > static_cast<const std::byte*>(pool.k_base(l)));
-        CHECK(reinterpret_cast<const std::byte*>(pool.idx_raw_base(l)) >
+        CHECK(reinterpret_cast<const std::byte*>(pool.side_raw_base(l)) >
               static_cast<const std::byte*>(pool.v_base(l)));
-        CHECK(pool.idx_pool_base(l) > pool.idx_raw_base(l));
+        CHECK(pool.side_pool_base(l) > pool.side_raw_base(l));
         CHECK(pool.k_page_stride_bytes() == pool.v_page_stride_bytes());
-        CHECK(pool.k_page_stride_bytes() == pool.idx_raw_page_stride() * int64_t(sizeof(uint16_t)));
-        CHECK(pool.k_page_stride_bytes() == pool.idx_pool_page_stride() * int64_t(sizeof(uint16_t)));
+        CHECK(pool.k_page_stride_bytes() == pool.side_raw_page_stride() * int64_t(sizeof(uint16_t)));
+        CHECK(pool.k_page_stride_bytes() == pool.side_pool_page_stride() * int64_t(sizeof(uint16_t)));
     }
-    CHECK(static_cast<const std::byte*>(pool.k_base(1)) > reinterpret_cast<const std::byte*>(pool.idx_pool_base(0)));
+    CHECK(static_cast<const std::byte*>(pool.k_base(1)) > reinterpret_cast<const std::byte*>(pool.side_pool_base(0)));
     CHECK(static_cast<const std::byte*>(pool.k_base(0)) + pool.k_page_stride_bytes() >
-          reinterpret_cast<const std::byte*>(pool.idx_pool_base(1)));
+          reinterpret_cast<const std::byte*>(pool.side_pool_base(1)));
 
     // Allocate until exhausted, release and re-allocate.
     std::vector<int> pages;
@@ -491,11 +496,11 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
         seq_ids.push_back(1);
     }
     const int64_t T = int64_t(positions.size());
-    const auto k_in = random_range(size_t(T * geom.n_kv_heads * geom.head_dim), 301, -1.0f, 1.0f);
-    const auto v_in = random_range(size_t(T * geom.n_kv_heads * geom.head_dim), 302, -1.0f, 1.0f);
-    const auto idx_k = random_range(size_t(T * geom.idx_dim), 303, -1.0f, 1.0f);
-    const auto q_in = random_range(size_t(T * 4 * geom.head_dim), 304, -1.0f, 1.0f);
-    const auto idx_q = random_range(size_t(T * 2 * geom.idx_dim), 305, -1.0f, 1.0f);
+    const auto k_in = random_range(size_t(T * grp.n_kv_heads * grp.head_dim), 301, -1.0f, 1.0f);
+    const auto v_in = random_range(size_t(T * grp.n_kv_heads * grp.head_dim), 302, -1.0f, 1.0f);
+    const auto idx_k = random_range(size_t(T * grp.side_dim), 303, -1.0f, 1.0f);
+    const auto q_in = random_range(size_t(T * 4 * grp.head_dim), 304, -1.0f, 1.0f);
+    const auto idx_q = random_range(size_t(T * 2 * grp.side_dim), 305, -1.0f, 1.0f);
 
     auto d_pos = upload(positions, stream);
     auto d_seq = upload(seq_ids, stream);
@@ -509,33 +514,33 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
     constexpr int64_t n_sel_max = top_k + 4 - 1;
     auto d_sel_pos = must(gpu::DeviceBuffer::create(0, size_t(T * n_sel_max) * sizeof(int32_t)));
     auto d_sel_cnt = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
-    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * 4 * geom.head_dim) * sizeof(float)));
+    auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * 4 * grp.head_dim) * sizeof(float)));
 
-    const size_t idx_ws_bytes = kernels::qsa_indexer_workspace_bytes(T, 32, geom.compress_ratio, top_k);
-    const size_t att_ws_bytes = kernels::qsa_attend_workspace_bytes(T, 4, geom.n_kv_heads, geom.head_dim, n_sel_max);
+    const size_t idx_ws_bytes = kernels::qsa_indexer_workspace_bytes(T, 32, geom.block_tokens, top_k);
+    const size_t att_ws_bytes = kernels::qsa_attend_workspace_bytes(T, 4, grp.n_kv_heads, grp.head_dim, n_sel_max);
     auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>({idx_ws_bytes, att_ws_bytes, 256})));
 
     kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), as<float>(d_ik.data()),
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                            max_pages_per_seq, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
-                           pool.v_page_stride_bytes(), pool.idx_raw_base(1), pool.idx_raw_page_stride(), T,
-                           geom.page_tokens, geom.n_kv_heads, geom.head_dim, geom.idx_dim, stream.get());
-    kernels::qsa_pool_keys(pool.idx_raw_base(1), pool.idx_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
+                           pool.v_page_stride_bytes(), pool.side_raw_base(1), pool.side_raw_page_stride(), T,
+                           geom.page_tokens, grp.n_kv_heads, grp.head_dim, grp.side_dim, stream.get());
+    kernels::qsa_pool_keys(pool.side_raw_base(1), pool.side_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
-                           max_pages_per_seq, pool.idx_pool_base(1), pool.idx_pool_page_stride(), T, geom.page_tokens,
-                           geom.idx_dim, geom.compress_ratio, nullptr, 0, nullptr, stream.get());
-    kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.idx_pool_base(1), pool.idx_pool_page_stride(),
+                           max_pages_per_seq, pool.side_pool_base(1), pool.side_pool_page_stride(), T, geom.page_tokens,
+                           grp.side_dim, geom.block_tokens, nullptr, 0, nullptr, stream.get());
+    kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.side_pool_base(1), pool.side_pool_page_stride(),
                                 as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                                 max_pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, 32,
-                                geom.page_tokens, 2, geom.idx_dim, geom.compress_ratio, top_k,
+                                geom.page_tokens, 2, grp.side_dim, geom.block_tokens, top_k,
                                 {d_ws.data(), idx_ws_bytes}, stream.get());
     kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
                                pool.v_page_stride_bytes(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
                                as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()), max_pages_per_seq,
-                               as<float>(d_out.data()), T, n_sel_max, geom.page_tokens, 4, geom.n_kv_heads,
-                               geom.head_dim, 0.0f, {d_ws.data(), att_ws_bytes}, stream.get());
+                               as<float>(d_out.data()), T, n_sel_max, geom.page_tokens, 4, grp.n_kv_heads,
+                               grp.head_dim, 0.0f, {d_ws.data(), att_ws_bytes}, stream.get());
 
-    const auto out = download_ptr(as<float>(d_out.data()), size_t(T * 4 * geom.head_dim), stream);
+    const auto out = download_ptr(as<float>(d_out.data()), size_t(T * 4 * grp.head_dim), stream);
     CHECK(std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); }));
 
     std::vector<int32_t> sel_cnt(static_cast<size_t>(T));
@@ -642,14 +647,7 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
 
     SUBCASE("KvPool") {
         // Large enough that 64 pages span multiple 2 MiB chunks (~4.1 MiB for 64 pages).
-        const KvGeometry geom{
-            .n_attn_layers = 2,
-            .page_tokens = 64,
-            .n_kv_heads = 2,
-            .head_dim = 128,
-            .idx_dim = 64,
-            .compress_ratio = 4,
-        };
+        const KvGeometry geom = geom1(2, 64, 2, 128, KvType::F16, 64, 4);
         KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/128, /*initial_pages=*/4));
         CHECK(kv.n_pages() == 4);
         CHECK(kv.max_pages() == 128);
@@ -757,8 +755,7 @@ TEST_CASE("KvPool and StateSlots allocate the lowest free id, so held ids pack l
           "the highest one") {
     gpu::set_device(0);
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
-    const KvGeometry geom{
-        .n_attn_layers = 1, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
+    const KvGeometry geom = geom1(1, 64, 1, 64, KvType::F16, 16, 4);
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/64, /*initial_pages=*/8));
     const StateLayout layout = make_layout(1, 4096, 64, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/16, /*initial_slots=*/8));
@@ -801,8 +798,7 @@ TEST_CASE("the RAM tier: KV pages and state slots round-trip bit-exactly, within
     gpu::set_device(0);
     const gpu::Stream stream = must(gpu::Stream::create(0));
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
-    const KvGeometry geom{
-        .n_attn_layers = 2, .page_tokens = 64, .n_kv_heads = 1, .head_dim = 64, .idx_dim = 16, .compress_ratio = 4};
+    const KvGeometry geom = geom1(2, 64, 1, 64, KvType::F16, 16, 4);
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/32, /*initial_pages=*/16));
     const StateLayout layout = make_layout(2, 16384, 192, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/8, /*initial_slots=*/4));
@@ -977,26 +973,19 @@ TEST_CASE("RowStore: async doorbell ring on completion, I/O error, and watchdog 
     }
 }
 
-TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") {
+TEST_CASE("KvPool without side rows allocates only K and V slabs") {
     gpu::set_device(0);
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // Invalid kv_type, head_dim not multiple of 32 for Q8_0, or mismatched compress_ratio/idx_dim fail.
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, static_cast<KvType>(99), 0, 0, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 48, KvType::Q8_0, 0, 0, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, KvType::F16, 0, 4, 0}, 4).ok());
-    CHECK(!KvPool::create(0, KvGeometry{2, 64, 2, 128, KvType::F16, 64, 0, 0}, 4).ok());
+    // Invalid kv_type, head_dim not multiple of 32 for Q8_0, or mismatched block_tokens/side_dim fail.
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, static_cast<KvType>(99), 0, 0), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 48, KvType::Q8_0, 0, 0), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 0, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 64, 0), 4).ok());
 
-    const KvGeometry geom{
-        .n_attn_layers = 2,
-        .page_tokens = 64,
-        .n_kv_heads = 2,
-        .head_dim = 128,
-        .kv_type = KvType::F16,
-        .idx_dim = 0,
-        .compress_ratio = 0,
-    };
-    CHECK(!geom.has_indexer());
+    const KvGeometry geom = geom1(2, 64, 2, 128);
+    CHECK(!geom.has_side_rows());
+    CHECK(!KvPool::tier_capable(geom));
 
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(16) << 20));
     CHECK(!KvPool::create_tiered(chunks, geom, 4, 2, 4).ok());
@@ -1004,12 +993,13 @@ TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") 
 
     KvPool kv = must(KvPool::create(0, geom, 4));
     const size_t expected_kv_page_bytes = 2 * size_t(64) * 2 * 128 * sizeof(uint16_t);
-    CHECK(kv.page_bytes() == expected_kv_page_bytes);
     CHECK(kv.page_stride_bytes() == 2 * expected_kv_page_bytes);
-    CHECK(kv.idx_raw_base(0) == nullptr);
-    CHECK(kv.idx_pool_base(0) == nullptr);
-    CHECK(kv.idx_raw_page_stride() == 0);
-    CHECK(kv.idx_pool_page_stride() == 0);
+    CHECK(KvPool::kv_page_stride_bytes(geom) == kv.page_stride_bytes());
+    CHECK(KvPool::side_page_stride_bytes(geom) == 0);
+    CHECK(kv.side_raw_base(0) == nullptr);
+    CHECK(kv.side_pool_base(0) == nullptr);
+    CHECK(kv.side_raw_page_stride() == 0);
+    CHECK(kv.side_pool_page_stride() == 0);
 
     const int p0 = kv.allocate();
     REQUIRE(p0 == 0);
@@ -1030,6 +1020,143 @@ TEST_CASE("KvPool without indexer (idx_dim == 0) allocates only K and V slabs") 
     stream.sync();
     CHECK(k_got == k_pat);
     CHECK(v_got == v_pat);
+}
+
+TEST_CASE("KvPool with one group keeps the page-major layout: [K | V | side raw | side pooled] per layer") {
+    gpu::set_device(0);
+    const KvGeometry geom = geom1(3, 64, 2, 128, KvType::F16, 64, 4);
+    KvPool kv = must(KvPool::create(0, geom, 2));
+    const auto* base = static_cast<const std::byte*>(kv.k_base(0));
+    const int64_t k_bytes = 64 * 2 * 128 * 2;   // 256-aligned already
+    const int64_t raw_bytes = 64 * 64 * 2;
+    const int64_t pool_bytes = (64 / 4) * 64 * 2;
+    const int64_t layer = 2 * k_bytes + raw_bytes + pool_bytes;
+    CHECK(kv.page_stride_bytes() == size_t(3 * layer));
+    for (int l = 0; l < 3; ++l) {
+        CAPTURE(l);
+        CHECK(static_cast<const std::byte*>(kv.k_base(l)) - base == l * layer);
+        CHECK(static_cast<const std::byte*>(kv.v_base(l)) - base == l * layer + k_bytes);
+        CHECK(reinterpret_cast<const std::byte*>(kv.side_raw_base(l)) - base == l * layer + 2 * k_bytes);
+        CHECK(reinterpret_cast<const std::byte*>(kv.side_pool_base(l)) - base == l * layer + 2 * k_bytes + raw_bytes);
+    }
+    CHECK(KvPool::kv_page_stride_bytes(geom) == size_t(3 * 2 * k_bytes));
+    CHECK(KvPool::side_page_stride_bytes(geom) == size_t(3 * (raw_bytes + pool_bytes)));
+    CHECK(KvPool::tier_capable(geom));
+}
+
+TEST_CASE("KvPool with two groups of different shapes: bases, strides, resize, and host copy") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    // Three layers of 8 x 32 then one of 2 x 512, sharing one page id space.
+    const KvGeometry geom{.groups = {{.n_layers = 3, .n_kv_heads = 8, .head_dim = 32},
+                                     {.n_layers = 1, .n_kv_heads = 2, .head_dim = 512}},
+                          .page_tokens = 64};
+    CHECK(geom.n_layers() == 4);
+    CHECK(!geom.has_side_rows());
+    CHECK(!KvPool::tier_capable(geom));
+    const int64_t k0 = 64 * 8 * 32 * 2;
+    const int64_t k1 = 64 * 2 * 512 * 2;
+    const int64_t page = 3 * 2 * k0 + 2 * k1;
+    CHECK(KvPool::page_stride_bytes(geom) == size_t(page));
+    CHECK(KvPool::kv_page_stride_bytes(geom) == size_t(page));
+    CHECK(KvPool::side_page_stride_bytes(geom) == 0);
+
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/32, /*initial_pages=*/2));
+    CHECK(kv.geometry() == geom);
+    CHECK(kv.page_stride_bytes() == size_t(page));
+    CHECK(kv.k_page_stride_bytes() == page);
+    CHECK(kv.v_page_stride_bytes() == page);
+    const auto* base = static_cast<const std::byte*>(kv.k_base(0));
+    const int64_t k_off[4] = {0, 2 * k0, 4 * k0, 6 * k0};
+    const int64_t v_off[4] = {k0, 3 * k0, 5 * k0, 6 * k0 + k1};
+    for (int l = 0; l < 4; ++l) {
+        CAPTURE(l);
+        CHECK(static_cast<const std::byte*>(kv.k_base(l)) - base == k_off[l]);
+        CHECK(static_cast<const std::byte*>(kv.v_base(l)) - base == v_off[l]);
+        CHECK((reinterpret_cast<uintptr_t>(kv.k_base(l)) & 255u) == 0);
+        CHECK(kv.side_raw_base(l) == nullptr);
+    }
+
+    // Resize keeps the bases and the data of a live page in the last group.
+    const int p0 = kv.allocate();
+    const int p1 = kv.allocate();
+    REQUIRE(p1 == 1);
+    std::vector<uint8_t> pat(static_cast<size_t>(k1));
+    for (size_t i = 0; i < pat.size(); ++i)
+        pat[i] = uint8_t(i * 29 + 5);
+    auto* v3 = static_cast<std::byte*>(kv.v_base(3));
+    gpu::copy_async(v3 + int64_t(p1) * page, pat.data(), pat.size(), stream);
+    must(kv.resize(16));
+    CHECK(kv.v_base(3) == v3);
+    CHECK(kv.k_base(0) == base);
+    std::vector<uint8_t> got(pat.size());
+    gpu::copy_async(got.data(), v3 + int64_t(p1) * page, got.size(), stream);
+    stream.sync();
+    CHECK(got == pat);
+    must(kv.resize(2));
+
+    // Whole pages round-trip through the RAM tier, every layer of every group included.
+    HostTier tier(size_t(8) * size_t(page), size_t(page));
+    kv.attach_host(tier);
+    std::vector<uint8_t> src(size_t(2 * page));
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = uint8_t(i * 131 + i / 977);
+    auto* kv_base = static_cast<std::byte*>(kv.k_base(0));
+    gpu::copy_async(kv_base, src.data(), src.size(), stream);
+    const std::vector<int32_t> pages = {p0, p1};
+    const std::vector<int32_t> host = {kv.allocate_host(), kv.allocate_host()};
+    REQUIRE(host[0] >= 0);
+    REQUIRE(host[1] >= 0);
+    kv.copy_to_host(pages, host, stream);
+    gpu::memset_async(kv_base, 0, src.size(), stream);
+    const std::vector<int32_t> swapped = {p1, p0};
+    kv.copy_to_vram(host, swapped, stream);
+    std::vector<uint8_t> back(src.size());
+    gpu::copy_async(back.data(), kv_base, back.size(), stream);
+    stream.sync();
+    CHECK(std::equal(back.begin(), back.begin() + page, src.begin() + page));
+    CHECK(std::equal(back.begin() + page, back.end(), src.begin()));
+    kv.release_host(host[0]);
+    kv.release_host(host[1]);
+}
+
+TEST_CASE("KvPool groups: side rows on some groups only, and validation") {
+    gpu::set_device(0);
+    // Side rows on the first group only: the second group's side bases are null, the stride is shared.
+    const KvGeometry geom{.groups = {{.n_layers = 1, .n_kv_heads = 2, .head_dim = 64, .side_dim = 32},
+                                     {.n_layers = 2, .n_kv_heads = 1, .head_dim = 128}},
+                          .page_tokens = 64,
+                          .block_tokens = 4};
+    CHECK(geom.has_side_rows());
+    CHECK(!KvPool::tier_capable(geom)); // the tier is keyed by one group's blocks
+    KvPool kv = must(KvPool::create(0, geom, 2));
+    const int64_t k0 = 64 * 2 * 64 * 2;
+    const int64_t side0 = 64 * 32 * 2 + 16 * 32 * 2;
+    const int64_t k1 = 64 * 1 * 128 * 2;
+    CHECK(kv.page_stride_bytes() == size_t(2 * k0 + side0 + 2 * 2 * k1));
+    CHECK(kv.side_raw_base(0) != nullptr);
+    CHECK(kv.side_raw_base(1) == nullptr);
+    CHECK(kv.side_pool_base(2) == nullptr);
+    CHECK(kv.side_raw_page_stride() * 2 == kv.k_page_stride_bytes());
+    const auto* base = static_cast<const std::byte*>(kv.k_base(0));
+    CHECK(static_cast<const std::byte*>(kv.k_base(1)) - base == 2 * k0 + side0);
+    CHECK(static_cast<const std::byte*>(kv.k_base(2)) - base == 2 * k0 + side0 + 2 * k1);
+    CHECK(static_cast<const std::byte*>(kv.v_base(2)) - base == 2 * k0 + side0 + 3 * k1);
+
+    KvGeometry bad = geom;
+    bad.groups[1].n_layers = 0;
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.block_tokens = 0;
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.kv_type = KvType::Q8_0;
+    bad.groups[1].head_dim = 48;
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(16) << 20));
+    CHECK(!KvPool::create_tiered(chunks, geom, 4, 2, 4).ok());
+    CHECK(KvPool::tier_vram_bytes_for(geom, 4, 4) == 0);
 }
 
 TEST_CASE("StateSlots and VerifyScratch support empty StateLayout as a 0-byte no-op") {
@@ -1067,21 +1194,13 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const KvGeometry f16_geom{
-        .n_attn_layers = 2,
-        .page_tokens = 64,
-        .n_kv_heads = 2,
-        .head_dim = 256,
-        .kv_type = KvType::F16,
-        .idx_dim = 128,
-        .compress_ratio = 4,
-    };
+    const KvGeometry f16_geom = geom1(2, 64, 2, 256, KvType::F16, 128, 4);
     KvGeometry q8_geom = f16_geom;
     q8_geom.kv_type = KvType::Q8_0;
 
     // Q8_0 K/V page size is ~53% of F16 (272 B vs 512 B per row), while indexer stays F16.
     CHECK(KvPool::kv_page_stride_bytes(q8_geom) < KvPool::kv_page_stride_bytes(f16_geom));
-    CHECK(KvPool::idx_page_stride_bytes(q8_geom) == KvPool::idx_page_stride_bytes(f16_geom));
+    CHECK(KvPool::side_page_stride_bytes(q8_geom) == KvPool::side_page_stride_bytes(f16_geom));
     CHECK(KvPool::page_stride_bytes(q8_geom) < KvPool::page_stride_bytes(f16_geom));
     CHECK(KvPool::tier_vram_bytes_for(q8_geom, 16, 64) < KvPool::tier_vram_bytes_for(f16_geom, 16, 64));
 
@@ -1091,8 +1210,8 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     for (int l = 0; l < 2; ++l) {
         CHECK((reinterpret_cast<uintptr_t>(kv.k_base(l)) & 255u) == 0);
         CHECK((reinterpret_cast<uintptr_t>(kv.v_base(l)) & 255u) == 0);
-        CHECK((reinterpret_cast<uintptr_t>(kv.idx_raw_base(l)) & 255u) == 0);
-        CHECK((reinterpret_cast<uintptr_t>(kv.idx_pool_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(kv.side_raw_base(l)) & 255u) == 0);
+        CHECK((reinterpret_cast<uintptr_t>(kv.side_pool_base(l)) & 255u) == 0);
     }
     CHECK((kv.k_page_stride_bytes() & 255) == 0);
     CHECK(kv.k_page_stride_bytes() == kv.v_page_stride_bytes());

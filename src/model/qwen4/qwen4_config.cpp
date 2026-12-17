@@ -274,22 +274,14 @@ KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp, KvType kv
     if (page_tokens <= 0 || (index_compress_ratio > 0 && page_tokens % index_compress_ratio != 0))
         fatal("kv_geometry: page_tokens {} is not a positive multiple of the compress ratio {}", page_tokens,
               index_compress_ratio);
-    KvGeometry g;
+    // One group: every QSA layer (and the MTP head's) shares a shape; the indexer keys are the side rows.
+    KvGroup grp{.n_kv_heads = n_head_kv, .head_dim = head_dim, .side_dim = index_head_dim};
     for (const LayerConfig& l : layers)
-        g.n_attn_layers += l.mixer == MixerKind::Qsa ? 1 : 0;
+        grp.n_layers += l.mixer == MixerKind::Qsa ? 1 : 0;
     if (include_mtp && has_mtp)
-        g.n_attn_layers += 1;
-    g.page_tokens = page_tokens;
-    g.n_kv_heads = n_head_kv;
-    g.head_dim = head_dim;
-    g.kv_type = kv_type;
-    g.idx_dim = index_head_dim;
-    g.compress_ratio = index_compress_ratio;
-    constexpr size_t f16 = 2;
-    // K and V rows in kv_type, plus the indexer's raw and pooled key in F16.
-    g.bytes_per_token =
-        2 * size_t(n_head_kv) * kv_row_bytes(kv_type, head_dim) + f16 * 2 * size_t(index_head_dim);
-    return g;
+        grp.n_layers += 1;
+    return KvGeometry{
+        .groups = {grp}, .page_tokens = page_tokens, .kv_type = kv_type, .block_tokens = index_compress_ratio};
 }
 
 StateLayout Qwen4Config::state_layout() const {

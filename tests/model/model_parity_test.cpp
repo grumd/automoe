@@ -94,8 +94,10 @@ TEST_CASE("the reference model loads as the inventory describes") {
         CHECK(c.layers[size_t(il)].ple == (il == 1));
     }
     const am::KvGeometry kv = c.kv_geometry(64);
-    CHECK(kv.n_attn_layers == 10);
-    CHECK(kv.bytes_per_token == 2560);
+    REQUIRE(kv.groups.size() == 1);
+    CHECK(kv.n_layers() == 10);
+    CHECK(am::KvPool::kv_page_stride_bytes(kv) == 10 * 64 * 2 * (2 * 256) * 2);
+    CHECK(am::KvPool::side_page_stride_bytes(kv) == 10 * (64 + 64 / size_t(kv.block_tokens)) * 128 * 2);
     CHECK(c.state_bytes_per_slot() == 66158592);
 
     const am::Stopwatch dense_timer;

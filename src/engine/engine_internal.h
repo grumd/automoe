@@ -92,16 +92,16 @@ inline size_t state_layout_bytes(const StateLayout& layout) {
     return elems * sizeof(float);
 }
 
-// Inputs for deciding whether to place QSA K/V pages in pinned host RAM with a fixed VRAM block cache.
+// Inputs for deciding whether to place K/V pages in pinned host RAM with a fixed VRAM block cache.
 struct KvTierDecisionInput {
     KvRamOffload mode = KvRamOffload::Auto;
-    bool has_indexer = false;
+    bool tier_capable = false;        // KvPool::tier_capable(geometry): side rows select the blocks decode reads
     bool auto_max_context = false;    // true when --max-context was not set explicitly
     int64_t vram_after_dense = 0;     // per-rank VRAM left after dense weights and fixed startup buffers
     uint64_t full_expert_bytes = 0;   // per-rank bytes to keep all experts (or capped cache) in VRAM; 0 for dense
     uint64_t fixed_vram_reserve = 0;  // per-rank non-KV/non-expert overhead (states + workspace + graphs)
     uint64_t full_kv_bytes = 0;       // per-rank full VRAM KV bytes for the advertised est_max_context
-    uint64_t tier_kv_vram_bytes = 0;  // per-rank VRAM bytes with KV tier (idx pages + fixed tier cache slab)
+    uint64_t tier_kv_vram_bytes = 0;  // per-rank VRAM bytes with KV tier (side-row pages + fixed tier cache slab)
     uint64_t tier_host_ram_bytes = 0; // total pinned host RAM for KV across all ranks at est_max_context
     uint64_t min_kv_ram_to_beat_vram = 0; // in auto max_context, host KV RAM needed to exceed VRAM-only max_context
     uint64_t avail_ram_bytes = 0;         // available host RAM after experts (or before experts if VRAM-resident)
@@ -113,7 +113,7 @@ struct KvTierDecisionInput {
 inline bool should_enable_kv_tier(const KvTierDecisionInput& in) {
     if (in.mode == KvRamOffload::On)
         return true;
-    if (in.mode == KvRamOffload::Off || !in.has_indexer)
+    if (in.mode == KvRamOffload::Off || !in.tier_capable)
         return false;
     if (in.full_kv_bytes <= in.tier_kv_vram_bytes)
         return false;

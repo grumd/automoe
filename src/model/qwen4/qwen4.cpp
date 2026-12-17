@@ -130,9 +130,7 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             return make_error("Qwen4::forward: KvPool pages hold {} tokens, but reserve() was given {}",
                               kvg.page_tokens, lim.page_tokens);
         const KvGeometry want_kv = c.kv_geometry(kvg.page_tokens, weights.has_mtp);
-        if (kvg.n_attn_layers != want_kv.n_attn_layers || kvg.n_kv_heads != want_kv.n_kv_heads ||
-            kvg.head_dim != want_kv.head_dim || kvg.idx_dim != want_kv.idx_dim ||
-            kvg.compress_ratio != want_kv.compress_ratio)
+        if (kvg.groups != want_kv.groups || kvg.block_tokens != want_kv.block_tokens)
             return make_error("Qwen4::forward: KvPool geometry does not match Qwen4Config");
 
         if (rt->states->layout() != c.state_layout())

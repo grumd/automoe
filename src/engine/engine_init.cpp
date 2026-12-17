@@ -171,9 +171,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.spec_stats = m.drafts.new_stats();
     plan.dense = m.r0().model->dense_bytes();
     // 3. Validate KV geometry and explicit --max-context against model limits.
-    if (sp.kv.compress_ratio > 0 && kPageTokens % sp.kv.compress_ratio != 0)
-        return make_error("Engine::create: KV pages of {} tokens are not a multiple of the compress ratio {}",
-                          kPageTokens, sp.kv.compress_ratio);
+    if (sp.kv.block_tokens > 0 && kPageTokens % sp.kv.block_tokens != 0)
+        return make_error("Engine::create: KV pages of {} tokens are not a multiple of the side-row block {}",
+                          kPageTokens, sp.kv.block_tokens);
     const int model_max_pages =
         int(std::min<int64_t>(sp.n_ctx_train, std::numeric_limits<int>::max() - kPageTokens) / kPageTokens);
     if (model_max_pages < 1)
@@ -218,9 +218,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
 
     const KvGeometry kvg = sp.kv;
     const size_t full_kv_page_bytes = KvPool::page_stride_bytes(kvg);
-    const size_t idx_kv_page_bytes = KvPool::idx_page_stride_bytes(kvg);
+    const size_t side_kv_page_bytes = KvPool::side_page_stride_bytes(kvg);
     const size_t host_kv_page_bytes = KvPool::kv_page_stride_bytes(kvg);
-    if (full_kv_page_bytes == 0 || (kvg.idx_dim > 0 && idx_kv_page_bytes == 0) || host_kv_page_bytes == 0)
+    const bool tier_capable = KvPool::tier_capable(kvg);
+    if (full_kv_page_bytes == 0 || host_kv_page_bytes == 0)
         return make_error("Engine::create: invalid KV geometry");
     const size_t state_bytes = state_layout_bytes(sp.state);
     const size_t min_cache_floor = has_moe ? MoeExecutor::cache_floor_bytes(*m.r0().store) : 0;
@@ -246,9 +247,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const uint64_t full_expert_vram_bytes = has_moe ? uint64_t(full_expert_chunks) * uint64_t(unit) : 0;
     const uint64_t total_expert_ram = has_moe ? uint64_t(m.r0().store->bytes()) * uint64_t(tp_size) : 0;
     const uint64_t full_kv_bytes = uint64_t(est_max_pages) * full_kv_page_bytes;
-    const uint64_t tier_slab_est =
-        kvg.has_indexer() ? KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks) : 0;
-    const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * idx_kv_page_bytes + tier_slab_est;
+    const uint64_t tier_slab_est = KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks);
+    const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * side_kv_page_bytes + tier_slab_est;
     const uint64_t fixed_vram_reserve = uint64_t(2) * state_bytes + (1024ull << 20);
     const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
     const uint64_t auto_ram_headroom = 4ull << 30;
@@ -277,7 +277,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         }
         return KvTierDecisionInput{
             .mode = o.kv_ram_offload,
-            .has_indexer = kvg.has_indexer(),
+            .tier_capable = tier_capable,
             .auto_max_context = (o.max_context == 0),
             .vram_after_dense = left_after_dense,
             .full_expert_bytes = full_expert_vram_bytes,
@@ -305,7 +305,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         .fixed_vram_reserve = fixed_vram_reserve,
         .min_prefill_vram = min_prefill_vram,
         .kv_vram_at_max = kv_tier_if_vram_experts ? tier_kv_vram_bytes : full_kv_bytes,
-        .min_kv_vram = kv_tier_if_vram_experts ? (idx_kv_page_bytes + tier_slab_est) : full_kv_page_bytes,
+        .min_kv_vram = kv_tier_if_vram_experts ? (side_kv_page_bytes + tier_slab_est) : full_kv_page_bytes,
         .total_expert_ram = total_expert_ram,
         .avail_ram_before_experts = avail_ram_before_experts,
     });
@@ -328,7 +328,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
 
     plan.cache_floor = min_cache_floor;
     const size_t floor_chunks = vram_resident_experts ? full_expert_chunks : min_floor_chunks;
-    const size_t kv_page_bytes = use_kv_tier ? idx_kv_page_bytes : full_kv_page_bytes;
+    const size_t kv_page_bytes = use_kv_tier ? side_kv_page_bytes : full_kv_page_bytes;
     const size_t tier_vram_est = use_kv_tier ? size_t(tier_slab_est) : 0;
 
     // 4. Sequence cap: the default cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
@@ -764,7 +764,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
         plan.ram_tier =
             o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
-        const size_t page_bytes = use_kv_tier ? (idx_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
+        const size_t page_bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
         const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
         const size_t block = std::max<size_t>(1, ceil_div(st_b, page_bytes)) * page_bytes;
         const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
@@ -1012,7 +1012,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
             o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
             gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())), kKvTierCacheBlocks,
-            sp.kv.compress_ratio);
+            sp.kv.block_tokens);
     } else {
         log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
     }
