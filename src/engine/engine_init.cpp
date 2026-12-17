@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
@@ -809,16 +810,24 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
         plan.ram_tier =
             o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
-        // The cache's blocks hold one unit of every table's pages and of the state slot: a multiple of the largest
-        // page size (and at least the slot).
-        size_t max_page = 0;
+        // The cache's blocks must hold whole units of every table's pages and at least one state slot. Make the
+        // block a multiple of every table page unit (LCM), then round up to cover a slot; a shared block size that
+        // is not a multiple of a smaller table's page wastes its tail in per-block allocation.
+        size_t page_lcm = 1;
         for (size_t t = 0; t < n_kv_tables; ++t) {
             const size_t bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : table_page_bytes[t];
-            max_page = std::max(max_page, bytes);
+            if (bytes == 0)
+                continue;
+            const size_t g = std::gcd(page_lcm, bytes);
+            if (page_lcm > std::numeric_limits<size_t>::max() / (bytes / g))
+                return make_error("Engine::create: KV page sizes are too large for a shared RAM-tier block");
+            page_lcm = page_lcm / g * bytes;
         }
-        max_page = std::max<size_t>(max_page, 1);
         const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
-        const size_t block = std::max(max_page, ceil_div(st_b, max_page) * max_page);
+        const size_t slots_per_block = st_b == 0 ? 0 : ceil_div(st_b, page_lcm);
+        if (slots_per_block > 0 && page_lcm > std::numeric_limits<size_t>::max() / slots_per_block)
+            return make_error("Engine::create: RAM-tier block size overflows");
+        const size_t block = std::max(page_lcm, slots_per_block * page_lcm);
         const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
         for (Rank& rk : m.ranks) {
             rk.host_tier.emplace(per_rank_ram, block);
@@ -1055,11 +1064,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                  o.prefix_cache_ram_bytes ? std::format("{:.2f} GiB", gib(int64_t(*o.prefix_cache_ram_bytes)))
                                           : std::string("auto"),
                  gib(int64_t(plan.ram_budget)), mib(int64_t(m.r0().host_tier->block_bytes())));
-    } else if (!o.prefix_cache) {
-        log_info("prefix cache: off (--debug prefix-cache=off)");
     } else {
-        log_info("prefix cache: off ({})", !has_state ? "no recurrent state to snapshot"
-                                                      : "a sliding-window KV table: window pages are not snapshotted");
+        log_info("prefix cache: off (--debug prefix-cache=off)");
     }
     if (m.verify_max_w > 1) {
         log_info("speculative decoding: {}, W={}, scratch {:.0f} MiB/GPU", m.drafts.config_text(), m.verify_max_w,

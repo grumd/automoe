@@ -14,11 +14,6 @@ using namespace engine_detail;
 // to T and the snapshot there, as a VRAM tip. The tip the request resumed from becomes an older snapshot: into RAM
 // when it is far enough past the previous one, else discarded. Then everything the cache didn't take is freed.
 void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
-    s.channel->finish({.reason = reason,
-                       .error = std::move(error),
-                       .prompt_tokens = s.n_prompt,
-                       .completion_tokens = s.n_generated,
-                       .cached_tokens = s.cached_tokens});
     if (s.n_generated > 0) {
         if (reason == FinishReason::Stop || reason == FinishReason::Length)
             log_decode_final(s, "finished");
@@ -82,6 +77,14 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     spec_on_finish(s);
     release_images(s);
     s.done = true;
+    // Publish the cache/pool state before the finish event: clients that wake on the channel (and tests calling
+    // elastic_snapshot()) see the request's cleanup and its tip's RAM/VRAM footprint.
+    record_snapshot();
+    s.channel->finish({.reason = reason,
+                       .error = std::move(error),
+                       .prompt_tokens = s.n_prompt,
+                       .completion_tokens = s.n_generated,
+                       .cached_tokens = s.cached_tokens});
 }
 
 void Engine::Impl::take_token(Sequence& s, int32_t id) {

@@ -474,6 +474,10 @@ PrefixCache::Inserted PrefixCache::insert_tip(std::span<const int32_t> tokens, s
         node->win.resize(m.windows.size());
     if (m.snapshot_in_vram(*node)) {
         node->tip = true; // another conversation's VRAM snapshot is already here: the caller keeps its ids
+    } else if (node->holders != 0) {
+        // Another sequence is reading this node's snapshot (possibly a mixed VRAM-window/RAM-slot snapshot after a
+        // restore). Replacing it would free pages that sequence borrows. Keep it and let the caller free its own
+        // slot/window pages; the caller still gets the radix path and duplicates back.
     } else {
         m.clear_snapshot(node, out.freed);
         node->snap = true;
@@ -529,6 +533,26 @@ PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
             fatal("PrefixCache::retire: a RAM slot for a node without a tip");
         return out;
     }
+    // The caller copied a kept snapshot's VRAM slot/window pages into these RAM ids. If a locked node cannot be
+    // retired (or the copy turns out unused), return the ids to the caller instead of keeping or leaking them.
+    const auto return_unused_windows = [&] {
+        if (host_window_pages.size() > out.window_host_pages.size())
+            out.window_host_pages.resize(host_window_pages.size());
+        for (size_t t = 0; t < host_window_pages.size(); ++t)
+            out.window_host_pages[t].insert(out.window_host_pages[t].end(), host_window_pages[t].begin(),
+                                            host_window_pages[t].end());
+    };
+    const auto return_unused_host = [&] {
+        if (host_slot >= 0)
+            out.host_slots.push_back(host_slot);
+        return_unused_windows();
+    };
+    if (node->holders != 0) {
+        // A sequence resumed from this snapshot and still borrows its window pages. Do not move or discard it until
+        // that holder finishes and retires it; keeping the tip in VRAM is safe (spill sees its lock and skips it).
+        return_unused_host();
+        return out;
+    }
     const bool keep = keeps(node);
     const bool slot_vram = node->slot >= 0 && node->slot_at == kVram;
     const bool win_vram = m.snapshot_has_vram_window(*node);
@@ -544,6 +568,7 @@ PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
                     can_move = false;
     }
     if (keep && (!slot_vram && !win_vram)) {
+        return_unused_host();
         node->tip = false; // already an empty or all-RAM snapshot
         return out;
     }
@@ -552,6 +577,8 @@ PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
             Impl::give(out, kVram, node->slot);
             node->slot = host_slot;
             node->slot_at = kHost;
+        } else if (host_slot >= 0) {
+            out.host_slots.push_back(host_slot); // caller passed a slot for an already-RAM/mixed snapshot
         }
         if (win_vram) {
             for (size_t t = 0; t < m.windows.size(); ++t) {
@@ -563,6 +590,8 @@ PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
             for (size_t t = 0; t < m.windows.size(); ++t)
                 for (int32_t id : node->win[t])
                     m.hold_window(t, kHost, id);
+        } else {
+            return_unused_windows();
         }
         node->tip = false;
         return out;
@@ -574,6 +603,7 @@ PrefixCache::Freed PrefixCache::retire(Node* node, int host_slot,
         any_host_window = any_host_window || !v.empty();
     if (keep && !win_vram && any_host_window)
         fatal("PrefixCache::retire: RAM window pages for a snapshot that isn't kept in VRAM");
+    return_unused_host();
     m.clear_snapshot(node, out);
     if (node->leaf() && node->locks == 0)
         m.evict_leaf(node, out);
@@ -603,7 +633,9 @@ PrefixCache::Spill PrefixCache::spill_lru_tip() const {
         const Node* from = nullptr;
         for (const Node* p = n; p != &m.root; from = p, p = p->parent) {
             const bool snapshot_stays = p != n && p->snap && m.snapshot_tier(*p) == kVram;
-            if (p->pages_at != kVram || p->locks != 0 || snapshot_stays || !p->all_children_in_ram(from))
+            // An all-window layout has no full-table path pages: no node is a path spill candidate.
+            if (p->pages.empty() || p->pages_at != kVram || p->locks != 0 || snapshot_stays ||
+                !p->all_children_in_ram(from))
                 break;
             path.push_back(p);
         }

@@ -251,8 +251,11 @@ void Engine::Impl::record_snapshot() {
     for (const Rank& rk : ranks)
         if (rk.host_tier)
             total_ram_pinned += rk.host_tier->pinned_bytes();
+    int kv_pages = 0;
+    for (const KvPool& kv : r0().kv)
+        kv_pages += kv.n_pages();
     const ElasticSnapshot s{
-        .kv_pages = r0().kv[0].n_pages(),
+        .kv_pages = kv_pages,
         .state_slots = has_state() ? r0().states->n_slots() : 0,
         .cache_bytes = has_moe() ? r0().moe->cache_bytes() : 0,
         .mapped_kv_bytes = mapped_kv_bytes(),
@@ -375,9 +378,14 @@ bool Engine::Impl::ensure_elastic_capacity(const TablePages& needed_pages, int n
         }
     }
     record_snapshot();
-    // Table 0's tokens: the tables grow together while every table keeps every page.
-    log_info("elastic: kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
-             old_pages[0] * kPageTokens, r0().kv[0].n_pages() * kPageTokens, old_slots,
+    // Tables may map different page counts; report their total and, when there is one, its tokens.
+    int old_total = 0, new_total = 0;
+    for (size_t t = 0; t < n_tables; ++t) {
+        old_total += old_pages[t];
+        new_total += r0().kv[t].n_pages();
+    }
+    log_info("elastic: kv {} -> {} pages ({} table{}), states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
+             old_total, new_total, n_tables, n_tables == 1 ? "" : "s", old_slots,
              has_state() ? r0().states->n_slots() : 0, gib(int64_t(old_cache)),
              gib(int64_t(has_moe() ? r0().moe->cache_bytes() : 0)));
     return true;
@@ -443,6 +451,7 @@ bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, const PrefixCach
             }
         }
     }
+    TablePages running_missing;
     for (const Sequence& s : running) {
         if (s.done)
             continue;
@@ -451,12 +460,15 @@ bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, const PrefixCach
             if (!window_free || kv_layout[t].window <= 0) {
                 pages[t] += missing[t];
             } else {
-                // Peak live pages while its next chunk is in flight minus the pages it already holds.
+                // The next chunk's new logical pages (its grow() allocation), not peak-minus-live: live includes
+                // retained tip-window pages behind the window, which peak did not count.
                 const int64_t remaining = std::max<int64_t>(0, s.n_prompt - s.n_done);
                 const int64_t chunk = std::min<int64_t>(remaining, plan.max_chunk);
-                const int64_t peak = table_pages_for(kv_layout, t, s.n_done + chunk) -
-                                     table_first_live_page(kv_layout, t, s.n_done);
-                pages[t] += std::max(0, int(peak) - s.pages.live(t));
+                if (chunk <= 0) {
+                    continue;
+                }
+                s.pages.missing(kv_layout, s.n_done + chunk, running_missing);
+                pages[t] += running_missing[t];
             }
         }
     }
@@ -490,6 +502,8 @@ bool Engine::Impl::spill_one() {
         bool window_move = false;
         for (const auto& v : sp.window_pages)
             window_move = window_move || !v.empty();
+        if (sp.slot < 0 && sp.pages.empty() && !window_move)
+            return false; // defensive: an empty spill would make make_room loop without progress
         std::vector<int32_t> host_pages;
         int host_slot = -1;
         std::vector<std::vector<int32_t>> host_window(n_tables);
@@ -514,8 +528,9 @@ bool Engine::Impl::spill_one() {
                     if (t < sp.window_pages.size() && !sp.window_pages[t].empty())
                         rk.kv[t].copy_to_host(sp.window_pages[t], host_window[t], *rk.stream);
             }
-            give_back(cache->spilled(sp, host_pages, host_slot, host_window)); // stream order fences VRAM reuse
-            return true;
+            const PrefixCache::Freed freed = cache->spilled(sp, host_pages, host_slot, host_window);
+            give_back(freed); // stream order fences VRAM reuse
+            return !freed.empty();
         }
         // Allocation failed: return any RAM ids acquired for this attempt, then evict RAM entries instead.
         if (!host_pages.empty())
@@ -795,7 +810,9 @@ void Engine::Impl::shrink_at_idle() {
         record_snapshot();
         return;
     }
-    const int old_pages = r0().kv[0].n_pages();
+    std::vector<int> old_pages(n_tables);
+    for (size_t t = 0; t < n_tables; ++t)
+        old_pages[t] = r0().kv[t].n_pages();
     const int old_slots = cur_slots;
     const uint64_t old_cache = has_moe() ? r0().moe->cache_bytes() : 0;
 
@@ -830,8 +847,13 @@ void Engine::Impl::shrink_at_idle() {
         }
     }
     record_snapshot();
-    log_info("elastic: idle shrink kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
-             old_pages * kPageTokens, r0().kv[0].n_pages() * kPageTokens, old_slots,
+    int old_total = 0, new_total = 0;
+    for (size_t t = 0; t < n_tables; ++t) {
+        old_total += old_pages[t];
+        new_total += r0().kv[t].n_pages();
+    }
+    log_info("elastic: idle shrink kv {} -> {} pages ({} table{}), states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
+             old_total, new_total, n_tables, n_tables == 1 ? "" : "s", old_slots,
              has_state() ? r0().states->n_slots() : 0, gib(int64_t(old_cache)),
              gib(int64_t(has_moe() ? r0().moe->cache_bytes() : 0)));
 }

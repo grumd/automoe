@@ -427,6 +427,102 @@ TEST_CASE("prefix cache: coupled eviction in both tiers leaves no leaf without a
     }
 }
 
+TEST_CASE("prefix cache: retire leaves a held snapshot alone and returns unused RAM ids") {
+    PrefixCache c(kPage, kSpacing, {0, 8});
+    std::vector<std::vector<int32_t>> win(2);
+    win[1] = {20, 21};
+    tip_window(c, toks(16), ids(10, 4), win, -1); // stateless windowed snapshot, kept at 16 >= spacing
+    PrefixCache::Match m = c.match(toks(20));
+    REQUIRE(m.tokens == 16);
+    REQUIRE(m.lock != nullptr);
+    std::vector<std::vector<int32_t>> host_window(2);
+    host_window[1] = {60, 61};
+    const PrefixCache::Freed held = c.retire(m.lock, 50, host_window);
+    CHECK(held.host_slots == std::vector<int>{50});
+    CHECK(held.window_host_pages.size() == 2);
+    CHECK(held.window_host_pages[1] == std::vector<int32_t>{60, 61});
+    CHECK(c.snapshot(m.lock).snap);
+    CHECK(c.snapshot(m.lock).window_at == kVram);
+    CHECK(c.pages(kVram, 1) == 2);
+    PrefixCache::Node* node = m.lock;
+    c.release(m.lock);
+    c.check();
+    // Once unlocked, the same retire moves the window pages to RAM and frees the VRAM ids.
+    const PrefixCache::Freed moved = c.retire(node, -1, host_window);
+    CHECK(moved.window_pages.size() == 2);
+    CHECK(moved.window_pages[1] == std::vector<int32_t>{20, 21});
+    CHECK(c.snapshot(node).window_at == kHost);
+    CHECK(c.pages(kVram, 1) == 0);
+    CHECK(c.pages(kHost, 1) == 2);
+    c.check();
+}
+
+TEST_CASE("prefix cache: insert_tip does not replace a snapshot another sequence holds") {
+    PrefixCache c(kPage, kSpacing, {0, 8});
+    std::vector<std::vector<int32_t>> win(2);
+    win[1] = {20, 21};
+    tip_window(c, toks(16), ids(10, 4), win, 0); // slot 0
+    // Spill the whole snapshot (path pages and slot to RAM), then lock it and restore its path/windows to VRAM,
+    // leaving the mixed case: slot in RAM, window pages in VRAM.
+    const PrefixCache::Spill sp = c.spill_lru_tip();
+    REQUIRE(sp.node != nullptr);
+    std::vector<std::vector<int32_t>> host_win(2);
+    host_win[1] = {50, 51};
+    const PrefixCache::Freed sf = c.spilled(sp, ids(100, 4), 200, host_win);
+    CHECK(sf.window_pages[1] == std::vector<int32_t>{20, 21});
+    PrefixCache::Match m = c.match(toks(20));
+    REQUIRE(m.tokens == 16);
+    std::vector<int32_t> new_path = ids(40, 4);
+    std::vector<std::vector<int32_t>> new_win(2);
+    new_win[1] = {70, 71};
+    const PrefixCache::Freed rp = c.restored(m.lock, new_path);
+    CHECK(rp.host_pages == ids(100, 4));
+    const PrefixCache::Freed rw = c.restored_windows(m.lock, new_win);
+    CHECK(rw.window_host_pages[1] == std::vector<int32_t>{50, 51});
+    CHECK(c.snapshot(m.lock).at == kHost);
+    CHECK(c.snapshot(m.lock).window_at == kVram);
+    // A second request reaching the same 16-token node with its own snapshot tries to insert there while m holds it.
+    PrefixCache::Node* lock = nullptr;
+    std::vector<std::vector<int32_t>> insert_win(2);
+    insert_win[1] = {80, 81};
+    const PrefixCache::Inserted r = c.insert_tip(toks(16), ids(30, 4), 1, lock, insert_win);
+    CHECK(!r.took_slot);
+    CHECK(r.dups == ids(30, 4));
+    CHECK(r.window_taken.size() == 2);
+    CHECK(r.window_taken[0].empty());
+    CHECK(r.window_taken[1].empty());
+    // The held snapshot and its borrowed window pages are untouched.
+    PrefixCache::Snapshot snap = c.snapshot(nullptr);
+    CHECK(!snap.snap);
+    c.check();
+    CHECK(c.snapshot(m.lock).window_at == kVram);
+    CHECK(c.snapshot(m.lock).window[1] == std::vector<int32_t>{70, 71});
+    c.release(lock);
+    c.release(m.lock);
+    c.check();
+}
+
+TEST_CASE("prefix cache: an all-window layout has no path spill candidate") {
+    PrefixCache c(kPage, kSpacing, {8});
+    std::vector<std::vector<int32_t>> win(1);
+    win[0] = {10, 11};
+    tip_window(c, toks(16), {}, win, -1);
+    const PrefixCache::Spill sp = c.spill_lru_tip();
+    REQUIRE(sp.node != nullptr);
+    CHECK(sp.pages.empty());
+    CHECK(sp.slot < 0);
+    CHECK(sp.window_pages.size() == 1);
+    CHECK(sp.window_pages[0] == std::vector<int32_t>{10, 11});
+    std::vector<std::vector<int32_t>> host_win(1);
+    host_win[0] = {50, 51};
+    const PrefixCache::Freed f = c.spilled(sp, {}, -1, host_win);
+    CHECK(f.window_pages[0] == std::vector<int32_t>{10, 11});
+    CHECK(c.pages(kVram, 0) == 0);
+    CHECK(c.pages(kHost, 0) == 2);
+    CHECK(c.spill_lru_tip().node == nullptr);
+    c.check();
+}
+
 TEST_CASE("prefix cache: random requests keep the invariants and give back every id exactly once") {
     std::mt19937 rng(7);
     PrefixCache c(kPage, kSpacing);

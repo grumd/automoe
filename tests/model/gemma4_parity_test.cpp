@@ -168,6 +168,7 @@ namespace {
 struct Generated {
     std::vector<int32_t> tokens;
     FinishReason reason = FinishReason::Length;
+    int cached_tokens = 0;
 };
 
 Generated generate(Engine& engine, const std::vector<int32_t>& prompt, int max_tokens) {
@@ -184,6 +185,7 @@ Generated generate(Engine& engine, const std::vector<int32_t>& prompt, int max_t
         out.tokens.insert(out.tokens.end(), ev.tokens.begin(), ev.tokens.end());
         if (ev.finish) {
             out.reason = ev.finish->reason;
+            out.cached_tokens = ev.finish->cached_tokens;
             return out;
         }
         if (std::chrono::steady_clock::now() > deadline)
@@ -254,4 +256,32 @@ TEST_CASE("gemma4 greedy generation through the engine vs llama-server") {
                 identical, files.size(), within_noise, failed);
     engine.stop();
     runner.join();
+}
+
+// B2: with one-page prefill chunks a cache hit computes the same suffix chunk as the cache-off run, so the greedy
+// tokens must be bit-identical. (With the default 32k chunk the prefix-cache hit changes the suffix chunk length,
+// and Gemma's q8_1 activations make that a different-but-valid numerical path; the exact schedule is the gate.)
+TEST_CASE("gemma4 prefix cache resumes at the turn edge and reproduces the uncached tokens") {
+    const std::optional<std::string> path = test::gemma4_model_path();
+    if (!path)
+        test::skip("AUTOMOE_TEST_GEMMA4_DIR is required");
+    const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
+    Engine engine = must(Engine::create(model, gemma4_loader(),
+                                        {.keep_free_vram_bytes = uint64_t(1024) << 20,
+                                         .keep_free_ram_bytes = uint64_t(2048) << 20,
+                                         .max_context = 512,
+                                         .max_chunk = 64,
+                                         .autotune = false}));
+    std::thread runner([&] { engine.run(); });
+    std::vector<int32_t> prompt(200);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t(1000 + (i * 37) % 5000);
+    const Generated first = generate(engine, prompt, 8);
+    const Generated second = generate(engine, prompt, 8);
+    engine.stop();
+    runner.join();
+    CHECK(first.cached_tokens == 0);
+    CHECK(second.cached_tokens == (200 - 16) / 64 * 64);
+    CHECK(second.tokens == first.tokens);
+    CHECK(first.tokens.size() == 8);
 }
