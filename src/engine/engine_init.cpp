@@ -256,7 +256,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     // The drafters' fixed VRAM goes before the pool and the sequence-cap fit, so both see the cost.
     AM_TRY(plan.drafters,
            m.drafts.reserve_fixed({.max_seqs = o.max_seqs, .max_prefill_tokens = m.prefill_max_tokens}));
-    constexpr int kKvTierCacheBlocks = 8192; // 32,768 tokens/layer in fixed VRAM block cache (also 640 MiB prefill stage)
+    const int tier_cache_blocks = kv_tier_cache_blocks(o.max_seqs, sp.max_select_blocks);
     const int64_t left_after_dense = engine_budget - used();
     AM_TRY(const uint64_t avail_ram_before_experts_now, available_ram_bytes());
     const uint64_t avail_ram_before_experts = std::min(ram_left, avail_ram_before_experts_now);
@@ -264,7 +264,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const uint64_t total_expert_ram = has_moe ? uint64_t(m.r0().store->bytes()) * uint64_t(tp_size) : 0;
     const uint64_t full_kv_bytes = uint64_t(est_max_pages) * full_kv_page_bytes;
     const uint64_t tier_slab_est =
-        tier_capable ? KvPool::tier_vram_bytes_for(sp.kv[0], est_max_pages, kKvTierCacheBlocks) : 0;
+        tier_capable ? KvPool::tier_vram_bytes_for(sp.kv[0], est_max_pages, tier_cache_blocks) : 0;
     const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * side_kv_page_bytes + tier_slab_est;
     const uint64_t fixed_vram_reserve = uint64_t(2) * state_bytes + (1024ull << 20);
     const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
@@ -789,7 +789,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             m.prefill_limits(std::max(m.prefill_max_tokens, decode_max_tok), plan.max_context)));
         if (use_kv_tier) {
             AM_TRY(KvPool kv, KvPool::create_tiered(*rk.chunk_pool, sp.kv[0], max_pages, m.initial_kv_pages,
-                                                    kKvTierCacheBlocks));
+                                                    tier_cache_blocks));
             plan.ram_pinned += kv.tier_host_bytes();
             rk.kv.push_back(std::move(kv));
         } else {
@@ -1081,7 +1081,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
             o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
             gib(int64_t(m.r0().kv[0].tier_host_bytes())), mib(int64_t(m.r0().kv[0].tier_vram_bytes())),
-            kKvTierCacheBlocks, sp.kv[0].block_tokens);
+            tier_cache_blocks, sp.kv[0].block_tokens);
     } else {
         log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
     }

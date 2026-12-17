@@ -280,6 +280,8 @@ void kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void
                      cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
+    if (page_tokens <= 0 || block_tokens <= 0 || page_tokens % block_tokens != 0)
+        fatal("kv_tier_resolve: invalid page_tokens ({}) or block_tokens ({})", page_tokens, block_tokens);
     const int64_t blocks_per_page = page_tokens / block_tokens;
     const int64_t block_bytes = block_tokens * n_kv_heads * kv_row_bytes;
     if ((block_bytes & 15) != 0)

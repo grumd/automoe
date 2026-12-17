@@ -1,6 +1,6 @@
 #pragma once
 
-// One-time setup of the model-architecture kernels (GDN, QSA, vision). The model family calls it at load, with the
+// One-time setup of the model-architecture kernels (GDN, GDP, QSA, DSA, vision). The model family calls it at load, with the
 // device it loads on current. Idempotent: the per-kernel inits only log, once per process.
 
 #include "base/result.h"

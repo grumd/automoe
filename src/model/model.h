@@ -150,6 +150,7 @@ struct ModelSpec {
     int page_tokens = 64;
     KvLayout kv; // the KV page tables
     StateLayout state;
+    int max_select_blocks = 0; // max sparse-selected context blocks per query (0 = none): sizes the KV tier cache
     std::vector<MoeLayerDesc> moe_layers; // empty for dense models
     SamplingDefaults sampling_defaults;
 };

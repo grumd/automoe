@@ -78,20 +78,25 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
                               kKvQ8GroupSize);
     }
     if (g.has_side_rows()) {
-        if (g.block_tokens <= 0)
-            return make_error("KvPool: block_tokens ({}) must be positive with side rows", g.block_tokens);
-        if (g.page_tokens % g.block_tokens != 0)
+        if (g.has_pooled_side_rows() && g.block_tokens <= 0)
+            return make_error("KvPool: block_tokens ({}) must be positive with pooled side rows", g.block_tokens);
+        if (g.block_tokens > 0 && g.page_tokens % g.block_tokens != 0)
             return make_error("KvPool: page_tokens ({}) must be a multiple of block_tokens ({})", g.page_tokens,
                               g.block_tokens);
     } else if (g.block_tokens != 0) {
         return make_error("KvPool: block_tokens ({}) must be 0 without side rows", g.block_tokens);
     }
-    if (tiered && (g.groups.size() != 1 || g.groups[0].side_dim <= 0))
-        return make_error("KvPool: tiered KV mode requires one layer group with side rows");
+    if (tiered) {
+        if (g.groups.size() != 1 || g.groups[0].side_dim <= 0)
+            return make_error("KvPool: tiered KV mode requires one layer group with side rows");
+        if (g.block_tokens <= 0)
+            return make_error("KvPool: tiered KV mode requires positive block_tokens (got {})", g.block_tokens);
+    }
 
     KvOffsets o{};
     o.tiered = tiered;
-    const int64_t blocks_per_page = g.has_side_rows() ? int64_t(g.page_tokens / g.block_tokens) : 0;
+    const int64_t blocks_per_page =
+        g.has_pooled_side_rows() ? int64_t(g.page_tokens / g.block_tokens) : 0;
     int64_t page_stride_i64 = 0;      // every slab of every layer
     int64_t side_page_stride_i64 = 0; // side rows only (the VRAM part when tiered)
     int64_t kv_page_stride_i64 = 0;   // K/V only (the host part when tiered)
@@ -112,7 +117,7 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         if (!checked_mul_i64(int64_t(grp.n_kv_heads), row_b, kv_tok_bytes) ||
             !checked_mul_i64(int64_t(g.page_tokens), kv_tok_bytes, kv_page_raw) ||
             !checked_mul_i64(int64_t(g.page_tokens), int64_t(grp.side_dim), side_raw_elems) ||
-            !checked_mul_i64(blocks_per_page, int64_t(grp.side_dim), side_pool_elems) ||
+            !checked_mul_i64(grp.side_pooled ? blocks_per_page : 0, int64_t(grp.side_dim), side_pool_elems) ||
             !checked_mul_i64(side_raw_elems, int64_t(sizeof(uint16_t)), side_raw_page_raw) ||
             !checked_mul_i64(side_pool_elems, int64_t(sizeof(uint16_t)), side_pool_page_raw) ||
             !checked_align_bytes(kv_page_raw, k_bytes) || !checked_align_bytes(kv_page_raw, v_bytes) ||
@@ -133,7 +138,7 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         go.layer_stride_bytes = tiered ? side_bytes : full_bytes;
         go.v_off_bytes = k_bytes;
         go.side_raw_off_bytes = !side ? -1 : tiered ? 0 : kv_bytes;
-        go.side_pool_off_bytes = !side ? -1 : go.side_raw_off_bytes + side_raw_bytes;
+        go.side_pool_off_bytes = !side || !grp.side_pooled ? -1 : go.side_raw_off_bytes + side_raw_bytes;
         go.kv_base_bytes = kv_page_stride_i64;
         go.kv_layer_stride_bytes = kv_bytes;
         int64_t group_bytes = 0;
@@ -188,6 +193,8 @@ struct TierCacheLayout {
 
 TierCacheLayout compute_tier_layout(const KvGeometry& g, int max_pages, int cache_blocks) {
     auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+    if (g.block_tokens <= 0)
+        fatal("KvPool: tiered layout requires positive block_tokens (got {})", g.block_tokens);
     TierCacheLayout l{};
     const KvGroup& grp = g.groups[0]; // tiered pools hold one group
     l.total_blocks = int64_t(max_pages) * int64_t(g.page_tokens / g.block_tokens);
@@ -490,7 +497,7 @@ uint16_t* KvPool::side_pool_base(int attn_layer) const {
 }
 
 int64_t KvPool::side_pool_page_stride() const {
-    return impl_->geometry.has_side_rows() ? int64_t(impl_->off.page_stride_bytes / sizeof(uint16_t)) : 0;
+    return impl_->geometry.has_pooled_side_rows() ? int64_t(impl_->off.page_stride_bytes / sizeof(uint16_t)) : 0;
 }
 
 int KvPool::allocate() {
@@ -575,6 +582,8 @@ void KvPool::invalidate_pages(std::span<const int32_t> pages, cudaStream_t strea
     if (!impl_->off.tiered || pages.empty())
         return;
     const TierCacheLayout& tl = impl_->tier_layout;
+    if (impl_->geometry.block_tokens <= 0)
+        return; // raw-only tiered pools cannot exist without block_tokens; guard the division anyway
     const int64_t blocks_per_page = impl_->geometry.page_tokens / impl_->geometry.block_tokens;
     for (int l = 0; l < impl_->n_layers; ++l) {
         std::byte* mb = impl_->tier_meta_base(l);

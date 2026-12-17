@@ -59,6 +59,8 @@ TEST_CASE("small ops handle zero tokens cleanly") {
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, stream.get());
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, 256, 512, stream.get());
     kernels::router_topk(nullptr, nullptr, nullptr, 0, 256, 8, 257, stream.get());
+    kernels::router_sigmoid_topk(nullptr, nullptr, nullptr, nullptr, 0, 256, 8, 257, kernels::RouterBiasSpace::Score,
+                                 3.16f, stream.get());
     kernels::moe_combine(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0, 8, 2048, stream.get());
     stream.sync();
 }
@@ -148,6 +150,102 @@ TEST_CASE("router_topk breaks ties to lower expert id and supports non-power-of-
         for (float w : weights)
             sum += w;
         CHECK(sum == doctest::Approx(1.0f));
+    }
+}
+
+
+TEST_CASE("router_sigmoid_topk selects by score-space bias key, weights by sigmoid score, and breaks ties lower id") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    SUBCASE("score-space bias changes selection but not the selected scores") {
+        const std::vector<float> logits{0.0f, 0.0f, 0.0f, 0.0f};
+        const std::vector<float> bias{0.2f, 0.0f, 0.5f, -1.0f};
+        auto d_l = upload(logits, stream);
+        auto d_b = upload(bias, stream);
+        auto d_ids = must(gpu::DeviceBuffer::create(0, 2 * sizeof(int32_t)));
+        auto d_w = must(gpu::DeviceBuffer::create(0, 2 * sizeof(float)));
+        kernels::router_sigmoid_topk(as<float>(d_l.data()), as<float>(d_b.data()), as<int32_t>(d_ids.data()),
+                                     as<float>(d_w.data()), 1, 4, 2, 0, kernels::RouterBiasSpace::Score, 3.16f,
+                                     stream.get());
+        const auto ids = download<int32_t>(d_ids, 2, stream);
+        const auto w = download<float>(d_w, 2, stream);
+        CHECK(ids == std::vector<int32_t>{2, 0});
+        CHECK(w[0] == doctest::Approx(1.58f));
+        CHECK(w[1] == doctest::Approx(1.58f));
+    }
+
+    SUBCASE("exact key ties go to lower expert id") {
+        const std::vector<float> logits(8, 0.0f);
+        const std::vector<float> bias(8, 0.0f);
+        auto d_l = upload(logits, stream);
+        auto d_b = upload(bias, stream);
+        auto d_ids = must(gpu::DeviceBuffer::create(0, 4 * sizeof(int32_t)));
+        auto d_w = must(gpu::DeviceBuffer::create(0, 4 * sizeof(float)));
+        kernels::router_sigmoid_topk(as<float>(d_l.data()), as<float>(d_b.data()), as<int32_t>(d_ids.data()),
+                                     as<float>(d_w.data()), 1, 8, 4, 0, kernels::RouterBiasSpace::Score, 1.0f,
+                                     stream.get());
+        const auto ids = download<int32_t>(d_ids, 4, stream);
+        const auto w = download<float>(d_w, 4, stream);
+        CHECK(ids == std::vector<int32_t>{0, 1, 2, 3});
+        for (float v : w)
+            CHECK(v == doctest::Approx(0.25f));
+    }
+
+    SUBCASE("logit-space bias, null bias and strided rows match the CPU reference") {
+        constexpr int n_expert = 512;
+        constexpr int stride = 513;
+        constexpr int T = 3;
+        constexpr int top_k = 10;
+        std::vector<float> logits(size_t(T * stride), -99.0f);
+        std::vector<float> bias(static_cast<size_t>(n_expert));
+        for (int t = 0; t < T; ++t)
+            for (int e = 0; e < n_expert; ++e)
+                logits[size_t(t * stride + e)] =
+                    float(std::sin(double(t * 131 + e * 17)) * 2.0 + std::cos(double(e * 7)) * 0.5);
+        for (int e = 0; e < n_expert; ++e)
+            bias[size_t(e)] = float(std::sin(double(e * 29)) * 0.3);
+        auto d_l = upload(logits, stream);
+        auto d_b = upload(bias, stream);
+        auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+        auto d_w = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(float)));
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool logit_space = mode == 0;
+            const float* bias_ptr = mode == 2 ? nullptr : as<float>(d_b.data());
+            const kernels::RouterBiasSpace space =
+                logit_space ? kernels::RouterBiasSpace::Logit : kernels::RouterBiasSpace::Score;
+            kernels::router_sigmoid_topk(as<float>(d_l.data()), bias_ptr, as<int32_t>(d_ids.data()),
+                                         as<float>(d_w.data()), T, n_expert, top_k, stride, space, 3.16f,
+                                         stream.get());
+            const auto ids = download<int32_t>(d_ids, size_t(T * top_k), stream);
+            const auto w = download<float>(d_w, size_t(T * top_k), stream);
+            for (int t = 0; t < T; ++t) {
+                std::vector<std::pair<float, int>> keys(static_cast<size_t>(n_expert));
+                std::vector<float> scores(static_cast<size_t>(n_expert));
+                for (int e = 0; e < n_expert; ++e) {
+                    const float l = logits[size_t(t * stride + e)];
+                    const float sc = 1.0f / (1.0f + std::exp(-l));
+                    scores[size_t(e)] = sc;
+                    const float b = bias_ptr != nullptr ? bias[size_t(e)] : 0.0f;
+                    const float k = bias_ptr == nullptr ? sc : (logit_space ? l + b : sc + b);
+                    keys[size_t(e)] = {k, e};
+                }
+                std::stable_sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first)
+                        return a.first > b.first;
+                    return a.second < b.second;
+                });
+                float sum = 0.0f;
+                for (int k = 0; k < top_k; ++k)
+                    sum += scores[size_t(keys[size_t(k)].second)];
+                for (int k = 0; k < top_k; ++k) {
+                    CHECK(ids[size_t(t * top_k + k)] == keys[size_t(k)].second);
+                    CHECK(w[size_t(t * top_k + k)] ==
+                          doctest::Approx(scores[size_t(keys[size_t(k)].second)] / sum * 3.16f));
+                }
+            }
+        }
     }
 }
 

@@ -24,7 +24,8 @@ struct KvGroup {
     int n_layers = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
-    int side_dim = 0; // F16 side row per cell plus a pooled one per KvGeometry::block_tokens cells; 0 = none
+    int side_dim = 0;       // F16 side row per cell; 0 = none
+    bool side_pooled = true; // with side_dim > 0: also allocate a pooled row of block_tokens cells (false = raw-only)
 
     bool operator==(const KvGroup&) const = default;
 };
@@ -34,9 +35,11 @@ struct KvGeometry {
     // 0 = every cell kept; > 0 = a query at cell p reads cells (p - window, p], so pages wholly older than that are
     // dead weight. The pool itself does not use it: it is the page table's policy.
     int window = 0;
-    int page_tokens = 0;         // must be positive (and a multiple of block_tokens when a group has side rows)
+    int page_tokens = 0;         // must be positive (and a multiple of block_tokens when block_tokens > 0)
     KvType kv_type = KvType::F16;
-    int block_tokens = 0;        // cells pooled per side-row block; > 0 iff some group has side_dim > 0
+    // Tier block granularity in cells. Required (and page_tokens a multiple of it) when a group has pooled side rows;
+    // optional for raw-only side rows, where 0 disables the KV RAM tier. When > 0 it also sizes the tier cache.
+    int block_tokens = 0;
 
     int n_layers() const {
         int n = 0;
@@ -47,6 +50,12 @@ struct KvGeometry {
     bool has_side_rows() const {
         for (const KvGroup& g : groups)
             if (g.side_dim > 0)
+                return true;
+        return false;
+    }
+    bool has_pooled_side_rows() const {
+        for (const KvGroup& g : groups)
+            if (g.side_dim > 0 && g.side_pooled)
                 return true;
         return false;
     }
@@ -67,7 +76,7 @@ public:
     static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
     // Tiered KV RAM pool: side rows live in elastic VRAM (`pool`), K/V live in mapped pinned host RAM
     // (`max_pages`), and a fixed VRAM block cache of `cache_blocks_per_layer` blocks per layer serves decode/verify.
-    // Requires one group, with side rows (the cache is keyed by side-row block).
+    // Requires one group, with side rows, and a positive `block_tokens` (the cache is keyed by block).
     static Result<KvPool> create_tiered(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages,
                                         int initial_pages, int cache_blocks_per_layer);
     // Bytes per page across all layers for `geometry`: everything in VRAM, or (tiered) the VRAM side rows and the
@@ -105,7 +114,7 @@ public:
     int64_t v_page_stride_bytes() const;
     uint16_t* side_raw_base(int attn_layer) const;
     int64_t side_raw_page_stride() const;
-    uint16_t* side_pool_base(int attn_layer) const;
+    uint16_t* side_pool_base(int attn_layer) const; // nullptr for raw-only groups
     int64_t side_pool_page_stride() const;
 
     int allocate(); // the lowest free page, -1 when full

@@ -1283,3 +1283,143 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     CHECK(staged_k1 == pat);
     tiered.release(tp);
 }
+
+TEST_CASE("KvPool raw-only F16 side rows omit the pooled slab and support tiered block caching") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    KvGeometry raw_only{.groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
+                                      .side_pooled = false}},
+                        .page_tokens = 64};
+    CHECK(raw_only.has_side_rows());
+    CHECK(!raw_only.has_pooled_side_rows());
+    CHECK(!KvPool::tier_capable(raw_only)); // tier needs positive block_tokens
+    const int64_t k_bytes = 64 * 1 * 256 * 2;
+    const int64_t raw_bytes = 64 * 128 * 2;
+    CHECK(KvPool::kv_page_stride_bytes(raw_only) == size_t(2 * 2 * k_bytes));
+    CHECK(KvPool::side_page_stride_bytes(raw_only) == size_t(2 * raw_bytes));
+    CHECK(KvPool::page_stride_bytes(raw_only) == size_t(2 * (2 * k_bytes + raw_bytes)));
+
+    KvPool kv = must(KvPool::create(0, raw_only, 3));
+    const auto* base = static_cast<const std::byte*>(kv.k_base(0));
+    const int64_t layer = 2 * k_bytes + raw_bytes;
+    for (int l = 0; l < 2; ++l) {
+        CAPTURE(l);
+        CHECK(kv.side_raw_base(l) != nullptr);
+        CHECK(kv.side_pool_base(l) == nullptr);
+        CHECK(static_cast<const std::byte*>(kv.k_base(l)) - base == l * layer);
+        CHECK(static_cast<const std::byte*>(kv.v_base(l)) - base == l * layer + k_bytes);
+        CHECK(reinterpret_cast<const std::byte*>(kv.side_raw_base(l)) - base == l * layer + 2 * k_bytes);
+        CHECK((reinterpret_cast<uintptr_t>(kv.side_raw_base(l)) & 255u) == 0);
+    }
+    CHECK(kv.side_raw_page_stride() * 2 == kv.k_page_stride_bytes());
+    CHECK(kv.side_pool_page_stride() == 0);
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(64) << 20));
+    CHECK(!KvPool::create_tiered(chunks, raw_only, 4, 2, 8).ok());
+    CHECK(KvPool::tier_vram_bytes_for(raw_only, 4, 8) == 0);
+
+    // With a tier block granularity and no pooled rows, the pool is tier-capable and resolves selected cells.
+    raw_only.block_tokens = 4;
+    CHECK(KvPool::tier_capable(raw_only));
+    CHECK(KvPool::side_page_stride_bytes(raw_only) == size_t(2 * raw_bytes));
+    KvPool tiered = must(KvPool::create_tiered(chunks, raw_only, /*max_pages=*/4, /*initial_pages=*/2,
+                                               /*cache_blocks_per_layer=*/16));
+    CHECK(tiered.is_tiered());
+    for (int l = 0; l < 2; ++l) {
+        CHECK(tiered.side_raw_base(l) != nullptr);
+        CHECK(tiered.side_pool_base(l) == nullptr);
+    }
+    CHECK(tiered.side_pool_page_stride() == 0);
+    CHECK(tiered.tier_stage_capacity_pages() >= 1);
+
+    // Fill one page of pinned host K/V and resolve two blocks, checking the mapped cells and fetch contents.
+    const int page = tiered.allocate();
+    REQUIRE(page == 0);
+    const int64_t kv_page_bytes = tiered.k_page_stride_bytes();
+    std::vector<uint8_t> host_data(size_t(2 * kv_page_bytes));
+    for (size_t i = 0; i < host_data.size(); ++i)
+        host_data[i] = uint8_t((i * 37 + 11) & 0xFFu);
+    std::memcpy(tiered.k_base(0), host_data.data(), host_data.size());
+    const std::vector<int32_t> pt{0};
+    const std::vector<int32_t> sel{0, 3, 4, 63};
+    auto d_pt = upload(pt, stream);
+    auto d_sel = upload(sel, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, sel.size() * sizeof(int32_t)));
+    tiered.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                        as<int32_t>(d_out.data()), 1, 4, stream.get());
+    std::vector<int32_t> mapped(sel.size());
+    gpu::copy_async(mapped.data(), d_out.data(), mapped.size() * sizeof(int32_t), stream);
+    stream.sync();
+    for (int32_t v : mapped) {
+        CHECK(v >= 0);
+        CHECK(v < 16 * 4);
+    }
+    CHECK(mapped[0] / 4 == mapped[1] / 4); // cells 0 and 3 share block 0
+    CHECK(mapped[0] % 4 == 0);
+    CHECK(mapped[1] % 4 == 3);
+    CHECK(mapped[2] / 4 != mapped[1] / 4);
+    // Fetch the first K block and compare against its host bytes.
+    std::vector<uint8_t> got_k(size_t(4) * 1 * 512);
+    gpu::copy_async(got_k.data(), tiered.tier_k_vram(0), got_k.size(), stream);
+    stream.sync();
+    CHECK(got_k == std::vector<uint8_t>(host_data.begin(), host_data.begin() + got_k.size()));
+    tiered.release(page);
+}
+
+TEST_CASE("KvPool tier cache resolves concurrent top-2048 selections without dropping tokens") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int max_seqs = 8;
+    constexpr int top_k = 2048;
+    constexpr int max_pages = 256; // 16,384 cells of 64 tokens with block_tokens = 1
+    constexpr int cache_blocks = max_seqs * top_k; // 16,384 blocks: one per selected cell per sequence
+    const KvGeometry geom{.groups = {{.n_layers = 1, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
+                                      .side_pooled = false}},
+                          .page_tokens = 64,
+                          .block_tokens = 1};
+    REQUIRE(KvPool::tier_capable(geom));
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    KvPool tiered = must(KvPool::create_tiered(chunks, geom, max_pages, /*initial_pages=*/1, cache_blocks));
+    const int page = tiered.allocate();
+    REQUIRE(page == 0);
+
+    std::vector<int32_t> page_table;
+    page_table.reserve(size_t(max_seqs * max_pages));
+    for (int s = 0; s < max_seqs; ++s)
+        for (int p = 0; p < max_pages; ++p)
+            page_table.push_back(p);
+    std::vector<int32_t> seq_ids(static_cast<size_t>(max_seqs));
+    std::vector<int32_t> sel_pos(size_t(max_seqs * top_k));
+    for (int s = 0; s < max_seqs; ++s) {
+        seq_ids[size_t(s)] = s;
+        for (int i = 0; i < top_k; ++i)
+            sel_pos[size_t(s * top_k + i)] = s * top_k + i; // disjoint 2048-cell ranges across sequences
+    }
+    auto d_pt = upload(page_table, stream);
+    auto d_seqs = upload(seq_ids, stream);
+    auto d_sel = upload(sel_pos, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, sel_pos.size() * sizeof(int32_t)));
+    tiered.tier_resolve(0, as<int32_t>(d_sel.data()), as<int32_t>(d_seqs.data()), as<int32_t>(d_pt.data()),
+                        max_pages, as<int32_t>(d_out.data()), max_seqs, top_k, stream.get());
+    std::vector<int32_t> mapped(sel_pos.size());
+    gpu::copy_async(mapped.data(), d_out.data(), mapped.size() * sizeof(int32_t), stream);
+    stream.sync();
+    std::vector<uint8_t> seen(static_cast<size_t>(cache_blocks), 0);
+    size_t n_valid = 0;
+    for (int32_t v : mapped) {
+        CHECK(v >= 0);
+        CHECK(v < cache_blocks);
+        if (v >= 0 && v < cache_blocks) {
+            ++n_valid;
+            seen[size_t(v)] = 1;
+        }
+    }
+    CHECK(n_valid == mapped.size());
+    // All 16,384 uniquely selected cells occupy distinct cache slots (none dropped or aliased).
+    CHECK(std::count(seen.begin(), seen.end(), uint8_t(1)) == cache_blocks);
+    tiered.release(page);
+}

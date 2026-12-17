@@ -22,8 +22,9 @@ endif()
 target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 # Model-architecture kernels: linkable only by model families and the tests/tools that drive them directly.
 automoe_module(kernels_arch
-  SOURCES kernels/arch/arch.cu kernels/arch/dflash.cu kernels/arch/gdn.cu kernels/arch/hc.cu kernels/arch/ple.cu
-    kernels/arch/qsa_attend.cu kernels/arch/qsa_indexer.cu kernels/arch/vision.cu
+  SOURCES kernels/arch/arch.cu kernels/arch/dflash.cu kernels/arch/dsa.cu kernels/arch/gdp.cu kernels/arch/gdn.cu
+    kernels/arch/hc.cu kernels/arch/ple.cu kernels/arch/qsa_attend.cu kernels/arch/qsa_indexer.cu
+    kernels/arch/vision.cu kernels/arch/wide_residual.cu
   DEPS base gguf gpu kernels CUDA)
 target_compile_options(automoe_kernels_arch PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/host_tier.cpp

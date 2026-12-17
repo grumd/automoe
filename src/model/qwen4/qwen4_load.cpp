@@ -311,6 +311,7 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     sp.page_tokens = page_tokens;
     sp.kv = {lc.kv_geometry(page_tokens, impl->weights.has_mtp, kv_type)};
     sp.state = lc.state_layout();
+    sp.max_select_blocks = lc.index_top_k / lc.index_compress_ratio + 1;
     sp.moe_layers = impl->weights.moe;
     sp.sampling_defaults = sampling_defaults_from_gguf(model);
 

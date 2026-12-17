@@ -42,6 +42,16 @@ KvTierDecisionInput make_qsa_case(int tp_size, int n_qsa_layers, int max_context
     };
 }
 
+TEST_CASE("kv_tier_cache_blocks scales with max_seqs and the model's sparse selection block width") {
+    CHECK(kv_tier_cache_blocks(1, 0) == 8192);
+    CHECK(kv_tier_cache_blocks(8, 0) == 8192);
+    CHECK(kv_tier_cache_blocks(1, 64) == 8192);
+    CHECK(kv_tier_cache_blocks(8, 513) == 8192);
+    // Per-token top-2048 DSA needs at least 2048 blocks per concurrent sequence.
+    CHECK(kv_tier_cache_blocks(4, 2048) == 8192);
+    CHECK(kv_tier_cache_blocks(8, 2048) == 16384);
+}
+
 TEST_CASE("should_enable_kv_tier: 2-GPU Q6_K_XL enables at 1M auto, disables at manual 256K plain") {
     // 2x 20 GB GPUs, 12.30 GiB experts/GPU, ~17.0 GiB/GPU left after dense + P2P, ~64 GiB RAM left.
     const int64_t vram_left = int64_t(17 * kGiB);

@@ -89,6 +89,14 @@ inline size_t state_layout_bytes(const StateLayout& layout) {
     return elems * sizeof(float);
 }
 
+// Fixed VRAM blocks per layer in the KV RAM tier block cache. The base 8192 covers prefill staging and small
+// selections; a sparse model needs one slot per touched context block for every concurrently decoding sequence, so
+// the cache scales with max_seqs * max_select_blocks (per-token top-2048 DSA needs at least 2048 blocks/sequence).
+inline int kv_tier_cache_blocks(int max_seqs, int max_select_blocks) {
+    const int64_t need = int64_t(std::max(1, max_seqs)) * int64_t(std::max(1, max_select_blocks));
+    return int(std::max<int64_t>(8192, std::min<int64_t>(need, std::numeric_limits<int>::max())));
+}
+
 // Inputs for deciding whether to place K/V pages in pinned host RAM with a fixed VRAM block cache.
 struct KvTierDecisionInput {
     KvRamOffload mode = KvRamOffload::Auto;

@@ -1,8 +1,9 @@
 // Module boundary lint (AGENTS.md "Clean boundaries"). Scans src/ and enforces:
 // - family-private headers (model/<family>/...) are included only from inside that family;
 // - kernels/arch/ headers are included only from kernels/arch/ and model families, plus the listed exceptions;
-// - feature identifiers (Qwen4, PLE, MTP, DFlash, QSA, GDN, HC) in generic modules never grow: each file's count
-//   is capped by tests/lint/boundary_allowlist.txt, a ratchet that only goes down.
+// - feature identifiers (Qwen4, PLE, MTP, DFlash, QSA, GDN, HC, NemoChonk, GDP, DSA, wide residual) in generic
+//   modules never grow: each file's count is capped by tests/lint/boundary_allowlist.txt, a ratchet that only goes
+//   down.
 // AUTOMOE_LINT_UPDATE=1 rewrites the allowlist from the current tree (run it after removing leaks).
 
 #include <doctest.h>
@@ -125,7 +126,8 @@ int feature_identifiers(const std::string& text) {
     // gemma must end the word or go on with a digit or underscore: GemmArgs (a GEMM argument struct) is not a leak.
     static const std::regex re(
         R"(\b(qwen[a-z0-9_]*|ple[a-z0-9_]*|engram[a-z0-9_]*|mtp[a-z0-9_]*|nextn[a-z0-9_]*|dflash[a-z0-9_]*|gemma(?:[0-9_][a-z0-9_]*)?)"
-        R"(|qsa[a-z0-9_]*|indexer[a-z0-9_]*|compress_ratio|gdn[a-z0-9_]*|hc_[a-z0-9_]+|hyper_conn[a-z0-9_]*)\b)",
+        R"(|qsa[a-z0-9_]*|indexer[a-z0-9_]*|compress_ratio|gdn[a-z0-9_]*|hc_[a-z0-9_]+|hyper_conn[a-z0-9_]*)"
+        R"(|nemochonk[a-z0-9_]*|gdp[a-z0-9_]*|dsa[a-z0-9_]*|wide_residual[a-z0-9_]*)\b)",
         std::regex::icase);
     const std::string code = strip_comments(text);
     return int(std::distance(std::sregex_iterator(code.begin(), code.end(), re), std::sregex_iterator()));
