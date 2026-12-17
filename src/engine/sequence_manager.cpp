@@ -34,7 +34,7 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
     if (cache && s.cache_this_request && reason != FinishReason::Error && s.tip_written) {
         const size_t n_tip = size_t(s.tip / kPageTokens);
         PrefixCache::Inserted r = cache->insert_tip(std::span(s.tokens).first(size_t(s.tip)),
-                                                    std::span(s.pages).first(n_tip), s.tip_slot, s.lock);
+                                                    s.pages.table(0).first(n_tip), s.tip_slot, s.lock);
         give_back(r.freed);
         if (r.took_slot)
             s.tip_slot = -1;
@@ -53,11 +53,9 @@ void Engine::Impl::finish(Sequence& s, FinishReason reason, std::string error) {
         cache->release(s.lock);
     s.lock = nullptr;
     s.resumed = nullptr;
-    for (size_t i = own_from; i < s.pages.size(); ++i)
-        release_kv_page(s.pages[i]);
+    s.pages.release_own(own_from, [&](size_t t, int32_t page) { release_kv_page(t, page); });
     for (int32_t page : dups)
-        release_kv_page(page);
-    s.pages.clear();
+        release_kv_page(0, page);
     for (int slot : {s.slot, s.tip_slot})
         if (slot >= 0)
             release_state_slot(slot);
@@ -228,7 +226,8 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
         restore_cached_prefix(hit, s.slot);
     else if (has_state())
         reset_state_slot(s.slot);
-    s.pages = std::move(hit.pages);
+    s.pages.reset(kv_layout.size());
+    s.pages.assign_cached(std::move(hit.pages));
     s.n_done = hit.tokens;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
     s.cached_tokens = hit.tokens;

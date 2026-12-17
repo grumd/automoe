@@ -55,6 +55,10 @@ struct ImageSlice {
     std::array<const float*, 2> embeddings{};
 };
 
+// One page table per ModelSpec::kv table: kv_pages[t][i] is the page of table t that holds cells [i * page_tokens,
+// (i + 1) * page_tokens), so cell c of table t lives in page kv_pages[t][c / page_tokens].
+using KvPageTables = std::span<const std::span<const int32_t>>;
+
 // One sequence's part of a step. Decode steps have n_tokens = 1 (or W when verifying a draft);
 // a prefill chunk is one sequence with many tokens.
 struct SeqSlice {
@@ -69,7 +73,7 @@ struct SeqSlice {
     // Optional per-cell 4-tuples (t, y, x, z), AoS: token j's section s is positions[4 * j + s]. Empty means text,
     // where all four sections are start_pos + j.
     std::span<const int32_t> positions{};
-    std::span<const int32_t> kv_pages; // pages covering [0, start_tok + n_tokens)
+    KvPageTables kv_pages; // every table's pages covering [0, start_tok + n_tokens)
     // The sequence's history, for inputs the model derives from earlier cells (e.g. n-gram predecessors or a block's
     // first position). Null = no history: earlier tokens are missing and earlier cells' positions unknown.
     const SequenceView* seq = nullptr;
@@ -112,13 +116,13 @@ struct StepLimits {
     int max_seqs = 0;        // sequences in one step
     int64_t max_context = 0; // cells of the longest sequence, the step's own tokens included
     int max_logit_rows = 0;  // logits per step: one per sequence, or one per token with all_logits
-    int page_tokens = 0;     // the KvPool's page size, which bounds the page table
+    int page_tokens = 0;     // the KvPools' page size, which bounds the page tables
 };
 
 // The services the model uses. Owned by the engine; the model holds no memory policy of its own.
 struct ModelRuntime {
     MoeExecutor* moe = nullptr;
-    KvPool* kv = nullptr;
+    std::span<KvPool> kv{}; // one pool per ModelSpec::kv table, in its order
     StateSlots* states = nullptr;
     // This step's doorbell sequence: Graph::launch patches captured waits to it and the MoeExecutor step uses it.
     // 0 = no doorbell, so the model finishes its host inputs inside prepare().
@@ -144,7 +148,7 @@ struct ModelSpec {
     int64_t n_ctx_train = 0;
     int n_embd = 0;
     int page_tokens = 64;
-    KvGeometry kv;
+    KvLayout kv; // the KV page tables
     StateLayout state;
     std::vector<MoeLayerDesc> moe_layers; // empty for dense models
     SamplingDefaults sampling_defaults;

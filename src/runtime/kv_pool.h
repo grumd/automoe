@@ -31,6 +31,9 @@ struct KvGroup {
 
 struct KvGeometry {
     std::vector<KvGroup> groups; // layer l of the pool is the running index over groups
+    // 0 = every cell kept; > 0 = a query at cell p reads cells (p - window, p], so pages wholly older than that are
+    // dead weight. The pool itself does not use it: it is the page table's policy.
+    int window = 0;
     int page_tokens = 0;         // must be positive (and a multiple of block_tokens when a group has side rows)
     KvType kv_type = KvType::F16;
     int block_tokens = 0;        // cells pooled per side-row block; > 0 iff some group has side_dim > 0
@@ -49,6 +52,10 @@ struct KvGeometry {
     }
     bool operator==(const KvGeometry&) const = default;
 };
+
+// A model's KV page tables, one KvPool each: at most one table with window 0 (the layers that keep every cell, of any
+// shapes, as groups) and one per distinct window.
+using KvLayout = std::vector<KvGeometry>;
 
 enum class PageLocation : uint8_t { Vram, Host };
 

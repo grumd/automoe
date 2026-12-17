@@ -7,6 +7,7 @@
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
 #include "../support/gguf_writer.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
 #include "../support/text_view.h"
@@ -209,7 +210,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
                     .max_logit_rows = kMaxTokens,
                     .page_tokens = 64}));
 
-    const ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
     const int slot0 = states.allocate();
     const int slot1 = states.allocate();
     const int page0 = kv.allocate();
@@ -218,8 +219,10 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
     REQUIRE(slot1 >= 0);
     REQUIRE(page0 >= 0);
     REQUIRE(page1 >= 0);
-    const int32_t pages0[1] = {page0};
-    const int32_t pages1[1] = {page1};
+    const int32_t page0_ids[1] = {page0};
+    const int32_t page1_ids[1] = {page1};
+    const test::OneTable pages0(page0_ids);
+    const test::OneTable pages1(page1_ids);
 
     // -------------------------------------------------------------------------
     // 1. Per-layer isolation parity across all 40 trunk layers on dump/short
@@ -487,7 +490,8 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
         REQUIRE(int64_t(seq_tokens.size()) + 16 <= 128);
 
         states.reset(slot0, stream);
-        const std::vector<int32_t> gen_pages{page0, page1};
+        const std::vector<int32_t> gen_page_ids{page0, page1};
+        const test::OneTable gen_pages(gen_page_ids);
         const size_t ws_bytes = kernels::sample_workspace_bytes(1, c.n_vocab);
         auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
         auto d_params = must(gpu::DeviceBuffer::create(0, sizeof(kernels::SamplingParams)));
@@ -562,7 +566,7 @@ TEST_CASE("40-layer isolation parity, full forward parity, code spot-check, and 
         constexpr int kPrefill = 4, kDecode = 8, kSeq = kPrefill + kDecode;
         MoeExecutor big = must(MoeExecutor::create(store, 0, kMaxTokens, size_t(9) << 30));
         const auto run_seq = [&](MoeExecutor& exec) {
-            const ModelRuntime r{.moe = &exec, .kv = &kv, .states = &states};
+            const ModelRuntime r{.moe = &exec, .kv = std::span(&kv, 1), .states = &states};
             states.reset(slot1, stream);
             std::vector<float> logits(size_t(kSeq * c.n_vocab));
             StepPlan p;

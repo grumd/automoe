@@ -3,6 +3,7 @@
 #include "../gpu/gpu_test.h"
 #include "../model/tiny_dflash.h"
 #include "../model/tiny_model.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/text_view.h"
 #include "base/cpu.h"
@@ -168,9 +169,10 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
             {.max_tokens = kChunk, .max_seqs = 1, .max_context = kPage, .max_logit_rows = 1, .page_tokens = kPage}));
         const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
         am::gpu::PinnedBuffer id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)));
-        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+        const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
         const int slot = states.allocate();
-        const int32_t pages[1] = {kv.allocate()};
+        const int32_t page_ids[1] = {kv.allocate()};
+        const am::test::OneTable pages(page_ids);
         states.reset(slot, stream);
 
         std::vector<int32_t> tokens = prompt;
@@ -709,16 +711,17 @@ TEST_CASE("qwen4: a prefetched prefill chunk gives the logits of its own PLE rea
     // One step the way the engine drives it: await, a doorbell sequence when `async`, enqueue, await, the hint.
     const auto step = [&](const am::SequenceView& v, int slot, int page, int64_t start, int n, bool async,
                           const am::StepLookahead* next) {
+        const am::test::OneTable step_pages{std::span(pages).subspan(size_t(page), 1)};
         am::StepPlan plan;
         plan.tokens = v.tokens.subspan(size_t(start), size_t(n));
         plan.seqs = {{.state_slot = slot,
                       .first_token = 0,
                       .n_tokens = n,
                       .start_pos = start,
-                      .kv_pages = std::span(pages).subspan(size_t(page), 1),
+                      .kv_pages = step_pages,
                       .seq = &v}};
         plan.all_logits = true;
-        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states, .step_seq = async ? ++seq : 0};
+        const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states, .step_seq = async ? ++seq : 0};
         must(q.await_io(10s));
         const am::StepShape shape = must(q.prepare(plan, rt));
         const float* logits = must(q.enqueue(shape, rt, stream.get()));
@@ -1565,9 +1568,10 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
         must(q.reserve(
             {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
         const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
-        const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+        const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
         const int slot = states.allocate();
-        const int32_t pages[1] = {kv.allocate()};
+        const int32_t page_ids[1] = {kv.allocate()};
+        const am::test::OneTable pages(page_ids);
         states.reset(slot, stream);
         const am::SequenceView view{.tokens = prompt, .prompt_positions = table, .n_prompt = 4, .gen_pos0 = 5};
         am::StepPlan plan;
@@ -1650,7 +1654,7 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
     must(q.reserve(
         {.max_tokens = kChunk, .max_seqs = 1, .max_context = kContext, .max_logit_rows = 1, .page_tokens = kPage}));
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
     const int slot0 = states.allocate(), slot1 = states.allocate();
     const int page0 = kv.allocate(), page1 = kv.allocate();
     REQUIRE(slot0 >= 0);
@@ -1671,7 +1675,8 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
         const std::vector<int32_t> prompt = prompt_of(6, int(salt));
         std::vector<int32_t> history = prompt;
         states.reset(slot, stream);
-        const int32_t pages[1] = {int32_t(page)};
+        const int32_t page_ids[1] = {int32_t(page)};
+        const am::test::OneTable pages(page_ids);
         // The model derives the block-first tuple (cell 4's (1, 2, 2, 0)) from the history's position table.
         const auto view = [&] {
             return am::SequenceView{

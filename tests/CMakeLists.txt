@@ -67,7 +67,8 @@ automoe_test(dflash_parity SOURCES model/dflash_parity_test.cpp DEPS model_qwen4
 set_tests_properties(dflash_parity PROPERTIES TIMEOUT 1800)
 automoe_test(vision_parity SOURCES model/vision_parity_test.cpp DEPS model_qwen4 LABELS gpu parity)
 automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model_qwen4 text LABELS gpu parity)
-automoe_test(engine_unit SOURCES engine/kv_tier_policy_test.cpp engine/prefix_cache_test.cpp engine/spec_test.cpp DEPS engine LABELS unit)
+automoe_test(engine_unit SOURCES engine/kv_pages_test.cpp engine/kv_tier_policy_test.cpp engine/prefix_cache_test.cpp
+  engine/spec_test.cpp DEPS engine LABELS unit)
 automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine model_qwen4 LABELS gpu)
 automoe_test(engine_tp_multigpu SOURCES engine/engine_tp_test.cpp DEPS engine model_qwen4 LABELS gpu multigpu)
 set_tests_properties(engine_tp_multigpu PROPERTIES TIMEOUT 300)

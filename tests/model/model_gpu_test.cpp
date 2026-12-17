@@ -1,6 +1,7 @@
 // Dense upload, expert store, and Qwen4::forward on the tiny synthetic model.
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
 #include "../support/text_view.h"
@@ -160,7 +161,7 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     must(q.reserve({.max_tokens = 16, .max_seqs = 2, .max_context = 128, .max_logit_rows = 16, .page_tokens = 16}));
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
 
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
     const std::vector<int32_t> tokens{1, 2, 3, 4, 7, 8, 9, 10};
     const int64_t T = int64_t(tokens.size());
     const am::SequenceView view = am::test::text_view(tokens);
@@ -183,7 +184,8 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
         CHECK(!q.forward(bad, rt, stream.get())); // missing KV page
 
         // Without reserve(), and beyond the reserved limits: an error, never an allocation.
-        const int32_t page[1] = {0};
+        const int32_t page_ids[1] = {0};
+        const am::test::OneTable page(page_ids);
         bad.seqs[0].kv_pages = page;
         am::Qwen4 unreserved = must(am::Qwen4::load(model, 0));
         const auto no_reserve = unreserved.forward(bad, rt, stream.get());
@@ -215,7 +217,8 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     REQUIRE(slot0 >= 0);
     REQUIRE(page0 >= 0);
     states.reset(slot0, stream);
-    const int32_t pages0[1] = {page0};
+    const int32_t page0_ids[1] = {page0};
+    const am::test::OneTable pages0(page0_ids);
 
     const std::filesystem::path dump_path = std::filesystem::path(dir.file("dump_out"));
     am::StepPlan full_plan;
@@ -252,7 +255,8 @@ TEST_CASE("Qwen4::forward on tiny model: single-shot vs chunked+decode, validati
     REQUIRE(slot1 >= 0);
     REQUIRE(page1 >= 0);
     states.reset(slot1, stream);
-    const int32_t pages1[1] = {page1};
+    const int32_t page1_ids[1] = {page1};
+    const am::test::OneTable pages1(page1_ids);
 
     std::vector<float> logits_chunked(size_t(T * c.n_vocab));
     {
@@ -362,7 +366,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
         must(am::MoeExecutor::create(store, 0, lim.max_tokens, am::MoeExecutor::cache_floor_bytes(store)));
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(page_tokens), /*n_pages=*/32));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), /*n_slots=*/4));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
 
     // Two sequences with distinct tokens, crossing a KV page boundary (page_tokens = 16).
     const int n_steps = 20;
@@ -377,7 +381,9 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     const am::SequenceView view_a = am::test::text_view(seq_a);
     const am::SequenceView view_b = am::test::text_view(seq_b);
 
-    const auto make_plan = [&](int slot, const am::SequenceView& view, const std::vector<int32_t>& pages, int pos) {
+    const am::test::OneTable pt_a(pages_a);
+    const am::test::OneTable pt_b(pages_b);
+    const auto make_plan = [&](int slot, const am::SequenceView& view, const am::test::OneTable& pages, int pos) {
         am::StepPlan p;
         p.tokens = view.tokens.subspan(size_t(pos), 1);
         p.seqs = {{
@@ -398,7 +404,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     std::vector<std::vector<float>> eager_logits;
     for (int pos = 0; pos < n_steps; ++pos) {
         for (int s = 0; s < 2; ++s) {
-            const am::StepPlan p = make_plan(s, s == 0 ? view_a : view_b, s == 0 ? pages_a : pages_b, pos);
+            const am::StepPlan p = make_plan(s, s == 0 ? view_a : view_b, s == 0 ? pt_a : pt_b, pos);
             const float* d_out = must(q.forward(p, rt, stream.get()));
             std::vector<float> host(size_t(c.n_vocab));
             am::gpu::copy_async(host.data(), d_out, host.size() * sizeof(float), stream);
@@ -412,6 +418,8 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     states.reset(3, stream);
     const std::vector<int32_t> pages_ga = {16, 17, 18, 19, 20, 21, 22, 23};
     const std::vector<int32_t> pages_gb = {24, 25, 26, 27, 28, 29, 30, 31};
+    const am::test::OneTable pt_ga(pages_ga);
+    const am::test::OneTable pt_gb(pages_gb);
     const am::StepShape shape{.n_seqs = 1, .n_seq_tokens = 1, .max_context = max_context, .all_logits = false};
     am::gpu::DeviceBuffer logits_dev = must(am::gpu::DeviceBuffer::create(0, size_t(c.n_vocab) * sizeof(float)));
 
@@ -425,7 +433,7 @@ TEST_CASE("Qwen4 decode graph replay picks up new tokens, positions, and state s
     size_t idx = 0;
     for (int pos = 0; pos < n_steps; ++pos) {
         for (int s = 0; s < 2; ++s) {
-            const am::StepPlan p = make_plan(2 + s, s == 0 ? view_a : view_b, s == 0 ? pages_ga : pages_gb, pos);
+            const am::StepPlan p = make_plan(2 + s, s == 0 ? view_a : view_b, s == 0 ? pt_ga : pt_gb, pos);
             must(q.prepare(p, rt));
             graph.launch(stream, uint64_t(idx));
             q.fence_staging(stream.get());
@@ -623,7 +631,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(64), 2));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
     must(q.reserve({.max_tokens = int(T), .max_seqs = 1, .max_context = 64, .max_logit_rows = 1, .page_tokens = 64}));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
 
     am::gpu::DeviceBuffer embeddings =
         must(am::gpu::DeviceBuffer::create(0, size_t(kImageTokens) * size_t(c.n_embd) * sizeof(float)));
@@ -641,6 +649,8 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     const int page_chunk = kv.allocate();
     REQUIRE(page_full >= 0);
     REQUIRE(page_chunk >= 0);
+    const am::test::OneTable pt_full(std::span<const int32_t>(&page_full, 1));
+    const am::test::OneTable pt_chunk(std::span<const int32_t>(&page_chunk, 1));
     const int slot_full = states.allocate();
     const int slot_chunk = states.allocate();
     REQUIRE(slot_full >= 0);
@@ -655,7 +665,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                   .start_pos = 0,
                   .start_tok = 0,
                   .positions = flat_positions,
-                  .kv_pages = std::span<const int32_t>(&page_full, 1),
+                  .kv_pages = pt_full,
                   .seq = &view,
                   .snapshot_slot = -1,
                   .snapshot_tok = -1,
@@ -671,7 +681,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                    .start_pos = 0,
                    .start_tok = 0,
                    .positions = std::span(flat_positions).first(40),
-                   .kv_pages = std::span<const int32_t>(&page_chunk, 1),
+                   .kv_pages = pt_chunk,
                    .seq = &view,
                    .snapshot_slot = -1,
                    .snapshot_tok = -1,
@@ -685,7 +695,7 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
                     .start_pos = positions[10][0],
                     .start_tok = 10,
                     .positions = std::span(flat_positions).subspan(40),
-                    .kv_pages = std::span<const int32_t>(&page_chunk, 1),
+                    .kv_pages = pt_chunk,
                     .seq = &view,
                     .snapshot_slot = -1,
                     .snapshot_tok = -1,

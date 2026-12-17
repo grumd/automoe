@@ -4,6 +4,7 @@
 #include "base/time.h"
 #include "engine/draft_arbiter.h"
 #include "engine/engine.h"
+#include "engine/kv_pages.h"
 #include "engine/prefix_cache.h"
 #include "engine/spec_stats.h"
 #include "gpu/device.h"
@@ -79,10 +80,6 @@ inline size_t align_up(size_t n) {
 
 inline size_t ceil_div(size_t a, size_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
-}
-
-inline int pages_for(int64_t tokens) {
-    return int((tokens + kPageTokens - 1) / kPageTokens);
 }
 
 inline size_t state_layout_bytes(const StateLayout& layout) {
@@ -257,7 +254,7 @@ struct Sequence {
     int64_t n_done = 0; // cells whose KV and state are written
     int n_generated = 0;
     int slot = -1;
-    std::vector<int32_t> pages; // the page table: [0, cached_tokens) the cache's, then the sequence's own
+    SeqPages pages; // one page table per KV table; table 0's [0, cached_tokens) are the cache's, the rest its own
     bool done = false;
     // Image requests: the tower's embeddings, one [N, n_embd] block per rank, alive from admission until
     // the last prefill chunk is enqueued. Decode steps never see them.
@@ -339,7 +336,7 @@ struct Engine::Impl {
         std::unique_ptr<Model> model;
         std::optional<ExpertStore> store;
         std::optional<HostTier> host_tier;
-        std::optional<KvPool> kv;
+        std::vector<KvPool> kv; // one pool per KvLayout table
         std::optional<StateSlots> states;
         std::optional<MoeExecutor> moe;
         std::optional<gpu::Stream> stream;
@@ -362,6 +359,7 @@ struct Engine::Impl {
     int n_expert_used = 0;
     int concurrent_max_chunk = 0;
     int prefill_max_tokens = 0;
+    KvLayout kv_layout; // ModelSpec::kv: the page tables, one KvPool each per rank
     int kv_step_pages = 0;
     int initial_kv_pages = 0;
     size_t cache_cap_bytes = 0;   // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
@@ -437,19 +435,34 @@ struct Engine::Impl {
             rk.stream->sync();
         }
     }
-    int alloc_kv_page() {
-        const int id = r0().kv->allocate();
+    // A page of table `table` on every rank, in lockstep; -1 when the table is full.
+    int alloc_kv_page(size_t table) {
+        const int id = r0().kv[table].allocate();
         for (size_t r = 1; r < ranks.size(); ++r)
-            if (ranks[r].kv->allocate() != id)
-                fatal("Engine: KvPool page allocation diverged across TP ranks");
+            if (ranks[r].kv[table].allocate() != id)
+                fatal("Engine: KvPool page allocation of table {} diverged across TP ranks", table);
         return id;
     }
-    void release_kv_page(int32_t page) {
+    void release_kv_page(size_t table, int32_t page) {
         for (Rank& rk : ranks) {
             gpu::set_device(rk.device);
-            rk.kv->invalidate_pages(std::span(&page, 1), rk.stream->get());
-            rk.kv->release(page);
+            rk.kv[table].invalidate_pages(std::span(&page, 1), rk.stream->get());
+            rk.kv[table].release(page);
         }
+    }
+    // Rank 0's pool occupancy per table (ranks allocate in lockstep).
+    std::vector<engine_detail::KvTableUse> kv_use() const {
+        std::vector<engine_detail::KvTableUse> use;
+        use.reserve(r0().kv.size());
+        for (const KvPool& kv : r0().kv)
+            use.push_back({.n_pages = kv.n_pages(), .used = kv.used_pages(), .max = kv.max_pages()});
+        return use;
+    }
+    size_t mapped_kv_bytes() const {
+        size_t bytes = 0;
+        for (const KvPool& kv : r0().kv)
+            bytes += kv.mapped_bytes();
+        return bytes;
     }
     int alloc_state_slot() {
         if (!has_state())
@@ -517,7 +530,7 @@ struct Engine::Impl {
     ModelRuntime runtime(size_t r, uint64_t seq = 0, bool verify = false) {
         Rank& rk = ranks[r];
         return {.moe = rk.moe ? &*rk.moe : nullptr,
-                .kv = rk.kv ? &*rk.kv : nullptr,
+                .kv = rk.kv,
                 .states = rk.states ? &*rk.states : nullptr,
                 .step_seq = seq,
                 .tp = tp ? &*tp : nullptr,
@@ -666,8 +679,9 @@ struct Engine::Impl {
     Result<PrefillStepPlan> prepare_prefill_step(engine_detail::Sequence& s, bool others_decoding);
     void return_prefill_workspace();
     void record_snapshot();
-    bool ensure_elastic_capacity(int needed_pages, int needed_slots);
-    bool make_room(int pages, int slots);
+    bool ensure_elastic_capacity(const engine_detail::TablePages& needed_pages, int needed_slots);
+    bool make_room(const engine_detail::TablePages& pages, int slots);
+    bool make_room_slots(int slots) { return make_room(engine_detail::TablePages(kv_layout.size(), 0), slots); }
     bool reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages);
     bool grow_pages(engine_detail::Sequence& s, int64_t end_tok);
     bool spill_one();
@@ -678,6 +692,8 @@ struct Engine::Impl {
     int take_slot();
     void give_back(const PrefixCache::Freed& f);
     void shrink_at_idle();
+    // Calls fatal() when the page books of some table don't balance (kv_accounting_error); cheap, run every step.
+    void check_kv_accounting() const;
 
     // sequence_manager.cpp
     void finish(engine_detail::Sequence& s, FinishReason reason, std::string error = {});

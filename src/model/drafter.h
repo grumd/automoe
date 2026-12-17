@@ -63,7 +63,7 @@ enum class WarmPhase { Prefill, Decode };
 struct WarmInputs {
     std::span<const int32_t> tokens = {};   // zeros, at least max_tokens
     int max_tokens = 0;                // the warm prefill chunk (Prefill) or 1 (Decode)
-    std::span<const int32_t> kv_pages = {}; // mapped warm-up pages
+    KvPageTables kv_pages = {};             // mapped warm-up pages, every table
 };
 
 // One served target step over a sequence holding a draft slot. A verify step is delivered twice: Accepted as soon as
@@ -83,7 +83,7 @@ struct TargetStep {
     std::span<const int32_t> drafts = {};   // verify: the window's drafts
     const Drafter* source = nullptr;   // verify: who drafted them
     std::span<const int32_t> tokens = {};   // prompt + generated so far
-    std::span<const int32_t> kv_pages = {}; // verify: after the rejected tail pages were released
+    KvPageTables kv_pages = {};             // verify: after the rejected tail pages were released
     const StepPlan* plan = nullptr;    // prefill: the chunk's plan
     std::span<const ModelRuntime> rts = {}; // per rank: no doorbell (step_seq 0), no verify scratch
 };
@@ -97,9 +97,9 @@ struct DraftQuery {
     std::span<const int32_t> tokens = {}; // prompt + generated so far; tokens[n_done] is the next input
     kernels::SamplingParams sampling{};
     std::span<const ModelRuntime> rts = {}; // per rank: no doorbell (step_seq 0), no verify scratch
-    // Maps KV pages for cells [0, end) and returns the sequence's page table, or an empty span when VRAM is short
+    // Maps KV pages for cells [0, end) and returns the sequence's page tables, or an empty span when VRAM is short
     // (the drafter then skips the round). A drafter that writes target KV while drafting calls it first.
-    std::function<std::span<const int32_t>(int64_t end)> map_cells = {};
+    std::function<KvPageTables(int64_t end)> map_cells = {};
 };
 
 // The engine's pinned verify staging. A proposal writes its rows [0, n) here; the verify step uploads them.

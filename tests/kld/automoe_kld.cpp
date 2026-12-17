@@ -11,6 +11,7 @@
 // --cache-mib sets the VRAM expert cache; the default is the cache floor.
 // --corpus records an automoe-kld 1 reference: one `.ids` sequence per line, `label first gen id ...`.
 
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/text_view.h"
 #include "base/cpu.h"
@@ -547,7 +548,7 @@ int main(int argc, char** argv) {
 
     const am::ModelRuntime rt{
         .moe = &moe,
-        .kv = &kv,
+        .kv = std::span(&kv, 1),
         .states = &states,
     };
 
@@ -592,6 +593,7 @@ int main(int argc, char** argv) {
             for (int64_t b = 0; b < n; b += chunk_size) {
                 const int64_t m = std::min<int64_t>(chunk_size, n - b);
                 const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
+                const am::test::OneTable step_pages{std::span(pages).subspan(0, size_t(need_pages))};
                 am::StepPlan plan;
                 plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
                 plan.seqs = {{
@@ -600,7 +602,7 @@ int main(int argc, char** argv) {
                     .n_tokens = int(m),
                     .start_pos = b,
                     .start_tok = b,
-                    .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
+                    .kv_pages = step_pages,
                     .seq = &view,
                 }};
                 plan.all_logits = b + m > s.first;
@@ -804,6 +806,7 @@ int main(int argc, char** argv) {
             for (int64_t b = 0; b < n; b += chunk_size) {
                 const int64_t m = std::min<int64_t>(chunk_size, n - b);
                 const int64_t need_pages = (b + m + kPageTokens - 1) / kPageTokens;
+                const am::test::OneTable step_pages{std::span(pages).subspan(0, size_t(need_pages))};
 
                 const std::span<const int32_t> positions =
                     s.media ? std::span<const int32_t>(s.positions).subspan(size_t(4 * b), size_t(4 * m))
@@ -819,7 +822,7 @@ int main(int argc, char** argv) {
                     .start_pos = s.media ? int64_t(s.positions[size_t(4 * b)]) : b,
                     .start_tok = b,
                     .positions = positions,
-                    .kv_pages = std::span(pages).subspan(0, size_t(need_pages)),
+                    .kv_pages = step_pages,
                     .seq = &view,
                     .images = images,
                 }};

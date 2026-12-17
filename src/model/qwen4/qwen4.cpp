@@ -4,6 +4,15 @@ namespace am {
 
 using namespace qwen4_detail;
 
+namespace {
+
+// Qwen4 has one KV page table (ModelSpec::kv): every QSA layer and the MTP head's.
+std::span<const int32_t> page_table(const SeqSlice& sl) {
+    return sl.kv_pages.empty() ? std::span<const int32_t>{} : sl.kv_pages[0];
+}
+
+} // namespace
+
 Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* rt, bool need_logits, bool skip_ple) {
     const Qwen4Config& c = config;
     if (scratch.limits.max_tokens == 0)
@@ -77,7 +86,7 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
             }
         }
         max_context = std::max(max_context, start_tok + sl.n_tokens);
-        page_table_stride = std::max(page_table_stride, int64_t(sl.kv_pages.size()));
+        page_table_stride = std::max(page_table_stride, int64_t(page_table(sl).size()));
     }
     if (n_seqs * n_seq_tokens != T)
         return make_error("Qwen4::forward: sum of seq n_tokens ({}) != plan.tokens.size() ({})", n_seqs * n_seq_tokens,
@@ -119,13 +128,13 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
     const bool has_ple = !skip_ple && std::ranges::any_of(c.layers, &LayerConfig::ple);
     const bool need_moe = !weights.moe.empty();
     if (rt != nullptr) {
-        if ((need_moe && rt->moe == nullptr) || rt->kv == nullptr || rt->states == nullptr)
-            return make_error("Qwen4::forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
+        if ((need_moe && rt->moe == nullptr) || rt->kv.size() != 1 || rt->states == nullptr)
+            return make_error("Qwen4::forward: ModelRuntime requires one KV pool, states, and (for MoE) moe");
         if (need_moe && T > rt->moe->max_tokens())
             return make_error("Qwen4::forward: n_tokens ({}) exceeds MoeExecutor::max_tokens ({})", T,
                               rt->moe->max_tokens());
 
-        const KvGeometry& kvg = rt->kv->geometry();
+        const KvGeometry& kvg = rt->kv[0].geometry();
         if (kvg.page_tokens != lim.page_tokens)
             return make_error("Qwen4::forward: KvPool pages hold {} tokens, but reserve() was given {}",
                               kvg.page_tokens, lim.page_tokens);
@@ -147,13 +156,17 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
                                   rt->states->n_slots());
             const int64_t end_tok = (sl.start_tok < 0 ? sl.start_pos : sl.start_tok) + sl.n_tokens;
             const int64_t need_pages = (end_tok + kvg.page_tokens - 1) / kvg.page_tokens;
-            if (int64_t(sl.kv_pages.size()) < need_pages)
+            const std::span<const int32_t> pages = page_table(sl);
+            if (sl.kv_pages.size() > 1)
+                return make_error("Qwen4::forward: seq {} has {} KV page tables, Qwen4 has one", s_idx,
+                                  sl.kv_pages.size());
+            if (int64_t(pages.size()) < need_pages)
                 return make_error("Qwen4::forward: seq {} has {} KV pages, need {} for end cell {}", s_idx,
-                                  sl.kv_pages.size(), need_pages, end_tok);
+                                  pages.size(), need_pages, end_tok);
             for (int64_t p = 0; p < need_pages; ++p) {
-                if (sl.kv_pages[size_t(p)] < 0 || sl.kv_pages[size_t(p)] >= rt->kv->n_pages())
-                    return make_error("Qwen4::forward: seq {} kv_pages[{}] = {} out of range [0, {})", s_idx, p,
-                                      sl.kv_pages[size_t(p)], rt->kv->n_pages());
+                if (pages[size_t(p)] < 0 || pages[size_t(p)] >= rt->kv[0].n_pages())
+                    return make_error("Qwen4::forward: seq {} kv_pages[0][{}] = {} out of range [0, {})", s_idx, p,
+                                      pages[size_t(p)], rt->kv[0].n_pages());
             }
         }
     }
@@ -199,8 +212,8 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
                 }
             }
         }
-        if (!sl.kv_pages.empty())
-            std::memcpy(h_pt + s_idx * pt_stride, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
+        if (const std::span<const int32_t> pages = page_table(sl); !pages.empty())
+            std::memcpy(h_pt + s_idx * pt_stride, pages.data(), pages.size() * sizeof(int32_t));
     }
 
     // The PLE rows of every token: rank 0 consumes the read-ahead that matches this step, or reads them from disk into
@@ -242,8 +255,8 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
                 seq[j] = 0;
             }
             slot[0] = sl.state_slot;
-            if (!sl.kv_pages.empty())
-                std::memcpy(pt, sl.kv_pages.data(), sl.kv_pages.size() * sizeof(int32_t));
+            if (const std::span<const int32_t> pages = page_table(sl); !pages.empty())
+                std::memcpy(pt, pages.data(), pages.size() * sizeof(int32_t));
         }
     }
     return shape;
@@ -531,8 +544,8 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, /*need_logits=*/true));
     AM_CHECK(impl_->check_staging_set(shape));
     const bool need_moe = !impl_->weights.moe.empty();
-    if ((need_moe && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
-        return make_error("Qwen4::forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
+    if ((need_moe && rt.moe == nullptr) || rt.kv.size() != 1 || rt.states == nullptr)
+        return make_error("Qwen4::forward: ModelRuntime requires one KV pool, states, and (for MoE) moe");
     gpu::set_device(impl_->device);
     if (s_ptr == nullptr) {
         // The full two-half pipeline shape: only the two-stream path can serve it.
@@ -653,8 +666,8 @@ Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev
         return make_error("Qwen4::mtp_forward: model was not loaded with MTP weights");
     if (h_dev == nullptr)
         return make_error("Qwen4::mtp_forward: h_dev is null");
-    if ((!impl_->weights.moe.empty() && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
-        return make_error("Qwen4::mtp_forward: ModelRuntime requires non-null kv, states, and (for MoE) moe");
+    if ((!impl_->weights.moe.empty() && rt.moe == nullptr) || rt.kv.size() != 1 || rt.states == nullptr)
+        return make_error("Qwen4::mtp_forward: ModelRuntime requires one KV pool, states, and (for MoE) moe");
 
     AM_TRY(const StepShape shape, impl_->stage(plan, &rt, need_logits, /*skip_ple=*/true));
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, need_logits));

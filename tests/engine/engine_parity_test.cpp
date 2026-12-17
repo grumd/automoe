@@ -1,6 +1,7 @@
 // Engine on the reference model: one request reproduces the generation smoke output, and two
 // chat requests submitted at once both answer coherently, with the memory plan at the default reserves.
 #include "../gpu/gpu_test.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/reference_model.h"
 #include "../support/text_view.h"
@@ -309,7 +310,7 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kPage), 8 * kN / kPage));
     am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 8));
     must(q.reserve({.max_tokens = kN, .max_seqs = 1, .max_context = kN, .max_logit_rows = kN, .page_tokens = kPage}));
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
     const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
     const size_t page = kv.page_stride_bytes();
     const size_t block = (states.bytes_per_slot() + page - 1) / page * page;
@@ -333,13 +334,14 @@ TEST_CASE("UD-Q4_K_XL: the snapshot hooks and restores from VRAM and RAM are bit
     // Computes tokens [start, end) on `slot` and `pages`; returns every row's logits.
     const auto run = [&](int start, int end, int slot, std::span<const int32_t> pages, int snapshot_slot = -1,
                          int64_t snapshot_tok = -1) {
+        const am::test::OneTable tables(pages);
         am::StepPlan plan;
         plan.tokens = std::span(tokens).subspan(size_t(start), size_t(end - start));
         plan.seqs = {{.state_slot = slot,
                       .first_token = 0,
                       .n_tokens = end - start,
                       .start_pos = start,
-                      .kv_pages = pages,
+                      .kv_pages = tables,
                       .seq = &view,
                       .snapshot_slot = snapshot_slot,
                       .snapshot_tok = snapshot_tok}};

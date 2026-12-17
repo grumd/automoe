@@ -92,13 +92,13 @@ private:
     // shared rounds, plain steps must not let it drift. Generated text is one position per cell, so the catch-up at
     // p - 1 is at pos - 1.
     Status after_plain(int slot, int64_t p, int64_t pos, std::span<const int32_t> tokens,
-                       std::span<const int32_t> pages, int state_slot, std::span<const ModelRuntime> rts);
+                       KvPageTables pages, int state_slot, std::span<const ModelRuntime> rts);
 
     // After a verify step that committed `L` tokens from cell `C` (whose first token's position is `pos`), move the
     // residual history forward, clamp the MTP KV, and fill the MTP KV for the tokens another drafter's round
     // committed (`replay`).
     Status after_verify(int slot, int L, int64_t C, int64_t pos, std::span<const int32_t> tokens,
-                        std::span<const int32_t> drafts, bool replay, std::span<const int32_t> pages, int state_slot,
+                        std::span<const int32_t> drafts, bool replay, KvPageTables pages, int state_slot,
                         std::span<const ModelRuntime> rts);
 
     // Runs up to `k` draft steps from cell `n_done` (whose token's position is `next_pos`), appending the sampled
@@ -106,7 +106,7 @@ private:
     // probability is below p_min; p_min <= 0 never stops. Returns false and clears `out` if a step fails or the
     // chain is not ready; the caller then runs a plain step.
     bool draft(int slot, int64_t n_done, int64_t next_pos, int k, std::span<const int32_t> tokens,
-               std::span<const int32_t> pages, int state_slot, const kernels::SamplingParams& sampling,
+               KvPageTables pages, int state_slot, const kernels::SamplingParams& sampling,
                std::vector<int32_t>& out, std::span<const ModelRuntime> rts);
 
     // Warm-up only: runs the MTP block once on `plan`, using the trunk residual (or a zero h) as input.

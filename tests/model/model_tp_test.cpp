@@ -1,5 +1,6 @@
 // 2-GPU tensor-parallel forward parity against 1-GPU on the tiny synthetic qwen4exp model (GDN, QSA, PLE, MoE, LM head).
 #include "../gpu/gpu_test.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/text_view.h"
 #include "base/cpu.h"
@@ -159,10 +160,10 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     am::gpu::Stream s0 = must(am::gpu::Stream::create(0));
     am::gpu::Stream s1 = must(am::gpu::Stream::create(1));
 
-    const am::ModelRuntime rt_ref{.moe = &moe_ref, .kv = &kv_ref, .states = &st_ref};
-    const am::ModelRuntime rt0{.moe = &moe0, .kv = &kv0, .states = &st0, .tp = &comm};
+    const am::ModelRuntime rt_ref{.moe = &moe_ref, .kv = std::span(&kv_ref, 1), .states = &st_ref};
+    const am::ModelRuntime rt0{.moe = &moe0, .kv = std::span(&kv0, 1), .states = &st0, .tp = &comm};
     const am::ModelRuntime rt1{.moe = &moe1,
-                               .kv = &kv1,
+                               .kv = std::span(&kv1, 1),
                                .states = &st1,
                                .tp = &comm};
 
@@ -215,7 +216,8 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     std::vector<int32_t> prompt(70);
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t((i * 7 + 3) % am::test::kForwardTinyVocab);
-    const std::vector<int32_t> pages = {0, 1};
+    const std::vector<int32_t> page_ids = {0, 1};
+    const am::test::OneTable pages(page_ids);
     const int64_t n_vocab = q_ref.config().n_vocab;
 
     // 1. Short steps (T=1, T=8): both 1-GPU and 2-GPU run mmvq -> bit-exact parity.
@@ -385,13 +387,13 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     am::gpu::Stream s1b = must(am::gpu::Stream::create(1));
 
     const am::ModelRuntime rt0{.moe = &moe0,
-                               .kv = &kv0,
+                               .kv = std::span(&kv0, 1),
                                .states = &st0,
                                .tp = &comm_a,
                                .tp_b = &comm_b,
                                .stream_b = s0b.get()};
     const am::ModelRuntime rt1{.moe = &moe1,
-                               .kv = &kv1,
+                               .kv = std::span(&kv1, 1),
                                .states = &st1,
                                .tp = &comm_a,
                                .tp_b = &comm_b,
@@ -400,9 +402,10 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
     std::vector<int32_t> prompt(static_cast<size_t>(N));
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t((i * 11 + 5) % am::test::kForwardTinyVocab);
-    std::vector<int32_t> pages(static_cast<size_t>(max_pages));
+    std::vector<int32_t> page_ids(static_cast<size_t>(max_pages));
     for (int i = 0; i < max_pages; ++i)
-        pages[size_t(i)] = i;
+        page_ids[size_t(i)] = i;
+    const am::test::OneTable pages(page_ids);
 
     const int64_t n_vocab = q0.config().n_vocab;
     const am::SequenceView view = am::test::text_view(prompt);

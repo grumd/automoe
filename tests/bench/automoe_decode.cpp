@@ -8,6 +8,7 @@
 // Engine with the default reserves (VRAM 0, RAM 2048 MiB) and its memory plan, timing tokens as they
 // arrive on the channel.
 
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "../support/text_view.h"
 #include "base/cpu.h"
@@ -195,13 +196,15 @@ int main(int argc, char** argv) {
     std::vector<int32_t> pages;
     for (int p = 0; p < n_pages; ++p)
         pages.push_back(kv.allocate());
-    const am::ModelRuntime rt{.moe = &moe, .kv = &kv, .states = &states};
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
     states.reset(slot, stream);
     stream.sync();
 
     // One forward over tokens[start, start + n); with `sample`, the greedy pick of its last token is appended.
     const auto step = [&](int64_t start, int n, bool sample) {
         const am::SequenceView view = am::test::text_view(tokens);
+        const am::test::OneTable step_pages{
+            std::span(pages).subspan(0, size_t((start + n + kPageTokens - 1) / kPageTokens))};
         am::StepPlan plan;
         plan.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
         plan.seqs = {{
@@ -209,7 +212,7 @@ int main(int argc, char** argv) {
             .first_token = 0,
             .n_tokens = n,
             .start_pos = start,
-            .kv_pages = std::span(pages).subspan(0, size_t((start + n + kPageTokens - 1) / kPageTokens)),
+            .kv_pages = step_pages,
             .seq = &view,
         }};
         const float* logits = must(q.forward(plan, rt, stream.get()), "Qwen4::forward");

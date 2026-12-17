@@ -11,6 +11,7 @@
 #include "../gpu/gpu_test.h"
 #include "../support/dump_reader.h"
 #include "../support/gguf_writer.h"
+#include "../support/page_tables.h"
 #include "../support/ram_budget.h"
 #include "base/cpu.h"
 #include "base/time.h"
@@ -364,11 +365,12 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
         must(MoeExecutor::create(target_store, 0, kTargetMaxTokens, MoeExecutor::cache_floor_bytes(target_store)));
     KvPool target_kv = must(KvPool::create(0, target.config().kv_geometry(64), kTargetMaxTokens / 64));
     StateSlots target_states = must(StateSlots::create(0, target.config().state_layout(), 2));
-    const ModelRuntime target_rt{.moe = &target_moe, .kv = &target_kv, .states = &target_states};
+    const ModelRuntime target_rt{.moe = &target_moe, .kv = std::span(&target_kv, 1), .states = &target_states};
     const int target_slot = target_states.allocate();
     REQUIRE(target_slot >= 0);
     std::vector<int32_t> target_pages(size_t(kTargetMaxTokens / 64));
     std::iota(target_pages.begin(), target_pages.end(), 0);
+    const test::OneTable target_tables(target_pages);
 
     const char* target_prompts[] = {"short", "2k", "8k"};
     struct TargetTaps {
@@ -393,7 +395,7 @@ TEST_CASE("dflash draft forward matches the llama.cpp fixtures") {
                                       .first_token = 0,
                                       .n_tokens = int(used),
                                       .start_pos = 0,
-                                      .kv_pages = target_pages}},
+                                      .kv_pages = target_tables}},
                             .all_logits = false};
         must(target.forward(plan, target_rt, stream.get(),
                             std::string_view(prompt) == "short" ? short_dump_dir.c_str() : nullptr));

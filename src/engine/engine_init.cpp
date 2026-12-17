@@ -171,9 +171,13 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.spec_stats = m.drafts.new_stats();
     plan.dense = m.r0().model->dense_bytes();
     // 3. Validate KV geometry and explicit --max-context against model limits.
-    if (sp.kv.block_tokens > 0 && kPageTokens % sp.kv.block_tokens != 0)
-        return make_error("Engine::create: KV pages of {} tokens are not a multiple of the side-row block {}",
-                          kPageTokens, sp.kv.block_tokens);
+    if (Status st = validate_kv_layout(sp.kv, kPageTokens); !st)
+        return make_error("Engine::create: {}", st.error().message);
+    m.kv_layout = sp.kv;
+    const size_t n_kv_tables = sp.kv.size();
+    const bool windowed_kv = std::ranges::any_of(sp.kv, [](const KvGeometry& g) { return g.window > 0; });
+    // A snapshot is the recurrent state at a page boundary; window pages are not part of one yet.
+    const bool use_prefix_cache = o.prefix_cache && has_state && !windowed_kv;
     const int model_max_pages =
         int(std::min<int64_t>(sp.n_ctx_train, std::numeric_limits<int>::max() - kPageTokens) / kPageTokens);
     if (model_max_pages < 1)
@@ -216,13 +220,21 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         }
     }
 
-    const KvGeometry kvg = sp.kv;
-    const size_t full_kv_page_bytes = KvPool::page_stride_bytes(kvg);
-    const size_t side_kv_page_bytes = KvPool::side_page_stride_bytes(kvg);
-    const size_t host_kv_page_bytes = KvPool::kv_page_stride_bytes(kvg);
-    const bool tier_capable = KvPool::tier_capable(kvg);
-    if (full_kv_page_bytes == 0 || host_kv_page_bytes == 0)
+    // Bytes of one page of context across every table, and each table's page.
+    const size_t full_kv_page_bytes = size_t(kv_bytes_for(sp.kv, kPageTokens));
+    std::vector<size_t> table_page_bytes(n_kv_tables);
+    for (size_t t = 0; t < n_kv_tables; ++t)
+        table_page_bytes[t] = KvPool::page_stride_bytes(sp.kv[t]);
+    // The KV RAM tier serves a layout of one table whose layers all carry side rows: side rows stay in VRAM, K/V go to
+    // pinned host RAM.
+    const bool tier_capable = n_kv_tables == 1 && KvPool::tier_capable(sp.kv[0]);
+    const size_t side_kv_page_bytes = tier_capable ? KvPool::side_page_stride_bytes(sp.kv[0]) : 0;
+    const size_t host_kv_page_bytes = tier_capable ? KvPool::kv_page_stride_bytes(sp.kv[0]) : 0;
+    if (full_kv_page_bytes == 0)
         return make_error("Engine::create: invalid KV geometry");
+    if (o.kv_ram_offload == KvRamOffload::On && !tier_capable)
+        return make_error("--kv-ram-offload on: the KV RAM tier needs a model with one KV page table whose layers all "
+                          "carry side rows (sparse-read keys); this model has none, pass --kv-ram-offload off or auto");
     const size_t state_bytes = state_layout_bytes(sp.state);
     const size_t min_cache_floor = has_moe ? MoeExecutor::cache_floor_bytes(*m.r0().store) : 0;
     const size_t min_floor_chunks = has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, min_cache_floor, unit) : 0;
@@ -247,7 +259,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const uint64_t full_expert_vram_bytes = has_moe ? uint64_t(full_expert_chunks) * uint64_t(unit) : 0;
     const uint64_t total_expert_ram = has_moe ? uint64_t(m.r0().store->bytes()) * uint64_t(tp_size) : 0;
     const uint64_t full_kv_bytes = uint64_t(est_max_pages) * full_kv_page_bytes;
-    const uint64_t tier_slab_est = KvPool::tier_vram_bytes_for(kvg, est_max_pages, kKvTierCacheBlocks);
+    const uint64_t tier_slab_est =
+        tier_capable ? KvPool::tier_vram_bytes_for(sp.kv[0], est_max_pages, kKvTierCacheBlocks) : 0;
     const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * side_kv_page_bytes + tier_slab_est;
     const uint64_t fixed_vram_reserve = uint64_t(2) * state_bytes + (1024ull << 20);
     const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
@@ -329,13 +342,18 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     plan.cache_floor = min_cache_floor;
     const size_t floor_chunks = vram_resident_experts ? full_expert_chunks : min_floor_chunks;
     const size_t kv_page_bytes = use_kv_tier ? side_kv_page_bytes : full_kv_page_bytes;
+    // VRAM chunks of `pages` pages in every table: each pool maps whole chunks of its own.
+    const auto kv_chunks_at = [&](int pages) {
+        return use_kv_tier ? ceil_div(size_t(pages) * side_kv_page_bytes, unit)
+                           : kv_chunks_for(TablePages(n_kv_tables, pages), table_page_bytes, unit);
+    };
     const size_t tier_vram_est = use_kv_tier ? size_t(tier_slab_est) : 0;
 
     // 4. Sequence cap: the default cap, lowered until warm-up (cap states + minimal KV + cache floor + fixed decode
     // step buffers) fits the VRAM budget.
     const int warm_kv_pages =
         std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
-    const size_t warm_kv_chunks = ceil_div(size_t(warm_kv_pages) * full_kv_page_bytes, unit);
+    const size_t warm_kv_chunks = kv_chunks_for(TablePages(n_kv_tables, warm_kv_pages), table_page_bytes, unit);
     const size_t prefill_fixed = m.r0().model->prefill_fixed_bytes(m.prefill_max_tokens);
     const size_t verify_scratch_bytes = (m.verify_max_w > 1 && has_state) ? size_t(m.verify_max_w) * state_bytes : 0;
     // Free VRAM kept for the per-request image embedding buffers: each admitted sequence may hold the largest image's
@@ -372,7 +390,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     plan.max_seqs = cap;
     const int decode_max_tok = std::max(cap, m.verify_max_w);
     // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
-    const int seq_slots = has_state ? (o.prefix_cache ? 2 : 1) : 0;
+    const int seq_slots = has_state ? (use_prefix_cache ? 2 : 1) : 0;
     const size_t moe_scratch = has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, max_cache_req) : 0;
     if (moe_scratch == SIZE_MAX)
         return make_error("Engine::create: failed to size MoeExecutor");
@@ -555,8 +573,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             AM_CHECK(
                 rk.model->reserve_elastic(*rk.chunk_pool, m.decode_limits(cap, est_max_context),
                                           m.prefill_limits(std::max(warm_prefill, decode_max_tok), est_max_context)));
-            AM_TRY(KvPool temp_kv, KvPool::create(*rk.chunk_pool, kvg, est_max_pages, warm_kv_pages));
-            rk.kv.emplace(std::move(temp_kv));
+            for (const KvGeometry& g : sp.kv) {
+                AM_TRY(KvPool temp_kv, KvPool::create(*rk.chunk_pool, g, est_max_pages, warm_kv_pages));
+                rk.kv.push_back(std::move(temp_kv));
+            }
             if (has_state) {
                 AM_TRY(StateSlots temp_st, StateSlots::create(*rk.chunk_pool, sp.state, cap, cap));
                 rk.states.emplace(std::move(temp_st));
@@ -592,7 +612,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             rk.model->release_elastic();
             rk.moe.reset();
             rk.states.reset();
-            rk.kv.reset();
+            rk.kv.clear();
             rk.chunk_pool.reset();
         }
     }
@@ -627,14 +647,14 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                                      ? 0
                                      : max_pf_model_chunks + max_pf_moe_chunks;
     const size_t max_useful_chunks =
-        ceil_div(size_t(est_max_pages) * kv_page_bytes, unit) +
+        kv_chunks_at(est_max_pages) +
         (has_state ? ceil_div(size_t(cap * seq_slots) * state_bytes, unit) : 0) +
         (has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, max_cache_req, unit) : 0) + max_pf_chunks;
     size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
     if (o.max_pool_bytes > 0)
         pool_chunks = std::min(pool_chunks, size_t(o.max_pool_bytes / unit));
     const size_t one_state_chunks = has_state ? ceil_div(size_t(seq_slots) * state_bytes, unit) : 0;
-    const size_t min_kv_chunks = ceil_div(kv_page_bytes, unit);
+    const size_t min_kv_chunks = kv_chunks_at(1);
     const size_t min_pool_chunks = floor_chunks + one_state_chunks + min_kv_chunks;
     if (pool_chunks < min_pool_chunks)
         return make_error("too little memory for the minimum configuration: the elastic pool needs at least {:.0f} MiB "
@@ -682,12 +702,15 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         pool_chunks > floor_chunks + one_state_chunks + pf_reserve_chunks
             ? pool_chunks - floor_chunks - one_state_chunks - pf_reserve_chunks
             : (pool_chunks > floor_chunks + one_state_chunks ? pool_chunks - floor_chunks - one_state_chunks : 0);
-    const int max_kv_pages_by_vram = int(std::min<uint64_t>(
-        (uint64_t(avail_kv_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes), uint64_t(model_max_pages)));
+    // Each table beyond the first may leave a partly used chunk.
+    const size_t kv_round_chunks = std::min(avail_kv_chunks, n_kv_tables - 1);
+    const int max_kv_pages_by_vram =
+        int(std::min<uint64_t>((uint64_t(avail_kv_chunks - kv_round_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes),
+                               uint64_t(model_max_pages)));
     int max_pages = 0;
     if (o.max_context > 0) {
         const int req_pages = o.max_context / kPageTokens;
-        const size_t req_kv_chunks = ceil_div(size_t(req_pages) * kv_page_bytes, unit);
+        const size_t req_kv_chunks = kv_chunks_at(req_pages);
         if (floor_chunks + one_state_chunks + req_kv_chunks > pool_chunks)
             return make_error("--max-context {} ({} pages, {:.2f} GiB KV) does not fit in the {:.2f} GiB elastic "
                               "VRAM pool alongside the {:.2f} GiB expert cache floor and {} state slots (max fitting "
@@ -733,7 +756,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const int max_slots =
         !has_state
             ? 0
-            : (o.prefix_cache
+            : (use_prefix_cache
                    ? std::max(cap * seq_slots, int(std::min<size_t>(pool_chunks * unit / state_bytes, 1 << 20)))
                    : cap);
     for (Rank& rk : m.ranks) {
@@ -741,13 +764,15 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             *rk.chunk_pool, m.decode_limits(cap, plan.max_context),
             m.prefill_limits(std::max(m.prefill_max_tokens, decode_max_tok), plan.max_context)));
         if (use_kv_tier) {
-            AM_TRY(KvPool kv,
-                   KvPool::create_tiered(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages, kKvTierCacheBlocks));
+            AM_TRY(KvPool kv, KvPool::create_tiered(*rk.chunk_pool, sp.kv[0], max_pages, m.initial_kv_pages,
+                                                    kKvTierCacheBlocks));
             plan.ram_pinned += kv.tier_host_bytes();
-            rk.kv.emplace(std::move(kv));
+            rk.kv.push_back(std::move(kv));
         } else {
-            AM_TRY(KvPool kv, KvPool::create(*rk.chunk_pool, kvg, max_pages, m.initial_kv_pages));
-            rk.kv.emplace(std::move(kv));
+            for (const KvGeometry& g : sp.kv) {
+                AM_TRY(KvPool kv, KvPool::create(*rk.chunk_pool, g, max_pages, m.initial_kv_pages));
+                rk.kv.push_back(std::move(kv));
+            }
         }
         if (has_state) {
             AM_TRY(StateSlots states, StateSlots::create(*rk.chunk_pool, sp.state, max_slots, /*initial_slots=*/1));
@@ -758,19 +783,20 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         m.tp->set_rank0_logits(m.r0().model->logits_ptr());
     if (m.tp_b)
         m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
-    if (o.prefix_cache) {
+    if (use_prefix_cache) {
         AM_TRY(const uint64_t available, available_ram_bytes());
         const uint64_t ram_left_for_tier =
             std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
         plan.ram_tier =
             o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
-        const size_t page_bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : full_kv_page_bytes;
+        // The cache holds table 0's pages: a layout with a prefix cache has one table.
+        const size_t page_bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : table_page_bytes[0];
         const size_t st_b = has_state ? m.r0().states->bytes_per_slot() : 0;
         const size_t block = std::max<size_t>(1, ceil_div(st_b, page_bytes)) * page_bytes;
         const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
         for (Rank& rk : m.ranks) {
             rk.host_tier.emplace(per_rank_ram, block);
-            rk.kv->attach_host(*rk.host_tier);
+            rk.kv[0].attach_host(*rk.host_tier);
             if (rk.states)
                 rk.states->attach_host(*rk.host_tier);
         }
@@ -950,11 +976,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const double capture_ms = capture.elapsed_ms();
 
     // 10. Finalize and log the memory plan (per GPU when TP=2).
-    plan.kv = m.r0().kv->mapped_bytes();
+    plan.kv = m.mapped_kv_bytes();
     plan.states = has_state ? m.r0().states->mapped_bytes() : 0;
     const size_t p2p_bytes = (m.tp ? m.tp->device_bytes() : 0) + (m.tp_b ? m.tp_b->device_bytes() : 0);
     plan.workspace = m.r0().model->fixed_step_bytes() + (has_moe ? m.r0().moe->scratch_bytes() : 0) +
-                     m.sampler_dev->bytes() + p2p_bytes + verify_scratch_bytes + m.r0().kv->tier_vram_bytes();
+                     m.sampler_dev->bytes() + p2p_bytes + verify_scratch_bytes + m.r0().kv[0].tier_vram_bytes();
     plan.cache = has_moe ? m.r0().moe->cache_bytes() : 0;
     plan.cache_mapped = has_moe ? m.r0().moe->mapped_cache_bytes() : 0;
     const int64_t used_final = used();
@@ -983,7 +1009,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
              "mapped ({}/{} tokens, {}), states {:.2f} GiB ({} slots), expert cache {:.2f} GiB logical / {:.2f} GiB "
              "mapped ({}, floor {:.2f} GiB), {} chunks free",
              gib(int64_t(plan.elastic_pool)), m.r0().chunk_pool->total_chunks(), unit >> 20, warm_ms,
-             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, kv_type_name(sp.kv.kv_type),
+             gib(int64_t(plan.kv)), plan.initial_kv_tokens, plan.max_context, kv_type_name(sp.kv[0].kv_type),
              gib(int64_t(plan.states)), max_slots, gib(int64_t(plan.cache)), gib(int64_t(plan.cache_mapped)),
              o.cache_bytes > 0 ? "capped by --debug cache-mib" : "all remaining chunks", gib(int64_t(plan.cache_floor)),
              m.r0().chunk_pool->free_chunks());
@@ -998,8 +1024,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                  o.prefix_cache_ram_bytes ? std::format("{:.2f} GiB", gib(int64_t(*o.prefix_cache_ram_bytes)))
                                           : std::string("auto"),
                  gib(int64_t(plan.ram_budget)), mib(int64_t(m.r0().host_tier->block_bytes())));
-    } else {
+    } else if (!o.prefix_cache) {
         log_info("prefix cache: off (--debug prefix-cache=off)");
+    } else {
+        log_info("prefix cache: off ({})", !has_state ? "no recurrent state to snapshot"
+                                                      : "a sliding-window KV table: window pages are not snapshotted");
     }
     if (m.verify_max_w > 1) {
         log_info("speculative decoding: {}, W={}, scratch {:.0f} MiB/GPU", m.drafts.config_text(), m.verify_max_w,
@@ -1011,8 +1040,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         log_info(
             "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
             o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
-            gib(int64_t(m.r0().kv->tier_host_bytes())), mib(int64_t(m.r0().kv->tier_vram_bytes())), kKvTierCacheBlocks,
-            sp.kv.block_tokens);
+            gib(int64_t(m.r0().kv[0].tier_host_bytes())), mib(int64_t(m.r0().kv[0].tier_vram_bytes())),
+            kKvTierCacheBlocks, sp.kv[0].block_tokens);
     } else {
         log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
     }

@@ -46,7 +46,7 @@ automoe_module(model_qwen4 SOURCES
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
-    engine/draft_arbiter.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
+    engine/draft_arbiter.cpp engine/kv_pages.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
     engine/spec_controller.cpp
     engine/spec_stats.cpp engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model)

@@ -100,7 +100,13 @@ Status MtpDraft::warm_up(WarmPhase phase, const WarmInputs& in, std::span<const 
     const int n = prefill ? std::min(in.max_tokens, 32) : 1;
     StepPlan mp;
     mp.tokens = in.tokens.first(size_t(n));
-    mp.seqs = {{.state_slot = 0, .first_token = 0, .n_tokens = n, .start_pos = 0, .kv_pages = in.kv_pages.first(1)}};
+    // Qwen4's one page table, its first page: the warm step is at most one page long.
+    const std::span<const int32_t> first_page = in.kv_pages[0].first(1);
+    mp.seqs = {{.state_slot = 0,
+                .first_token = 0,
+                .n_tokens = n,
+                .start_pos = 0,
+                .kv_pages = KvPageTables(&first_page, 1)}};
     return warm(mp, /*zero_h=*/!prefill, /*need_logits=*/!prefill, /*write_draft_h=*/!prefill, rts);
 }
 
@@ -144,7 +150,7 @@ Proposal MtpDraft::propose(const DraftQuery& query, const DraftStaging& staging)
     const int k = std::min(max_drafts_, query.max_k);
     if (k < 1)
         return {};
-    const std::span<const int32_t> pages = query.map_cells(query.n_done + k + 1);
+    const KvPageTables pages = query.map_cells(query.n_done + k + 1);
     if (pages.empty())
         return {};
     if (!draft(query.seq, query.n_done, query.next_pos, k, query.tokens, pages, query.state_slot, query.sampling,
@@ -175,7 +181,7 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
         return make_error("MtpDraft::run_step: {} h inputs for {} ranks", h_in.size(), ranks_.size());
     const bool need_moe = !ranks_[0].rank.model->spec().moe_layers.empty();
     for (const ModelRuntime& rt : rts)
-        if ((need_moe && rt.moe == nullptr) || rt.kv == nullptr || rt.states == nullptr)
+        if ((need_moe && rt.moe == nullptr) || rt.kv.empty() || rt.states == nullptr)
             return make_error("MtpDraft::run_step: a runtime has no kv, states or (for MoE) moe");
     if (sample != nullptr && (sample->params == nullptr || sample->cand_ids == nullptr || sample->cand_q == nullptr))
         return make_error("MtpDraft::run_step: a sample target is missing params or candidate buffers");
@@ -331,7 +337,7 @@ void MtpDraft::after_decode(int slot, std::span<const ModelRuntime> rts) {
 }
 
 Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const int32_t> tokens,
-                             std::span<const int32_t> pages, int state_slot, std::span<const ModelRuntime> rts) {
+                             KvPageTables pages, int state_slot, std::span<const ModelRuntime> rts) {
     if (!valid(slot) || !valid_rts(rts))
         return make_error("MtpDraft::after_plain: slot {} or {} runtimes for {} ranks", slot, rts.size(),
                           ranks_.size());
@@ -389,8 +395,8 @@ Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const i
 }
 
 Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span<const int32_t> tokens,
-                              std::span<const int32_t> drafts, bool replay, std::span<const int32_t> pages,
-                              int state_slot, std::span<const ModelRuntime> rts) {
+                              std::span<const int32_t> drafts, bool replay, KvPageTables pages, int state_slot,
+                              std::span<const ModelRuntime> rts) {
     if (!valid(slot) || !valid_rts(rts))
         return make_error("MtpDraft::after_verify: slot {} or {} runtimes for {} ranks", slot, rts.size(),
                           ranks_.size());
@@ -466,7 +472,7 @@ Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span
 }
 
 bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::span<const int32_t> tokens,
-                     std::span<const int32_t> pages, int state_slot, const kernels::SamplingParams& sampling,
+                     KvPageTables pages, int state_slot, const kernels::SamplingParams& sampling,
                      std::vector<int32_t>& out, std::span<const ModelRuntime> rts) {
     out.clear();
     const float p_min = p_min_;

@@ -333,15 +333,28 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
 // A warm-up prefill chunk at position 0 (mapping and releasing elastic prefill buffers), then a decode step of every
 // sequence count at the deepest positions with greedy and stochastic rows, through the decode graphs when they are on.
-// Uses mapped pages modulo kv->n_pages() so warm-up exercises the full max_context indexer path without mapping the
+// Uses mapped pages modulo each table's n_pages() so warm-up exercises the full max_context path without mapping the
 // entire KV VA.
 Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream) {
     const int n_seqs = plan.max_seqs;
-    const int mapped_pages = r0().kv->n_pages();
-    const int total_pages = (max_context + kPageTokens - 1) / kPageTokens;
-    std::vector<int32_t> pages(static_cast<size_t>(total_pages));
-    for (int i = 0; i < total_pages; ++i)
-        pages[size_t(i)] = i % mapped_pages;
+    const size_t n_tables = r0().kv.size();
+    int mapped_pages = r0().kv[0].n_pages();
+    std::vector<std::vector<int32_t>> tables(n_tables);
+    for (size_t t = 0; t < n_tables; ++t) {
+        const int mapped = r0().kv[t].n_pages();
+        mapped_pages = std::min(mapped_pages, mapped);
+        tables[t].resize(size_t(table_pages_for(kv_layout, t, max_context)));
+        for (size_t i = 0; i < tables[t].size(); ++i)
+            tables[t][i] = int32_t(int(i) % mapped);
+    }
+    // Every table's whole warm-up table, and its first `cells` cells' worth.
+    std::vector<std::span<const int32_t>> pages(tables.begin(), tables.end());
+    std::vector<std::span<const int32_t>> head(n_tables);
+    const auto first_cells = [&](int64_t cells) {
+        for (size_t t = 0; t < n_tables; ++t)
+            head[t] = std::span<const int32_t>(tables[t]).first(size_t(table_pages_for(kv_layout, t, cells)));
+        return KvPageTables(head);
+    };
     for (int slot = 0; slot < n_seqs; ++slot)
         reset_state_slot(slot);
 
@@ -362,12 +375,12 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                .first_token = 0,
                .n_tokens = n,
                .start_pos = 0,
-               .kv_pages = std::span(pages).first(size_t((n + kPageTokens - 1) / kPageTokens)),
+               .kv_pages = first_cells(n),
                .seq = nullptr}};
     if (auto r = run_step(p, std::span(sampling).first(1), /*decode=*/false, max_context, /*served=*/false); !r)
         return r.error();
     // The drafters warm their own kernels while the prefill workspace is mapped.
-    AM_CHECK(drafts.warm_up(WarmPhase::Prefill, {.tokens = tokens, .max_tokens = n, .kv_pages = pages},
+    AM_CHECK(drafts.warm_up(WarmPhase::Prefill, {.tokens = tokens, .max_tokens = n, .kv_pages = KvPageTables(pages)},
                             draft_runtimes()));
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
@@ -388,14 +401,14 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                               .first_token = i,
                               .n_tokens = 1,
                               .start_pos = max_context - 1 - i,
-                              .kv_pages = pages,
+                              .kv_pages = KvPageTables(pages),
                               .seq = nullptr});
         if (auto r = run_step(p, std::span(sampling).first(size_t(batch)), /*decode=*/true, max_context,
                               /*served=*/false);
             !r)
             return r.error();
     }
-    AM_CHECK(drafts.warm_up(WarmPhase::Decode, {.tokens = tokens, .max_tokens = 1, .kv_pages = pages},
+    AM_CHECK(drafts.warm_up(WarmPhase::Decode, {.tokens = tokens, .max_tokens = 1, .kv_pages = KvPageTables(pages)},
                             draft_runtimes()));
     if (verify_max_w > 1) {
         // Warm speculative_accept + StateSlots::commit local memory so served requests allocate 0 bytes.
@@ -408,7 +421,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                     .first_token = 0,
                     .n_tokens = W,
                     .start_pos = 0,
-                    .kv_pages = std::span(pages).first(1),
+                    .kv_pages = first_cells(1),
                     .seq = nullptr}};
         params_host[0] = sampling[0];
         const DraftStaging staging = draft_staging();
@@ -493,7 +506,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
                        .start_pos = s.next_pos,
                        .start_tok = start,
                        .positions = positions,
-                       .kv_pages = s.pages,
+                       .kv_pages = s.pages.spans(),
                        .seq = &step_views[0],
                        .snapshot_slot = hook ? s.tip_slot : -1,
                        .snapshot_tok = hook ? s.tip : -1,
@@ -547,7 +560,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
                            .pos = start_pos,
                            .n_tokens = n,
                            .tokens = s.tokens,
-                           .kv_pages = s.pages,
+                           .kv_pages = s.pages.spans(),
                            .plan = &step_plan,
                            .rts = rts});
     }
@@ -610,7 +623,7 @@ void Engine::Impl::decode_step() {
              .start_pos = s.next_pos,
              .start_tok = s.n_done,
              .positions = table ? std::span<const int32_t>(positions).subspan(4 * i, 4) : std::span<const int32_t>{},
-             .kv_pages = s.pages,
+             .kv_pages = s.pages.spans(),
              .seq = &step_views[i]});
     }
     step_plan.tokens = step_tokens;
@@ -637,7 +650,7 @@ void Engine::Impl::decode_step() {
                            .row = int(i),
                            .batch_rows = int(batch.size()),
                            .tokens = s.tokens,
-                           .kv_pages = s.pages,
+                           .kv_pages = s.pages.spans(),
                            .rts = rts});
     }
     for (size_t i = 0; i < batch.size(); ++i) {
@@ -666,6 +679,7 @@ void Engine::Impl::step() {
         last_was_prefill = false;
     }
     std::erase_if(running, [](const Sequence& s) { return s.done; });
+    check_kv_accounting();
 }
 
 

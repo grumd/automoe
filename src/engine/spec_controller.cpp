@@ -49,7 +49,7 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
                        .start_pos = s.next_pos,
                        .start_tok = s.n_done,
                        .positions = positions,
-                       .kv_pages = s.pages,
+                       .kv_pages = s.pages.spans(),
                        .seq = &step_views[0]}};
 
     await_step_io();
@@ -154,8 +154,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .sampling = sampling_of(s),
                            .rts = rts,
                            .map_cells = [&](int64_t end) {
-                               return grow_pages(s, end) ? std::span<const int32_t>(s.pages)
-                                                         : std::span<const int32_t>{};
+                               return grow_pages(s, end) ? s.pages.spans() : KvPageTables{};
                            }};
     const DraftArbiter::Round round = drafts.propose(query, staging, s.spec_stats);
 
@@ -173,7 +172,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .n_tokens = 1,
                            .start_pos = s.next_pos,
                            .start_tok = s.n_done,
-                           .kv_pages = s.pages,
+                           .kv_pages = s.pages.spans(),
                            .seq = &step_views[0]}};
         auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
         if (!ids) {
@@ -188,7 +187,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
                            .pos = s.next_pos,
                            .n_tokens = 1,
                            .tokens = s.tokens,
-                           .kv_pages = s.pages,
+                           .kv_pages = s.pages.spans(),
                            .rts = rts});
         note_decode(s, 1, round.clock.elapsed_ms());
         ++s.n_done;
@@ -231,13 +230,9 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     s.n_done += L;
     s.next_pos = s.pos4_of_cell(s.n_done)[0];
     // Roll back any excess tail KV pages allocated for rejected draft positions.
-    const int keep_pages = pages_for(s.n_done);
-    while (int(s.pages.size()) > keep_pages) {
-        release_kv_page(s.pages.back());
-        s.pages.pop_back();
-    }
+    s.pages.trim(kv_layout, s.n_done, [&](size_t t, int32_t page) { release_kv_page(t, page); });
     step.kind = TargetStep::Kind::Verify;
-    step.kv_pages = s.pages;
+    step.kv_pages = s.pages.spans();
     drafts.after_step(step);
     note_decode(s, L, drafts.end_round(round, W, L, verify_ms, s.spec_stats));
 

@@ -197,7 +197,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         mixer_peer = mix_peer;
     } else {
         const QsaWeights& qw = lw.qsa;
-        const int64_t page_tokens = rt.kv->geometry().page_tokens;
+        KvPool& kv = rt.kv[0]; // Qwen4's one page table
+        const int64_t page_tokens = kv.geometry().page_tokens;
         const int64_t n_sel_max = int64_t(c.index_top_k) + c.index_compress_ratio - 1;
         const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
 
@@ -231,64 +232,64 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         rope(b.qsa_idx_q, c.index_n_head, c.index_head_dim);
 
         // Append KV + raw indexer keys, pool newly completed blocks, select top-k blocks, attend sparsely
-        const KvType kv_type = rt.kv->geometry().kv_type;
-        const int active_pages = rt.kv->is_tiered() ? rt.kv->active_page_limit() : 0;
-        const bool tier_stage_prefill = rt.kv->is_tiered() && T > kKvTierStageMinTokens &&
-                                        active_pages <= rt.kv->tier_stage_capacity_pages(tier_stage_slots);
+        const KvType kv_type = kv.geometry().kv_type;
+        const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
+        const bool tier_stage_prefill = kv.is_tiered() && T > kKvTierStageMinTokens &&
+                                        active_pages <= kv.tier_stage_capacity_pages(tier_stage_slots);
         const int32_t* tier_b2s =
-            (rt.kv->is_tiered() && !tier_stage_prefill) ? rt.kv->tier_block_to_slot(qsa_idx) : nullptr;
-        void* tier_k = tier_b2s != nullptr ? rt.kv->tier_k_vram(qsa_idx) : nullptr;
-        void* tier_v = tier_b2s != nullptr ? rt.kv->tier_v_vram(qsa_idx) : nullptr;
+            (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(qsa_idx) : nullptr;
+        void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(qsa_idx) : nullptr;
+        void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(qsa_idx) : nullptr;
         kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_cells, seq_ids_arg, meta.d_page_table,
-                               meta.page_table_stride, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride_bytes(),
-                               rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), rt.kv->side_raw_base(qsa_idx),
-                               rt.kv->side_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
+                               meta.page_table_stride, kv.k_base(qsa_idx), kv.k_page_stride_bytes(),
+                               kv.v_base(qsa_idx), kv.v_page_stride_bytes(), kv.side_raw_base(qsa_idx),
+                               kv.side_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
                                stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio, kv_type);
-        kernels::qsa_pool_keys(rt.kv->side_raw_base(qsa_idx), rt.kv->side_raw_page_stride(), qw.index_k_norm.f32(),
+        kernels::qsa_pool_keys(kv.side_raw_base(qsa_idx), kv.side_raw_page_stride(), qw.index_k_norm.f32(),
                                c.rms_eps, c.rope_dims, c.rope_base, meta.d_cells, seq_ids_arg, meta.d_page_table,
-                               meta.page_table_stride, rt.kv->side_pool_base(qsa_idx), rt.kv->side_pool_page_stride(), T,
+                               meta.page_table_stride, kv.side_pool_base(qsa_idx), kv.side_pool_page_stride(), T,
                                page_tokens, c.index_head_dim, c.index_compress_ratio,
                                meta.mrope ? meta.d_pool_pos[0] : nullptr, meta.mrope ? T : 0,
                                meta.mrope ? c.rope_sections.data() : nullptr, stream);
-        kernels::qsa_indexer_select(b.qsa_idx_q, rt.kv->side_pool_base(qsa_idx), rt.kv->side_pool_page_stride(),
+        kernels::qsa_indexer_select(b.qsa_idx_q, kv.side_pool_base(qsa_idx), kv.side_pool_page_stride(),
                                     meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                     b.qsa_sel_pos, b.qsa_sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);
-        if (rt.kv->is_tiered()) {
+        if (kv.is_tiered()) {
             if (tier_stage_prefill) {
                 if (qsa_idx == 0 && tier_stage_slot == 0)
-                    rt.kv->tier_reset_cache(stream);
-                rt.kv->tier_stage_layer(qsa_idx, active_pages, stream, tier_stage_slot, tier_stage_slots);
-                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->tier_stage_k(tier_stage_slot, tier_stage_slots),
-                                           rt.kv->tier_stage_page_stride_bytes(),
-                                           rt.kv->tier_stage_v(tier_stage_slot, tier_stage_slots),
-                                           rt.kv->tier_stage_page_stride_bytes(), b.qsa_sel_pos, b.qsa_sel_cnt,
+                    kv.tier_reset_cache(stream);
+                kv.tier_stage_layer(qsa_idx, active_pages, stream, tier_stage_slot, tier_stage_slots);
+                kernels::qsa_attend_sparse(b.qsa_q, 0, 0, kv.tier_stage_k(tier_stage_slot, tier_stage_slots),
+                                           kv.tier_stage_page_stride_bytes(),
+                                           kv.tier_stage_v(tier_stage_slot, tier_stage_slots),
+                                           kv.tier_stage_page_stride_bytes(), b.qsa_sel_pos, b.qsa_sel_cnt,
                                            seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.qsa_attn_out, T,
                                            n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream,
                                            kernels::AttendPath::auto_select, kv_type);
             } else {
-                const int64_t cache_tokens = int64_t(rt.kv->tier_cache_blocks()) * c.index_compress_ratio;
+                const int64_t cache_tokens = int64_t(kv.tier_cache_blocks()) * c.index_compress_ratio;
                 const int64_t blocks_per_tok =
                     std::max<int64_t>(1, (n_sel_max + c.index_compress_ratio - 1) / c.index_compress_ratio);
                 const int64_t step_cap = std::max<int64_t>(
                     1, std::min<int64_t>(kKvTierCachedStepMaxTokens,
-                                         int64_t(rt.kv->tier_cache_blocks()) / blocks_per_tok));
+                                         int64_t(kv.tier_cache_blocks()) / blocks_per_tok));
                 for (int64_t t0 = 0; t0 < T; t0 += step_cap) {
                     const int64_t nt = std::min(step_cap, T - t0);
                     const int32_t* sub_seq = seq_ids_arg != nullptr ? seq_ids_arg + t0 : nullptr;
                     int32_t* sub_sel = b.qsa_sel_pos + t0 * n_sel_max;
-                    rt.kv->tier_resolve(qsa_idx, sub_sel, sub_seq, meta.d_page_table, meta.page_table_stride, sub_sel,
+                    kv.tier_resolve(qsa_idx, sub_sel, sub_seq, meta.d_page_table, meta.page_table_stride, sub_sel,
                                         nt, n_sel_max, stream);
-                    kernels::qsa_attend_sparse(b.qsa_q + t0 * q_dim, 0, 0, rt.kv->tier_k_vram(qsa_idx), 0,
-                                               rt.kv->tier_v_vram(qsa_idx), 0, sub_sel, b.qsa_sel_cnt + t0, nullptr,
-                                               rt.kv->tier_zero_page(), 1, b.qsa_attn_out + t0 * q_dim, nt, n_sel_max,
+                    kernels::qsa_attend_sparse(b.qsa_q + t0 * q_dim, 0, 0, kv.tier_k_vram(qsa_idx), 0,
+                                               kv.tier_v_vram(qsa_idx), 0, sub_sel, b.qsa_sel_cnt + t0, nullptr,
+                                               kv.tier_zero_page(), 1, b.qsa_attn_out + t0 * q_dim, nt, n_sel_max,
                                                cache_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream,
                                                kernels::AttendPath::auto_select, kv_type);
                 }
             }
         } else {
-            kernels::qsa_attend_sparse(b.qsa_q, 0, 0, rt.kv->k_base(qsa_idx), rt.kv->k_page_stride_bytes(),
-                                       rt.kv->v_base(qsa_idx), rt.kv->v_page_stride_bytes(), b.qsa_sel_pos,
+            kernels::qsa_attend_sparse(b.qsa_q, 0, 0, kv.k_base(qsa_idx), kv.k_page_stride_bytes(),
+                                       kv.v_base(qsa_idx), kv.v_page_stride_bytes(), b.qsa_sel_pos,
                                        b.qsa_sel_cnt, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                        b.qsa_attn_out, T, n_sel_max, page_tokens, c.n_head, c.n_head_kv, c.head_dim,
                                        0.0f, ws, stream, kernels::AttendPath::auto_select, kv_type);

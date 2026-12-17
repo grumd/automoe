@@ -1,0 +1,129 @@
+#include "engine/kv_pages.h"
+
+#include <algorithm>
+#include <format>
+#include <set>
+#include <utility>
+
+namespace am::engine_detail {
+
+Status validate_kv_layout(const KvLayout& layout, int page_tokens) {
+    if (layout.empty())
+        return make_error("KV layout has no page table");
+    int full_tables = 0;
+    std::set<int> windows;
+    for (size_t t = 0; t < layout.size(); ++t) {
+        const KvGeometry& g = layout[t];
+        if (g.page_tokens != page_tokens)
+            return make_error("KV table {} holds pages of {} tokens, the engine uses {}", t, g.page_tokens,
+                              page_tokens);
+        if (g.block_tokens > 0 && page_tokens % g.block_tokens != 0)
+            return make_error("KV pages of {} tokens are not a multiple of table {}'s side-row block {}", page_tokens,
+                              t, g.block_tokens);
+        if (g.window < 0)
+            return make_error("KV table {} has a negative window ({})", t, g.window);
+        if (g.window == 0)
+            ++full_tables;
+        else if (!windows.insert(g.window).second)
+            return make_error("KV tables share the window {}: layers with one window share one table", g.window);
+        if (KvPool::page_stride_bytes(g) == 0)
+            return make_error("KV table {} has an invalid geometry", t);
+    }
+    if (full_tables > 1)
+        return make_error("KV layout has {} tables without a window: those layers share one table", full_tables);
+    return {};
+}
+
+int table_pages_for(const KvLayout& layout, size_t t, int64_t cells) {
+    const int64_t p = layout[t].page_tokens;
+    return int((std::max<int64_t>(cells, 0) + p - 1) / p);
+}
+
+uint64_t kv_bytes_for(const KvLayout& layout, int64_t cells) {
+    uint64_t bytes = 0;
+    for (size_t t = 0; t < layout.size(); ++t)
+        bytes += uint64_t(table_pages_for(layout, t, cells)) * uint64_t(KvPool::page_stride_bytes(layout[t]));
+    return bytes;
+}
+
+void SeqPages::reset(size_t n_tables) {
+    tables_.assign(n_tables, {});
+    views_.clear();
+}
+
+void SeqPages::assign_cached(std::vector<int32_t> pages) {
+    tables_[0] = std::move(pages);
+}
+
+KvPageTables SeqPages::spans() const {
+    views_.resize(tables_.size());
+    for (size_t t = 0; t < tables_.size(); ++t)
+        views_[t] = tables_[t];
+    return views_;
+}
+
+bool SeqPages::missing(const KvLayout& layout, int64_t cells, TablePages& out) const {
+    out.assign(tables_.size(), 0);
+    bool any = false;
+    for (size_t t = 0; t < tables_.size(); ++t) {
+        out[t] = std::max(0, table_pages_for(layout, t, cells) - int(tables_[t].size()));
+        any = any || out[t] > 0;
+    }
+    return any;
+}
+
+bool kv_growth_targets(std::span<const KvTableUse> use, std::span<const int> extra, int step_pages, TablePages& need,
+                       TablePages& stepped) {
+    need.assign(use.size(), 0);
+    stepped.assign(use.size(), 0);
+    bool ok = true;
+    for (size_t t = 0; t < use.size(); ++t) {
+        const KvTableUse& u = use[t];
+        need[t] = std::max(u.n_pages, u.used + extra[t]);
+        stepped[t] = need[t] == u.n_pages ? need[t]
+                                          : std::min(u.max, (need[t] + step_pages) / step_pages * step_pages);
+        ok = ok && need[t] <= u.max;
+    }
+    return ok;
+}
+
+size_t kv_chunks_for(std::span<const int> pages, std::span<const size_t> page_bytes, size_t chunk_bytes) {
+    size_t chunks = 0;
+    for (size_t t = 0; t < pages.size(); ++t) {
+        const size_t bytes = size_t(pages[t]) * page_bytes[t];
+        chunks += bytes == 0 ? 0 : (bytes - 1) / chunk_bytes + 1;
+    }
+    return chunks;
+}
+
+std::string kv_accounting_error(const KvLayout& layout, std::span<const int> used_pages, int cache_vram_pages,
+                                std::span<const SeqHold> seqs) {
+    TablePages held(layout.size(), 0);
+    held[0] = cache_vram_pages;
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        const SeqHold& h = seqs[i];
+        if (h.pages->n_tables() == 0)
+            continue; // finished: holds nothing
+        if (h.pages->n_tables() != layout.size())
+            return std::format("sequence {} has {} page tables, the layout {}", i, h.pages->n_tables(), layout.size());
+        if (h.cached_pages < 0 || size_t(h.cached_pages) > h.pages->size(0))
+            return std::format("sequence {} has {} cached pages but {} in table 0", i, h.cached_pages,
+                               h.pages->size(0));
+        for (size_t t = 0; t < layout.size(); ++t) {
+            if (h.pages->size(t) != h.pages->size(0))
+                return std::format("sequence {}: table {} has {} pages, table 0 {}", i, t, h.pages->size(t),
+                                   h.pages->size(0));
+            if (int(h.pages->size(t)) < table_pages_for(layout, t, h.n_done))
+                return std::format("sequence {}: table {} has {} pages for {} written cells", i, t, h.pages->size(t),
+                                   h.n_done);
+            held[t] += int(h.pages->size(t)) - (t == 0 ? h.cached_pages : 0);
+        }
+    }
+    for (size_t t = 0; t < layout.size(); ++t)
+        if (used_pages[t] != held[t])
+            return std::format("table {}: {} pages allocated, {} held (sequences{})", t, used_pages[t], held[t],
+                               t == 0 ? std::format(" and {} prefix-cache pages", cache_vram_pages) : "");
+    return {};
+}
+
+} // namespace am::engine_detail

@@ -231,7 +231,7 @@ void Engine::Impl::return_prefill_workspace() {
 
     if (has_moe()) {
         const size_t chunk = r0().chunk_pool->chunk_bytes();
-        const size_t kv_chunks = r0().kv->mapped_bytes() / chunk;
+        const size_t kv_chunks = mapped_kv_bytes() / chunk;
         const size_t st_chunks = has_state() ? r0().states->mapped_bytes() / chunk : 0;
         const size_t avail_cache_chunks = r0().chunk_pool->total_chunks() - kv_chunks - st_chunks;
         const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
@@ -252,10 +252,10 @@ void Engine::Impl::record_snapshot() {
         if (rk.host_tier)
             total_ram_pinned += rk.host_tier->pinned_bytes();
     const ElasticSnapshot s{
-        .kv_pages = r0().kv->n_pages(),
+        .kv_pages = r0().kv[0].n_pages(),
         .state_slots = has_state() ? r0().states->n_slots() : 0,
         .cache_bytes = has_moe() ? r0().moe->cache_bytes() : 0,
-        .mapped_kv_bytes = r0().kv->mapped_bytes(),
+        .mapped_kv_bytes = mapped_kv_bytes(),
         .mapped_state_bytes = has_state() ? r0().states->mapped_bytes() : 0,
         .mapped_cache_bytes = has_moe() ? r0().moe->mapped_cache_bytes() : 0,
         .mapped_prefill_bytes = r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0),
@@ -295,18 +295,31 @@ void Engine::Impl::record_snapshot() {
     snapshot = s;
 }
 
-// Grows KV and/or StateSlots to at least (needed_pages, needed_slots), shrinking MoeExecutor with hot-first compaction
-// if needed (never below cache_floor). Runs on the engine thread between fenced steps only.
-bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
+// Grows KV and/or StateSlots to at least (needed_pages per table, needed_slots), shrinking MoeExecutor with hot-first
+// compaction if needed (never below cache_floor). Runs on the engine thread between fenced steps only.
+bool Engine::Impl::ensure_elastic_capacity(const TablePages& needed_pages, int needed_slots) {
     if (!has_state())
         needed_slots = 0;
-    if (needed_pages > r0().kv->max_pages() || (has_state() && needed_slots > r0().states->max_slots()))
+    if (has_state() && needed_slots > r0().states->max_slots())
         return false;
-    needed_pages = std::max(needed_pages, r0().kv->n_pages());
+    const size_t n_tables = r0().kv.size();
+    TablePages target(n_tables);
+    TablePages old_pages(n_tables);
+    std::vector<size_t> page_bytes(n_tables);
+    bool kv_grows = false;
+    for (size_t t = 0; t < n_tables; ++t) {
+        const KvPool& kv = r0().kv[t];
+        if (needed_pages[t] > kv.max_pages())
+            return false;
+        old_pages[t] = kv.n_pages();
+        target[t] = std::max(needed_pages[t], old_pages[t]);
+        page_bytes[t] = kv.page_stride_bytes();
+        kv_grows = kv_grows || target[t] > old_pages[t];
+    }
     if (has_state())
         needed_slots = std::max(needed_slots, r0().states->n_slots());
     const int cur_slots = has_state() ? r0().states->n_slots() : 0;
-    if (needed_pages == r0().kv->n_pages() && needed_slots == cur_slots)
+    if (!kv_grows && needed_slots == cur_slots)
         return true;
 
     // Return any borrowed prefill workspace before computing cache shrink for KV/state growth.
@@ -314,7 +327,7 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
 
     const size_t chunk = r0().chunk_pool->chunk_bytes();
     const size_t total = r0().chunk_pool->total_chunks();
-    const size_t kv_chunks = ceil_div(size_t(needed_pages) * r0().kv->page_stride_bytes(), chunk);
+    const size_t kv_chunks = kv_chunks_for(target, page_bytes, chunk);
     const size_t st_chunks = has_state() ? ceil_div(size_t(needed_slots) * r0().states->bytes_per_slot(), chunk) : 0;
     if (kv_chunks + st_chunks > total)
         return false;
@@ -329,7 +342,6 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
             return false;
     }
 
-    const int old_pages = r0().kv->n_pages();
     const int old_slots = cur_slots;
     const uint64_t old_cache = has_moe() ? r0().moe->cache_bytes() : 0;
 
@@ -344,10 +356,12 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
             }
         }
     }
-    if (needed_pages > old_pages) {
+    for (size_t t = 0; t < n_tables; ++t) {
+        if (target[t] <= old_pages[t])
+            continue;
         for (Rank& rk : ranks) {
-            if (Status st = rk.kv->resize(needed_pages); !st) {
-                log_error("elastic: KV grow to {} pages failed: {}", needed_pages, st.error().message);
+            if (Status st = rk.kv[t].resize(target[t]); !st) {
+                log_error("elastic: KV table {} grow to {} pages failed: {}", t, target[t], st.error().message);
                 return false;
             }
         }
@@ -361,21 +375,25 @@ bool Engine::Impl::ensure_elastic_capacity(int needed_pages, int needed_slots) {
         }
     }
     record_snapshot();
-    log_info("elastic: kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB", old_pages * kPageTokens,
-             r0().kv->n_pages() * kPageTokens, old_slots, has_state() ? r0().states->n_slots() : 0,
-             gib(int64_t(old_cache)), gib(int64_t(has_moe() ? r0().moe->cache_bytes() : 0)));
+    // Table 0's tokens: the tables grow together while every table keeps every page.
+    log_info("elastic: kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
+             old_pages[0] * kPageTokens, r0().kv[0].n_pages() * kPageTokens, old_slots,
+             has_state() ? r0().states->n_slots() : 0, gib(int64_t(old_cache)),
+             gib(int64_t(has_moe() ? r0().moe->cache_bytes() : 0)));
     return true;
 }
 
-// Makes `pages` KV pages and `slots` state slots free: unlocked cached tips move to RAM first, least
+// Makes `pages` KV pages of each table and `slots` state slots free: unlocked cached tips move to RAM first, least
 // recently used first; then StateSlots shrink to the highest slot held; only then do KV and StateSlots grow into the
 // expert cache. Cached data never takes expert cache memory from a request, so a prompt of max_context fits.
-bool Engine::Impl::make_room(int pages, int slots) {
+bool Engine::Impl::make_room(const TablePages& pages, int slots) {
     if (!has_state())
         slots = 0;
     const auto fits = [&] {
-        return r0().kv->n_pages() - r0().kv->used_pages() >= pages &&
-               (!has_state() || r0().states->n_slots() - r0().states->used_slots() >= slots);
+        for (size_t t = 0; t < r0().kv.size(); ++t)
+            if (r0().kv[t].n_pages() - r0().kv[t].used_pages() < pages[t])
+                return false;
+        return !has_state() || r0().states->n_slots() - r0().states->used_slots() >= slots;
     };
     if (fits())
         return true;
@@ -385,35 +403,39 @@ bool Engine::Impl::make_room(int pages, int slots) {
                 return true;
         shrink_states_to_held();
     }
-    const int need_pages = std::max(r0().kv->n_pages(), r0().kv->used_pages() + pages);
+    TablePages need;
+    TablePages stepped;
+    const bool kv_ok = kv_growth_targets(kv_use(), pages, kv_step_pages, need, stepped);
     const int need_slots = has_state() ? std::max(r0().states->n_slots(), r0().states->used_slots() + slots) : 0;
     // KV grows by whole steps (hysteresis), with a page to spare for the first decode step.
-    const int stepped =
-        need_pages == r0().kv->n_pages()
-            ? need_pages
-            : std::min(r0().kv->max_pages(), (need_pages + kv_step_pages) / kv_step_pages * kv_step_pages);
-    return need_pages <= r0().kv->max_pages() && (!has_state() || need_slots <= r0().states->max_slots()) &&
-           (ensure_elastic_capacity(stepped, need_slots) || ensure_elastic_capacity(need_pages, need_slots)) && fits();
+    return kv_ok && (!has_state() || need_slots <= r0().states->max_slots()) &&
+           (ensure_elastic_capacity(stepped, need_slots) || ensure_elastic_capacity(need, need_slots)) && fits();
 }
 
-// Reserves elastic VRAM for admitting a prompt with `prompt_tokens` tokens (`cached_vram_pages` already in VRAM),
-// accounting for unallocated prompt pages of currently running sequences plus one live state slot.
+// Reserves elastic VRAM for admitting a prompt with `prompt_tokens` tokens (`cached_vram_pages` of table 0 already in
+// VRAM), accounting for unallocated prompt pages of currently running sequences plus one live state slot.
 bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages) {
-    int pages = pages_for(prompt_tokens) - cached_vram_pages;
-    for (const Sequence& s : running)
-        if (!s.done)
-            pages += std::max(0, pages_for(s.n_prompt) - int(s.pages.size()));
+    TablePages pages(kv_layout.size(), 0);
+    TablePages missing;
+    for (size_t t = 0; t < kv_layout.size(); ++t)
+        pages[t] = table_pages_for(kv_layout, t, prompt_tokens) - (t == 0 ? cached_vram_pages : 0);
+    for (const Sequence& s : running) {
+        if (s.done)
+            continue;
+        s.pages.missing(kv_layout, s.n_prompt, missing);
+        for (size_t t = 0; t < kv_layout.size(); ++t)
+            pages[t] += missing[t];
+    }
     return make_room(pages, 1);
 }
 
 bool Engine::Impl::grow_pages(Sequence& s, int64_t end_tok) {
     if (end_tok > plan.max_context)
         return false;
-    const int need = pages_for(end_tok) - int(s.pages.size());
-    if (need > 0 && !make_room(need, 0))
+    TablePages need;
+    if (s.pages.missing(kv_layout, end_tok, need) && !make_room(need, 0))
         return false;
-    while (int64_t(s.pages.size()) * kPageTokens < end_tok)
-        s.pages.push_back(alloc_kv_page());
+    s.pages.grow(kv_layout, end_tok, [&](size_t t) { return alloc_kv_page(t); });
     return true;
 }
 
@@ -430,7 +452,7 @@ bool Engine::Impl::spill_one() {
         if (take_ram(int(sp.pages.size()), (has_state() && sp.slot >= 0) ? 1 : 0, host_pages, host_slot)) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
-                rk.kv->copy_to_host(sp.pages, host_pages, *rk.stream);
+                rk.kv[0].copy_to_host(sp.pages, host_pages, *rk.stream);
                 if (rk.states && sp.slot >= 0)
                     rk.states->copy_to_host(sp.slot, host_slot, *rk.stream);
             }
@@ -455,10 +477,10 @@ bool Engine::Impl::take_ram(int pages, int slots, std::vector<int32_t>& host_pag
     for (int i = 0; i < pages; ++i) {
         int h = -1;
         for (size_t r = 0; r < ranks.size(); ++r) {
-            const int hr = ranks[r].kv->allocate_host();
+            const int hr = ranks[r].kv[0].allocate_host();
             if (hr < 0) {
                 for (size_t j = 0; j < r; ++j)
-                    ranks[j].kv->release_host(h);
+                    ranks[j].kv[0].release_host(h);
                 ok = false;
                 break;
             }
@@ -493,7 +515,7 @@ bool Engine::Impl::take_ram(int pages, int slots, std::vector<int32_t>& host_pag
         return true;
     for (int32_t h : host_pages)
         for (Rank& rk : ranks)
-            rk.kv->release_host(h);
+            rk.kv[0].release_host(h);
     host_pages.clear();
     host_slot = -1;
     return false;
@@ -526,13 +548,13 @@ void Engine::Impl::restore_cached_prefix(PrefixCache::Match& hit, int live_slot)
         std::vector<int32_t> pages;
         pages.reserve(hit.host_pages.size());
         for (size_t i = 0; i < hit.host_pages.size(); ++i) {
-            pages.push_back(alloc_kv_page());
+            pages.push_back(alloc_kv_page(0));
             if (pages.back() < 0)
                 fatal("Engine: no free KV page to restore a cached prefix into");
         }
         for (Rank& rk : ranks) {
             gpu::set_device(rk.device);
-            rk.kv->copy_to_vram(hit.host_pages, pages, *rk.stream);
+            rk.kv[0].copy_to_vram(hit.host_pages, pages, *rk.stream);
         }
         give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
         hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
@@ -591,17 +613,17 @@ void Engine::Impl::shrink_states_to_held() {
 int Engine::Impl::take_slot() {
     if (!has_state())
         return -1;
-    return make_room(0, 1) ? alloc_state_slot() : -1;
+    return make_room_slots(1) ? alloc_state_slot() : -1;
 }
 
 void Engine::Impl::give_back(const PrefixCache::Freed& f) {
     for (Rank& rk : ranks) {
         gpu::set_device(rk.device);
-        rk.kv->invalidate_pages(f.pages, rk.stream->get());
+        rk.kv[0].invalidate_pages(f.pages, rk.stream->get());
         for (int32_t page : f.pages)
-            rk.kv->release(page);
+            rk.kv[0].release(page);
         for (int32_t page : f.host_pages)
-            rk.kv->release_host(page);
+            rk.kv[0].release_host(page);
         if (rk.states) {
             for (int slot : f.slots)
                 rk.states->release(slot);
@@ -616,22 +638,31 @@ void Engine::Impl::give_back(const PrefixCache::Freed& f) {
 // into MoeExecutor.
 void Engine::Impl::shrink_at_idle() {
     return_prefill_workspace();
-    const int kv_floor = std::max(initial_kv_pages, cache ? cache->max_page() + 1 : 0);
+    check_kv_accounting();
+    // The prefix cache holds table 0's pages only (a layout with a cache has one table).
+    const size_t n_tables = r0().kv.size();
+    TablePages kv_floor(n_tables, initial_kv_pages);
+    kv_floor[0] = std::max(initial_kv_pages, cache ? cache->max_page() + 1 : 0);
     const int st_floor = has_state() ? std::max(1, cache ? cache->max_slot() + 1 : 0) : 0;
     const int cur_slots = has_state() ? r0().states->n_slots() : 0;
-    if (r0().kv->n_pages() <= kv_floor && cur_slots <= st_floor) {
+    bool kv_shrinks = false;
+    for (size_t t = 0; t < n_tables; ++t)
+        kv_shrinks = kv_shrinks || r0().kv[t].n_pages() > kv_floor[t];
+    if (!kv_shrinks && cur_slots <= st_floor) {
         record_snapshot();
         return;
     }
-    const int old_pages = r0().kv->n_pages();
+    const int old_pages = r0().kv[0].n_pages();
     const int old_slots = cur_slots;
     const uint64_t old_cache = has_moe() ? r0().moe->cache_bytes() : 0;
 
     sync_all_streams();
-    if (r0().kv->n_pages() > kv_floor) {
+    for (size_t t = 0; t < n_tables; ++t) {
+        if (r0().kv[t].n_pages() <= kv_floor[t])
+            continue;
         for (Rank& rk : ranks) {
-            if (Status st = rk.kv->resize(kv_floor, rk.stream->get()); !st)
-                fatal("elastic: idle KV shrink failed: {}", st.error().message);
+            if (Status st = rk.kv[t].resize(kv_floor[t], rk.stream->get()); !st)
+                fatal("elastic: idle KV table {} shrink failed: {}", t, st.error().message);
         }
     }
     if (has_state() && cur_slots > st_floor) {
@@ -643,7 +674,7 @@ void Engine::Impl::shrink_at_idle() {
 
     if (has_moe()) {
         const size_t chunk = r0().chunk_pool->chunk_bytes();
-        const size_t kv_chunks = r0().kv->mapped_bytes() / chunk;
+        const size_t kv_chunks = mapped_kv_bytes() / chunk;
         const size_t st_chunks = has_state() ? r0().states->mapped_bytes() / chunk : 0;
         const size_t avail_cache_chunks = r0().chunk_pool->total_chunks() - kv_chunks - st_chunks;
         const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
@@ -657,10 +688,29 @@ void Engine::Impl::shrink_at_idle() {
     }
     record_snapshot();
     log_info("elastic: idle shrink kv {} -> {} tokens, states {} -> {} slots, cache {:.2f} -> {:.2f} GiB",
-             old_pages * kPageTokens, r0().kv->n_pages() * kPageTokens, old_slots,
+             old_pages * kPageTokens, r0().kv[0].n_pages() * kPageTokens, old_slots,
              has_state() ? r0().states->n_slots() : 0, gib(int64_t(old_cache)),
              gib(int64_t(has_moe() ? r0().moe->cache_bytes() : 0)));
 }
 
+void Engine::Impl::check_kv_accounting() const {
+    std::vector<int> used(r0().kv.size());
+    for (size_t t = 0; t < used.size(); ++t) {
+        used[t] = r0().kv[t].used_pages();
+        for (size_t r = 1; r < ranks.size(); ++r)
+            if (ranks[r].kv[t].used_pages() != used[t])
+                fatal("Engine: KV table {} has {} pages allocated on rank 0 but {} on rank {}", t, used[t],
+                      ranks[r].kv[t].used_pages(), r);
+    }
+    std::vector<SeqHold> holds;
+    holds.reserve(running.size());
+    for (const Sequence& s : running)
+        if (!s.done)
+            holds.push_back({.pages = &s.pages, .cached_pages = s.cached_tokens / kPageTokens, .n_done = s.n_done});
+    if (const std::string err = kv_accounting_error(kv_layout, used, cache ? cache->pages(PageLocation::Vram) : 0,
+                                                    holds);
+        !err.empty())
+        fatal("Engine: KV page accounting: {}", err);
+}
 
 } // namespace am
