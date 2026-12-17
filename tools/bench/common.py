@@ -7,13 +7,25 @@ import datetime
 import http.client
 import json
 import statistics
+import sys
 import time
 import urllib.parse
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dev_env import MODEL_NAMES, model_entry  # noqa: E402
+
 PROMPTS = Path(__file__).resolve().parent / 'prompts'
 CORPUS = PROMPTS / 'corpus.txt'
-OFFSETS = PROMPTS / 'offsets.json'
+
+
+def offsets_path(model='qwen4'):
+    """The calibrated token-boundary offsets of `model` under prompts/ (qwen4: offsets.json, gemma4:
+    offsets_gemma4.json)."""
+    return PROMPTS / model_entry(model)['offsets']
+
+
+OFFSETS = offsets_path('qwen4')
 
 
 def parser(description):
@@ -26,15 +38,21 @@ def parser(description):
     p.add_argument('--gpus', type=int, required=True, help='GPUs the server uses')
     p.add_argument('--out', required=True, help='JSONL file the records are appended to')
     p.add_argument('--repeat', type=int, default=3, help='timed runs per measurement')
+    p.add_argument('--model', choices=MODEL_NAMES, default='qwen4',
+                   help='model family whose prompt offsets to use (default qwen4)')
     return p
 
 
 class Corpus:
     """The fixed prompt text, cut at token boundaries recorded by calibrate.py with the target model's tokenizer."""
 
-    def __init__(self):
+    def __init__(self, model='qwen4'):
         self.data = CORPUS.read_bytes()
-        meta = json.loads(OFFSETS.read_text())
+        path = offsets_path(model)
+        if not path.is_file():
+            raise SystemExit(f'{path} is missing: calibrate the {model} tokenizer with '
+                             f'tools/bench/calibrate.py --model {model}')
+        meta = json.loads(path.read_text())
         self.step = meta['step']
         self.offsets = meta['offsets']
         self.bytes_per_token = meta['bytes_per_token']
@@ -138,8 +156,8 @@ class Client:
         """Appends one measurement to the JSONL file with what was measured and how."""
         a = self.args
         rec = {'bench': bench, 'server': a.server, 'server_version': self.version, 'model_file': a.model_file,
-               'model_id': self.model, 'server_cmd': a.server_cmd, 'gpus': a.gpus, 'url': a.url,
-               'session_started': self.started, 'time': now(), **fields}
+               'model_id': self.model, 'model_family': a.model, 'server_cmd': a.server_cmd, 'gpus': a.gpus,
+               'url': a.url, 'session_started': self.started, 'time': now(), **fields}
         with open(a.out, 'a') as f:
             f.write(json.dumps(rec) + '\n')
         return rec

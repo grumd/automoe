@@ -7,15 +7,17 @@ The data lives in `$AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl/` (defau
 ## Regenerating
 
 ```
-python3 -I tools/fixtures/generate.py            # every step, then rewrites this model's manifest entries
+python3 -I tools/fixtures/generate.py            # qwen4: every step, then rewrites this model's manifest entries
 python3 -I tools/fixtures/generate.py short      # one step; steps: build chat tokenizer parser short code long manifest
+python3 -I tools/fixtures/generate.py --model gemma4 [step ...]
 ```
 
+- `--model qwen4` (default) runs the steps above unchanged. `--model gemma4` dispatches to the standalone Gemma scripts (`gemma4_model_fixtures.py` and `gemma4_text_fixtures.py`, described below) and has the steps `build prompts tokenizer chat parser short code long greedy cases manifest`; both scripts still work standalone. `manifest` rewrites both Gemma manifests (`gemma4_model_manifest.sha256`, `gemma4_text_manifest.sha256`).
 - `build` compiles `llama_dump.cpp` and `parse_oracle.cpp` with `CMakeLists.txt` in this directory into `build/fixtures/` (git-ignored). They link the `.so` files of the llama.cpp build and are never part of the main build.
 - `parse_oracle MODEL.gguf < requests.jsonl` runs llama.cpp's chat output parser (as llama-server sets it up for the model's template, vocabulary only) on arbitrary text: one `{"text", "enable_thinking", "partial", "tools", "tool_choice"}` object per line in, one `{"message"}` or `{"error"}` per line out. It checked the hand-written parser cases of `text_unit` and the prefix and fuzz comparisons of ; it writes no fixture.
 - The GPU steps (`parser`, `short`, `code`, `long`) run on GPU 0 (`CUDA_VISIBLE_DEVICES=0`) under `flock /tmp/automoe-gpu.lock`.
 - Only `manifest` writes `manifest.sha256`. To check that a step reproduces its files, run the step, then `sha256sum -c --ignore-missing`.
-- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR`.
+- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, and `AUTOMOE_TEST_MODEL_DIR` (qwen4) or `AUTOMOE_TEST_GEMMA4_DIR` (gemma4).
 - The `run.txt` files hold the absolute paths of `$AUTOMOE_TEST_DATA` and the model files, so they reproduce byte for byte only with the same locations.
 
 Model settings of the dumps: `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` (dense weights, KV and compute on the GPU; routed experts in RAM, which llama.cpp copies to the GPU per ubatch for batches of 32 tokens and more). The MTP block (`blk.40`) is never run: llama.cpp skips its tensors at load ("unused tensor") and builds only the trunk graph.
@@ -197,13 +199,13 @@ python3 -I tools/fixtures/dflash_fixtures.py run q8_0/short  # one pair
 
 ## Gemma 4 model fixtures
 
-`gemma4_model_fixtures.py` (steps `build prompts short code long greedy manifest`) writes the model parity inputs under `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` (shared with the text fixtures below) from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`: `prompts/` (rendered chat prompts and BOS-tokenized ids), `dump/{short,code,long}` (llama_dump activations, fusion off, `-ub 512`) and `greedy/` (llama-server greedy generations with per-step top-2 log-probabilities). `gemma4_model_manifest.sha256` lists its files (`prompts/`, `dump/`, `greedy/`). The `greedy` step holds `/tmp/automoe-gpu.lock` itself; do not wrap it in `flock`. `dump/long` is 7,909 tokens (past the 1,024-cell window, global and sliding layers) with per-layer outputs at both ends; `greedy/long_8k` is the same prompt.
+`gemma4_model_fixtures.py` (steps `build prompts short code long greedy manifest`; also reachable as `generate.py --model gemma4` with the combined steps) writes the model parity inputs under `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` (shared with the text fixtures below) from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`: `prompts/` (rendered chat prompts and BOS-tokenized ids), `dump/{short,code,long}` (llama_dump activations, fusion off, `-ub 512`) and `greedy/` (llama-server greedy generations with per-step top-2 log-probabilities). `gemma4_model_manifest.sha256` lists its files (`prompts/`, `dump/`, `greedy/`). The `greedy` step holds `/tmp/automoe-gpu.lock` itself; do not wrap it in `flock`. `dump/long` is 7,909 tokens (past the 1,024-cell window, global and sliding layers) with per-layer outputs at both ends; `greedy/long_8k` is the same prompt.
 
 The model files are chaotic under q8_1 activation rounding at this quant: llama.cpp against itself (fusion on/off or `-ub 16` vs `-ub 512`) shows KLD medians up to 0.10, l_out deviations up to 0.3 and greedy divergences at top-2 log-probability margins up to 0.56 (short prompts) and 1.755 (8k context). The parity tests' bounds are set from those measurements; at every divergence observed ours is llama.cpp's second choice.
 
 ## Gemma 4 text fixtures
 
-`gemma4_text_fixtures.py` (steps `build tokenizer chat parser cases manifest`) writes `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`; `gemma4_text_manifest.sha256` lists the files (the `parser/` real generations are not in it, as for Qwen). It runs its own `flock` for the `chat` and `parser` steps, so do not wrap those in `flock`.
+`gemma4_text_fixtures.py` (steps `build tokenizer chat parser cases manifest`; also reachable through `generate.py --model gemma4`) writes `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`; `gemma4_text_manifest.sha256` lists the files (the `parser/` real generations are not in it, as for Qwen). It runs its own `flock` for the `chat` and `parser` steps, so do not wrap those in `flock`.
 
 - `tokenizer/`: `llama-tokenize` ids for `tokenizer_corpus.txt` (`tokens_special.txt` with the forced BOS, `tokens_plain.txt` with `--no-bos --no-parse-special`) and `newlines.json`, runs of newlines (a corpus line holds none).
 - `chat/`: `/apply-template` and `/tokenize` for `chats/` and `chats_gemma4/` (nested tool schemas, parallel calls and results, a tool result that closes its turn with thinking on and off, reasoning in history and `preserve_thinking`, content parts). llama-server drops the template's leading `<bos>` because the tokenizer adds it; so does `ChatTemplate`. Two inputs are left out: a last assistant message (llama-server continues it, a server feature) and a last assistant message with tool calls (HTTP 400).

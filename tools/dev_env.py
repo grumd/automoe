@@ -12,6 +12,31 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Model families used by the tools. Paths are relative to the snapshot directory named by `env`; `fixture` is under
+# $AUTOMOE_TEST_DATA/fixtures/, `kld` under $AUTOMOE_TEST_DATA/, and `offsets` under tools/bench/prompts/.
+MODELS = {
+    'qwen4': {
+        'env': 'AUTOMOE_TEST_MODEL_DIR',
+        'what': 'the Qwen4-35B-A3B-GGUF snapshot directory',
+        'q4': 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+        'bf16': 'BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf',
+        'engram': 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+        'fixture': 'qwen4-35b-a3b-ud-q4_k_xl',
+        'kld': 'kld',
+        'offsets': 'offsets.json',
+    },
+    'gemma4': {
+        'env': 'AUTOMOE_TEST_GEMMA4_DIR',
+        'what': 'the gemma-4-26B-A4B-it-GGUF snapshot directory',
+        'q4': 'gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf',
+        'bf16': 'BF16/gemma-4-26B-A4B-it-BF16-00001-of-00002.gguf',
+        'fixture': 'gemma4-26b-a4b-it-ud-q4_k_xl',
+        'kld': 'kld-gemma4',
+        'offsets': 'offsets_gemma4.json',
+    },
+}
+MODEL_NAMES = tuple(MODELS)
+
 
 def _required(name, what):
     value = os.environ.get(name)
@@ -25,12 +50,27 @@ def data_root():
     return Path(value).expanduser() if value else REPO / '.temp-data'
 
 
-def model_dir():
-    return _required('AUTOMOE_TEST_MODEL_DIR', 'the Qwen4-35B-A3B-GGUF snapshot directory')
+def model_entry(name='qwen4'):
+    if name not in MODELS:
+        raise SystemExit(f'unknown model {name!r} (known: {", ".join(MODEL_NAMES)})')
+    return MODELS[name]
+
+
+def model_dir(name='qwen4'):
+    entry = model_entry(name)
+    return _required(entry['env'], entry['what'])
+
+
+def model_path(name, kind):
+    """Absolute path of model file `kind` ('q4', 'bf16', 'engram') of family `name`."""
+    entry = model_entry(name)
+    if kind not in ('q4', 'bf16', 'engram') or kind not in entry:
+        raise SystemExit(f'model {name!r} has no {kind!r} file')
+    return model_dir(name) / entry[kind]
 
 
 def gemma4_dir():
-    return _required('AUTOMOE_TEST_GEMMA4_DIR', 'the gemma-4-26B-A4B-it-GGUF snapshot directory')
+    return model_dir('gemma4')
 
 
 def llama_cpp():

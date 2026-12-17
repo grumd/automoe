@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The BF16 KLD reference: corpus, chat transcripts, top-K records, scores. See README.md.
 
-Usage: python3 -I tools/kld/kld.py <step> [args]
+Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4] <step> [args]
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
@@ -15,14 +15,17 @@ Steps:
   score RUN [part ...]
                      score a candidate (a key of RUNS) against the reference into scores/RUN/<part>.json
   table RUN ...      print the Markdown tables of finished score runs
-  manifest           rewrite manifest.sha256 from the corpus and reference files
+  manifest           rewrite the model's manifest from the corpus and reference files
 
-Every step skips what is already done (a finished part, a finished transcript), so a stopped run resumes where it
-left off. Delete an output to redo it.
+--model selects the model family (default qwen4). qwen4 uses $AUTOMOE_TEST_DATA/kld and all parts including
+vision; gemma4 uses $AUTOMOE_TEST_DATA/kld-gemma4, has the five text parts only and rejects the vision and kcheck
+steps. Every step skips what is already done (a finished part, a finished transcript), so a stopped run resumes
+where it left off. Delete an output to redo it.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory); for the vision
-part also AUTOMOE_TEST_VISION_IMAGES (the images, see tools/fixtures/vision_fixtures.py fetch) and
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory) and
+AUTOMOE_TEST_GEMMA4_DIR (the gemma-4-26B-A4B-it snapshot directory); for the qwen4 vision part also
+AUTOMOE_TEST_VISION_IMAGES (the images, see tools/fixtures/vision_fixtures.py fetch) and
 AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
 import concurrent.futures
@@ -39,19 +42,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'kld'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, llama_cpp, model_dir, vision_images  # noqa: E402
+from dev_env import data_root, llama_cpp, model_dir, model_entry, vision_images  # noqa: E402
 
-DATA = data_root()
-LLAMA = llama_cpp()
-BIN = LLAMA / 'build' / 'bin'
-AUTOMOE_TEST_MODEL_DIR = model_dir()
-BF16 = AUTOMOE_TEST_MODEL_DIR / 'BF16' / 'Qwen4-35B-A3B-BF16-00001-of-00003.gguf'
-Q4 = AUTOMOE_TEST_MODEL_DIR / 'UD-Q4_K_XL' / 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
-ENGRAM = AUTOMOE_TEST_MODEL_DIR / 'engram' / 'Qwen4-35B-A3B-engram-Q8_0.gguf_file'
-
-OUT = DATA / 'kld'
-CORPUS = OUT / 'corpus'
-CHAT = CORPUS / 'chat'
 TOOL = REPO / 'build' / 'kld' / 'kld'
 GPU_LOCK = '/tmp/automoe-gpu.lock'
 SERVER_PORT = 18094
@@ -60,50 +52,107 @@ SERVER_PORT = 18094
 SEED = 20
 MAX_GEN = 4096
 SAMPLING = {'temperature': 1.0, 'top_k': 20, 'top_p': 0.95, 'min_p': 0.0}
-# BF16 on both GPUs, routed experts in RAM behind llama.cpp's GPU expert cache, 16 slots
-GEN_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8', '-fit', 'off', '-ngl', '99', '-cmoe', '--moe-cache-mib', '26000',
-            '-c', str(16 * 6144), '-np', '16']
 
 # Entries per position in the reference files, chosen by `kcheck` from KCHECK.
 KCHECK = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 K = 2048
-# Teacher-forced runs (record and score). The reference: BF16 on both GPUs with the inline BF16 PLE table, CUDA op
-# fusion off. Candidates: UD-Q4_K_XL with the engram PLE table. llama.cpp's default placement (-fit on)
-# was the fastest for BF16: it fills both GPUs with layers and keeps the rest of the routed experts
-# in RAM, which it uploads per ubatch. For UD-Q4_K_XL it puts everything on the GPUs.
 BATCH = ['-b', '4096', '-ub', '4096']  # added to the model arguments
-BF16_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8']
-Q4_ARGS = ['-m', Q4, '--ple', ENGRAM, '-fa', 'on', '-t', '8']
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
-REFERENCE = (BF16_ARGS, UNFUSED)
-RUNS = {
-    'bf16-unfused': REFERENCE,  # the reference against itself: KLD 0 up to the fp32 storage of the records
-    'bf16-fused': (BF16_ARGS, {}),  # the noise floor of the reference
-    'q4-fused': (Q4_ARGS, {}),  # llama.cpp's default
-    'q4-unfused': (Q4_ARGS, UNFUSED),
-    'q4-fused-repeat': (Q4_ARGS, {}),  # run-to-run spread
-}
 
-# Vision part: the 12 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
+# Gemma 4 26B-A4B BF16 is 48 GB, more than the 40 GB of 2x RTX 3080 20 GB: -fit on with -ngl 99 places as many layers
+# as fit on the GPUs and runs the rest from system RAM, uploading the CPU-resident layers per ubatch. To keep the
+# routed experts in CPU RAM behind llama.cpp's GPU expert cache instead, add '-cmoe', '--moe-cache-mib', '26000' to
+# GEMMA4_BF16_FLAGS / GEMMA4_GEN_FLAGS. The model paths are prepended in configure(); tune these lists here.
+GEMMA4_BF16_FLAGS = ['-ngl', '99', '-fa', 'on', '-t', '8', '-fit', 'on']
+# UD-Q4_K_XL (16 GB) fits in VRAM; llama.cpp's default fusion.
+GEMMA4_Q4_FLAGS = ['-ngl', '99', '-fa', 'on', '-t', '8']
+# 16 concurrent chat slots of 6144 tokens, like Qwen4.
+GEMMA4_GEN_FLAGS = ['-fa', 'on', '-t', '8', '-ngl', '99', '-fit', 'on', '-c', str(16 * 6144), '-np', '16']
+
+# Vision part (qwen4 only): the 12 image prompts, the BF16 main + BF16 mmproj reference, and the same-quant runs.
 # The questions are in vision_prompts.json; the prompt files built from them hold the absolute image path and the
 # BF16 answer, so they live in the data root.
 VISION_QUESTIONS = HERE / 'vision_prompts.json'
-VISION_PROMPTS = OUT / 'vision-prompts'
-# -fitt 3000: default -fit's 1 GiB margin is smaller than the tower's graph for a 4056-row image, which then fails
-# to allocate on GPU 0; -ub 1024 keeps that graph and the text ubatch buffers small.
-VISION_RUN_FLAGS = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
-VISION_ARGS = [*BF16_ARGS, *VISION_RUN_FLAGS]
-VISION_MMPROJS = {
-    'bf16': AUTOMOE_TEST_MODEL_DIR / 'mmproj-BF16.gguf',
-    'f16': AUTOMOE_TEST_MODEL_DIR / 'mmproj-F16.gguf',
-    'q8_0': Path(os.environ.get('AUTOMOE_TEST_VISION_Q8_MMPROJ', '/nonexistent')),
-}
-VISION_RUNS = {
-    'bf16-vision-bf16': (*REFERENCE, 'bf16'),  # the noise floor of the reference on the same positions
-    'q4-vision-bf16': (Q4_ARGS, {}, 'bf16'),
-    'q4-vision-f16': (Q4_ARGS, {}, 'f16'),
-    'q4-vision-q8_0': (Q4_ARGS, {}, 'q8_0'),
-}
+
+DATA = LLAMA = BIN = BF16 = Q4 = ENGRAM = OUT = CORPUS = CHAT = None
+GEN_ARGS = BF16_ARGS = Q4_ARGS = REFERENCE = RUNS = None
+HAS_VISION = False
+VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = VISION_MMPROJS = VISION_RUNS = None
+MANIFEST = None
+MODEL = 'qwen4'
+
+
+def configure(name):
+    """Resolves the paths and run tables of model family `name`."""
+    global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, CORPUS, CHAT
+    global GEN_ARGS, BF16_ARGS, Q4_ARGS, REFERENCE, RUNS, HAS_VISION
+    global VISION_PROMPTS, VISION_RUN_FLAGS, VISION_ARGS, VISION_MMPROJS, VISION_RUNS, MANIFEST
+    MODEL = name
+    DATA = data_root()
+    LLAMA = llama_cpp()
+    BIN = LLAMA / 'build' / 'bin'
+    entry = model_entry(name)
+    root = model_dir(name)
+    BF16 = root / entry['bf16']
+    Q4 = root / entry['q4']
+    OUT = DATA / entry['kld']
+    CORPUS = OUT / 'corpus'
+    CHAT = CORPUS / 'chat'
+    if name == 'qwen4':
+        ENGRAM = root / entry['engram']
+        # BF16 on both GPUs, routed experts in RAM behind llama.cpp's GPU expert cache, 16 slots
+        GEN_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8', '-fit', 'off', '-ngl', '99', '-cmoe', '--moe-cache-mib',
+                    '26000', '-c', str(16 * 6144), '-np', '16']
+        # The reference: BF16 on both GPUs with the inline BF16 PLE table, CUDA op fusion off. Candidates:
+        # UD-Q4_K_XL with the engram PLE table. llama.cpp's default placement (-fit on) was the fastest for BF16: it
+        # fills both GPUs with layers and keeps the rest of the routed experts in RAM, which it uploads per ubatch.
+        # For UD-Q4_K_XL it puts everything on the GPUs.
+        BF16_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8']
+        Q4_ARGS = ['-m', Q4, '--ple', ENGRAM, '-fa', 'on', '-t', '8']
+        REFERENCE = (BF16_ARGS, UNFUSED)
+        RUNS = {
+            'bf16-unfused': REFERENCE,  # the reference against itself: KLD 0 up to the fp32 storage of the records
+            'bf16-fused': (BF16_ARGS, {}),  # the noise floor of the reference
+            'q4-fused': (Q4_ARGS, {}),  # llama.cpp's default
+            'q4-unfused': (Q4_ARGS, UNFUSED),
+            'q4-fused-repeat': (Q4_ARGS, {}),  # run-to-run spread
+        }
+        HAS_VISION = True
+        VISION_PROMPTS = OUT / 'vision-prompts'
+        # -fitt 3000: default -fit's 1 GiB margin is smaller than the tower's graph for a 4056-row image, which then
+        # fails to allocate on GPU 0; -ub 1024 keeps that graph and the text ubatch buffers small.
+        VISION_RUN_FLAGS = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
+        VISION_ARGS = [*BF16_ARGS, *VISION_RUN_FLAGS]
+        VISION_MMPROJS = {
+            'bf16': root / 'mmproj-BF16.gguf',
+            'f16': root / 'mmproj-F16.gguf',
+            'q8_0': Path(os.environ.get('AUTOMOE_TEST_VISION_Q8_MMPROJ', '/nonexistent')),
+        }
+        VISION_RUNS = {
+            'bf16-vision-bf16': (*REFERENCE, 'bf16'),  # the noise floor of the reference on the same positions
+            'q4-vision-bf16': (Q4_ARGS, {}, 'bf16'),
+            'q4-vision-f16': (Q4_ARGS, {}, 'f16'),
+            'q4-vision-q8_0': (Q4_ARGS, {}, 'q8_0'),
+        }
+        MANIFEST = HERE / 'manifest.sha256'
+    elif name == 'gemma4':
+        ENGRAM = None
+        GEN_ARGS = ['-m', BF16, *GEMMA4_GEN_FLAGS]
+        BF16_ARGS = ['-m', BF16, *GEMMA4_BF16_FLAGS]
+        Q4_ARGS = ['-m', Q4, *GEMMA4_Q4_FLAGS]
+        REFERENCE = (BF16_ARGS, UNFUSED)
+        RUNS = {
+            'bf16-unfused': REFERENCE,
+            'bf16-fused': (BF16_ARGS, {}),
+            'q4-fused': (Q4_ARGS, {}),
+            'q4-unfused': (Q4_ARGS, UNFUSED),
+            'q4-fused-repeat': (Q4_ARGS, {}),
+        }
+        HAS_VISION = False
+        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
+        VISION_MMPROJS = {}
+        VISION_RUNS = {}
+        MANIFEST = HERE / 'manifest_gemma4.sha256'
 
 
 def log(msg):
@@ -392,8 +441,14 @@ def write_vision_prompts():
         log(f'vision prompt {path.name}')
 
 
+def require_vision(step):
+    if not HAS_VISION:
+        sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision part')
+
+
 def step_vision_generate():
     """The BF16 answers of the 12 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
+    require_vision('vision-generate')
     mmproj = VISION_MMPROJS['bf16']
     if not mmproj.is_file():
         sys.exit(f'{mmproj} is missing')
@@ -404,6 +459,7 @@ def step_vision_generate():
 
 def step_vision_corpus():
     """corpus/vision.json: the assembled prompt files, the record input and the manifest entry."""
+    require_vision('vision-corpus')
     files = sorted(VISION_PROMPTS.glob('vision-*.json'))
     entries = [json.loads(f.read_text(encoding='utf-8')) for f in files]
     missing = [e.get('label', f.name) for e, f in zip(entries, files) if not e.get('answer_ids')]
@@ -420,6 +476,10 @@ def step_record(*parts):
     ref.mkdir(parents=True, exist_ok=True)
     args, env = REFERENCE
     for part in parts or PARTS:
+        if part == 'vision' and not HAS_VISION:
+            require_vision('record vision')
+        if part != 'vision' and part not in PARTS:
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)}{" vision" if HAS_VISION else ""}')
         if (ref / f'{part}.txt').exists():
             log(f'record {part}: done')
             continue
@@ -436,6 +496,9 @@ def step_record(*parts):
 
 
 def step_score(name, *parts):
+    if name not in RUNS and name not in VISION_RUNS:
+        runs = [*RUNS, *VISION_RUNS]
+        sys.exit(f'unknown run {name} for {MODEL}; runs: {" ".join(runs)}')
     out = OUT / 'scores' / name
     out.mkdir(parents=True, exist_ok=True)
     if name in VISION_RUNS:
@@ -450,6 +513,8 @@ def step_score(name, *parts):
         return
     args, env = RUNS[name]
     for part in parts or PARTS:
+        if part not in PARTS:
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)}')
         if (out / f'{part}.json').exists():
             log(f'score {name} {part}: done')
             continue
@@ -463,6 +528,8 @@ def step_kcheck():
     """The K validation: llama.cpp's full-logit KLD of UD-Q4_K_XL against BF16 on 20 x 512 wikitext tokens, and the
     top-K bound of the same positions for several K, from one full-vocabulary record (K = n_vocab) cut at score
     time. The full-logit files are deleted at the end."""
+    if MODEL != 'qwen4':
+        sys.exit(f'kcheck is not supported for {MODEL}: it validates the qwen4 K')
     kc = OUT / 'kcheck'
     kc.mkdir(parents=True, exist_ok=True)
     base = kc / 'bf16-full.kld'
@@ -571,8 +638,8 @@ def step_manifest():
     files = sorted(p for d in (CORPUS, OUT / 'ref') for p in d.rglob('*')
                    if p.is_file() and p.suffix not in ('.log', '.tmp'))
     lines = [f'{sha256(p)}  {p.relative_to(DATA)}' for p in files]
-    (HERE / 'manifest.sha256').write_text('\n'.join(lines) + '\n')
-    log(f'manifest: {len(lines)} entries')
+    MANIFEST.write_text('\n'.join(lines) + '\n')
+    log(f'manifest: {len(lines)} entries for {MODEL} in {MANIFEST.name}')
 
 
 # ------------------------------------------------------------------------------------------------------------ main
@@ -581,10 +648,35 @@ STEPS = ['build', 'corpus', 'generate', 'vision-generate', 'vision-corpus', 'kch
          'manifest']
 
 
+def parse_model(argv):
+    """Strips an optional --model NAME / --model=NAME anywhere from argv, default qwen4."""
+    model, rest, i = 'qwen4', [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '--model':
+            if i + 1 >= len(argv):
+                sys.exit('--model needs a value (qwen4 or gemma4)')
+            model, i = argv[i + 1], i + 2
+        elif a.startswith('--model='):
+            model, i = a.split('=', 1)[1], i + 1
+        else:
+            rest.append(a)
+            i += 1
+    if model not in ('qwen4', 'gemma4'):
+        sys.exit(f'unknown model {model}; models: qwen4 gemma4')
+    return model, rest
+
+
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in STEPS:
+    raw = sys.argv[1:]
+    if any(a in ('-h', '--help') for a in raw):
+        print(__doc__)
+        return
+    model, argv = parse_model(raw)
+    if not argv or argv[0] not in STEPS:
         sys.exit(__doc__)
-    globals()[f'step_{sys.argv[1].replace("-", "_")}'](*sys.argv[2:])
+    configure(model)
+    globals()[f'step_{argv[0].replace("-", "_")}'](*argv[1:])
 
 
 if __name__ == '__main__':

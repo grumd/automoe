@@ -32,12 +32,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'fixtures'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, gemma4_dir, llama_cpp  # noqa: E402
+from dev_env import data_root, llama_cpp, model_path  # noqa: E402
 
 DATA = data_root()
 LLAMA = llama_cpp()
 BIN = LLAMA / 'build' / 'bin'
-MODEL = gemma4_dir() / 'gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf'
+MODEL = model_path('gemma4', 'q4')
 FIX = 'fixtures/gemma4-26b-a4b-it-ud-q4_k_xl'
 OUT = DATA / FIX
 BUILD = REPO / 'build' / 'fixtures'

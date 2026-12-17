@@ -4,14 +4,14 @@ The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K
 
 - `kld.cpp`, `CMakeLists.txt`: the `kld` program, three modes (`record`, `generate`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`, with `libmtmd`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
 - The vision part: `vision_prompts.json` holds the 12 questions (3 open images x 4); `vision-generate` writes one `$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-<image>-<kind>.json` per question (it holds the absolute image path, so it lives in the data root) and fills in the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
-- `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. Every step skips what is already done, per part or per transcript, so a stopped run resumes.
+- `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. `--model qwen4|gemma4` selects the family (default `qwen4`; see "Gemma 4" below). Every step skips what is already done, per part or per transcript, so a stopped run resumes.
 - `sources.json`: every downloaded source with its URL, SHA-256 and licence, and how each corpus part is cut from them.
 - `prompts/*.json`: the 40 chat requests BF16 answers for the `chat` part.
 - `manifest.sha256`: SHA-256 of the corpus and the reference files, paths relative to `$AUTOMOE_TEST_DATA`. Check with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/kld/manifest.sha256`.
 
 ## Data
 
-All of it lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`.
+All of the Qwen4 data lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`. Gemma 4 uses `$AUTOMOE_TEST_DATA/kld-gemma4/` with the same layout and `tools/kld/manifest_gemma4.sha256`.
 
 | path | what |
 |---|---|
@@ -42,10 +42,44 @@ python3 -I tools/kld/kld.py kcheck                    # the K validation (writes
 ```
 
 - GPU work runs under `flock /tmp/automoe-gpu.lock`, with both GPUs. On the reference machine: `generate` 50 min, `vision-generate` 8 min, `record` 19 min (vision about 8 min), `score` 5 min for UD-Q4_K_XL, 17 min for BF16 (vision 3-5 min per mmproj).
-- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR` (the snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`).
+- Environment (see `.env.example`): `AUTOMOE_TEST_DATA`, `AUTOMOE_TEST_LLAMA_CPP`, `AUTOMOE_TEST_MODEL_DIR` (the snapshot directory of `unsloth/Qwen4-35B-A3B-GGUF`) and, for Gemma 4, `AUTOMOE_TEST_GEMMA4_DIR` (the snapshot directory of `unsloth/gemma-4-26B-A4B-it-GGUF`).
 - Delete an output to redo it (`kcheck`: delete `kcheck/`). `record` and `score` write to `.tmp` names and rename at the end, so a stopped part leaves no output.
 - The transcripts are not reproducible token for token: llama-server batches 16 requests whose logits depend on the batch. They are the corpus, so they are kept and hashed, never regenerated for a comparison.
 - To score another quant, add a run to `RUNS` in `kld.py` (its llama.cpp arguments and environment) and run `score`.
+
+## Gemma 4
+
+`--model gemma4` scores Gemma 4 26B-A4B with the same five text parts and runs, writing to
+`$AUTOMOE_TEST_DATA/kld-gemma4/` so the Qwen4 references and scores stay untouched:
+
+- Reference: `$AUTOMOE_TEST_GEMMA4_DIR/BF16/gemma-4-26B-A4B-it-BF16-00001-of-00002.gguf` (the split is loaded together
+  with `-00002-of-00002.gguf` in the same directory), recorded unfused with K = 2048.
+- Candidate runs: `$AUTOMOE_TEST_GEMMA4_DIR/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` (`q4-fused`, `q4-unfused`,
+  `q4-fused-repeat`), plus the BF16 noise-floor runs.
+- There is no engram/PLE table, no vision part and no `kcheck` for Gemma: the vision steps, `record vision` and
+  `kcheck` exit with a clear error, and `RUNS` has only the text runs. `manifest` writes
+  `tools/kld/manifest_gemma4.sha256`.
+- The corpus prompts and tokenization are family-independent text; `corpus` tokenizes with the Gemma BF16 GGUF and
+  writes `kld-gemma4/corpus/`. `generate` uses the same chat prompts and writes the BF16 chat transcripts under
+  `kld-gemma4/corpus/chat/` (`chat` is part of `corpus` and `record` needs it first).
+- Gemma BF16 is 48 GB, more than 2x20 GB of VRAM, so `kld.py` defaults to partial GPU offload: `-ngl 99 -fa on -t 8
+  -fit on` (and `-fit on` for chat generation). Tune `GEMMA4_BF16_FLAGS`, `GEMMA4_Q4_FLAGS` and `GEMMA4_GEN_FLAGS`
+  at the top of `kld.py` (for example add `-cmoe --moe-cache-mib 26000` to keep the routed experts in CPU RAM behind
+  llama.cpp's GPU expert cache).
+
+```
+python3 -I tools/kld/kld.py --model gemma4 build
+python3 -I tools/kld/kld.py --model gemma4 corpus wiki code text long
+python3 -I tools/kld/kld.py --model gemma4 generate
+python3 -I tools/kld/kld.py --model gemma4 corpus chat
+python3 -I tools/kld/kld.py --model gemma4 record
+python3 -I tools/kld/kld.py --model gemma4 score q4-fused
+python3 -I tools/kld/kld.py --model gemma4 table q4-fused
+```
+
+`--model` is accepted before or after the step. Fill the `GEMMA4_LLAMA_CPP` table in `tools/dev/kld_gate.py` from the
+`table q4-fused` output; `kld_gate.py` infers the family from the score JSON's `model`/`reference_model` paths or
+takes `--model gemma4`.
 
 ## Format
 

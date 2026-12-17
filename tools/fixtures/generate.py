@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regenerates the llama.cpp reference fixtures of the reference model. See tools/fixtures/README.md.
+"""Regenerates the llama.cpp reference fixtures of a model family. See tools/fixtures/README.md.
 
-Usage: python3 -I tools/fixtures/generate.py [step ...]
+Usage: python3 -I tools/fixtures/generate.py [--model qwen4|gemma4] [step ...]
 
 Steps, in order (default: all of them): build chat tokenizer parser short code long manifest
   build      configure and build llama_dump and parse_oracle against the llama.cpp build
@@ -11,13 +11,20 @@ Steps, in order (default: all of them): build chat tokenizer parser short code l
   short code long
              activation dumps with llama_dump (GPU 0, under flock /tmp/automoe-gpu.lock)
   manifest   rewrites this model's entries in manifest.sha256
-Only the manifest step touches manifest.sha256, so `generate.py short` followed by
+Only the manifest step touches the manifest files (manifest.sha256 for qwen4; the two Gemma manifests with --model
+gemma4), so `generate.py short` followed by
 `cd $AUTOMOE_TEST_DATA && sha256sum -c --ignore-missing <repo>/tools/fixtures/manifest.sha256` is a reproducibility
 check.
 
+With --model gemma4 the steps dispatch to tools/fixtures/gemma4_model_fixtures.py and
+tools/fixtures/gemma4_text_fixtures.py (which keep working standalone); Gemma's steps are:
+build prompts tokenizer chat parser short code long greedy cases manifest.
+The qwen4 steps are unchanged.
+
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the UD-Q4_K_XL snapshot directory).
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR or AUTOMOE_TEST_GEMMA4_DIR (the model snapshot directory).
 """
+import argparse
 import concurrent.futures
 import fcntl
 import hashlib
@@ -33,40 +40,16 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'fixtures'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, llama_cpp, model_dir  # noqa: E402
+sys.path.insert(0, str(HERE))
+from dev_env import data_root, llama_cpp, model_entry, model_path  # noqa: E402
 
-DATA = data_root()
-LLAMA = llama_cpp()
-BIN = LLAMA / 'build' / 'bin'
-AUTOMOE_TEST_MODEL_DIR = model_dir()
-MODEL = AUTOMOE_TEST_MODEL_DIR / 'UD-Q4_K_XL' / 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
-ENGRAM = AUTOMOE_TEST_MODEL_DIR / 'engram' / 'Qwen4-35B-A3B-engram-Q8_0.gguf_file'
-
-FIX = 'fixtures/qwen4-35b-a3b-ud-q4_k_xl'
-OUT = DATA / FIX
-DUMPER = REPO / 'build' / 'fixtures' / 'llama_dump'
 GPU_LOCK = '/tmp/automoe-gpu.lock'
-
-# one GPU, routed experts in RAM, the engram PLE table instead of the inline one
-MODEL_ARGS = ['-m', str(MODEL), '--ple', str(ENGRAM), '-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off',
-              '-t', '8']
-GPU_ENV = {'CUDA_VISIBLE_DEVICES': '0'}
-# Dumps run with CUDA op fusion off. The callback stops the graph at every dumped node, which breaks the fusions
-# across it, so with fusion on the values of a tensor would depend on which other tensors are dumped.
-DUMP_ENV = {**GPU_ENV, 'GGML_CUDA_DISABLE_FUSION': '1'}
-
-DUMPS = {
-    # name: (prompt, dumper options, context, ubatch = batch)
-    'short': (OUT / 'chat' / 'system_user.prompt.txt', [], 4096, 4096),
-    'code': (HERE / 'prompts' / 'code.txt',
-             ['--names', r'^(layer_inp|ffn_out|attn_output|linear_attn_out|l_last)-[0-9]+$|^result_output$',
-              '--outputs', '64', '--edge', '64'], 4096, 4096),
-    # a 16384-token ubatch needs a 17.3 GB compute buffer, more than one 20 GB GPU has left
-    'long': (HERE / 'prompts' / 'long.txt',
-             ['--names', r'^l_last-[0-9]+$|^result_output$', '--outputs', '64', '--edge', '64'], 16384, 8192),
-}
-
+PARSER_MAX_TOKENS = 1024
 SERVER_PORT = 18093
+
+# qwen4 globals, filled by configure_qwen4() so that --model gemma4 does not need AUTOMOE_TEST_MODEL_DIR.
+DATA = LLAMA = BIN = MODEL = ENGRAM = FIX = OUT = DUMPER = None
+MODEL_ARGS = GPU_ENV = DUMP_ENV = DUMPS = None
 
 
 def log(msg):
@@ -78,17 +61,67 @@ def run(cmd, env=None, **kw):
     return subprocess.run([str(c) for c in cmd], check=True, env={**os.environ, **(env or {})}, **kw)
 
 
-def step_build():
-    run(['cmake', '-S', HERE, '-B', DUMPER.parent, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-         f'-DLLAMA_CPP_DIR={LLAMA}'])
-    run(['cmake', '--build', DUMPER.parent])
-
-
 def post(path, body):
     req = urllib.request.Request(f'http://127.0.0.1:{SERVER_PORT}{path}', data=json.dumps(body).encode(),
                                  headers={'Content-Type': 'application/json'})
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
+
+
+def start_server(cmd, env, log_path):
+    log(' '.join(str(c) for c in cmd))
+    server = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.DEVNULL, stderr=open(log_path, 'w'),
+                              env={**os.environ, **env})
+    for _ in range(1200):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health') as r:
+                if r.status == 200:
+                    return server
+        except OSError:
+            pass
+        if server.poll() is not None:
+            sys.exit(f'llama-server exited during startup, see {log_path}')
+        time.sleep(0.5)
+    server.terminate()
+    sys.exit(f'llama-server not healthy on port {SERVER_PORT} after 600 s')
+
+
+# -------------------------------------------------------------------------------------------------------- qwen4
+
+def configure_qwen4():
+    global DATA, LLAMA, BIN, MODEL, ENGRAM, FIX, OUT, DUMPER, MODEL_ARGS, GPU_ENV, DUMP_ENV, DUMPS
+    DATA = data_root()
+    LLAMA = llama_cpp()
+    BIN = LLAMA / 'build' / 'bin'
+    entry = model_entry('qwen4')
+    MODEL = model_path('qwen4', 'q4')
+    ENGRAM = model_path('qwen4', 'engram')
+    FIX = f'fixtures/{entry["fixture"]}'
+    OUT = DATA / FIX
+    DUMPER = REPO / 'build' / 'fixtures' / 'llama_dump'
+    # one GPU, routed experts in RAM, the engram PLE table instead of the inline one
+    MODEL_ARGS = ['-m', str(MODEL), '--ple', str(ENGRAM), '-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on',
+                  '-fit', 'off', '-t', '8']
+    GPU_ENV = {'CUDA_VISIBLE_DEVICES': '0'}
+    # Dumps run with CUDA op fusion off. The callback stops the graph at every dumped node, which breaks the fusions
+    # across it, so with fusion on the values of a tensor would depend on which other tensors are dumped.
+    DUMP_ENV = {**GPU_ENV, 'GGML_CUDA_DISABLE_FUSION': '1'}
+    DUMPS = {
+        # name: (prompt, dumper options, context, ubatch = batch)
+        'short': (OUT / 'chat' / 'system_user.prompt.txt', [], 4096, 4096),
+        'code': (HERE / 'prompts' / 'code.txt',
+                 ['--names', r'^(layer_inp|ffn_out|attn_output|linear_attn_out|l_last)-[0-9]+$|^result_output$',
+                  '--outputs', '64', '--edge', '64'], 4096, 4096),
+        # a 16384-token ubatch needs a 17.3 GB compute buffer, more than one 20 GB GPU has left
+        'long': (HERE / 'prompts' / 'long.txt',
+                 ['--names', r'^l_last-[0-9]+$|^result_output$', '--outputs', '64', '--edge', '64'], 16384, 8192),
+    }
+
+
+def step_build():
+    run(['cmake', '-S', HERE, '-B', DUMPER.parent, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+         f'-DLLAMA_CPP_DIR={LLAMA}'])
+    run(['cmake', '--build', DUMPER.parent])
 
 
 def step_chat():
@@ -126,27 +159,6 @@ def step_chat():
         'command: ' + ' '.join(str(c) for c in cmd) + '\n'
         'requests: POST /apply-template with chats/<name>.json as the body -> <name>.prompt.txt (UTF-8, as returned);\n'
         '          POST /tokenize {"content": prompt, "add_special": true, "parse_special": true} -> <name>.tokens.txt\n')
-
-
-def start_server(cmd, env, log_path):
-    log(' '.join(str(c) for c in cmd))
-    server = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.DEVNULL, stderr=open(log_path, 'w'),
-                              env={**os.environ, **env})
-    for _ in range(1200):
-        try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health') as r:
-                if r.status == 200:
-                    return server
-        except OSError:
-            pass
-        if server.poll() is not None:
-            sys.exit(f'llama-server exited during startup, see {log_path}')
-        time.sleep(0.5)
-    server.terminate()
-    sys.exit(f'llama-server not healthy on port {SERVER_PORT} after 600 s')
-
-
-PARSER_MAX_TOKENS = 1024
 
 
 def step_parser():
@@ -192,8 +204,8 @@ def step_parser():
 
 def tokenize(line, special):
     flags = [] if special else ['--no-bos', '--no-parse-special']
-    r = subprocess.run([str(BIN / 'llama-tokenize'), '-m', str(MODEL), '--stdin', '--no-escape', '--ids', '--log-disable',
-                        *flags], input=line, capture_output=True, check=True)
+    r = subprocess.run([str(BIN / 'llama-tokenize'), '-m', str(MODEL), '--stdin', '--no-escape', '--ids',
+                        '--log-disable', *flags], input=line, capture_output=True, check=True)
     return json.loads(r.stdout)
 
 
@@ -245,8 +257,8 @@ def step_manifest():
 STEPS = ['build', 'chat', 'tokenizer', 'parser', 'short', 'code', 'long', 'manifest']
 
 
-def main():
-    steps = sys.argv[1:] or STEPS
+def run_qwen4(steps):
+    configure_qwen4()
     for s in steps:
         if s not in STEPS:
             sys.exit(f'unknown step {s}; steps: {" ".join(STEPS)}')
@@ -255,6 +267,47 @@ def main():
             step_dump(s)
         else:
             globals()[f'step_{s}']()
+
+
+# -------------------------------------------------------------------------------------------------------- gemma4
+
+GEMMA4_STEPS = ['build', 'prompts', 'tokenizer', 'chat', 'parser', 'short', 'code', 'long', 'greedy', 'cases',
+                'manifest']
+
+
+def run_gemma4(steps):
+    import gemma4_model_fixtures as model_fx
+    import gemma4_text_fixtures as text_fx
+    for s in steps:
+        if s not in GEMMA4_STEPS:
+            sys.exit(f'unknown step {s} for gemma4; steps: {" ".join(GEMMA4_STEPS)}')
+    dispatch = {
+        'build': [(model_fx.step_build, ()), (text_fx.step_build, ())],
+        'prompts': [(model_fx.step_prompts, ())],
+        'tokenizer': [(text_fx.step_tokenizer, ())],
+        'chat': [(text_fx.step_chat, ())],
+        'parser': [(text_fx.step_parser, ())],
+        'greedy': [(model_fx.step_greedy, ())],
+        'cases': [(text_fx.step_cases, ())],
+        'manifest': [(model_fx.step_manifest, ()), (text_fx.step_manifest, ())],
+    }
+    for s in steps:
+        if s in model_fx.DUMPS:
+            model_fx.step_dump(s)
+        else:
+            for fn, args in dispatch[s]:
+                fn(*args)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--model', choices=('qwen4', 'gemma4'), default='qwen4', help='model family (default qwen4)')
+    ap.add_argument('steps', nargs='*', help='steps to run (default: all)')
+    args = ap.parse_args()
+    if args.model == 'gemma4':
+        run_gemma4(args.steps or GEMMA4_STEPS)
+    else:
+        run_qwen4(args.steps or STEPS)
 
 
 if __name__ == '__main__':

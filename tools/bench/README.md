@@ -24,6 +24,7 @@ Common arguments (all scripts):
 | `--gpus` | how many GPUs the server uses |
 | `--out` | JSONL file the records are appended to (large result sets go in `$AUTOMOE_TEST_DATA/bench/`) |
 | `--repeat` | timed runs per measurement (default 3) |
+| `--model` | model family whose prompt offsets to use: `qwen4` (default) or `gemma4`; selects `prompts/offsets.json` or `prompts/offsets_gemma4.json` |
 
 Every request is a streamed chat completion at temperature 0 with `chat_template_kwargs: {"enable_thinking": false}` and `stream_options: {"include_usage": true}`; a server that sends no `usage` is an error, since the token counts come from it. Speed doesn't depend on whether the model thinks, and replies without a reasoning part are shorter to read in the records.
 
@@ -43,19 +44,21 @@ Decode and prefill repeats send the same prompt, so they get the same text back 
 
 One JSON object per line and per request (plus a `turn: "total"` line per agent session):
 
-- what ran: `bench`, `server`, `server_version`, `model_file`, `model_id` (from `/v1/models`), `server_cmd`, `gpus`, `url`, `session_started`, `time` (UTC);
+- what ran: `bench`, `server`, `server_version`, `model_file`, `model_id` (from `/v1/models`), `model_family` (`--model`), `server_cmd`, `gpus`, `url`, `session_started`, `time` (UTC);
 - the measurement: `depth` / `size` / `session` and `turn`, `run` (`warmup`, `error` or the repeat index), `prompt_tokens`, `cached_tokens` (`usage.prompt_tokens_details.cached_tokens`, the prompt tokens a prefix cache served; null when the server doesn't send it) and `completion_tokens` (from the server's `usage`), `stream_chunks` (SSE chunks that carried text; equal to `completion_tokens` when the server streams one token per chunk), `ttft_s`, `decode_tps`, `prefill_tps`, `wall_s`, `finish_reason`;
 - `server_timings`: the server's own `timings` block when it sends one (llama.cpp does), for cross-checking.
 
 ## Prompts
 
 - `prompts/corpus.txt`: *The Adventures of Sherlock Holmes* (Project Gutenberg #1661, SHA-256 `922e2a12ccb43a4c9544c260b2166c6ad2097aeb5957faeee113f173bb857cd0`) followed by *Pride and Prejudice* (#1342, SHA-256 `3f6bb9d6f78e0293b56acd4714dd68cb7d6d1d293402031ce9d5a216bcaf9d75`), both public domain, fetched from `https://www.gutenberg.org/cache/epub/<n>/pg<n>.txt` on 2026-12-05. The Project Gutenberg header and licence are removed, line ends are LF, the books are separated by two empty lines, and the text is cut at the first paragraph end after 266,240 tokens: 266,244 tokens, 1,109,039 bytes, SHA-256 `8decc569f22d546d2c82553615d613bced2e63a5f9ab642e7ff52354d67b5e2f`.
-- `prompts/offsets.json`: the byte offset of every 256th token boundary of the corpus in the target model's tokenizer, and the bytes-per-token ratio (4.17) for cuts between them. Written by `calibrate.py` through llama.cpp's `/tokenize`, so every server gets the same text for a given depth. Regenerate it when the corpus or the target model changes:
+- `prompts/offsets.json` (qwen4) and `prompts/offsets_gemma4.json` (gemma4): the byte offset of every 256th token boundary of the corpus in the target model's tokenizer, and the bytes-per-token ratio (4.17 for Qwen4) for cuts between them. Written by `calibrate.py --model <family>` through llama.cpp's `/tokenize`, so every server gets the same text for a given depth. Regenerate when the corpus or the target model changes (the Gemma 4 offsets are calibrated the same way with `--model gemma4`):
 
   ```
   llama-server -m <model.gguf> -dev none -ngl 0 -fit off --no-warmup -c 4096 --port 8080 &
-  python3 -I tools/bench/calibrate.py --tokenizer "<model file> via llama.cpp <commit> /tokenize"
+  python3 -I tools/bench/calibrate.py --tokenizer "<model file> via llama.cpp <commit> /tokenize" [--model gemma4]
   ```
+
+  Pass the matching `--model` to `decode_depth.py`, `prefill.py` and `agent_turns.py`; the default is `qwen4`.
 
 - `prompts/agent_system.txt`: the agent session's system prompt.
 

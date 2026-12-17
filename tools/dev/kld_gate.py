@@ -2,14 +2,15 @@
 """Check an automoe_kld score directory against the KLD gate (at most 1.02x llama.cpp, pooled and per part).
 
 The gate is: automoe's mean KLD against the BF16 top-K reference is at most 1.02x llama.cpp's on the same
-quant, pooled and in every corpus part. The text parts compare with the `q4-fused` run below;
-the vision part compares with the q4-vision-<mmproj> run of the same mmproj,
-taken from the `mmproj` path in the JSON.
+quant, pooled and in every corpus part. The text parts compare with the `q4-fused` run of the family's table
+below (selected from the `model`/`reference_model` paths in the score JSONs, or with --model); the vision part
+(qwen4 only) compares with the q4-vision-<mmproj> run of the same mmproj, taken from the `mmproj` path in the JSON.
 
 Usage:
     tools/dev/kld_gate.py .temp-data/kld/scores/automoe-candidate
     tools/dev/kld_gate.py <dir> --parts wiki,code        # an iteration subset, pooled is then over those parts
     tools/dev/kld_gate.py <dir> --parts vision           # the vision part of one mmproj run
+    tools/dev/kld_gate.py <dir> --model gemma4           # force the gemma4 llama.cpp reference table
     tools/dev/kld_gate.py <dir> --record                 # print the markdown table of the result
 
 Exit status: 0 when every present part and the pooled mean pass, 1 otherwise, 2 on a usage or format error.
@@ -30,6 +31,20 @@ AUTOMOE_TEST_LLAMA_CPP = {
     "text": (0.067983, 102375),
     "chat": (0.049623, 92667),
     "long": (0.129854, 262142),
+}
+# Gemma 4 UD-Q4_K_XL fused (llama.cpp default), from `tools/kld/kld.py --model gemma4 table q4-fused`: the
+# `q4-fused` part means and n. The numbers are filled in after running the Gemma BF16 reference and scoring
+# `q4-fused`; (0.0, 0) marks a part not recorded yet (kld_gate exits with a clear message).
+GEMMA4_LLAMA_CPP = {
+    "wiki": (0.0, 0),
+    "code": (0.0, 0),
+    "text": (0.0, 0),
+    "chat": (0.0, 0),
+    "long": (0.0, 0),
+}
+TEXT_TABLES = {
+    "qwen4": ("AUTOMOE_TEST_LLAMA_CPP", AUTOMOE_TEST_LLAMA_CPP),
+    "gemma4": ("GEMMA4_LLAMA_CPP", GEMMA4_LLAMA_CPP),
 }
 # Vision: llama.cpp on UD-Q4_K_XL + the engram PLE + each mmproj, mean KLD and n on the same 12
 # prompts (3 open images x 4 questions). Filled from tools/kld/kld.py table q4-vision-*; the mmproj basename selects the row.
@@ -79,6 +94,27 @@ def load_scores(scores: pathlib.Path, wanted: list[str] | None) -> list[tuple[st
     return rows
 
 
+def score_family(data: dict) -> str | None:
+    """Model family from the score JSON's model/reference_model paths, or None when neither names one."""
+    paths = " ".join(str(data.get(k, "")) for k in ("model", "reference_model")).lower()
+    if "gemma" in paths:
+        return "gemma4"
+    if "qwen" in paths:
+        return "qwen4"
+    return None
+
+
+def select_family(rows: list[tuple[str, dict]], explicit: str | None) -> str:
+    """The family table to use: --model if given, else the families the score JSONs name, default qwen4."""
+    if explicit:
+        return explicit
+    found = {f for f in (score_family(data) for _, data in rows) if f}
+    if len(found) > 1:
+        print(f"kld_gate: the score JSONs mix model families {sorted(found)}; pass --model", file=sys.stderr)
+        raise SystemExit(2)
+    return found.pop() if found else "qwen4"
+
+
 def vision_table(data: dict) -> dict:
     mmproj = pathlib.Path(data.get("mmproj", "")).name
     if mmproj not in VISION_LLAMA_CPP:
@@ -90,6 +126,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scores", type=pathlib.Path, help="directory of automoe_kld part JSONs")
     ap.add_argument("--parts", default="", help="comma-separated subset (default: every JSON present)")
+    ap.add_argument("--model", choices=("qwen4", "gemma4"), default=None,
+                    help="model family of the llama.cpp reference table (default: infer from the score JSONs)")
     ap.add_argument("--record", action="store_true", help="print the markdown table instead of only the verdict")
     args = ap.parse_args()
 
@@ -106,15 +144,27 @@ def main() -> int:
     failed: list[str] = []
     text_rows = [(part, data) for part, data in rows if part != "vision"]
     vision_rows = [(part, data) for part, data in rows if part == "vision"]
+    family = select_family(rows, args.model)
 
     if text_rows:
-        unknown = [part for part, _ in text_rows if part not in AUTOMOE_TEST_LLAMA_CPP]
+        table_name, table = TEXT_TABLES[family]
+        unknown = [part for part, _ in text_rows if part not in table]
         if unknown:
-            print(f"kld_gate: no llama.cpp reference for {unknown}", file=sys.stderr)
+            print(f"kld_gate: no {family} llama.cpp reference for {unknown}", file=sys.stderr)
             return 2
+        for part, data in text_rows:
+            ref_mean, ref_n = table[part]
+            if ref_mean == 0.0 or ref_n == 0:
+                print(f"kld_gate: {table_name} for {part} is not recorded yet: fill it from "
+                      f"`tools/kld/kld.py --model {family} table q4-fused`", file=sys.stderr)
+                return 2
+            n = int(data["all"]["n"])
+            if n != ref_n:
+                print(f"kld_gate: {part}: {n} positions, the {family} reference table has {ref_n}", file=sys.stderr)
+                return 2
         total_n = sum(int(d["all"]["n"]) for _, d in text_rows)
         pooled = sum(int(d["all"]["n"]) * float(d["all"]["kld_mean"]) for _, d in text_rows) / total_n
-        pooled_ref = sum(AUTOMOE_TEST_LLAMA_CPP[part][1] * AUTOMOE_TEST_LLAMA_CPP[part][0]
+        pooled_ref = sum(table[part][1] * table[part][0]
                          for part, _ in text_rows) / total_n
         pooled_ratio = pooled / pooled_ref
         if args.record:
@@ -123,7 +173,7 @@ def main() -> int:
         for part, data in text_rows:
             n = int(data["all"]["n"])
             mean = float(data["all"]["kld_mean"])
-            ref = AUTOMOE_TEST_LLAMA_CPP[part][0]
+            ref = table[part][0]
             ratio = mean / ref
             ok = ratio <= GATE
             if not ok:
@@ -139,11 +189,14 @@ def main() -> int:
         else:
             for part, data in text_rows:
                 mean = float(data["all"]["kld_mean"])
-                ref = AUTOMOE_TEST_LLAMA_CPP[part][0]
+                ref = table[part][0]
                 print(f"{part:>6}: {mean:.6f} / {ref:.6f} = {mean / ref:.4f}x")
             print(f"pooled: {pooled:.6f} / {pooled_ref:.6f} = {pooled_ratio:.4f}x")
 
     for _, data in vision_rows:
+        if family != "qwen4":
+            print(f"kld_gate: {family} has no vision reference table", file=sys.stderr)
+            return 2
         table = vision_table(data)
         ref_mean, ref_n = table["all"]
         n = int(data["all"]["n"])

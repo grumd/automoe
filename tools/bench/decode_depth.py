@@ -2,7 +2,7 @@
 """Decode tok/s vs context depth (first measure).
 
 Usage: python3 -I tools/bench/decode_depth.py --server NAME --model-file FILE --server-cmd CMD --gpus N --out FILE.jsonl
-       [--url URL] [--depths 0,4096,...] [--tokens 1024] [--repeat 3]
+       [--url URL] [--model qwen4|gemma4] [--depths 0,4096,...] [--tokens 1024] [--repeat 3]
 
 Depth d means the context ends at d: the prompt holds d - 512 corpus tokens, which leaves room for the chat template
 and the generated tokens, so a server whose context is exactly d can run it. For each depth: one untimed request with
@@ -28,7 +28,7 @@ def main():
     p.add_argument('--tokens', type=int, default=1024, help='tokens to generate per timed run')
     args = p.parse_args()
     client = common.Client(args)
-    corpus = common.Corpus()
+    corpus = common.Corpus(args.model)
     for depth in map(int, args.depths.split(',')):
         text = corpus.head(depth - HEADROOM) if depth else 'Tell me a long story.'
         messages = [{'role': 'user', 'content': text + SUFFIX}]
