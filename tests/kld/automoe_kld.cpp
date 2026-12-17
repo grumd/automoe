@@ -525,7 +525,7 @@ int main(int argc, char** argv) {
     constexpr int kPageTokens = 64;
     const std::string arch(gguf.arch());
     std::unique_ptr<am::Model> model;
-    if (arch == "qwen4") {
+    if (arch == "qwen4exp") {
         auto q_r = am::Qwen4::load(gguf, device, 0, 1, false, kPageTokens, kv_type);
         if (!q_r) {
             std::fprintf(stderr, "error: Qwen4::load: %s\n", q_r.error().message.c_str());
