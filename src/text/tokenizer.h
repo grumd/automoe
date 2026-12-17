@@ -38,6 +38,9 @@ public:
     // tokens and ids out of range give nothing.
     std::string_view token_to_piece(int32_t id) const;
 
+    const TextFamily& family() const;
+    bool adds_bos() const; // encode() prepends BOS
+    bool adds_eos() const;
     int32_t vocab_size() const;
     int32_t eos() const;
     std::optional<int32_t> bos() const;

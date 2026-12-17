@@ -194,3 +194,12 @@ python3 -I tools/fixtures/dflash_fixtures.py run q8_0/short  # one pair
 - The fixtures reproduce byte for byte (the lattice is canonicalized): rerunning a pair and
   `sha256sum -c --ignore-missing` passes. `run.txt` and `models.txt` hold absolute paths, so they match only on the
   same checkout and snapshot.
+
+## Gemma 4 text fixtures
+
+`gemma4_text_fixtures.py` (steps `build tokenizer chat parser cases manifest`) writes `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`; `gemma4_text_manifest.sha256` lists the files (the `parser/` real generations are not in it, as for Qwen). It runs its own `flock` for the `chat` and `parser` steps, so do not wrap those in `flock`.
+
+- `tokenizer/`: `llama-tokenize` ids for `tokenizer_corpus.txt` (`tokens_special.txt` with the forced BOS, `tokens_plain.txt` with `--no-bos --no-parse-special`) and `newlines.json`, runs of newlines (a corpus line holds none).
+- `chat/`: `/apply-template` and `/tokenize` for `chats/` and `chats_gemma4/` (nested tool schemas, parallel calls and results, a tool result that closes its turn with thinking on and off, reasoning in history and `preserve_thinking`, content parts). llama-server drops the template's leading `<bos>` because the tokenizer adds it; so does `ChatTemplate`. Two inputs are left out: a last assistant message (llama-server continues it, a server feature) and a last assistant message with tool calls (HTTP 400).
+- `parser/`: real greedy generations for `parser_chats/` on the GPU.
+- `cases/prefixes.jsonl`: `parse_oracle` on every prefix of the texts in `gemma4_parser_cases.json` (reasoning, content, single and parallel calls, string/number/boolean/null/nested/array arguments, quoted keys, schemas with `$ref`/`anyOf`, wrong order, unknown keys and tools), thinking on and off, partial and final. The one left-out deviation is described in the script.

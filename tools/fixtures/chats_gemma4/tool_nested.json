@@ -1,0 +1,134 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "create_event",
+        "description": "Create a calendar event.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "Event title"
+            },
+            "attendees": {
+              "type": "array",
+              "description": "Who is invited",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "email": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "email"
+                ]
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "work",
+                  "home"
+                ]
+              }
+            },
+            "location": {
+              "type": "object",
+              "description": "Where",
+              "properties": {
+                "room": {
+                  "type": "string"
+                },
+                "floor": {
+                  "type": "integer"
+                }
+              }
+            },
+            "reminder": {
+              "type": "number",
+              "description": "Hours before",
+              "nullable": true
+            },
+            "Priority": {
+              "type": "string",
+              "enum": [
+                "low",
+                "high"
+              ]
+            },
+            "all_day": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "title",
+            "attendees"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string",
+              "description": "City name"
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          "required": [
+            "city"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a scheduling assistant."
+    },
+    {
+      "role": "user",
+      "content": "Book a team sync tomorrow with Ann and Bob."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "c1",
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Team sync\", \"attendees\": [{\"name\": \"Ann\", \"email\": \"ann@example.com\"}, {\"email\": \"bob@example.com\"}], \"tags\": [\"work\"], \"location\": {\"room\": \"R2\", \"floor\": 3}, \"reminder\": 0.5, \"Priority\": \"high\", \"all_day\": false, \"extra\": null, \"note\": \"say \\\"hi\\\" \\\\ done\\nnext line\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "{\"status\": \"ok\", \"id\": 17, \"nested\": {\"a\": [1, 2.5, null, true], \"b\": \"x\"}}"
+    }
+  ]
+}

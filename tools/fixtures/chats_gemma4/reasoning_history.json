@@ -1,0 +1,26 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is 2+2?"
+    },
+    {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Adding two and two."
+    },
+    {
+      "role": "user",
+      "content": "And 3+3?"
+    },
+    {
+      "role": "assistant",
+      "content": "6",
+      "reasoning_content": "Adding three and three."
+    },
+    {
+      "role": "user",
+      "content": "Thanks."
+    }
+  ]
+}

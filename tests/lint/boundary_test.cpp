@@ -122,8 +122,9 @@ std::string strip_comments(const std::string& s) {
 
 int feature_identifiers(const std::string& text) {
     // The same terms as the architecture map's leak count, minus vision (images are a generic input kind).
+    // gemma must end the word or go on with a digit or underscore: GemmArgs (a GEMM argument struct) is not a leak.
     static const std::regex re(
-        R"(\b(qwen[a-z0-9_]*|ple[a-z0-9_]*|engram[a-z0-9_]*|mtp[a-z0-9_]*|nextn[a-z0-9_]*|dflash[a-z0-9_]*)"
+        R"(\b(qwen[a-z0-9_]*|ple[a-z0-9_]*|engram[a-z0-9_]*|mtp[a-z0-9_]*|nextn[a-z0-9_]*|dflash[a-z0-9_]*|gemma(?:[0-9_][a-z0-9_]*)?)"
         R"(|qsa[a-z0-9_]*|indexer[a-z0-9_]*|compress_ratio|gdn[a-z0-9_]*|hc_[a-z0-9_]+|hyper_conn[a-z0-9_]*)\b)",
         std::regex::icase);
     const std::string code = strip_comments(text);

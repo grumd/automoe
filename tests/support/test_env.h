@@ -2,6 +2,7 @@
 
 // Where the tests' external inputs live. Nothing here has a machine-specific default:
 // - $AUTOMOE_TEST_MODEL_DIR: the Qwen4-35B-A3B-GGUF snapshot directory. Unset -> the test skips.
+// - $AUTOMOE_TEST_GEMMA4_DIR: the gemma-4-26B-A4B-it-GGUF snapshot directory. Unset -> the Gemma tests skip.
 // - $AUTOMOE_TEST_DATA: generated fixtures and records. Default: <repo>/.temp-data (git-ignored).
 // - $AUTOMOE_TEST_VISION_IMAGES: the vision reference images, by file name. Unset -> the test skips.
 // A variable that is set but does not point at what it names is an error, not a skip: a typo should fail.
@@ -52,6 +53,10 @@ inline std::optional<fs::path> data_dir(const char* relative) {
 
 inline std::optional<fs::path> fixture_root() {
     return data_dir("fixtures/qwen4-35b-a3b-ud-q4_k_xl");
+}
+
+inline std::optional<fs::path> gemma4_fixture_root() {
+    return data_dir("fixtures/gemma4-26b-a4b-it-ud-q4_k_xl");
 }
 
 inline std::optional<fs::path> fixture_dump_dir(std::string_view split) {

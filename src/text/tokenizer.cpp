@@ -107,6 +107,7 @@ std::string decode_token_text(std::string_view text) {
 } // namespace
 
 struct Tokenizer::Impl {
+    const TextFamily* family = nullptr;
     const PreTokenizer* pre = nullptr;
     BpeKind kind = BpeKind::Bytes;
     bool newline_run_lookup = false;
@@ -267,6 +268,7 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model, const TextFamily&
     if (kind != family.tokenizer_model)
         return make_error("tokenizer: unsupported tokenizer.ggml.model '{}' (supported: {})", kind,
                           family.tokenizer_model);
+    t.family = &family;
     t.pre = &family.pre;
     t.kind = family.bpe_kind;
     t.newline_run_lookup = family.newline_run_lookup;
@@ -342,6 +344,8 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model, const TextFamily&
     if (model.has("tokenizer.ggml.add_eos_token")) {
         AM_TRY(t.add_eos, model.boolean("tokenizer.ggml.add_eos_token"));
     }
+    // llama.cpp forces BOS for gemma4 whose GGUFs may say otherwise (PR 21500).
+    t.add_bos = t.add_bos || family.force_bos;
     if (t.add_bos && !t.bos)
         return make_error("tokenizer: add_bos_token is set but tokenizer.ggml.bos_token_id is missing");
 
@@ -437,6 +441,15 @@ std::string_view Tokenizer::token_to_piece(int32_t id) const {
 
 int32_t Tokenizer::vocab_size() const {
     return int32_t(impl_->tokens.size());
+}
+bool Tokenizer::adds_bos() const {
+    return impl_->add_bos;
+}
+bool Tokenizer::adds_eos() const {
+    return impl_->add_eos;
+}
+const TextFamily& Tokenizer::family() const {
+    return *impl_->family;
 }
 int32_t Tokenizer::eos() const {
     return impl_->eos;

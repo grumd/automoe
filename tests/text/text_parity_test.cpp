@@ -6,10 +6,12 @@
 #include "../support/test_env.h"
 #include "base/time.h"
 #include "text/chat_template.h"
+#include "text/families/gemma/gemma_output.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/tokenizer.h"
 
 #include <cstdlib>
+#include <optional>
 #include <doctest.h>
 #include <filesystem>
 #include <fstream>
@@ -216,4 +218,183 @@ TEST_CASE("the recorded replies parse to llama-server's messages") {
                   Json::parse(calls[i]["function"]["arguments"].get<std::string>()));
         }
     }
+}
+
+// Gemma 4: the same checks against the goldens in $AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl
+// (tools/fixtures/gemma4_fixtures.py). The model comes from $AUTOMOE_TEST_GEMMA4_DIR.
+namespace {
+
+struct Gemma4Inputs {
+    fs::path model;
+    fs::path fixtures;
+};
+
+// Skips the test when the model is not configured.
+std::optional<Gemma4Inputs> gemma4_inputs() {
+    const std::optional<std::string> model = am::test::gemma4_model_path();
+    if (!model) {
+        am::test::skip("AUTOMOE_TEST_GEMMA4_DIR is not set");
+        return std::nullopt;
+    }
+    const std::optional<fs::path> fixtures = am::test::gemma4_fixture_root();
+    if (!fixtures) {
+        am::test::skip("AUTOMOE_TEST_DATA (or .temp-data) has no Gemma 4 fixtures");
+        return std::nullopt;
+    }
+    return Gemma4Inputs{*model, *fixtures};
+}
+
+const Reference& gemma4_reference() {
+    static const Reference ref = [] {
+        am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{*am::test::gemma4_model_path()}));
+        am::Tokenizer tokenizer = must(am::Tokenizer::from_gguf(model));
+        return Reference{std::move(model), std::move(tokenizer)};
+    }();
+    return ref;
+}
+
+} // namespace
+
+TEST_CASE("Gemma 4: the corpus tokenizes as llama-tokenize does, BOS included") {
+    const auto in = gemma4_inputs();
+    if (!in)
+        return;
+    const am::Tokenizer& t = gemma4_reference().tokenizer;
+    CHECK(t.eos() == 106);
+    CHECK(t.bos() == 2);
+    CHECK(t.end_of_generation() == std::vector<int32_t>{1, 50, 106});
+
+    const std::vector<std::string> corpus = lines(slurp(repo_fixtures / "tokenizer_corpus.txt"));
+    const auto special = golden_tokens(in->fixtures / "tokenizer" / "tokens_special.txt");
+    const auto plain = golden_tokens(in->fixtures / "tokenizer" / "tokens_plain.txt");
+    REQUIRE(special.size() == corpus.size());
+    REQUIRE(plain.size() == corpus.size());
+    for (size_t i = 0; i < corpus.size(); ++i) {
+        CAPTURE(i);
+        CAPTURE(corpus[i]);
+        CHECK(t.encode(corpus[i], true) == special[i]);
+        // llama-tokenize --no-bos: ours adds the BOS the family forces
+        std::vector<int32_t> ids = t.encode(corpus[i], false);
+        REQUIRE_FALSE(ids.empty());
+        CHECK(ids.front() == 2);
+        ids.erase(ids.begin());
+        CHECK(ids == plain[i]);
+        std::string text;
+        for (int32_t id : ids)
+            text += t.token_to_piece(id);
+        CHECK(text == corpus[i]);
+    }
+
+    // Runs of newlines, which a corpus line cannot hold.
+    using Json = nlohmann::ordered_json;
+    const Json cases = Json::parse(slurp(in->fixtures / "tokenizer" / "newlines.json"));
+    REQUIRE(cases.size() > 10);
+    for (const Json& c : cases) {
+        const std::string text = c.at("text").get<std::string>();
+        CAPTURE(text);
+        CHECK(t.encode(text, true) == c.at("special").get<std::vector<int32_t>>());
+        std::vector<int32_t> ids = t.encode(text, false);
+        ids.erase(ids.begin());
+        CHECK(ids == c.at("plain").get<std::vector<int32_t>>());
+    }
+}
+
+TEST_CASE("Gemma 4: the chat goldens render and tokenize as llama-server does") {
+    const auto in = gemma4_inputs();
+    if (!in)
+        return;
+    const Reference& ref = gemma4_reference();
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(ref.model, ref.tokenizer));
+    size_t n = 0;
+    for (const char* dir : {"chats", "chats_gemma4"}) {
+        for (const fs::directory_entry& e : fs::directory_iterator(repo_fixtures / dir)) {
+            const std::string name = e.path().stem().string();
+            CAPTURE(name);
+            const auto body = nlohmann::ordered_json::parse(slurp(e.path()));
+            const std::string prompt = must(tmpl.apply(body, true));
+            CHECK(prompt == slurp(in->fixtures / "chat" / (name + ".prompt.txt")));
+            CHECK(ref.tokenizer.encode(prompt, true) ==
+                  parse_ids(slurp(in->fixtures / "chat" / (name + ".tokens.txt"))));
+            ++n;
+        }
+    }
+    CHECK(n == 19);
+}
+
+namespace {
+
+// llama.cpp's reply as comparable fields: calls as (name, arguments string).
+struct GemmaReply {
+    std::string reasoning;
+    std::string content;
+    std::vector<std::pair<std::string, std::string>> calls;
+};
+
+GemmaReply reply_of(const nlohmann::ordered_json& msg) {
+    using Json = nlohmann::ordered_json;
+    GemmaReply r;
+    r.reasoning = msg.value("reasoning_content", std::string());
+    r.content = msg.contains("content") && msg["content"].is_string() ? msg["content"].get<std::string>() : "";
+    for (const Json& c : msg.value("tool_calls", Json::array())) {
+        const Json& fn = c.contains("function") ? c["function"] : c;
+        r.calls.emplace_back(fn.at("name").get<std::string>(), fn.at("arguments").get<std::string>());
+    }
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("Gemma 4: the recorded replies parse to llama-server's messages") {
+    const auto in = gemma4_inputs();
+    if (!in)
+        return;
+    using Json = nlohmann::ordered_json;
+    size_t n = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(in->fixtures / "parser")) {
+        if (e.path().extension() != ".json")
+            continue;
+        CAPTURE(e.path().stem().string());
+        const Json golden = Json::parse(slurp(e.path()));
+        const Json tools = golden.at("request").value("tools", Json());
+        const bool open = golden.at("prompt").get<std::string>().ends_with("<|channel>thought\n");
+        const am::ParsedMessage m = am::parse_gemma_output(golden.at("raw").get<std::string>(), open, tools, true);
+        const GemmaReply want = reply_of(golden.at("message"));
+        CHECK(m.reasoning == want.reasoning);
+        CHECK(m.content == want.content);
+        REQUIRE(m.tool_calls.size() == want.calls.size());
+        for (size_t i = 0; i < want.calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == want.calls[i].first);
+            CHECK(m.tool_calls[i].arguments_json == want.calls[i].second);
+        }
+        ++n;
+    }
+    CHECK(n == 8);
+}
+
+TEST_CASE("Gemma 4: every prefix of the parser cases parses as llama.cpp's parser does") {
+    const auto in = gemma4_inputs();
+    if (!in)
+        return;
+    using Json = nlohmann::ordered_json;
+    std::istringstream file(slurp(in->fixtures / "cases" / "prefixes.jsonl"));
+    size_t n = 0;
+    for (std::string line; std::getline(file, line);) {
+        const Json c = Json::parse(line);
+        const std::string text = c.at("text").get<std::string>();
+        const Json tools = c.value("tools", Json());
+        CAPTURE(c.at("name").get<std::string>());
+        CAPTURE(text);
+        CAPTURE(c.at("enable_thinking").get<bool>());
+        const am::ParsedMessage m = am::parse_gemma_output(text, false, tools, !c.at("partial").get<bool>());
+        const GemmaReply want = reply_of(c.at("message"));
+        CHECK(m.reasoning == want.reasoning);
+        CHECK(m.content == want.content);
+        REQUIRE(m.tool_calls.size() == want.calls.size());
+        for (size_t i = 0; i < want.calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == want.calls[i].first);
+            CHECK(m.tool_calls[i].arguments_json == want.calls[i].second);
+        }
+        ++n;
+    }
+    CHECK(n > 5000);
 }

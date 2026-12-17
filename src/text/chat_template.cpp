@@ -4,6 +4,8 @@
 // Copyright (c) 2023-2026 The ggml authors. Rewritten to build the template context directly.
 #include "text/chat_template.h"
 
+#include "text/families/registry.h"
+
 #include <algorithm>
 #include <exception>
 #include <minja/minja.hpp>
@@ -103,6 +105,10 @@ struct ChatTemplate::Impl {
     std::shared_ptr<minja::TemplateNode> root;
     std::string bos_token;
     std::string eos_token;
+    std::string_view closed_turn;
+    std::string_view model_turn;
+    bool strip_bos = false; // the tokenizer adds BOS itself, so the template's own is dropped (as llama.cpp does)
+    bool strip_eos = false;
 };
 
 ChatTemplate::ChatTemplate(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -122,6 +128,10 @@ Result<ChatTemplate> ChatTemplate::from_gguf(const GgufModel& model, const Token
     if (const std::optional<int32_t> bos = tokenizer.bos())
         impl->bos_token = tokenizer.token_to_piece(*bos);
     impl->eos_token = tokenizer.token_to_piece(tokenizer.eos());
+    impl->strip_bos = tokenizer.adds_bos();
+    impl->strip_eos = tokenizer.adds_eos();
+    impl->closed_turn = tokenizer.family().closed_turn;
+    impl->model_turn = tokenizer.family().model_turn;
     return ChatTemplate(std::move(impl));
 }
 
@@ -144,7 +154,14 @@ Result<std::string> ChatTemplate::apply(const nlohmann::ordered_json& body, bool
         ctx["bos_token"] = impl_->bos_token;
         ctx["eos_token"] = impl_->eos_token;
 
-        return impl_->root->render(minja::Context::make(minja::Value(ctx)));
+        std::string prompt = impl_->root->render(minja::Context::make(minja::Value(ctx)));
+        if (add_generation_prompt && !impl_->closed_turn.empty() && prompt.ends_with(impl_->closed_turn))
+            prompt += impl_->model_turn;
+        if (impl_->strip_bos && !impl_->bos_token.empty() && prompt.starts_with(impl_->bos_token))
+            prompt.erase(0, impl_->bos_token.size());
+        if (impl_->strip_eos && !impl_->eos_token.empty() && prompt.ends_with(impl_->eos_token))
+            prompt.resize(prompt.size() - impl_->eos_token.size());
+        return prompt;
     } catch (const std::exception& e) {
         return make_error("chat template: {}", e.what());
     }

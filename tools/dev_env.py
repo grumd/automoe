@@ -1,6 +1,7 @@
 """Paths for the developer scripts. Everything comes from the AUTOMOE_TEST_* environment variables:
 - AUTOMOE_TEST_DATA: generated data root; default <repo>/.temp-data (git-ignored).
 - AUTOMOE_TEST_MODEL_DIR: the Qwen4-35B-A3B-GGUF snapshot directory.
+- AUTOMOE_TEST_GEMMA4_DIR: the unsloth/gemma-4-26B-A4B-it-GGUF snapshot directory.
 - AUTOMOE_TEST_LLAMA_CPP: a llama.cpp checkout at the pinned commit (build/ and gguf-py/ live under it).
 - AUTOMOE_TEST_VISION_IMAGES: the directory of the vision reference images (never part of the repository).
 
@@ -26,6 +27,10 @@ def data_root():
 
 def model_dir():
     return _required('AUTOMOE_TEST_MODEL_DIR', 'the Qwen4-35B-A3B-GGUF snapshot directory')
+
+
+def gemma4_dir():
+    return _required('AUTOMOE_TEST_GEMMA4_DIR', 'the gemma-4-26B-A4B-it-GGUF snapshot directory')
 
 
 def llama_cpp():

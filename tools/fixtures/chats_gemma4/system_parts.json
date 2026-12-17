@@ -1,0 +1,30 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "First part."
+        },
+        {
+          "type": "text",
+          "text": "Second part."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Describe"
+        },
+        {
+          "type": "text",
+          "text": "this."
+        }
+      ]
+    }
+  ]
+}

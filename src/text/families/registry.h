@@ -20,6 +20,12 @@ struct TextFamily {
     std::string_view tokenizer_model; // the tokenizer.ggml.model value
     BpeKind bpe_kind;
     bool newline_run_lookup = false; // Spm: a newline-only pre-token that is a vocab entry is that one token
+    bool force_bos = false;          // a BOS is added whatever the GGUF's add_bos_token says (needs a BOS token)
+    // The chat template's own ending: a prompt rendered with the generation prompt that still ends with
+    // `closed_turn` gets `model_turn` appended (llama.cpp does this for gemma4, whose template adds none after a
+    // tool response that closed its turn). Both empty: the prompt is kept as rendered.
+    std::string_view closed_turn;
+    std::string_view model_turn;
     std::span<const std::string_view> eog_texts; // end-of-generation token texts beyond EOS/EOT/EOM
     bool (*matches_arch)(std::string_view arch);
     std::unique_ptr<OutputParser> (*make_parser)();

@@ -2,6 +2,7 @@
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
+#include "text/families/gemma/gemma_output.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/families/registry.h"
 #include "text/tokenizer.h"
@@ -222,6 +223,9 @@ const am::TextFamily spm_family = {.pre = {"", split_newlines, false},
                                    .tokenizer_model = "spmtest",
                                    .bpe_kind = am::BpeKind::Spm,
                                    .newline_run_lookup = true,
+                                   .force_bos = false,
+                                   .closed_turn = {},
+                                   .model_turn = {},
                                    .eog_texts = {},
                                    .matches_arch = nullptr,
                                    .make_parser = nullptr};
@@ -648,4 +652,187 @@ TEST_CASE("only the parser's tags are output tags") {
         CHECK(am::is_qwen_output_tag(tag));
     for (const char* other : {"<|im_end|>", "<|endoftext|>", "<tool_response>", "think"})
         CHECK_FALSE(am::is_qwen_output_tag(other));
+}
+
+// The Gemma 4 output parser. Expected values were checked against llama.cpp's parser (tools/fixtures/parse_oracle);
+// the prefix and mutation sweeps against it are in text_parity.
+namespace {
+
+const std::string kQ = "<|\"|>";
+
+const Json gemma_tools = Json::parse(R"([
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+        "properties": {"city": {"type": "string"}, "unit": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city"]}}},
+    {"type": "function", "function": {"name": "create_event", "parameters": {"type": "object",
+        "properties": {"title": {"type": "string"}, "attendees": {"type": "array", "items": {"type": "string"}},
+                       "location": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+                       "flags": {"type": "object", "additionalProperties": true}},
+        "required": ["title"]}}},
+    {"type": "function", "function": {"name": "ping"}},
+    {"type": "function", "function": {"name": "any_args", "parameters": {"type": "object"}}}
+])");
+
+std::string gcall(std::string_view name, std::string_view args) {
+    return std::format("<|tool_call>call:{}{{{}}}<tool_call|>", name, args);
+}
+
+am::ParsedMessage gparse(std::string_view text, bool open = false, const Json& tools = Json()) {
+    return am::parse_gemma_output(text, open, tools, true);
+}
+
+} // namespace
+
+TEST_CASE("the Gemma parser splits reasoning from content") {
+    SUBCASE("plain content") {
+        const am::ParsedMessage m = gparse("Hello.");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "Hello.");
+    }
+    SUBCASE("thought channel, then content") {
+        const am::ParsedMessage m = gparse("<|channel>thought\nStep 1\nStep 2<channel|>The answer.");
+        CHECK(m.reasoning == "Step 1\nStep 2");
+        CHECK(m.content == "The answer.");
+    }
+    SUBCASE("the prompt ended inside the thought channel") {
+        const am::ParsedMessage m = gparse("Step 1<channel|>Done.", true);
+        CHECK(m.reasoning == "Step 1");
+        CHECK(m.content == "Done.");
+    }
+    SUBCASE("an empty thought channel, as thinking off leaves in the prompt") {
+        const am::ParsedMessage m = gparse("<|channel>thought\n<channel|>Answer");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "Answer");
+    }
+    SUBCASE("several thought channels add up") {
+        const am::ParsedMessage m = gparse("<|channel>thought\na<channel|>mid <|channel>thought\nb<channel|>end");
+        CHECK(m.reasoning == "ab");
+        CHECK(m.content == "mid end");
+    }
+    SUBCASE("the text stops at a <channel|> no thought channel opened") {
+        CHECK(gparse("abc<channel|>def").content == "abc");
+    }
+    SUBCASE("a thought still open") {
+        const am::ParsedMessage m = gparse("<|channel>thought\n  hmm");
+        CHECK(m.reasoning == "hmm");
+        CHECK(m.content.empty());
+    }
+    SUBCASE("a channel that is no thought channel fits no message") {
+        CHECK(am::parse_gemma_output("<|channel>foo", false, Json(), false).content.empty());
+        CHECK(gparse("<|channel>foo").content == "<|channel>foo");
+    }
+    SUBCASE("tool calls are content without tools") {
+        const std::string text = "x" + gcall("ping", "");
+        CHECK(gparse(text).content == text);
+    }
+}
+
+TEST_CASE("the Gemma parser reads tool calls by their schema") {
+    SUBCASE("a string argument") {
+        const am::ParsedMessage m = gparse(gcall("get_weather", "city:" + kQ + "Paris" + kQ), false, gemma_tools);
+        check_calls(m, {{"get_weather", R"({"city":"Paris"})"}});
+        CHECK(m.content.empty());
+    }
+    SUBCASE("typed, nested and escaped values") {
+        const std::string args = "attendees:[" + kQ + "a" + kQ + "," + kQ + "b" + kQ + "],flags:{n:null,w:true,x:-1.5e3}," +
+                                 "location:{name:" + kQ + "HQ" + kQ + "},title:" + kQ + "P \"q\"\nx" + kQ;
+        const am::ParsedMessage m = gparse(gcall("create_event", args), false, gemma_tools);
+        check_calls(m, {{"create_event", R"({"attendees":["a","b"],"flags":{"n":null,"w":true,"x":-1.5e3},)"
+                                         R"("location":{"name":"HQ"},"title":"P \"q\"\nx"})"}});
+    }
+    SUBCASE("reasoning, content and parallel calls") {
+        const std::string text = "<|channel>thought\nuse it<channel|>Sure.\n" +
+                                 gcall("get_weather", "city:" + kQ + "A" + kQ) +
+                                 gcall("get_weather", "city:" + kQ + "B" + kQ + ",days:2");
+        const am::ParsedMessage m = gparse(text, false, gemma_tools);
+        CHECK(m.reasoning == "use it");
+        CHECK(m.content == "Sure.\n");
+        check_calls(m, {{"get_weather", R"({"city":"A"})"}, {"get_weather", R"({"city":"B","days":2})"}});
+    }
+    SUBCASE("a call may end the thought channel") {
+        const am::ParsedMessage m =
+            gparse("<|channel>thought\nhmm" + gcall("ping", ""), false, gemma_tools);
+        CHECK(m.reasoning == "hmm");
+        check_calls(m, {{"ping", "{}"}});
+    }
+    SUBCASE("a tool without parameters, and one that takes any object") {
+        check_calls(gparse(gcall("any_args", "a:1,b:[1,{}],\"c d\":null,<|\"|>e<|\"|>:" + kQ + "x" + kQ), false,
+                           gemma_tools),
+                    {{"any_args", R"({"a":1,"b":[1,{}],"c d":null,"e":"x"})"}});
+    }
+    SUBCASE("arguments that break the schema drop the call") {
+        // Properties come in name order, required ones must be there, and no others are allowed.
+        CHECK(gparse(gcall("get_weather", "days:3,city:" + kQ + "P" + kQ), false, gemma_tools).tool_calls.empty());
+        CHECK(gparse(gcall("get_weather", "days:3"), false, gemma_tools).tool_calls.empty());
+        CHECK(gparse(gcall("get_weather", "city:" + kQ + "P" + kQ + ",zzz:1"), false, gemma_tools).tool_calls.empty());
+        CHECK(gparse(gcall("nope", "a:1"), false, gemma_tools).tool_calls.empty());
+    }
+    SUBCASE("a reply that ends inside a call keeps the call so far") {
+        const am::ParsedMessage m = gparse("<|tool_call>call:get_weather{city:" + kQ + "Pa", false, gemma_tools);
+        check_calls(m, {{"get_weather", R"({"city":"Pa)"}});
+    }
+    SUBCASE("a tool schema llama.cpp cannot read gets any object") {
+        const Json tools = Json::parse(R"([{"type": "function", "function": {"name": "t", "parameters": {"type": "object",
+            "properties": {"a": {"type": "integer", "minimum": "x"}}, "required": ["a"]}}}])");
+        check_calls(gparse(gcall("t", "z:1"), false, tools), {{"t", R"({"z":1})"}});
+    }
+}
+
+TEST_CASE("the Gemma parser streams: reasoning and content only grow, calls show once named") {
+    // As in llama.cpp, a streaming parse of a call may show less than the one before (a call being closed and the
+    // next one opening drops the first until its end is seen); ReplyStream sends only growth.
+    const std::string text = "<|channel>thought\nplan it<channel|>Okay.\n" +
+                             gcall("create_event", "attendees:[" + kQ + "a" + kQ + "],flags:{n:null,w:true,x:12.5}," +
+                                                       "title:" + kQ + "Hi \"x\" \xc3\xa9" + kQ) +
+                             gcall("get_weather", "city:" + kQ + "B" + kQ + ",days:2");
+    const am::ParsedMessage full = gparse(text, false, gemma_tools);
+    REQUIRE(full.tool_calls.size() == 2);
+    for (size_t n = 0; n <= text.size(); ++n) {
+        if (n < text.size() && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+            continue; // not inside a UTF-8 character
+        // Tokens arrive whole: a cut inside a special token's text would be plain text for llama.cpp too.
+        const size_t open = text.rfind('<', n == 0 ? 0 : n - 1);
+        if (open != std::string::npos && open < n && text.find('>', open) >= n && text.find('>', open) - open < 16)
+            continue;
+        CAPTURE(n);
+        const am::ParsedMessage m = am::parse_gemma_output(text.substr(0, n), false, gemma_tools, false);
+        CHECK(full.reasoning.starts_with(m.reasoning));
+        CHECK(full.content.starts_with(m.content));
+        REQUIRE(m.tool_calls.size() <= full.tool_calls.size());
+        for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == full.tool_calls[i].name);
+            CHECK(m.tool_calls[i].arguments_json.starts_with("{"));
+        }
+    }
+}
+
+TEST_CASE("only the Gemma parser's tags are output tags") {
+    for (const char* tag : {"<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>", "<|\"|>"})
+        CHECK(am::is_gemma_output_tag(tag));
+    CHECK_FALSE(am::is_gemma_output_tag("<turn|>"));
+    CHECK_FALSE(am::is_gemma_output_tag("<think>"));
+    const auto parser = am::make_gemma_output_parser();
+    CHECK(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n"));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n"));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n<channel|>"));
+}
+
+TEST_CASE("the Gemma 4 family is found by arch and by tokenizer model") {
+    const am::TextFamily* f = am::find_text_family("", "gemma4");
+    REQUIRE(f != nullptr);
+    CHECK(f == am::find_text_family_by_arch("gemma4"));
+    CHECK(f->bpe_kind == am::BpeKind::Spm);
+    CHECK(f->force_bos);
+    CHECK(f->newline_run_lookup);
+    CHECK(f != am::find_text_family_by_arch("qwen4"));
+    CHECK(am::supported_tokenizer_names().find("gemma4") != std::string::npos);
+}
+
+TEST_CASE("a family can force BOS over the GGUF's add_bos_token") {
+    am::test::TempDir dir;
+    am::TextFamily forced = spm_family;
+    forced.force_bos = true;
+    const am::GgufModel model = spm_model(dir, false);
+    CHECK(must(am::Tokenizer::from_gguf(model, spm_family)).encode("a", false) == std::vector<int32_t>{S_A});
+    CHECK(must(am::Tokenizer::from_gguf(model, forced)).encode("a", false) == std::vector<int32_t>{S_BOS, S_A});
 }

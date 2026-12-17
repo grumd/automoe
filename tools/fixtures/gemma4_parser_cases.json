@@ -1,0 +1,497 @@
+{
+ "tools": {
+  "any_args": {
+   "type": "function",
+   "function": {
+    "name": "any_args",
+    "description": "d",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  },
+  "cal": {
+   "type": "function",
+   "function": {
+    "name": "cal",
+    "description": "d",
+    "parameters": {}
+   }
+  },
+  "calc": {
+   "type": "function",
+   "function": {
+    "name": "calc",
+    "description": "d",
+    "parameters": {}
+   }
+  },
+  "choose": {
+   "type": "function",
+   "function": {
+    "name": "choose",
+    "description": "d",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "v": {
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "a": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "a"
+         ]
+        },
+        {
+         "type": "string"
+        }
+       ]
+      },
+      "w": {
+       "$ref": "#/$defs/W"
+      }
+     },
+     "$defs": {
+      "W": {
+       "type": "array",
+       "items": {
+        "$ref": "#/$defs/W"
+       }
+      }
+     },
+     "required": [
+      "v"
+     ]
+    }
+   }
+  },
+  "create_event": {
+   "type": "function",
+   "function": {
+    "name": "create_event",
+    "description": "d",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string"
+      },
+      "attendees": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "location": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "address": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "name"
+       ]
+      },
+      "flags": {
+       "type": "object",
+       "additionalProperties": true
+      },
+      "ratio": {
+       "type": "number"
+      },
+      "ok": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "title"
+     ]
+    }
+   }
+  },
+  "get_weather": {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "d",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      },
+      "days": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  "mixed": {
+   "type": "function",
+   "function": {
+    "name": "mixed",
+    "description": "d",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "Zeta": {
+       "type": "string"
+      },
+      "alpha": {
+       "type": "integer"
+      },
+      "Beta c": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "alpha"
+     ]
+    }
+   }
+  },
+  "ping": {
+   "type": "function",
+   "function": {
+    "name": "ping",
+    "description": "d"
+   }
+  }
+ },
+ "cases": [
+  {
+   "name": "plain_text,_no_tags",
+   "text": "Hello there, how are you?",
+   "tools": []
+  },
+  {
+   "name": "thought_and_answer",
+   "text": "<|channel>thought\nLet me think.\nStep 2<channel|>The answer is 4.",
+   "tools": []
+  },
+  {
+   "name": "empty_thought",
+   "text": "<|channel>thought\n<channel|>Answer",
+   "tools": []
+  },
+  {
+   "name": "thought_only",
+   "text": "<|channel>thought\nhmm",
+   "tools": []
+  },
+  {
+   "name": "two_thoughts",
+   "text": "<|channel>thought\na<channel|>mid<|channel>thought\nb<channel|>end",
+   "tools": []
+  },
+  {
+   "name": "stray_end",
+   "text": "abc<channel|>def",
+   "tools": []
+  },
+  {
+   "name": "non-thought_channel",
+   "text": "<|channel>foo bar",
+   "tools": []
+  },
+  {
+   "name": "channel_then_thought",
+   "text": "<|channel>x<|channel>thought\nr<channel|>c",
+   "tools": []
+  },
+  {
+   "name": "turn_prefix",
+   "text": "<|turn>model\nhello",
+   "tools": []
+  },
+  {
+   "name": "unicode",
+   "text": "<|channel>thought\nüñí ✓ 日本<channel|>héllo 🌍",
+   "tools": []
+  },
+  {
+   "name": "weather",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "weather_all",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:3,unit:<|\"|>c<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "weather_wrong_order",
+   "text": "<|tool_call>call:get_weather{days:3,city:<|\"|>Paris<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "weather_missing_required",
+   "text": "<|tool_call>call:get_weather{days:3}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "weather_unknown_key",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>P<|\"|>,zzz:1}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "thought_content_call",
+   "text": "<|channel>thought\nuse tool<channel|>Sure.\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "call_in_thought",
+   "text": "<|channel>thought\nuse tool<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "parallel",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>A<|\"|>}<tool_call|><|tool_call>call:get_weather{city:<|\"|>B<|\"|>,days:2}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "parallel_spaced",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>A<|\"|>}<tool_call|>\n<|tool_call>call:get_weather{city:<|\"|>B<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "event_nested",
+   "text": "<|tool_call>call:create_event{attendees:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],flags:{x:1,y:<|\"|>z<|\"|>,w:true,n:null},location:{address:<|\"|>1 Main<|\"|>,name:<|\"|>HQ<|\"|>},ok:true,ratio:-1.5e3,title:<|\"|>Party {x}<|\"|>}<tool_call|>",
+   "tools": [
+    "create_event"
+   ]
+  },
+  {
+   "name": "event_string_escapes",
+   "text": "<|tool_call>call:create_event{title:<|\"|>line1\nline2 \"q\" \\ back\ttab<|\"|>}<tool_call|>",
+   "tools": [
+    "create_event"
+   ]
+  },
+  {
+   "name": "event_multi",
+   "text": "<|tool_call>call:create_event{title:<|\"|>t<|\"|>}<tool_call|><|tool_call>call:get_weather{city:<|\"|>x<|\"|>}<tool_call|>",
+   "tools": [
+    "create_event",
+    "get_weather"
+   ]
+  },
+  {
+   "name": "noargs",
+   "text": "<|tool_call>call:ping{}<tool_call|>",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "noargs_2",
+   "text": "<|tool_call>call:ping{}<tool_call|><|tool_call>call:ping{}<tool_call|>",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "generic",
+   "text": "<|tool_call>call:calc{expr:<|\"|>1+2<|\"|>,list:[1,2,[3]],d:{k:{j:1}}}<tool_call|>",
+   "tools": [
+    "calc"
+   ]
+  },
+  {
+   "name": "generic2",
+   "text": "<|tool_call>call:any_args{a:1,b:<|\"|>x<|\"|>}<tool_call|>",
+   "tools": [
+    "any_args"
+   ]
+  },
+  {
+   "name": "generic_quoted_keys",
+   "text": "<|tool_call>call:any_args{\"a b\":1,'c':2,<|\"|>d<|\"|>:3}<tool_call|>",
+   "tools": [
+    "any_args"
+   ]
+  },
+  {
+   "name": "schema_quoted_keys",
+   "text": "<|tool_call>call:mixed{alpha:1,<|\"|>Beta c<|\"|>:<|\"|>x<|\"|>,Zeta:<|\"|>z<|\"|>}<tool_call|>",
+   "tools": [
+    "mixed"
+   ]
+  },
+  {
+   "name": "sorted_keys",
+   "text": "<|tool_call>call:mixed{alpha:1,Beta c:<|\"|>x<|\"|>,Zeta:<|\"|>z<|\"|>}<tool_call|>",
+   "tools": [
+    "mixed"
+   ]
+  },
+  {
+   "name": "anyof_obj",
+   "text": "<|tool_call>call:choose{v:{a:1}}<tool_call|>",
+   "tools": [
+    "choose"
+   ]
+  },
+  {
+   "name": "anyof_str",
+   "text": "<|tool_call>call:choose{v:<|\"|>s<|\"|>,w:[[],[[]]]}<tool_call|>",
+   "tools": [
+    "choose"
+   ]
+  },
+  {
+   "name": "unknown_tool",
+   "text": "<|tool_call>call:nope{a:1}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "prefix_tool_names",
+   "text": "<|tool_call>call:calc{a:1}<tool_call|>",
+   "tools": [
+    "cal",
+    "calc"
+   ]
+  },
+  {
+   "name": "text_then_call_then_text",
+   "text": "before <|tool_call>call:ping{}<tool_call|> after",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "call_without_end",
+   "text": "<|tool_call>call:get_weather{city:<|\"|>Par",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "whitespace_in_args",
+   "text": "<|tool_call>call:any_args{ a : 1 , b : [ 1 , 2 ] , c : { } }<tool_call|>",
+   "tools": [
+    "any_args"
+   ]
+  },
+  {
+   "name": "numbers",
+   "text": "<|tool_call>call:any_args{a:0,b:-0.5,c:12e+3,d:1.,e:01,f:1e}<tool_call|>",
+   "tools": [
+    "any_args"
+   ]
+  },
+  {
+   "name": "bool_null_partial",
+   "text": "<|tool_call>call:any_args{a:true,b:false,c:null}<tool_call|>",
+   "tools": [
+    "any_args"
+   ]
+  },
+  {
+   "name": "all_tools_in_thought",
+   "text": "<|channel>thought\nr<channel|><|tool_call>call:get_weather{city:<|\"|>Q<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather",
+    "create_event",
+    "ping",
+    "calc",
+    "any_args",
+    "choose",
+    "mixed"
+   ]
+  },
+  {
+   "name": "tool_response_tag_text",
+   "text": "a<|tool_response>b",
+   "tools": []
+  },
+  {
+   "name": "end_tag_first",
+   "text": "<channel|>abc",
+   "tools": []
+  },
+  {
+   "name": "channel_only",
+   "text": "<|channel>",
+   "tools": []
+  },
+  {
+   "name": "thought_text_no_newline",
+   "text": "<|channel>thoughtful<channel|>x",
+   "tools": []
+  },
+  {
+   "name": "leading_ws_thought",
+   "text": "<|channel>thought   \n  spaced <channel|>  ans  ",
+   "tools": []
+  },
+  {
+   "name": "tool_end_stray",
+   "text": "x<tool_call|>y",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "long_content",
+   "text": "Intro paragraph.\n\nword word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word <|tool_call>call:ping{}<tool_call|>",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "string_with_tags",
+   "text": "<|tool_call>call:create_event{title:<|\"|>a <|channel> b <channel|> c<|\"|>}<tool_call|>",
+   "tools": [
+    "create_event"
+   ]
+  },
+  {
+   "name": "tool_call_after_content_nl",
+   "text": "Checking.\n\n<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>}<tool_call|>",
+   "tools": [
+    "get_weather"
+   ]
+  }
+ ]
+}

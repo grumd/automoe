@@ -1,0 +1,85 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string",
+              "description": "City name"
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          "required": [
+            "city"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Weather in Paris and Rome?"
+    },
+    {
+      "role": "assistant",
+      "content": "Let me check both.",
+      "tool_calls": [
+        {
+          "id": "a",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Paris\"}"
+          }
+        },
+        {
+          "id": "b",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Rome\", \"unit\": \"celsius\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "12 C, cloudy"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": [
+        {
+          "type": "text",
+          "text": "21 C, "
+        },
+        {
+          "type": "text",
+          "text": "sunny"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "Paris is cloudy at 12 C and Rome is sunny at 21 C."
+    },
+    {
+      "role": "user",
+      "content": "And Oslo?"
+    }
+  ]
+}
