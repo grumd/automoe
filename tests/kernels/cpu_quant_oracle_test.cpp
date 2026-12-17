@@ -35,7 +35,9 @@ struct Shape {
     int64_t n_out;
 };
 
-constexpr Shape kExpertShapes[] = {{2048, 512}, {512, 2048}};
+// 704 is a whole number of 32-value blocks but not of 256 values (types with 256-value blocks skip it); 2816 is a
+// multiple of 256 that is not a power of two.
+constexpr Shape kExpertShapes[] = {{2048, 512}, {512, 2048}, {704, 512}, {2816, 704}};
 constexpr int kTokens[] = {1, 4, 16};
 
 struct ErrorStats {
@@ -104,6 +106,8 @@ TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_m
         ErrorStats worst_deq;
 
         for (Shape s : kExpertShapes) {
+            if (s.n_in % qi->block_elems != 0)
+                continue;
             const uint64_t rb = row_bytes(*qi, s.n_in);
             const auto weights =
                 oracle::random_quantized(ggml_of(type), s.n_out, s.n_in, uint64_t(type) * 10000 + uint64_t(s.n_in));

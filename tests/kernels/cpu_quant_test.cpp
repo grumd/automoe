@@ -74,7 +74,7 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q4_0) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
-            } else if (type == QuantType::Q4_K || type == QuantType::Q5_K) {
+            } else if (type == QuantType::Q4_K || type == QuantType::Q5_K || type == QuantType::Q5_1) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
                 store_u16(blk + 2, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q6_K) {

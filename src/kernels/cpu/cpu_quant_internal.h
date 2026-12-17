@@ -16,6 +16,7 @@ struct CpuQuantOps {
     GemmFn q5_k = nullptr;
     GemmFn q6_k = nullptr;
     GemmFn q4_0 = nullptr;
+    GemmFn q5_1 = nullptr;
     GemmFn bf16 = nullptr; // a float type: the stored values are widened, with no block layout
 };
 
@@ -56,6 +57,12 @@ inline float fp16_to_fp32_scalar(uint16_t h) {
 
 inline uint16_t load_u16(const uint8_t* p) {
     uint16_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline uint32_t load_u32(const uint8_t* p) {
+    uint32_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
 }

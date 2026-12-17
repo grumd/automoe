@@ -26,4 +26,4 @@
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
 // list. BF16 is a float type: its kernel widens the stored values, it has no block layout.
-#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(BF16)
+#define AM_CPU_QUANT_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_1) X(BF16)

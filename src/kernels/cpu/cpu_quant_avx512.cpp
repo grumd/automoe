@@ -96,6 +96,37 @@ void gemm_q4_0_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in
 }
 
 template <int NT>
+void gemm_q5_1_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                        const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 32;
+    const __m128i vmask = _mm_set1_epi8(0x0F);
+    const __m256i vbit5 = _mm256_set1_epi8(0x10);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m512 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm512_setzero_ps();
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 24;
+            const __m512 vd = _mm512_set1_ps(fp16_to_fp32_f16c(load_u16(blk)));
+            const __m512 vm = _mm512_set1_ps(-fp16_to_fp32_f16c(load_u16(blk + 2)));
+            const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8));
+            const __m128i lo = _mm_and_si128(q, vmask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), vmask);
+            // Byte j (low nibbles 0..15, then high nibbles 16..31) takes qh bit j as its fifth bit.
+            const __m256i q4 = _mm256_set_m128i(hi, lo);
+            const __m256i q32 = _mm256_or_si256(q4, _mm256_maskz_mov_epi8(__mmask32(load_u32(blk + 4)), vbit5));
+
+            accum_subblock32_u8_avx512<NT>(q32, vd, vm, x_ptrs, t0, b * 32, acc);
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = _mm512_reduce_add_ps(acc[k]);
+    }
+}
+
+template <int NT>
 void gemm_q4_k_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                         const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
     const int64_t nb = n_in / 256;
@@ -288,6 +319,12 @@ void gemm_q4_0_avx512(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, 
         weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
 }
 
+void gemm_q5_1_avx512(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    dispatch_tiles<gemm_q5_1_avx512_t<1>, gemm_q5_1_avx512_t<2>, gemm_q5_1_avx512_t<3>, gemm_q5_1_avx512_t<4>>(
+        weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
+}
+
 void gemm_q4_k_avx512(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                       const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     dispatch_tiles<gemm_q4_k_avx512_t<1>, gemm_q4_k_avx512_t<2>, gemm_q4_k_avx512_t<3>, gemm_q4_k_avx512_t<4>>(
@@ -347,6 +384,7 @@ const CpuQuantOps& ops_avx512() {
         .q5_k = gemm_q5_k_avx512,
         .q6_k = gemm_q6_k_avx512,
         .q4_0 = gemm_q4_0_avx512,
+        .q5_1 = gemm_q5_1_avx512,
         .bf16 = gemm_bf16_avx512,
     };
     return kOps;

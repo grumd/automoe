@@ -66,6 +66,42 @@ void gemm_q4_0_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, 
     }
 }
 
+// Q5_1: value = q * d + m, where q is the nibble with qh bit j as its fifth bit (values j and 16 + j share qs[j]).
+void gemm_q5_1_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 32;
+    for (int t0 = 0; t0 < n_tokens; t0 += kTileTokens) {
+        const int nt = std::min(kTileTokens, n_tokens - t0);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const uint8_t* row = weights + uint64_t(r) * row_bytes;
+            float acc[kTileTokens] = {};
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + b * 24;
+                const float d = fp16_to_fp32_scalar(load_u16(blk));
+                const float m = fp16_to_fp32_scalar(load_u16(blk + 2));
+                const uint32_t qh = load_u32(blk + 4);
+                const uint8_t* qs = blk + 8;
+                const int64_t off = b * 32;
+                for (int k = 0; k < nt; ++k) {
+                    const float* x = x_ptrs[t0 + k] + off;
+                    float sum = 0.0f;
+                    float xsum = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        const uint32_t q0 = (qs[i] & 0x0Fu) | (((qh >> i) << 4) & 0x10u);
+                        const uint32_t q1 = (qs[i] >> 4) | ((qh >> (i + 12)) & 0x10u);
+                        sum += float(q0) * x[i] + float(q1) * x[i + 16];
+                        xsum += x[i] + x[i + 16];
+                    }
+                    acc[k] += d * sum + m * xsum;
+                }
+            }
+            const int64_t out_r = r - row_begin;
+            for (int k = 0; k < nt; ++k)
+                out[int64_t(t0 + k) * out_stride + out_r] = acc[k];
+        }
+    }
+}
+
 void gemm_q4_k_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                       const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     const int64_t nb = n_in / 256;
@@ -244,6 +280,7 @@ const CpuQuantOps& ops_scalar() {
         .q5_k = gemm_q5_k_scalar,
         .q6_k = gemm_q6_k_scalar,
         .q4_0 = gemm_q4_0_scalar,
+        .q5_1 = gemm_q5_1_scalar,
         .bf16 = gemm_bf16_scalar,
     };
     return kOps;
