@@ -7,19 +7,20 @@ namespace am::kernels::attn {
 
 std::span<const Variant> prefill_variants() {
     static const Variant variants[] = {
+#define AM_ATTN_SHAPE(D, n1, n2) variant<D, n1, n2, KvType::F16>(), variant<D, n1, n2, KvType::Q8_0>()
 #define AM_ATTN_D(D)                                                                                                  \
-    variant<D, 32, 1>(), variant<D, 64, 1>(), variant<D, 16, 2>(), variant<D, 32, 2>(), variant<D, 8, 4>(),           \
-        variant<D, 16, 4>(), variant<D, 4, 8>(), variant<D, 8, 8>()
+    AM_ATTN_SHAPE(D, 32, 1), AM_ATTN_SHAPE(D, 64, 1), AM_ATTN_SHAPE(D, 16, 2), AM_ATTN_SHAPE(D, 32, 2),               \
+        AM_ATTN_SHAPE(D, 8, 4), AM_ATTN_SHAPE(D, 16, 4), AM_ATTN_SHAPE(D, 4, 8), AM_ATTN_SHAPE(D, 8, 8)
         AM_ATTN_D(64),
         AM_ATTN_D(128),
         AM_ATTN_D(256),
 #undef AM_ATTN_D
-        variant<512, 16, 2>(),
-        variant<512, 32, 2>(),
-        variant<512, 8, 4>(),
-        variant<512, 16, 4>(),
-        variant<512, 4, 8>(),
-        variant<512, 8, 8>(),
+        variant<512, 16, 2, KvType::F16>(), variant<512, 16, 2, KvType::Q8_0>(),
+        variant<512, 32, 2, KvType::F16>(), variant<512, 32, 2, KvType::Q8_0>(),
+        variant<512, 8, 4, KvType::F16>(), variant<512, 8, 4, KvType::Q8_0>(),
+        variant<512, 16, 4, KvType::F16>(), variant<512, 16, 4, KvType::Q8_0>(),
+        variant<512, 4, 8, KvType::F16>(), variant<512, 4, 8, KvType::Q8_0>(),
+        variant<512, 8, 8, KvType::F16>(), variant<512, 8, 8, KvType::Q8_0>(),
     };
     return variants;
 }

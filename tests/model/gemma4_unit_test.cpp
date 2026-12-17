@@ -307,7 +307,7 @@ TEST_CASE("gemma4 rejects the variants this engine does not run") {
     check_fails(unknown, {"unknown tensor", "per_layer_proj"});
 }
 
-TEST_CASE("gemma4 loader rejects TP, drafters and a q8_0 KV cache before touching a GPU") {
+TEST_CASE("gemma4 loader rejects TP and its own drafters before touching a GPU") {
     TempDir dir;
     GgufModel m = open_model(TinyGemma{}.write(dir));
     const ModelLoader& loader = gemma4_loader();
@@ -324,7 +324,4 @@ TEST_CASE("gemma4 loader rejects TP, drafters and a q8_0 KV cache before touchin
     REQUIRE_FALSE(spec.ok());
     CHECK(spec.error().message.find("--spec mtp") != std::string::npos);
 
-    auto q8 = loader.load(m, {.devices = one, .kv_type = KvType::Q8_0, .drafts = {}});
-    REQUIRE_FALSE(q8.ok());
-    CHECK(q8.error().message.find("--kv-cache-type q8_0") != std::string::npos);
 }

@@ -90,8 +90,10 @@ Plan make_plan(int64_t n_tokens, int n_q_heads, const PagedKv& kv, int64_t max_c
     const int D = kv.head_dim;
     if (D != 64 && D != 128 && D != 256 && D != 512)
         fatal("attend: head_dim {} is not one of 64, 128, 256, 512", D);
-    if (kv.type != KvType::F16)
-        fatal("attend: {} KV is not supported yet (F16 only)", kv_type_name(kv.type));
+    if (kv.type != KvType::F16 && kv.type != KvType::Q8_0)
+        fatal("attend: KV type {} is not supported (F16 or Q8_0)", kv_type_name(kv.type));
+    if (kv.type == KvType::Q8_0 && kv.head_dim % kKvQ8GroupSize != 0)
+        fatal("attend: Q8_0 requires head_dim ({}) to be a multiple of {}", kv.head_dim, kKvQ8GroupSize);
     if (kv.n_kv_heads <= 0 || n_q_heads <= 0 || n_q_heads % kv.n_kv_heads != 0)
         fatal("attend: n_q_heads {} is not a multiple of n_kv_heads {}", n_q_heads, kv.n_kv_heads);
     if (kv.page_tokens <= 0 || kv.page_tokens % attn::kTileAlign != 0)
@@ -121,13 +123,13 @@ Plan make_plan(int64_t n_tokens, int n_q_heads, const PagedKv& kv, int64_t max_c
     const std::vector<const Variant*>& all = variants();
     size_t index = all.size();
     for (size_t i = 0; i < all.size(); ++i) {
-        if (all[i]->D == D && all[i]->ncols1 == ncols1 && all[i]->ncols2 == ncols2) {
+        if (all[i]->D == D && all[i]->ncols1 == ncols1 && all[i]->ncols2 == ncols2 && all[i]->type == kv.type) {
             index = i;
             break;
         }
     }
     if (index == all.size())
-        fatal("attend: no kernel for D={} ncols1={} ncols2={}", D, ncols1, ncols2);
+        fatal("attend: no kernel for D={} ncols1={} ncols2={} KV {}", D, ncols1, ncols2, kv_type_name(kv.type));
 
     Plan plan;
     plan.v = all[index];
@@ -135,7 +137,8 @@ Plan make_plan(int64_t n_tokens, int n_q_heads, const PagedKv& kv, int64_t max_c
     plan.iter_z = (gqa + ncols2 - 1) / ncols2;
     const int bps = blocks_per_sm(index);
     if (bps <= 0)
-        fatal("attend: kernel D={} ncols1={} ncols2={} does not fit this device", D, ncols1, ncols2);
+        fatal("attend: kernel D={} ncols1={} ncols2={} KV {} does not fit this device", D, ncols1, ncols2,
+              kv_type_name(kv.type));
 
     // The context split: only when the output tiles fill less than kSplitBelowEfficiencyPercent of the waves, as
     // ggml's stream-K; then as many splits as fill one wave, at most one per KV tile of the visible span.

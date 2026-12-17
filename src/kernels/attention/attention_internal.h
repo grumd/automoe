@@ -2,6 +2,8 @@
 
 // Between attention.cu (dispatch, kv_write, combine) and the kernel variants compiled in decode.cu and prefill.cu.
 
+#include "gguf/quant.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <driver_types.h>
@@ -38,6 +40,7 @@ struct Params {
 // A compiled (head dim, tokens per tile, Q heads per tile) kernel.
 struct Variant {
     int D = 0, ncols1 = 0, ncols2 = 0;
+    KvType type = KvType::F16;
     const void* fn = nullptr;
     int nthreads = 0;
     size_t smem = 0;

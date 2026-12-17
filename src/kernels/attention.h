@@ -56,7 +56,8 @@ void kv_write(const float* k, const float* v, const int32_t* cells, const int32_
 //   cells, sequences and page tables.
 // - ws: attend_workspace_bytes(...) bytes, 256-byte aligned (none when it returns 0).
 // - Tokens of one sequence may be anywhere in the step; a Q tile whose tokens span sequences walks each one's cells.
-// - F16 KV; head_dim 64, 128, 256 or 512; n_q_heads a multiple of n_kv_heads; page_tokens a multiple of 64; Ampere+.
+// - F16 or Q8_0 KV; head_dim 64, 128, 256 or 512; n_q_heads a multiple of n_kv_heads; page_tokens a multiple of 64;
+//   Ampere+.
 size_t attend_workspace_bytes(int64_t n_tokens, int n_q_heads, const PagedKv& kv, int64_t max_context, int window);
 void attend(const float* q, int64_t q_token_stride, const PagedKv& kv, const int32_t* cells, const int32_t* seq_ids,
             float* out, int64_t n_tokens, int n_q_heads, int64_t max_context, int window, float scale, Workspace ws,

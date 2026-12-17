@@ -21,6 +21,7 @@ struct GraphCase {
     int max_context;
     // Per replay: each sequence's context (its step tokens are the last tokens_per_seq cells).
     std::vector<std::vector<int>> contexts;
+    KvType kv_type = KvType::F16;
 };
 
 void run_graph_case(const GraphCase& g, const gpu::Stream& stream) {
@@ -28,8 +29,8 @@ void run_graph_case(const GraphCase& g, const gpu::Stream& stream) {
     const size_t row = size_t(n_q) * size_t(g.D);
     const int n_tokens = g.n_seqs * g.tokens_per_seq;
     const float scale = 1.0f / std::sqrt(float(g.D));
-    test::PagedCache cache =
-        test::make_cache(g.D, g.n_kv_heads, std::vector<int>(size_t(g.n_seqs), g.max_context), 5, stream);
+    test::PagedCache cache = test::make_cache(g.D, g.n_kv_heads, std::vector<int>(size_t(g.n_seqs), g.max_context), 5,
+                                              stream, 64, 3, g.kv_type);
 
     gpu::DeviceBuffer qd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens) * row * sizeof(float)));
     gpu::DeviceBuffer od = must(gpu::DeviceBuffer::create(0, size_t(n_tokens) * row * sizeof(float)));
@@ -50,8 +51,9 @@ void run_graph_case(const GraphCase& g, const gpu::Stream& stream) {
     for (size_t r = 0; r < g.contexts.size(); ++r) {
         const std::vector<int>& ctx = g.contexts[r];
         // A new page assignment per replay, the same page_table buffer.
-        test::PagedCache fresh = test::make_cache(g.D, g.n_kv_heads, std::vector<int>(size_t(g.n_seqs), g.max_context),
-                                                  100 + r, stream);
+        test::PagedCache fresh = test::make_cache(g.D, g.n_kv_heads,
+                                                  std::vector<int>(size_t(g.n_seqs), g.max_context), 100 + r, stream,
+                                                  64, 3, g.kv_type);
         std::vector<int32_t> pt(size_t(g.n_seqs) * size_t(cache.max_pages));
         gpu::copy_async(pt.data(), fresh.page_table.data(), pt.size() * sizeof(int32_t), stream);
         stream.sync();
@@ -60,6 +62,8 @@ void run_graph_case(const GraphCase& g, const gpu::Stream& stream) {
         for (int s = 0; s < g.n_seqs; ++s) {
             kv.push_back(test::random_kv(ctx[size_t(s)], g.n_kv_heads, g.D, 7 * r + uint64_t(s)));
             test::fill_cache(cache, s, kv.back(), ctx[size_t(s)], stream);
+            if (g.kv_type == KvType::Q8_0)
+                kv.back() = test::q8_0_host_kv(kv.back(), g.D);
         }
         std::vector<float> q = test::random_floats(size_t(n_tokens) * row, 11 + r);
         std::vector<int32_t> cells(static_cast<size_t>(n_tokens)), seq_ids(static_cast<size_t>(n_tokens));
@@ -110,4 +114,7 @@ TEST_CASE("attend replays from a CUDA graph across contexts and page tables") {
     // A verify step of 4 tokens per sequence, and a prefill chunk of one sequence.
     run_graph_case({"verify", 128, 4, 2, 0, 2, 4, 3000, {{3000, 4}, {70, 2999}}}, stream);
     run_graph_case({"prefill", 256, 8, 2, 1024, 1, 512, 4096, {{4096}, {512}, {1700}}}, stream);
+    // Q8_0 KV: decode split/combine and prefill with the sliding window.
+    run_graph_case({"decode-q8", 512, 2, 8, 0, 3, 1, 6000, {{6000, 1, 300}, {64, 5000, 65}}, KvType::Q8_0}, stream);
+    run_graph_case({"window-q8", 256, 8, 2, 1024, 1, 512, 4096, {{4096}, {512}, {1700}}, KvType::Q8_0}, stream);
 }

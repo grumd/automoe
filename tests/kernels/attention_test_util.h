@@ -56,14 +56,15 @@ struct PagedCache {
 };
 
 inline PagedCache make_cache(int D, int n_kv_heads, const std::vector<int>& ctx, uint64_t seed,
-                             const gpu::Stream& stream, int page_tokens = 64, int spare_pages = 3) {
+                             const gpu::Stream& stream, int page_tokens = 64, int spare_pages = 3,
+                             KvType kv_type = KvType::F16) {
     int max_pages = 1;
     int total = spare_pages;
     for (int n : ctx) {
         max_pages = std::max(max_pages, (n + page_tokens - 1) / page_tokens);
         total += (n + page_tokens - 1) / page_tokens;
     }
-    const int64_t page_stride = int64_t(page_tokens) * n_kv_heads * D * int64_t(sizeof(uint16_t));
+    const int64_t page_stride = int64_t(page_tokens) * n_kv_heads * int64_t(kv_row_bytes(kv_type, D));
     const size_t pool_bytes = static_cast<size_t>(total) * static_cast<size_t>(page_stride);
 
     std::vector<int32_t> perm(static_cast<size_t>(total));
@@ -94,8 +95,39 @@ inline PagedCache make_cache(int D, int n_kv_heads, const std::vector<int>& ctx,
     c.view.page_tokens = page_tokens;
     c.view.n_kv_heads = n_kv_heads;
     c.view.head_dim = D;
-    c.view.type = KvType::F16;
+    c.view.type = kv_type;
     return c;
+}
+
+// The host value of one Q8_0-encoded group of kKvQ8GroupSize values, as kv_encode.cuh encodes and load_tile_q8_0
+// decodes it. Q8_0 attention reads the cache, so the references compare against these values.
+inline float q8_0_round(float v, float amax) {
+    const float dh = f16_round(std::min(amax / 127.0f, 65504.0f));
+    const float inv = dh != 0.0f ? 1.0f / dh : 0.0f;
+    const int q = std::max(-127, std::min(127, int(std::nearbyint(v * inv))));
+    return f16_round(float(q) * dh);
+}
+
+inline HostKv q8_0_host_kv(const HostKv& in, int D) {
+    HostKv out;
+    out.k.resize(in.k.size());
+    out.v.resize(in.v.size());
+    const auto round_rows = [&](const std::vector<float>& src, std::vector<float>& dst) {
+        for (size_t row = 0; row < src.size() / size_t(D); ++row) {
+            const float* s = src.data() + row * size_t(D);
+            float* d = dst.data() + row * size_t(D);
+            for (int g = 0; g < D; g += kKvQ8GroupSize) {
+                float amax = 0.0f;
+                for (int j = 0; j < kKvQ8GroupSize; ++j)
+                    amax = std::max(amax, std::fabs(s[g + j]));
+                for (int j = 0; j < kKvQ8GroupSize; ++j)
+                    d[g + j] = q8_0_round(s[g + j], amax);
+            }
+        }
+    };
+    round_rows(in.k, out.k);
+    round_rows(in.v, out.v);
+    return out;
 }
 
 // Writes cells [0, ctx) of sequence `seq` through kv_write, in chunks.

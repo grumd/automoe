@@ -94,7 +94,7 @@ template <>
 struct Tiles<512, 32> : ThinTiles {};
 
 // Compile-time geometry of one variant, shared by the kernel and its host launcher.
-template <int D, int ncols1, int ncols2>
+template <int D, int ncols1, int ncols2, KvType type = KvType::F16>
 struct Geometry {
     static constexpr int ncols = ncols1 * ncols2;
     static constexpr Config cfg = config(D, ncols);
@@ -106,7 +106,8 @@ struct Geometry {
     static constexpr int nbatch_V2 = cfg.nbatch_V2;
     static constexpr int nbatch_combine = cfg.nbatch_combine;
     static constexpr bool Q_in_reg = cfg.Q_in_reg;
-    static constexpr int nstages = ncols2 >= 2 ? cfg.nstages_target : 0; // cp.async needs Ampere (the floor here)
+    // Q8_0 tiles are dequantized synchronously (no cp.async pipeline), so one stage is enough.
+    static constexpr int nstages = type == KvType::F16 && ncols2 >= 2 ? cfg.nstages_target : 0;
     static constexpr int cols_per_warp = Tiles<D, ncols>::B_KQ::I;
     static constexpr int np = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp / ncols;
     static constexpr bool swz = nbatch_K2 % 32 == 0 && nbatch_V2 % 32 == 0;
@@ -154,8 +155,8 @@ static __device__ __forceinline__ void cp_async_wait_all() {
 // flash_attn_load_tile: I rows of D2 half2 (a K or V batch) from rows stride_KV half2 apart into the shared tile,
 // decreasing the copy granularity across D for bandwidth. Rows outside [i_lo, i_hi) are zero-filled.
 template <int nwarps, int I, int D2, int stride_tile, bool use_cp_async, bool swz>
-static __device__ __forceinline__ void load_tile(const __half2* __restrict__ KV, __half2* __restrict__ tile_KV,
-                                                 const int64_t stride_KV, const int i_lo, const int i_hi) {
+static __device__ __forceinline__ void load_tile_f16(const __half2* __restrict__ KV, __half2* __restrict__ tile_KV,
+                                                     const int64_t stride_KV, const int i_lo, const int i_hi) {
     constexpr int cpy_ne = 4; // half2 per 16 bytes
     constexpr int chunks_per_row = D2 / cpy_ne;
     static_assert(D2 % cpy_ne == 0, "bad D2");
@@ -196,6 +197,77 @@ static __device__ __forceinline__ void load_tile(const __half2* __restrict__ KV,
     }
 }
 
+// Q8_0: dequantize I tile rows of D2 half2 (2 * D2 values from value offset v0, a multiple of 8) from the cache row
+// [int8 qs[D] | half d[D / kKvQ8GroupSize] | pad to 16 bytes] into the f16 shared tile. One 16-byte chunk is 8 q
+// values inside one 32-value group, so a chunk needs one scale half. Synchronous (no cp.async): the caller's
+// __syncthreads orders the stores before ldmatrix.
+template <int nwarps, int I, int D2, int stride_tile, bool swz>
+static __device__ __forceinline__ void load_tile_q8_0(const char* __restrict__ KV, __half2* __restrict__ tile_KV,
+                                                      const int64_t cell_stride_bytes, const int D, const int v0,
+                                                      const int i_lo, const int i_hi) {
+    constexpr int cpy_ne = 4; // half2 per 16 bytes (8 q values)
+    constexpr int chunks_per_row = D2 / cpy_ne;
+    static_assert(D2 % cpy_ne == 0, "bad D2");
+#pragma unroll
+    for (int n = 5; n >= 0; --n) {
+        const int stride_k = WARP_SIZE >> n;
+        const int k0_start = stride_k == WARP_SIZE ? 0 : chunks_per_row - chunks_per_row % (2 * stride_k);
+        const int k0_stop = chunks_per_row - chunks_per_row % (1 * stride_k);
+        const int stride_i = WARP_SIZE / stride_k;
+        if (k0_start == k0_stop)
+            continue;
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * stride_i) {
+            const int i = i0 + int(threadIdx.y) * stride_i + (stride_k == WARP_SIZE ? 0 : int(threadIdx.x) / stride_k);
+            if (i0 + nwarps * stride_i > I && i >= I)
+                break;
+            const bool valid = i >= i_lo && i < i_hi;
+            const char* row = KV + int64_t(i) * cell_stride_bytes;
+#pragma unroll
+            for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                const int k = k0 + (stride_k == WARP_SIZE ? int(threadIdx.x) : int(threadIdx.x) % stride_k);
+                int off = i * stride_tile + k * cpy_ne;
+                if constexpr (swz)
+                    off = int(mma::swizzle<stride_tile, __half2>(uint32_t(off), uint32_t(i)));
+                int4 val = make_int4(0, 0, 0, 0);
+                if (valid) {
+                    const int col = v0 + k * 8;
+                    const int8_t* q = reinterpret_cast<const int8_t*>(row + col);
+                    const __half d =
+                        *reinterpret_cast<const __half*>(row + D + int64_t(col / kKvQ8GroupSize) * int64_t(sizeof(__half)));
+                    const float df = __half2float(d);
+                    union {
+                        __half2 h[4];
+                        int4 v;
+                    } u;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        u.h[j] = __floats2half2_rn(float(q[2 * j]) * df, float(q[2 * j + 1]) * df);
+                    val = u.v;
+                }
+                *reinterpret_cast<int4*>(tile_KV + off) = val;
+            }
+        }
+    }
+}
+
+// KV loads in the tile's f16 layout: F16 copies (cp.async or direct), Q8_0 dequantizes into the same tile.
+// KV points at cell 0's head row; v0 is the value offset within the row (a multiple of 8).
+template <KvType type, int nwarps, int I, int D2, int stride_tile, bool use_cp_async, bool swz>
+static __device__ __forceinline__ void load_tile(const char* __restrict__ KV, __half2* __restrict__ tile_KV,
+                                                 const int64_t cell_stride_bytes, const int D, const int v0,
+                                                 const int i_lo, const int i_hi) {
+    if constexpr (type == KvType::F16) {
+        load_tile_f16<nwarps, I, D2, stride_tile, use_cp_async, swz>(
+            reinterpret_cast<const __half2*>(KV) + v0 / 2, tile_KV,
+            cell_stride_bytes / int64_t(sizeof(__half2)), i_lo, i_hi);
+    } else {
+        static_assert(type == KvType::Q8_0, "unsupported KV type");
+        static_assert(!use_cp_async, "Q8_0 tiles are loaded synchronously");
+        load_tile_q8_0<nwarps, I, D2, stride_tile, swz>(KV, tile_KV, cell_stride_bytes, D, v0, i_lo, i_hi);
+    }
+}
+
 // Byte offset of the KV tile that starts at cell c0 (a multiple of nbatch_fa) within its sequence's cache.
 static __device__ __forceinline__ int64_t tile_offset(const Params& p, const int32_t* __restrict__ pt, int c0) {
     return int64_t(pt[c0 / p.page_tokens]) * p.page_stride_bytes + int64_t(c0 % p.page_tokens) * p.cell_stride_bytes;
@@ -210,7 +282,7 @@ struct ColBounds {
 // ---------------------------------------------------------------------------------------------------------------------
 // One KV tile (flash_attn_ext_f16_iter): KQ, masked online softmax, VKQ.
 
-template <int D, int ncols1, int ncols2, bool last_iter>
+template <int D, int ncols1, int ncols2, KvType type, bool last_iter>
 static __device__ __forceinline__ void attend_iter(
     const Params& p, const char* __restrict__ K_head, const char* __restrict__ V_head,
     const int32_t* __restrict__ pt, __half2* __restrict__ tile_Q, __half2* __restrict__ tile_K,
@@ -218,7 +290,7 @@ static __device__ __forceinline__ void attend_iter(
     typename Tiles<D, ncols1 * ncols2>::C_VKQ* __restrict__ VKQ_C, float* __restrict__ KQ_max,
     float* __restrict__ KQ_rowsum, const ColBounds& cb, const int run_lo, const int run_hi, const int kb0,
     const int kb0_next) {
-    using G = Geometry<D, ncols1, ncols2>;
+    using G = Geometry<D, ncols1, ncols2, type>;
     using T = Tiles<D, G::ncols>;
     using T_A_KQ = typename T::A_KQ;
     using T_B_KQ = typename T::B_KQ;
@@ -242,10 +314,9 @@ static __device__ __forceinline__ void attend_iter(
     const int k_VKQ_0 = kb0 * nbatch_fa;
     const int i_lo = run_lo - k_VKQ_0; // rows of this tile inside the run's visible range
     const int i_hi = run_hi - k_VKQ_0;
-    const int64_t row_stride2 = p.cell_stride_bytes / int64_t(sizeof(__half2));
     const int64_t off = tile_offset(p, pt, k_VKQ_0);
-    const __half2* K_h2 = reinterpret_cast<const __half2*>(K_head + off);
-    const __half2* V_h2 = reinterpret_cast<const __half2*>(V_head + off);
+    const char* K_tile = K_head + off;
+    const char* V_tile = V_head + off;
 
     T_C_KQ KQ_C[nbatch_fa / (np * 16)];
 
@@ -253,7 +324,8 @@ static __device__ __forceinline__ void attend_iter(
         static_assert(nbatch_K2 == D / 2, "batching not implemented for multi stage loading");
         cp_async_wait_all();
         __syncthreads();
-        load_tile<nwarps, nbatch_fa, nbatch_V2, stride_tile_V, true, swz>(V_h2, tile_V, row_stride2, i_lo, i_hi);
+        load_tile<type, nwarps, nbatch_fa, nbatch_V2, stride_tile_V, true, swz>(V_tile, tile_V, p.cell_stride_bytes,
+                                                                                   D, 0, i_lo, i_hi);
     }
 
 #pragma unroll
@@ -262,8 +334,8 @@ static __device__ __forceinline__ void attend_iter(
 
         if constexpr (nstages <= 1) {
             constexpr bool use_cp_async = nstages == 1;
-            load_tile<nwarps, nbatch_fa, nbatch_K2, stride_tile_K, use_cp_async, swz>(K_h2 + k0_start, tile_K,
-                                                                                      row_stride2, i_lo, i_hi);
+            load_tile<type, nwarps, nbatch_fa, nbatch_K2, stride_tile_K, use_cp_async, swz>(
+                K_tile, tile_K, p.cell_stride_bytes, D, 2 * k0_start, i_lo, i_hi);
             if constexpr (use_cp_async)
                 cp_async_wait_all();
             __syncthreads();
@@ -426,9 +498,9 @@ static __device__ __forceinline__ void attend_iter(
         __syncthreads();
         if constexpr (!last_iter) {
             const int c_next = kb0_next * nbatch_fa;
-            const __half2* K_next = reinterpret_cast<const __half2*>(K_head + tile_offset(p, pt, c_next));
-            load_tile<nwarps, nbatch_fa, nbatch_K2, stride_tile_K, true, swz>(K_next, tile_K, row_stride2,
-                                                                              run_lo - c_next, run_hi - c_next);
+            const char* K_next = K_head + tile_offset(p, pt, c_next);
+            load_tile<type, nwarps, nbatch_fa, nbatch_K2, stride_tile_K, true, swz>(
+                K_next, tile_K, p.cell_stride_bytes, D, 0, run_lo - c_next, run_hi - c_next);
         }
     }
 
@@ -440,8 +512,8 @@ static __device__ __forceinline__ void attend_iter(
 
         if constexpr (nstages <= 1) {
             constexpr bool use_cp_async = nstages == 1;
-            load_tile<nwarps, nbatch_fa, nbatch_V2, stride_tile_V, use_cp_async, swz>(V_h2 + i0_start / 2, tile_V,
-                                                                                      row_stride2, i_lo, i_hi);
+            load_tile<type, nwarps, nbatch_fa, nbatch_V2, stride_tile_V, use_cp_async, swz>(
+                V_tile, tile_V, p.cell_stride_bytes, D, i0_start, i_lo, i_hi);
             if constexpr (use_cp_async)
                 cp_async_wait_all();
             __syncthreads();
@@ -471,11 +543,12 @@ static __device__ __forceinline__ void attend_iter(
 // The kernel (flash_attn_ext_f16 + flash_attn_ext_f16_process_tile).
 // grid: x = Q tiles of ncols1 tokens, y = K splits, z = KV head x groups of ncols2 Q heads. block: (32, nwarps).
 
-template <int D, int ncols1, int ncols2>
-__global__ void __launch_bounds__(Geometry<D, ncols1, ncols2>::nthreads, Geometry<D, ncols1, ncols2>::cfg.occupancy)
+template <int D, int ncols1, int ncols2, KvType type = KvType::F16>
+__global__ void __launch_bounds__(Geometry<D, ncols1, ncols2, type>::nthreads,
+                                  Geometry<D, ncols1, ncols2, type>::cfg.occupancy)
     k_attend(const Params p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
-    using G = Geometry<D, ncols1, ncols2>;
+    using G = Geometry<D, ncols1, ncols2, type>;
     using T = Tiles<D, G::ncols>;
     using T_B_KQ = typename T::B_KQ;
     using T_C_VKQ = typename T::C_VKQ;
@@ -636,15 +709,15 @@ __global__ void __launch_bounds__(Geometry<D, ncols1, ncols2>::nthreads, Geometr
         if constexpr (nstages > 1) {
             // Preload K for the first iteration.
             const int c0 = kb_start * nbatch_fa;
-            const __half2* K0 = reinterpret_cast<const __half2*>(K_head + tile_offset(p, pt, c0));
-            load_tile<nwarps, nbatch_fa, G::nbatch_K2, stride_tile_K, true, G::swz>(
-                K0, tile_K, p.cell_stride_bytes / int64_t(sizeof(__half2)), run_lo - c0, run_hi - c0);
+            const char* K0 = K_head + tile_offset(p, pt, c0);
+            load_tile<type, nwarps, nbatch_fa, G::nbatch_K2, stride_tile_K, true, G::swz>(
+                K0, tile_K, p.cell_stride_bytes, D, 0, run_lo - c0, run_hi - c0);
         }
         for (int kb0 = kb_start; kb0 < kb_stop - 1; ++kb0)
-            attend_iter<D, ncols1, ncols2, false>(p, K_head, V_head, pt, tile_Q, tile_K, tile_V, Q_B, VKQ_C, KQ_max,
-                                                  KQ_rowsum, cb, run_lo, run_hi, kb0, kb0 + 1);
-        attend_iter<D, ncols1, ncols2, true>(p, K_head, V_head, pt, tile_Q, tile_K, tile_V, Q_B, VKQ_C, KQ_max,
-                                             KQ_rowsum, cb, run_lo, run_hi, kb_stop - 1, kb_stop - 1);
+            attend_iter<D, ncols1, ncols2, type, false>(p, K_head, V_head, pt, tile_Q, tile_K, tile_V, Q_B, VKQ_C,
+                                                        KQ_max, KQ_rowsum, cb, run_lo, run_hi, kb0, kb0 + 1);
+        attend_iter<D, ncols1, ncols2, type, true>(p, K_head, V_head, pt, tile_Q, tile_K, tile_V, Q_B, VKQ_C, KQ_max,
+                                                  KQ_rowsum, cb, run_lo, run_hi, kb_stop - 1, kb_stop - 1);
     }
 
     // With multi-stage loading there is no __syncthreads at the end of an iteration.
@@ -867,17 +940,24 @@ __global__ void __launch_bounds__(D, 1) k_attend_combine(const float* __restrict
 // ---------------------------------------------------------------------------------------------------------------------
 // Host side of one variant.
 
-template <int D, int ncols1, int ncols2>
+template <int D, int ncols1, int ncols2, KvType type>
 void launch_variant(dim3 grid, const Params& p, cudaStream_t stream) {
-    using G = Geometry<D, ncols1, ncols2>;
-    k_attend<D, ncols1, ncols2><<<grid, dim3(WARP_SIZE, G::nwarps), G::smem_bytes(), stream>>>(p);
+    using G = Geometry<D, ncols1, ncols2, type>;
+    k_attend<D, ncols1, ncols2, type><<<grid, dim3(WARP_SIZE, G::nwarps), G::smem_bytes(), stream>>>(p);
 }
 
-template <int D, int ncols1, int ncols2>
+template <int D, int ncols1, int ncols2, KvType type>
 Variant variant() {
-    using G = Geometry<D, ncols1, ncols2>;
-    return {D,           ncols1,          ncols2,        reinterpret_cast<const void*>(&k_attend<D, ncols1, ncols2>),
-            G::nthreads, G::smem_bytes(), G::nbatch_fa, &launch_variant<D, ncols1, ncols2>};
+    using G = Geometry<D, ncols1, ncols2, type>;
+    return {D,
+            ncols1,
+            ncols2,
+            type,
+            reinterpret_cast<const void*>(&k_attend<D, ncols1, ncols2, type>),
+            G::nthreads,
+            G::smem_bytes(),
+            G::nbatch_fa,
+            &launch_variant<D, ncols1, ncols2, type>};
 }
 
 } // namespace am::kernels::attn

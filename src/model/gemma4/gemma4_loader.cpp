@@ -22,9 +22,6 @@ double gib(uint64_t bytes) {
 Result<Gemma4> Gemma4::load(const GgufModel& model, int device, int page_tokens, KvType kv_type) {
     if (model.has_mmproj())
         return make_error("gemma4: the vision projector (--mmproj) is not supported yet; load the text model alone");
-    if (kv_type != KvType::F16)
-        return make_error("--kv-cache-type {}: gemma4 needs an f16 KV cache for now (its attention reads f16 only)",
-                          kv_type_name(kv_type));
     gpu::set_device(device);
     AM_CHECK(kernels::attention_init());
 

@@ -27,6 +27,7 @@ struct Case {
     std::vector<test::AttnSeq> seqs;
     bool interleave = false; // decode tokens of several sequences in mixed order
     bool spike = false;      // V rows at the window boundary cells are large, so an off-by-one shows
+    KvType kv_type = KvType::F16;
 };
 
 struct Batch {
@@ -79,8 +80,8 @@ void run_case(const Case& c, const gpu::Stream& stream) {
     std::vector<int> ctx;
     for (const test::AttnSeq& s : c.seqs)
         ctx.push_back(s.ctx);
-    test::PagedCache cache = test::make_cache(D, c.n_kv_heads, ctx, 17 + uint64_t(D), stream);
-    std::vector<test::HostKv> kv;
+    test::PagedCache cache = test::make_cache(D, c.n_kv_heads, ctx, 17 + uint64_t(D), stream, 64, 3, c.kv_type);
+    std::vector<test::HostKv> kv, ref_kv;
     for (size_t s = 0; s < c.seqs.size(); ++s) {
         kv.push_back(test::random_kv(c.seqs[s].ctx, c.n_kv_heads, D, 1000 * s + uint64_t(c.seqs[s].ctx)));
         if (c.spike && c.window > 0) {
@@ -96,6 +97,7 @@ void run_case(const Case& c, const gpu::Stream& stream) {
             }
         }
         test::fill_cache(cache, int(s), kv[s], c.seqs[s].ctx, stream);
+        ref_kv.push_back(c.kv_type == KvType::Q8_0 ? test::q8_0_host_kv(kv[s], D) : kv[s]);
     }
 
     // The batch: each sequence's step tokens, optionally interleaved round-robin.
@@ -155,7 +157,7 @@ void run_case(const Case& c, const gpu::Stream& stream) {
             std::copy_n(q.begin() + std::ptrdiff_t(size_t(rows_s[i]) * row), row, q_s.begin() + std::ptrdiff_t(i * row));
             cells_s[i] = cells[size_t(rows_s[i])];
         }
-        const std::vector<float> out_s = ggml_reference(c, kv[s], c.seqs[s].ctx, q_s, cells_s, scale);
+        const std::vector<float> out_s = ggml_reference(c, ref_kv[s], c.seqs[s].ctx, q_s, cells_s, scale);
         REQUIRE(out_s.size() == q_s.size());
         for (size_t i = 0; i < rows_s.size(); ++i)
             std::copy_n(out_s.begin() + std::ptrdiff_t(i * row), row, ref.begin() + std::ptrdiff_t(size_t(rows_s[i]) * row));
@@ -170,7 +172,7 @@ void run_case(const Case& c, const gpu::Stream& stream) {
     std::vector<float> got_rows(exact.size()), ref_rows(exact.size());
     for (size_t i = 0; i < check_rows.size(); ++i) {
         const size_t r = size_t(check_rows[i]);
-        test::reference_row(q.data() + r * row, kv[size_t(seq_ids[r])], n_q, c.n_kv_heads, D, cells[r], c.window, scale,
+        test::reference_row(q.data() + r * row, ref_kv[size_t(seq_ids[r])], n_q, c.n_kv_heads, D, cells[r], c.window, scale,
                             exact.data() + i * row);
         std::copy_n(got.begin() + std::ptrdiff_t(r * row), row, got_rows.begin() + std::ptrdiff_t(i * row));
         std::copy_n(ref.begin() + std::ptrdiff_t(r * row), row, ref_rows.begin() + std::ptrdiff_t(i * row));
@@ -181,10 +183,10 @@ void run_case(const Case& c, const gpu::Stream& stream) {
     std::string shape;
     for (const test::AttnSeq& s : c.seqs)
         shape += (shape.empty() ? "" : "+") + std::to_string(s.n_tokens) + "@" + std::to_string(s.ctx);
-    std::printf("[oracle] attend %-10s D=%-3d gqa=%d kvh=%d win=%-4d %-28s vs ggml rel_rms=%.2e max_abs=%.2e | vs fp64 "
-                "ours=%.2e ggml=%.2e\n",
-                c.name, D, c.gqa, c.n_kv_heads, c.window, shape.c_str(), m.rel_rms, m.max_abs, e_ours.rel_rms,
-                e_ggml.rel_rms);
+    std::printf("[oracle] attend %-10s D=%-3d gqa=%d kvh=%d win=%-4d kv=%-4s %-28s vs ggml rel_rms=%.2e max_abs=%.2e "
+                "| vs fp64 ours=%.2e ggml=%.2e\n",
+                c.name, D, c.gqa, c.n_kv_heads, c.window, kv_type_name(c.kv_type), shape.c_str(), m.rel_rms, m.max_abs,
+                e_ours.rel_rms, e_ggml.rel_rms);
     std::fflush(stdout);
     CAPTURE(c.name);
     CAPTURE(shape);
@@ -293,6 +295,54 @@ TEST_CASE("attend matches ggml_flash_attn_ext: several sequences with their own 
         c.n_kv_heads = 4;
         c.interleave = true;
         c.seqs = {{500, 4}, {70, 4}, {3000, 4}};
+        run_case(c, stream);
+    }
+}
+
+TEST_CASE("attend matches ggml_flash_attn_ext: Q8_0 KV cache") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::attention_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const std::pair<int, int> shapes[] = {{1, 1}, {63, 1}, {1025, 1}, {1025, 16}, {4096, 4096}};
+    for (const int D : {64, 128, 256, 512}) {
+        for (const int gqa : {2, 8}) {
+            for (const auto [ctx, n] : shapes) {
+                Case c;
+                c.name = "q8_0";
+                c.D = D;
+                c.gqa = gqa;
+                c.n_kv_heads = gqa == 2 ? 4 : 2;
+                c.seqs = {{ctx, n}};
+                c.kv_type = KvType::Q8_0;
+                run_case(c, stream);
+            }
+        }
+    }
+    // Gemma's sliding shape at the window edges and several sequences with their own page tables.
+    {
+        Case c;
+        c.name = "q8_0-win";
+        c.D = 256;
+        c.gqa = 2;
+        c.n_kv_heads = 8;
+        c.window = 1024;
+        c.spike = true;
+        c.kv_type = KvType::Q8_0;
+        c.seqs = {{1026, 3}};
+        run_case(c, stream);
+        c.seqs = {{2100, 512}};
+        run_case(c, stream);
+    }
+    {
+        Case c;
+        c.name = "q8_0-multi";
+        c.D = 512;
+        c.gqa = 8;
+        c.n_kv_heads = 2;
+        c.interleave = true;
+        c.kv_type = KvType::Q8_0;
+        c.seqs = {{9000, 1}, {64, 1}, {300, 1}, {5000, 1}, {1, 1}, {130, 2}};
         run_case(c, stream);
     }
 }
