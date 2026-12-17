@@ -3,12 +3,14 @@
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
 #include "text/families/qwen/qwen_output.h"
+#include "text/families/registry.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
 #include <algorithm>
 #include <doctest.h>
 #include <format>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -177,6 +179,174 @@ TEST_CASE("an unsupported tokenizer model or pre-tokenizer fails, naming it") {
     const auto pre = am::Tokenizer::from_gguf(vocab_model(dir2, with_pre("qwen35")));
     REQUIRE_FALSE(pre.ok());
     CHECK(pre.error().message.find("'qwen35'") != std::string::npos);
+}
+
+// SPM-style BPE (gemma4's vocab type): raw UTF-8 tokens, U+2581 for spaces, <0xXX> byte tokens. No family in the
+// registry uses it yet, so the tests pass their own.
+namespace {
+
+enum : int32_t {
+    S_BOS,
+    S_EOS,
+    S_TURN,
+    S_BYTE0,
+    S_SPACE = S_BYTE0 + 256,
+    S_NL,
+    S_NL2,
+    S_A,
+    S_B,
+    S_H,
+    S_E,
+    S_L,
+    S_O,
+    S_HE,
+    S_LL,
+    S_HELL,
+    S_HELLO,
+    S_SP_HELLO,
+    S_N_TOKENS
+};
+
+void split_newlines(std::span<const uint32_t> cpts, std::vector<size_t>& lengths) {
+    for (size_t i = 0; i < cpts.size();) {
+        const bool nl = cpts[i] == '\n';
+        size_t j = i;
+        while (j < cpts.size() && (cpts[j] == '\n') == nl)
+            ++j;
+        lengths.push_back(j - i);
+        i = j;
+    }
+}
+
+const am::TextFamily spm_family = {.pre = {"", split_newlines, false},
+                                   .tokenizer_model = "spmtest",
+                                   .bpe_kind = am::BpeKind::Spm,
+                                   .newline_run_lookup = true,
+                                   .eog_texts = {},
+                                   .matches_arch = nullptr,
+                                   .make_parser = nullptr};
+
+am::GgufModel spm_model(const am::test::TempDir& dir, bool add_bos = false) {
+    std::vector<std::string> tokens = {"<s>", "<eos>", "<turn>"};
+    std::vector<int32_t> types = {3, 3, 3};
+    for (int b = 0; b < 256; ++b) {
+        tokens.push_back(std::format("<0x{:02X}>", b));
+        types.push_back(6);
+    }
+    for (const char* t : {"\xe2\x96\x81", "\n", "\n\n", "a", "b", "h", "e", "l", "o", "he", "ll", "hell", "hello",
+                          "\xe2\x96\x81hello"}) {
+        tokens.push_back(t);
+        types.push_back(1);
+    }
+    am::test::GgufWriter w;
+    w.str("general.architecture", "test");
+    w.str("tokenizer.ggml.model", "spmtest");
+    w.str_array("tokenizer.ggml.tokens", tokens);
+    w.array("tokenizer.ggml.token_type", am::GgufType::I32, types);
+    w.str_array("tokenizer.ggml.merges", {"h e", "l l", "he ll", "hell o", "\xe2\x96\x81 hello"});
+    w.u32("tokenizer.ggml.eos_token_id", S_EOS);
+    w.u32("tokenizer.ggml.bos_token_id", S_BOS);
+    w.scalar("tokenizer.ggml.add_bos_token", am::GgufType::Bool, uint8_t(add_bos));
+    const std::string path = dir.file("spm.gguf");
+    w.write(path);
+    return must(am::GgufModel::open(std::vector<std::string>{path}));
+}
+
+} // namespace
+
+TEST_CASE("SPM-style BPE: spaces are U+2581, merges run over raw UTF-8") {
+    am::test::TempDir dir;
+    const am::GgufModel model = spm_model(dir);
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model, spm_family));
+    CHECK(t.vocab_size() == S_N_TOKENS);
+
+    CHECK(t.encode("hello", false) == std::vector<int32_t>{S_HELLO});
+    // No space prefix is added; a leading space merges into the word.
+    CHECK(t.encode(" hello", false) == std::vector<int32_t>{S_SP_HELLO});
+    CHECK(t.encode("hello hello", false) == std::vector<int32_t>{S_HELLO, S_SP_HELLO});
+    // Whitespace runs: no merge joins escaped spaces.
+    CHECK(t.encode("a  b", false) == std::vector<int32_t>{S_A, S_SPACE, S_SPACE, S_B});
+    CHECK(t.encode("  ", false) == std::vector<int32_t>{S_SPACE, S_SPACE});
+    CHECK(t.encode("", true).empty());
+}
+
+TEST_CASE("SPM-style BPE: unknown bytes fall back to <0xXX> tokens") {
+    am::test::TempDir dir;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir), spm_family));
+    CHECK(t.encode("\xc3\xa9", false) == std::vector<int32_t>{S_BYTE0 + 0xc3, S_BYTE0 + 0xa9});
+    CHECK(t.encode("a\xf0\x9f\x9a\x80", false) ==
+          std::vector<int32_t>{S_A, S_BYTE0 + 0xf0, S_BYTE0 + 0x9f, S_BYTE0 + 0x9a, S_BYTE0 + 0x80});
+    CHECK(t.encode("\t", false) == std::vector<int32_t>{S_BYTE0 + 9});
+    // Invalid UTF-8 reads as U+FFFD, then falls back to its bytes.
+    CHECK(t.encode("\xff", false) == std::vector<int32_t>{S_BYTE0 + 0xef, S_BYTE0 + 0xbf, S_BYTE0 + 0xbd});
+}
+
+TEST_CASE("SPM-style BPE: a newline-only run that is a vocab entry is one token") {
+    am::test::TempDir dir;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir), spm_family));
+    CHECK(t.encode("\n", false) == std::vector<int32_t>{S_NL});
+    // "\n\n" has an entry but no merge builds it: only the direct lookup finds it.
+    CHECK(t.encode("\n\n", false) == std::vector<int32_t>{S_NL2});
+    CHECK(t.encode("\n\n\n", false) == std::vector<int32_t>{S_NL, S_NL, S_NL});
+    CHECK(t.encode("a\n\nb\nhello", false) == std::vector<int32_t>{S_A, S_NL2, S_B, S_NL, S_HELLO});
+}
+
+TEST_CASE("SPM-style BPE: newline-run lookup is per family") {
+    am::test::TempDir dir;
+    am::TextFamily plain = spm_family;
+    plain.newline_run_lookup = false;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir), plain));
+    // No merge builds "\n\n", so without the direct lookup it stays two tokens.
+    CHECK(t.encode("\n\n", false) == std::vector<int32_t>{S_NL, S_NL});
+}
+
+TEST_CASE("SPM-style BPE: specials, BOS and pieces") {
+    am::test::TempDir dir;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir, true), spm_family));
+    CHECK(t.encode("a<turn> b", true) == std::vector<int32_t>{S_BOS, S_A, S_TURN, S_SPACE, S_B});
+    CHECK(t.encode("<turn>", true) == std::vector<int32_t>{S_BOS, S_TURN});
+    CHECK(t.encode("<turn>", false) != std::vector<int32_t>{S_BOS, S_TURN}); // plain text without parse_special
+    CHECK(t.is_special(S_TURN));
+    CHECK_FALSE(t.is_special(S_BYTE0 + 65));
+    CHECK_FALSE(t.is_special(S_SPACE));
+
+    CHECK(t.token_to_piece(S_SPACE) == " ");
+    CHECK(t.token_to_piece(S_SP_HELLO) == " hello");
+    CHECK(t.token_to_piece(S_BYTE0 + 0xc3) == "\xc3");
+    CHECK(t.token_to_piece(S_BYTE0 + 0x0a) == "\n");
+    CHECK(t.token_to_piece(S_TURN) == "<turn>");
+    CHECK(t.token_to_piece(S_N_TOKENS).empty());
+}
+
+TEST_CASE("SPM-style BPE: encode then detokenize round-trips") {
+    am::test::TempDir dir;
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir), spm_family));
+    for (const std::string text : {"hello hello", " hello  world \n\n\n x\t", "caf\xc3\xa9 \xf0\x9f\x9a\x80!",
+                                   "\xe2\x96\x81 raw U+2581", "  \n  \n"}) {
+        am::Detokenizer d(t);
+        std::string out;
+        for (int32_t id : t.encode(text, false))
+            out += d.push(id);
+        out += d.flush();
+        // A literal U+2581 in the text comes back as a space: the vocab can't tell them apart.
+        std::string expected = text;
+        for (size_t pos; (pos = expected.find("\xe2\x96\x81")) != std::string::npos;)
+            expected.replace(pos, 3, " ");
+        CHECK(out == expected);
+    }
+}
+
+TEST_CASE("the family is chosen by tokenizer.ggml.pre, else by tokenizer.ggml.model") {
+    CHECK(am::find_text_family("qwen4", "gpt2") != nullptr);
+    CHECK(am::find_text_family("qwen4", "anything") == am::find_text_family("qwen4", "gpt2"));
+    CHECK(am::find_text_family("", "gpt2") == nullptr); // gpt2 families name a pre-tokenizer
+    CHECK(am::find_text_family("nope", "gpt2") == nullptr);
+    CHECK(am::find_text_family("", "") == nullptr);
+
+    am::test::TempDir dir;
+    const auto mismatch = am::Tokenizer::from_gguf(spm_model(dir), *am::find_text_family("qwen4", "gpt2"));
+    REQUIRE_FALSE(mismatch.ok());
+    CHECK(mismatch.error().message.find("'spmtest'") != std::string::npos);
 }
 
 TEST_CASE("the detokenizer emits only complete UTF-8") {

@@ -13,6 +13,8 @@ namespace {
 // llama.cpp maps tokenizer.ggml.pre "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35.
 const std::array<TextFamily, 1> kFamilies = {{
     {.pre = {"qwen4", split_qwen35, true},
+     .tokenizer_model = "gpt2",
+     .bpe_kind = BpeKind::Bytes,
      .eog_texts = kQwenEogTexts,
      .matches_arch = [](std::string_view arch) { return arch.starts_with("qwen"); },
      .make_parser = make_qwen_output_parser},
@@ -25,8 +27,19 @@ std::span<const TextFamily> text_families() {
 }
 
 const TextFamily* find_text_family_by_pre(std::string_view pre_name) {
+    if (pre_name.empty())
+        return nullptr;
     for (const TextFamily& f : kFamilies)
         if (f.pre.name == pre_name)
+            return &f;
+    return nullptr;
+}
+
+const TextFamily* find_text_family(std::string_view pre_name, std::string_view tokenizer_model) {
+    if (!pre_name.empty())
+        return find_text_family_by_pre(pre_name);
+    for (const TextFamily& f : kFamilies)
+        if (f.pre.name.empty() && f.tokenizer_model == tokenizer_model)
             return &f;
     return nullptr;
 }
@@ -38,12 +51,12 @@ const TextFamily* find_text_family_by_arch(std::string_view arch) {
     return nullptr;
 }
 
-std::string supported_pre_tokenizer_names() {
+std::string supported_tokenizer_names() {
     std::string out;
     for (const TextFamily& f : kFamilies) {
         if (!out.empty())
             out += ", ";
-        out += f.pre.name;
+        out += f.pre.name.empty() ? f.tokenizer_model : f.pre.name;
     }
     return out;
 }

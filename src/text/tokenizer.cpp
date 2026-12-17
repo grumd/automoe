@@ -1,7 +1,7 @@
 // Derived from llama.cpp src/llama-vocab.cpp, commit c59af87cb, https://github.com/ggml-org/llama.cpp,
-// MIT licence, Copyright (c) 2023-2026 The ggml authors. Kept for byte-level BPE ("gpt2" model): vocab and
-// merges loading, special-token partitioning (tokenizer_st_partition), the BPE session with ignore_merges, and
-// token-to-piece. Restructured; llama.cpp's per-model special cases are dropped.
+// MIT licence, Copyright (c) 2023-2026 The ggml authors. Kept for BPE (byte-level "gpt2" and SPM-style gemma4
+// vocabs): vocab and merges loading, special-token partitioning (tokenizer_st_partition), the BPE session with
+// ignore_merges, and token-to-piece. Restructured; llama.cpp's per-model special cases are dropped.
 #include "text/tokenizer.h"
 
 #include "text/families/registry.h"
@@ -58,6 +58,30 @@ struct Scratch {
     std::vector<Bigram> queue;
 };
 
+constexpr std::string_view kEscapedSpace = "\xe2\x96\x81"; // U+2581
+
+void replace_all(std::string& s, std::string_view from, std::string_view to) {
+    for (size_t pos = 0; (pos = s.find(from, pos)) != s.npos; pos += to.size())
+        s.replace(pos, from.size(), to);
+}
+
+// The byte of a "<0xXX>" token text, or -1.
+int spm_byte_of(std::string_view text) {
+    if (text.size() != 6 || !text.starts_with("<0x") || text[5] != '>')
+        return -1;
+    int value = 0;
+    for (char c : text.substr(3, 2)) {
+        const int d = c >= '0' && c <= '9'   ? c - '0'
+                      : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                      : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                             : -1;
+        if (d < 0)
+            return -1;
+        value = value * 16 + d;
+    }
+    return value;
+}
+
 // A normal token's text spells bytes in the GPT-2 alphabet (llama.cpp's llama_decode_text).
 std::string decode_token_text(std::string_view text) {
     std::vector<uint32_t> cpts;
@@ -84,7 +108,9 @@ std::string decode_token_text(std::string_view text) {
 
 struct Tokenizer::Impl {
     const PreTokenizer* pre = nullptr;
-    std::vector<std::string> tokens; // as stored: normal tokens in the GPT-2 byte alphabet
+    BpeKind kind = BpeKind::Bytes;
+    bool newline_run_lookup = false;
+    std::vector<std::string> tokens; // as stored: normal tokens in the GPT-2 byte alphabet, or SPM-style text
     std::vector<TokenType> types;
     std::vector<std::string> pieces; // the bytes each token stands for
     std::unordered_map<std::string_view, int32_t> ids;
@@ -158,15 +184,27 @@ struct Tokenizer::Impl {
                 out.push_back(id);
                 continue;
             }
-            // Unknown symbol: llama.cpp looks up each of its bytes on its own.
-            for (size_t j = 0; j < text.size(); ++j)
-                if (const int32_t id = find(text.substr(j, 1)); id >= 0)
+            // Unknown symbol: llama.cpp looks up each of its bytes on its own, as a byte-alphabet character or as
+            // a <0xXX> token.
+            for (size_t j = 0; j < text.size(); ++j) {
+                const int32_t id = kind == BpeKind::Bytes ? find(text.substr(j, 1))
+                                                          : find(std::format("<0x{:02X}>", uint8_t(text[j])));
+                if (id >= 0)
                     out.push_back(id);
+            }
         }
     }
 
-    // Text between special tokens: pre-tokenize, spell each pre-token in the byte alphabet, then BPE.
+    // Text between special tokens: pre-tokenize, spell each pre-token in the vocab's alphabet, then BPE. SPM
+    // style escapes spaces first and keeps raw UTF-8; with newline_run_lookup a run of newlines that is a vocab entry
+    // is one token.
     void encode_text(std::string_view text, Scratch& s, std::vector<int32_t>& out) const {
+        std::string escaped;
+        if (kind == BpeKind::Spm) {
+            escaped = text;
+            replace_all(escaped, " ", kEscapedSpace);
+            text = escaped;
+        }
         s.cpts.clear();
         s.lengths.clear();
         unicode::decode_utf8(text, s.cpts);
@@ -175,13 +213,24 @@ struct Tokenizer::Impl {
         std::string utf8;
         for (size_t len : s.lengths) {
             s.word.clear();
+            bool only_newlines = true;
             for (size_t i = start; i < start + len; ++i) {
                 utf8.clear();
                 unicode::append_utf8(s.cpts[i], utf8);
+                if (kind == BpeKind::Spm) {
+                    s.word += utf8;
+                    only_newlines = only_newlines && s.cpts[i] == '\n';
+                    continue;
+                }
                 for (char c : utf8)
                     s.word += unicode::byte_to_char(uint8_t(c));
             }
             start += len;
+            if (only_newlines && newline_run_lookup)
+                if (const int32_t id = find(s.word); id >= 0) {
+                    out.push_back(id);
+                    continue;
+                }
             encode_word(s.word, s, out);
         }
     }
@@ -193,18 +242,34 @@ Tokenizer& Tokenizer::operator=(Tokenizer&&) noexcept = default;
 Tokenizer::~Tokenizer() = default;
 
 Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
+    AM_TRY(const std::string kind, model.str("tokenizer.ggml.model"));
+    std::string pre;
+    if (model.has("tokenizer.ggml.pre")) {
+        AM_TRY(pre, model.str("tokenizer.ggml.pre"));
+    }
+    const TextFamily* family = find_text_family(pre, kind);
+    if (family == nullptr) {
+        if (pre.empty())
+            return make_error(
+                "tokenizer: unsupported tokenizer.ggml.model '{}' without tokenizer.ggml.pre (supported: {})", kind,
+                supported_tokenizer_names());
+        return make_error("tokenizer: unsupported tokenizer.ggml.pre '{}' (supported: {})", pre,
+                          supported_tokenizer_names());
+    }
+    return from_gguf(model, *family);
+}
+
+Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model, const TextFamily& family) {
     auto impl = std::make_unique<Impl>();
     Impl& t = *impl;
 
     AM_TRY(const std::string kind, model.str("tokenizer.ggml.model"));
-    if (kind != "gpt2")
-        return make_error("tokenizer: unsupported tokenizer.ggml.model '{}' (supported: gpt2)", kind);
-    AM_TRY(const std::string pre, model.str("tokenizer.ggml.pre"));
-    const TextFamily* family = find_text_family_by_pre(pre);
-    if (family == nullptr)
-        return make_error("tokenizer: unsupported tokenizer.ggml.pre '{}' for gpt2 (supported: {})", pre,
-                          supported_pre_tokenizer_names());
-    t.pre = &family->pre;
+    if (kind != family.tokenizer_model)
+        return make_error("tokenizer: unsupported tokenizer.ggml.model '{}' (supported: {})", kind,
+                          family.tokenizer_model);
+    t.pre = &family.pre;
+    t.kind = family.bpe_kind;
+    t.newline_run_lookup = family.newline_run_lookup;
 
     AM_TRY(t.tokens, model.strs("tokenizer.ggml.tokens"));
     const size_t n = t.tokens.size();
@@ -217,7 +282,7 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
         if (types.size() < n)
             return make_error("tokenizer: {} token types for {} tokens", types.size(), n);
         for (size_t i = 0; i < n; ++i) {
-            if (types[i] == int64_t(TokenType::Byte))
+            if (types[i] == int64_t(TokenType::Byte) && t.kind == BpeKind::Bytes)
                 return make_error("tokenizer: token {} has the byte type, which gpt2 vocabs don't use", i);
             t.types[i] =
                 types[i] >= 0 && types[i] <= int64_t(TokenType::Byte) ? TokenType(types[i]) : TokenType::Undefined;
@@ -231,9 +296,18 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
         if (text.empty())
             text = std::format("[EMPTY_{}]", i); // as llama.cpp
         const TokenType type = t.types[i];
-        if (type == TokenType::Normal)
-            t.pieces[i] = decode_token_text(text);
-        else if (type == TokenType::Control || type == TokenType::UserDefined || type == TokenType::Unknown)
+        if (type == TokenType::Normal) {
+            t.pieces[i] = text;
+            if (t.kind == BpeKind::Bytes)
+                t.pieces[i] = decode_token_text(text);
+            else
+                replace_all(t.pieces[i], kEscapedSpace, " ");
+        } else if (type == TokenType::Byte) {
+            const int byte = spm_byte_of(text);
+            if (byte < 0)
+                return make_error("tokenizer: byte token {} '{}' is not <0xXX>", i, text);
+            t.pieces[i] = std::string(1, char(byte));
+        } else if (type == TokenType::Control || type == TokenType::UserDefined || type == TokenType::Unknown)
             t.pieces[i] = text;
     }
     // After the loop: the views point into strings that no longer change. A duplicate text keeps the last id.
@@ -278,9 +352,16 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model) {
         if (id)
             t.eog.push_back(*id);
     }
-    for (std::string_view text : family->eog_texts)
-        if (const int32_t id = t.find(text); id >= 0)
+    for (std::string_view text : family.eog_texts)
+        if (const int32_t id = t.find(text); id >= 0) {
             t.eog.push_back(id);
+            // llama.cpp adds the control attribute to these where the GGUF types them as plain text (gemma4's "<eos>").
+            if (t.types[id] != TokenType::Control && t.types[id] != TokenType::UserDefined &&
+                t.types[id] != TokenType::Unknown) {
+                t.types[id] = TokenType::Control;
+                t.pieces[id] = t.tokens[id];
+            }
+        }
     std::ranges::sort(t.eog);
     t.eog.erase(std::unique(t.eog.begin(), t.eog.end()), t.eog.end());
 

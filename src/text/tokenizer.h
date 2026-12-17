@@ -12,12 +12,18 @@
 
 namespace am {
 
-// The byte-level BPE tokenizer stored in the GGUF (tokenizer.ggml.*): model "gpt2" with a known pre-tokenizer.
-// It matches llama.cpp's tokenizer for the same file token for token.
+struct TextFamily;
+
+// The BPE tokenizer stored in the GGUF (tokenizer.ggml.*), in the family's vocab style: GPT-2 byte alphabet, or
+// SPM style (raw UTF-8, U+2581 for spaces, <0xXX> byte tokens). It matches llama.cpp's tokenizer for the same
+// file token for token.
 class Tokenizer {
 public:
-    // Fails on a tokenizer model or pre-tokenizer it doesn't support, naming it.
+    // The family comes from tokenizer.ggml.pre, or from tokenizer.ggml.model when the GGUF has no pre-tokenizer
+    // name. Fails on a tokenizer it doesn't support, naming it.
     static Result<Tokenizer> from_gguf(const GgufModel& model);
+    // With the family chosen by the caller; fails when the GGUF's tokenizer.ggml.model isn't the family's.
+    static Result<Tokenizer> from_gguf(const GgufModel& model, const TextFamily& family);
 
     Tokenizer(Tokenizer&&) noexcept;
     Tokenizer& operator=(Tokenizer&&) noexcept;
