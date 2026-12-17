@@ -33,14 +33,13 @@ AUTOMOE_TEST_LLAMA_CPP = {
     "long": (0.129854, 262142),
 }
 # Gemma 4 UD-Q4_K_XL fused (llama.cpp default), from `tools/kld/kld.py --model gemma4 table q4-fused`: the
-# `q4-fused` part means and n. The numbers are filled in after running the Gemma BF16 reference and scoring
-# `q4-fused`; (0.0, 0) marks a part not recorded yet (kld_gate exits with a clear message).
+# `q4-fused` part means and n.
 GEMMA4_LLAMA_CPP = {
-    "wiki": (0.0, 0),
-    "code": (0.0, 0),
-    "text": (0.0, 0),
-    "chat": (0.0, 0),
-    "long": (0.0, 0),
+    "wiki": (0.582403, 49140),
+    "code": (0.511136, 98280),
+    "text": (0.719990, 102375),
+    "chat": (0.028471, 84616),
+    "long": (0.664903, 262142),
 }
 TEXT_TABLES = {
     "qwen4": ("AUTOMOE_TEST_LLAMA_CPP", AUTOMOE_TEST_LLAMA_CPP),
