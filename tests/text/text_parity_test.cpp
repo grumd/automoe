@@ -11,10 +11,10 @@
 #include "text/tokenizer.h"
 
 #include <cstdlib>
-#include <optional>
 #include <doctest.h>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -221,7 +221,7 @@ TEST_CASE("the recorded replies parse to llama-server's messages") {
 }
 
 // Gemma 4: the same checks against the goldens in $AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl
-// (tools/fixtures/gemma4_fixtures.py). The model comes from $AUTOMOE_TEST_GEMMA4_DIR.
+// (tools/fixtures/gemma4_text_fixtures.py). The model comes from $AUTOMOE_TEST_GEMMA4_DIR.
 namespace {
 
 struct Gemma4Inputs {

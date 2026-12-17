@@ -1,0 +1,22 @@
+[
+  "What is the capital of France? Answer in one short sentence.",
+  "Explain how a hash table handles collisions, with one example.",
+  "Write a Python function that returns the n-th Fibonacci number iteratively.",
+  "Translate into German: The train to Munich leaves at half past seven tomorrow morning.",
+  "List five practical tips for keeping houseplants alive in winter.",
+  "Summarize the plot of Romeo and Juliet in three sentences.",
+  "What is the difference between TCP and UDP? Keep it brief.",
+  "Write a haiku about a lighthouse in fog.",
+  "A farmer has 17 sheep and all but 9 run away. How many are left? Explain your reasoning.",
+  "Write a SQL query that returns the ten customers with the highest total order value.",
+  "Why is the sky blue? Explain it to a ten-year-old.",
+  "Give me a recipe for a simple tomato soup.",
+  "Write a short, polite email declining a meeting invitation.",
+  "What are the main causes of inflation?",
+  "Explain recursion and show a C function that computes a factorial recursively.",
+  "Describe the water cycle step by step.",
+  "Compose a limerick about a cat who learned to code.",
+  "What should I check first if my laptop will not turn on?",
+  "Compare the advantages of electric cars and petrol cars in a short table.",
+  "Write a Rust function that reverses the words in a sentence."
+]

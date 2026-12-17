@@ -45,6 +45,10 @@ automoe_module(model_qwen4 SOURCES
     model/qwen4/vision/vision.cpp model/qwen4/vision/vision_config.cpp
     model/qwen4/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
+automoe_module(model_gemma4 SOURCES
+    model/gemma4/gemma4.cpp model/gemma4/gemma4_buffers.cpp model/gemma4/gemma4_config.cpp
+    model/gemma4/gemma4_layer.cpp model/gemma4/gemma4_loader.cpp model/gemma4/gemma4_weights.cpp
+  DEPS base gguf gpu kernels runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/draft_arbiter.cpp engine/kv_pages.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
@@ -83,4 +87,4 @@ target_link_libraries(automoe_server PUBLIC Threads::Threads)
 add_executable(automoe app/cli.cpp app/main.cpp app/registry.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4)
+target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4 automoe_model_gemma4)

@@ -195,6 +195,12 @@ python3 -I tools/fixtures/dflash_fixtures.py run q8_0/short  # one pair
   `sha256sum -c --ignore-missing` passes. `run.txt` and `models.txt` hold absolute paths, so they match only on the
   same checkout and snapshot.
 
+## Gemma 4 model fixtures
+
+`gemma4_model_fixtures.py` (steps `build prompts short code long greedy manifest`) writes the model parity inputs under `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` (shared with the text fixtures below) from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`: `prompts/` (rendered chat prompts and BOS-tokenized ids), `dump/{short,code,long}` (llama_dump activations, fusion off, `-ub 512`) and `greedy/` (llama-server greedy generations with per-step top-2 log-probabilities). `gemma4_model_manifest.sha256` lists its files (`prompts/`, `dump/`, `greedy/`). The `greedy` step holds `/tmp/automoe-gpu.lock` itself; do not wrap it in `flock`. `dump/long` is 7,909 tokens (past the 1,024-cell window, global and sliding layers) with per-layer outputs at both ends; `greedy/long_8k` is the same prompt.
+
+The model files are chaotic under q8_1 activation rounding at this quant: llama.cpp against itself (fusion on/off or `-ub 16` vs `-ub 512`) shows KLD medians up to 0.10, l_out deviations up to 0.3 and greedy divergences at top-2 log-probability margins up to 0.56 (short prompts) and 1.755 (8k context). The parity tests' bounds are set from those measurements; at every divergence observed ours is llama.cpp's second choice.
+
 ## Gemma 4 text fixtures
 
 `gemma4_text_fixtures.py` (steps `build tokenizer chat parser cases manifest`) writes `$AUTOMOE_TEST_DATA/fixtures/gemma4-26b-a4b-it-ud-q4_k_xl/` from `gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf` in `$AUTOMOE_TEST_GEMMA4_DIR`; `gemma4_text_manifest.sha256` lists the files (the `parser/` real generations are not in it, as for Qwen). It runs its own `flock` for the `chat` and `parser` steps, so do not wrap those in `flock`.
