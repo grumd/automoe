@@ -135,6 +135,7 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
 
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
         banks.top_k = d.top_k;
+        banks.act = d.act;
         const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
             {0, d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
             {1, d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},

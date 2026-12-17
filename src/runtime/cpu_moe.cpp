@@ -23,6 +23,21 @@ namespace am {
 
 namespace {
 
+// The host form of kernels::glu: dst[r] = act(gate[r]) * up[r], with the device code's float expressions.
+template <kernels::GluAct act>
+void glu_rows(const float* gate, const float* up, float* dst, int64_t rows) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float g = gate[r];
+        if constexpr (act == kernels::GluAct::Silu) {
+            dst[r] = (g / (1.0f + std::exp(-g))) * up[r];
+        } else {
+            constexpr float kGeluCoefA = 0.044715f;
+            constexpr float kSqrt2OverPi = 0.79788456080286535587989211986876f;
+            dst[r] = (0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * g * (1.0f + kGeluCoefA * g * g)))) * up[r];
+        }
+    }
+}
+
 constexpr int64_t kHotWindowNs = 50'000'000;           // 50 ms hot spin after last task (ARCHITECTURE.md 2)
 constexpr int64_t kWatchdogTimeoutNs = 10'000'000'000; // 10 s hung-CPU watchdog (ARCHITECTURE.md 9)
 
@@ -190,9 +205,13 @@ struct CpuMoePool::Impl {
                     float* dst = inter_buf.data() + int64_t(g.offset + k) * I + i0;
                     const float* gs = gbuf + int64_t(k) * rows;
                     const float* us = ubuf + int64_t(k) * rows;
-                    for (int64_t r = 0; r < rows; ++r) {
-                        const float gv = gs[r];
-                        dst[r] = (gv / (1.0f + std::exp(-gv))) * us[r];
+                    switch (b.act) {
+                    case kernels::GluAct::Silu:
+                        glu_rows<kernels::GluAct::Silu>(gs, us, dst, rows);
+                        break;
+                    case kernels::GluAct::GeluTanh:
+                        glu_rows<kernels::GluAct::GeluTanh>(gs, us, dst, rows);
+                        break;
                     }
                 }
             }
