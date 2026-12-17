@@ -46,7 +46,6 @@ namespace am {
 
 namespace qwen4_detail {
 
-constexpr uint64_t kTensorAlign = 256; // every dense tensor starts 256-byte aligned in the arena
 constexpr size_t kScratchAlign = 256;
 // Prefill steps from this many tokens run gdn_prefill_recurrent (the token-serial recurrence); shorter ones keep
 // gdn_recurrent, so decode and verify shapes never change. It is the smallest chunk gdn_chunked ever served.
@@ -363,7 +362,7 @@ struct Qwen4::Impl {
     ModelSpec spec;
     Qwen4Config config;
     Qwen4Weights weights;
-    std::optional<gpu::DeviceBuffer> arena;
+    std::optional<DenseArena> arena;
     std::optional<vision::Model> vision;
     qwen4_detail::StepScratch scratch;
     // After scratch, so it goes first: its I/O workers write scratch's pinned staging. Rank 0 with PLE layers only.

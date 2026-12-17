@@ -3,6 +3,7 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "gpu/memory.h"
+#include "model/dense_arena.h"
 #include "model/qwen4/vision/vision_config.h"
 
 #include <array>
@@ -52,7 +53,7 @@ Result<std::vector<Weight*>> bind_vision_weights(const GgufModel& model, const C
 // Result of binding, TP-sharding and uploading all vision weights into one device arena.
 struct UploadedWeights {
     Weights weights;
-    gpu::DeviceBuffer arena;
+    DenseArena arena;
     uint64_t tensor_bytes = 0;
     std::string type_summary;
 };

@@ -2,8 +2,8 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
+#include "model/dense_arena.h"
 #include "model/qwen4/dflash_config.h"
-#include "model/qwen4/qwen4_weights.h" // DenseWeight: one tensor bound to a role
 
 #include <cstdint>
 #include <vector>

@@ -11,12 +11,6 @@
 
 namespace am {
 
-kernels::WeightView DenseWeight::view() const {
-    const int64_t in = n_in > 0 ? n_in : tensor->ne[0];
-    const int64_t out = n_out > 0 ? n_out : tensor->ne[1];
-    return {data, tensor->type, in, out, row_bytes(*quant_info(tensor->type), in)};
-}
-
 kernels::WeightView FfnWeights::router_and_shared_scale() const {
     kernels::WeightView v = router.view();
     v.n_out += 1;

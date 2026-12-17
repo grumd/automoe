@@ -30,7 +30,7 @@ automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runt
     runtime/kv_pool.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp runtime/moe_planner.cpp runtime/moe_stream.cpp
     runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
-automoe_module(model SOURCES model/vision_image.cpp DEPS base gguf gpu kernels runtime)
+automoe_module(model SOURCES model/dense_arena.cpp model/vision_image.cpp DEPS base gguf gpu kernels runtime)
 # stb_image.h stays inside the module: only vision_image.cpp includes it, as a system header so its
 # own warnings don't fail the build.
 target_include_directories(automoe_model SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)

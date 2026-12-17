@@ -1,4 +1,5 @@
 // Config parsing, validation and role binding on tiny synthetic qwen4exp files. No GPU.
+#include "model/dense_arena.h"
 #include "model/qwen4/qwen4.h"
 #include "tiny_model.h"
 
@@ -386,4 +387,26 @@ TEST_CASE("KV and state sizes") {
     // PLE layer: (4 - 1) x 3 tokens of history over 2 x 64 channels.
     CHECK(c.state_bytes_per_slot() == 4 * (3 * (4 * 16 * 16 + 3 * 128) + 3 * 3 * 128));
     CHECK(c.state_bytes_per_slot() == 21504);
+}
+
+TEST_CASE("DenseArena lays weights out aligned, each followed by its zeroed matmul tail") {
+    using am::DenseArena;
+    // A float vector has no tail; a Q8_0 row of 2112 values (66 blocks of 34 bytes) is read up to 2304 values (72
+    // blocks): 204 bytes, rounded up to whole 16-byte chunks.
+    const DenseArena::Item vec = DenseArena::matrix(am::QuantType::F32, 10, 1);
+    const DenseArena::Item q8 = DenseArena::matrix(am::QuantType::Q8_0, 2112, 4);
+    CHECK(vec.bytes == 40);
+    CHECK(vec.tail == 0);
+    CHECK(q8.bytes == 4 * 66 * 34);
+    CHECK(q8.tail == 224);
+    CHECK(DenseArena::matrix(am::QuantType::Q8_0, 2048, 4).tail == 0);
+
+    const std::vector<DenseArena::Item> items{vec, q8, vec};
+    const DenseArena a = DenseArena::plan(items);
+    REQUIRE(a.size() == 3);
+    CHECK(a.offset(0) == 0);
+    CHECK(a.offset(1) == DenseArena::kAlign);
+    CHECK(a.offset(2) == (DenseArena::kAlign + q8.bytes + q8.tail + 255) / 256 * 256);
+    CHECK(a.total_bytes() == a.offset(2) + vec.bytes);
+    CHECK(a.item_bytes(1) == q8.bytes);
 }

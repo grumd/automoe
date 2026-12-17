@@ -141,7 +141,7 @@ struct Model::Impl {
     };
 
     Impl(Config c, Weights w, std::string p, std::string t, uint64_t bytes, int rank, int world,
-         gpu::DeviceBuffer a, gpu::DeviceBuffer ws, gpu::PinnedBuffer raw, gpu::PinnedBuffer pos)
+         DenseArena a, gpu::DeviceBuffer ws, gpu::PinnedBuffer raw, gpu::PinnedBuffer pos)
         : config(std::move(c)), weights(std::move(w)), path(std::move(p)), types(std::move(t)), tensor_bytes(bytes),
           tp_rank(rank), tp_size(world), arena(std::move(a)), workspace(std::move(ws)), raw_host(std::move(raw)),
           pos_host(std::move(pos)) {
@@ -167,7 +167,7 @@ struct Model::Impl {
     uint64_t tensor_bytes = 0;
     int tp_rank = 0;
     int tp_size = 1;
-    gpu::DeviceBuffer arena;
+    DenseArena arena;
     gpu::DeviceBuffer workspace;
     Work work;
     gpu::PinnedBuffer raw_host; // the planar image staging encode() copies into
@@ -235,8 +235,8 @@ Result<Model> Model::load(const GgufModel& model, int device, int tp_rank, int t
                  c.position_grid, kMaxImageTokens);
     }
     log_info("vision{}: {:.2f} GiB weights in the arena ({} tensor bytes), {:.2f} GiB fixed workspace, {:.2f} GiB total",
-             tp_tag, gib(impl->arena.bytes()), impl->tensor_bytes, gib(impl->workspace.bytes()),
-             gib(uint64_t(impl->arena.bytes()) + impl->workspace.bytes()));
+             tp_tag, gib(impl->arena.total_bytes()), impl->tensor_bytes, gib(impl->workspace.bytes()),
+             gib(uint64_t(impl->arena.total_bytes()) + impl->workspace.bytes()));
     return Model(std::move(impl));
 }
 
@@ -400,7 +400,7 @@ size_t Model::workspace_bytes() const {
 }
 
 size_t Model::vram_bytes() const {
-    return impl_->arena.bytes() + impl_->workspace.bytes();
+    return impl_->arena.total_bytes() + impl_->workspace.bytes();
 }
 
 const std::string& Model::type_summary() const {

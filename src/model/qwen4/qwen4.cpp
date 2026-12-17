@@ -348,7 +348,7 @@ std::span<const MoeLayerDesc> Qwen4::moe_layers() const {
 }
 
 size_t Qwen4::dense_bytes() const {
-    return impl_->arena->bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0) + impl_->tap_bytes();
+    return impl_->arena->total_bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0) + impl_->tap_bytes();
 }
 
 bool Qwen4::has_vision() const {

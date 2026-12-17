@@ -151,11 +151,8 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
     const int64_t sd = c.ssm_state;
 
     // Determine sharded dimensions and byte sizes for every dense weight.
-    std::vector<uint64_t> offsets;
-    std::vector<uint64_t> byte_sizes;
-    offsets.reserve(dense.size());
-    byte_sizes.reserve(dense.size());
-    uint64_t total = 0;
+    std::vector<DenseArena::Item> items;
+    items.reserve(dense.size());
     uint64_t tensor_bytes = 0;
     for (DenseWeight* w : dense) {
         const auto it = shards.find(w);
@@ -189,19 +186,15 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         }
         w->n_in = n_in;
         w->n_out = n_out;
-        const uint64_t nb = row_bytes(*quant_info(w->tensor->type), n_in) * uint64_t(n_out);
-        total = (total + kTensorAlign - 1) / kTensorAlign * kTensorAlign;
-        offsets.push_back(total);
-        byte_sizes.push_back(nb);
-        // The matmuls' zero tail (kernels.h), zeroed after the upload below.
-        total += nb + kernels::matmul_tail_bytes(w->tensor->type, n_in);
-        tensor_bytes += nb;
+        items.push_back(DenseArena::matrix(w->tensor->type, n_in, n_out));
+        tensor_bytes += items.back().bytes;
     }
+    DenseArena arena = DenseArena::plan(items);
 
     // The arena keeps binding order and the router is a whole number of alignment units, so each layer's shared scale
     // directly follows its router; checked before anything is allocated.
     const auto offset_of = [&](const DenseWeight& w) {
-        return offsets[size_t(std::ranges::find(dense, &w) - dense.begin())];
+        return arena.offset(size_t(std::ranges::find(dense, &w) - dense.begin()));
     };
     for (const LayerWeights& l : impl->weights.layers) {
         if (!l.is_moe)
@@ -218,16 +211,13 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                               f.shared_scale.tensor->name, f.router.tensor->name);
     }
 
-    auto arena = gpu::DeviceBuffer::create(device, total);
-    if (!arena)
-        return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(total), device,
-                          arena.error().message);
-    impl->arena.emplace(std::move(arena).value());
+    if (Status st = arena.allocate(device); !st)
+        return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(arena.total_bytes()), device,
+                          st.error().message);
 
     // Straight from the mmap for full/contiguous row shards; strided/tiled shards stage through a host buffer.
     const Stopwatch upload;
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
-    auto* base = static_cast<std::byte*>(impl->arena->data());
     std::vector<std::vector<std::byte>> staged;
     for (size_t i = 0; i < dense.size(); ++i) {
         DenseWeight* w = dense[i];
@@ -236,14 +226,13 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const auto* src = static_cast<const std::byte*>(w->tensor->data);
         const uint64_t full_rb = row_bytes(*quant_info(w->tensor->type), w->tensor->ne[0]);
         const uint64_t local_rb = row_bytes(*quant_info(w->tensor->type), w->n_in);
-        std::byte* dst_dev = base + offsets[i];
 
         if (sh.kind == TpShardKind::Full) {
-            gpu::copy_async(dst_dev, src, byte_sizes[i], stream);
+            arena.upload(i, src, stream.get());
         } else if (sh.kind == TpShardKind::RowRange) {
-            gpu::copy_async(dst_dev, src + uint64_t(sh.start) * full_rb, byte_sizes[i], stream);
+            arena.upload(i, src + uint64_t(sh.start) * full_rb, stream.get());
         } else {
-            auto& buf = staged.emplace_back(byte_sizes[i]);
+            auto& buf = staged.emplace_back(arena.item_bytes(i));
             std::byte* dst = buf.data();
             if (sh.kind == TpShardKind::ColRange) {
                 const uint64_t col_off = row_bytes(*quant_info(w->tensor->type), sh.start);
@@ -277,13 +266,12 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                     }
                 }
             }
-            gpu::copy_async(dst_dev, dst, byte_sizes[i], stream);
+            arena.upload(i, dst, stream.get());
         }
-        w->data = dst_dev;
-        if (const uint64_t tail = kernels::matmul_tail_bytes(w->tensor->type, w->n_in); tail > 0)
-            gpu::memset_async(dst_dev + byte_sizes[i], 0, tail, stream);
+        w->data = arena.at(i);
     }
     stream.sync();
+    impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();
 
     if (model.has_mmproj()) {

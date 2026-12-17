@@ -27,12 +27,7 @@ namespace am {
 
 namespace {
 
-constexpr uint64_t kTensorAlign = 256;
 constexpr int kRingSlack = 64; // the ring holds the window plus this many slots (2 x 2 x 128 x 2112 per layer)
-
-size_t align_up(size_t n, size_t align) {
-    return (n + align - 1) / align * align;
-}
 
 // A DeviceBuffer that a default-constructed Impl can hold: the factory allocates into it.
 struct Buf {
@@ -126,7 +121,7 @@ struct DflashModel::Impl {
     int64_t tap_dim = 0;
     int64_t kv_dim = 0;
 
-    Buf arena;
+    DenseArena arena;
     std::vector<Buf> ring_k, ring_v;
     Buf g_buf, k_buf, v_buf, positions, valid_from, committed, matmul_ws;
     Buf inp_noise, noise_norm, attn_coeff, attn_conv_in, q_raw, k_raw, v_raw, attn_ws, attn_out, attn_proj,
@@ -199,22 +194,16 @@ Status DflashModel::Impl::upload_weights(cudaStream_t stream) {
     std::vector<DenseWeight*> dense;
     each_weight([&](DenseWeight& d) { dense.push_back(&d); });
 
-    std::vector<uint64_t> offsets(dense.size());
-    uint64_t total = 0;
+    std::vector<DenseArena::Item> items;
+    items.reserve(dense.size());
+    for (const DenseWeight* d : dense)
+        items.push_back(DenseArena::whole(*d));
+    arena = DenseArena::plan(items);
+    AM_CHECK(arena.allocate(device));
     for (size_t i = 0; i < dense.size(); ++i) {
-        total = align_up(total, kTensorAlign);
-        offsets[i] = total;
-        total += dense[i]->tensor->bytes;
+        arena.upload(i, dense[i]->tensor->data, stream);
+        dense[i]->data = arena.at(i);
     }
-    AM_CHECK(arena.alloc(device, total));
-    auto* base = static_cast<std::byte*>(arena.data());
-
-    size_t i = 0;
-    each_weight([&](DenseWeight& d) {
-        gpu::copy_async(base + offsets[i], d.tensor->data, d.tensor->bytes, stream);
-        d.data = base + offsets[i];
-        ++i;
-    });
     gpu::sync_stream(stream);
     return {};
 }
@@ -351,7 +340,7 @@ Result<DflashModel> DflashModel::create(const DflashDraft& draft, const Options&
 
     log_info("dflash: {} blocks on device {}: {:.1f} MiB weights, {:.1f} MiB ring ({} seqs x {} tokens), "
              "{:.1f} MiB scratch",
-             c.n_layer, opts.device, double(impl->arena.bytes()) / (1024.0 * 1024.0),
+             c.n_layer, opts.device, double(impl->arena.total_bytes()) / (1024.0 * 1024.0),
              double(impl->ring_bytes()) / (1024.0 * 1024.0), opts.max_seqs, impl->ring_tokens,
              double(impl->scratch_bytes) / (1024.0 * 1024.0));
     return DflashModel(std::move(impl));
@@ -733,7 +722,7 @@ size_t DflashModel::scratch_bytes() const {
 }
 
 uint64_t DflashModel::weight_bytes() const {
-    return impl_->arena.bytes();
+    return impl_->arena.total_bytes();
 }
 
 int DflashModel::ring_tokens() const {
