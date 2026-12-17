@@ -13,6 +13,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/activations.h"
+#include "kernels/attention.h"
 #include "kernels/commit_rows.h"
 #include "kernels/cpu_quant.h"
 #include "kernels/arch/arch.h"

@@ -3,7 +3,7 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mma.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to the int8 tiles of the Turing+ MMQ path, the bf16 tiles of the Ampere+ float matmuls, and the f16 tiles of
-// the Ampere+ QSA prompt attention and vision attention. The loaders index the lane by threadIdx.x, so their blocks
+// the Ampere+ QSA prompt attention, vision attention and the generic paged attention (attention/attend_mma.cuh). The loaders index the lane by threadIdx.x, so their blocks
 // are (32, warps).
 //
 // Primitives for the tensor core PTX instructions, used like nvcuda::wmma but with a well-defined memory layout
@@ -30,6 +30,8 @@ struct tile {
         if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 8) {
             // An f16 tile pairs two adjacent columns, so it has its own fragment layout (ggml's half2 tile).
             return ((l % 2) * 8) + (threadIdx.x / 4);
+        } else if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 4) {
+            return (l * 8) + (threadIdx.x / 4);
         } else if constexpr (I == 8 && (J == 4 || J == 8)) {
             return threadIdx.x / 4;
         } else if constexpr (I == 16 && J == 8) {
@@ -45,6 +47,8 @@ struct tile {
     static __device__ __forceinline__ int get_j(const int l) {
         if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 8) {
             return ((l / 2) * 4) + (threadIdx.x % 4);
+        } else if constexpr (std::is_same_v<T, __half2> && I == 16 && J == 4) {
+            return threadIdx.x % 4;
         } else if constexpr (I == 8 && J == 4) {
             return threadIdx.x % 4;
         } else if constexpr (I == 8 && J == 8) {
@@ -227,6 +231,95 @@ static __device__ __forceinline__ tile<I, J / 2, __half2> get_half2(const tile<I
     for (int l0 = 0; l0 < t.ne; l0 += 2)
         ret.x[l0 / 2] = make_half2(t.x[l0 + 0], t.x[l0 + 1]);
     return ret;
+}
+
+// f16 inputs with f16 accumulation, 16x8 C stored as a 16x4 half2 tile (Ampere+): the paged attention's VKQ
+// accumulator when a block has 8 Q columns.
+static __device__ __forceinline__ void mma(tile<16, 4, __half2>& D, const tile<16, 8, __half2>& A,
+                                           const tile<8, 8, __half2>& B) {
+#if __CUDA_ARCH__ >= CC_AMPERE
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    int* Dxi = (int*)D.x;
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+        : "+r"(Dxi[0]), "+r"(Dxi[1])
+        : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]));
+#else
+    (void)D, (void)A, (void)B;
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Transposes an 8x8 f16 matrix held as the two halves of a 16x4 half2 C tile into a B tile (movmatrix, SM 7.5+).
+static __device__ __forceinline__ __half2 movmatrix(const __half2 x) {
+    int ret = 0;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(ret) : "r"(*reinterpret_cast<const int*>(&x)));
+    return *reinterpret_cast<__half2*>(&ret);
+}
+
+static __device__ __forceinline__ tile<8, 8, __half2> get_transposed(const tile<16, 4, __half2>& t) {
+    tile<8, 8, __half2> ret;
+    ret.x[0] = movmatrix(t.x[0]);
+    ret.x[1] = movmatrix(t.x[1]);
+    return ret;
+}
+
+// XOR swizzle of a 32-bit element offset in a shared-memory tile with rows of `stride` elements, so that ldmatrix
+// rows hit distinct banks without padding: rows a multiple of 128 bytes rotate their 16-byte chunks by i % 8.
+template <int stride, typename T>
+static __device__ __forceinline__ uint32_t swizzle(const uint32_t offset, const uint32_t i) {
+    static_assert(sizeof(T) <= 4, "unsupported type size");
+    constexpr int stride_bytes = stride * sizeof(T);
+    static_assert(stride_bytes % 16 == 0, "bad stride");
+    constexpr uint32_t shift = sizeof(T) == 1 ? 4 : (sizeof(T) == 2 ? 3 : 2);
+    if constexpr (stride_bytes % 32 != 0)
+        return offset; // equivalent to padding with 16 bytes
+    else if constexpr (stride_bytes % 64 != 0)
+        return offset ^ (((i / 4) % 2) << shift);
+    else if constexpr (stride_bytes % 128 != 0)
+        return offset ^ (((i / 2) % 4) << shift);
+    else
+        return offset ^ ((i % 8) << shift);
+}
+
+// ldmatrix of an 8x8 or 16x8 tile at element `offset` of a tile with `stride`-element rows (swizzled if the stride
+// asks for it; an unswizzled stride is padded instead).
+template <int stride, int I, int J, typename T>
+static __device__ __forceinline__ void load_ldmatrix_swizzled(tile<I, J, T>& t, const T* __restrict__ xs0,
+                                                              const int offset) {
+    static_assert(I == 8 || I == 16, "bad tile width");
+    static_assert(J == 8, "bad tile height");
+    const int i = threadIdx.x % t.I;
+    const int j = ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+    const int offset_ij = int(swizzle<stride, T>(uint32_t(offset + i * stride + j), uint32_t(i)));
+    int* xi = (int*)t.x;
+    if constexpr (I == 16) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(xi[0]), "=r"(xi[1]), "=r"(xi[2]), "=r"(xi[3])
+                     : "l"(xs0 + offset_ij));
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];" : "=r"(xi[0]), "=r"(xi[1]) : "l"(xs0 + offset_ij));
+    }
+}
+
+// The transposed ldmatrix of the same tiles: V is stored [key][dim] and enters the VKQ mma as A (dim x key).
+template <int stride, int I, typename T>
+static __device__ __forceinline__ void load_ldmatrix_trans_swizzled(tile<I, 8, T>& t, const T* __restrict__ xs0,
+                                                                    const int offset) {
+    static_assert(I == 8 || I == 16, "bad tile width");
+    const int i = threadIdx.x % 16;
+    const int j = I == 16 ? (threadIdx.x / 16) * (t.J / 2) : 0;
+    const int offset_ij = int(swizzle<stride, T>(uint32_t(offset + i * stride + j), uint32_t(i)));
+    int* xi = (int*)t.x;
+    if constexpr (I == 16) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(xi[0]), "=r"(xi[2]), "=r"(xi[1]), "=r"(xi[3])
+                     : "l"(xs0 + offset_ij));
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.b16 {%0, %1}, [%2];"
+                     : "=r"(xi[0]), "=r"(xi[1])
+                     : "l"(xs0 + offset_ij));
+    }
 }
 
 } // namespace am::kernels::mma

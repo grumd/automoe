@@ -4,7 +4,8 @@ automoe_module(base SOURCES base/cpu.cpp base/host_memory.cpp base/log.cpp base/
 automoe_module(gguf SOURCES gguf/companion.cpp gguf/gguf.cpp gguf/quant.cpp DEPS base)
 automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/stream.cpp DEPS base CUDA)
 automoe_module(kernels
-  SOURCES kernels/activations.cu kernels/commit_rows.cu kernels/expert_cache.cu kernels/kv_tier.cu kernels/matmul.cu
+  SOURCES kernels/activations.cu kernels/attention/attention.cu kernels/attention/decode.cu
+    kernels/attention/prefill.cu kernels/commit_rows.cu kernels/expert_cache.cu kernels/kv_tier.cu kernels/matmul.cu
     kernels/moe_combine.cu kernels/norm.cu kernels/p2p.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
     kernels/sampler_spec.cu
     kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu

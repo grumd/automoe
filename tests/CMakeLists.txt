@@ -47,7 +47,7 @@ automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABE
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
     kernels/hc_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
-    kernels/q8_1_fusion_test.cu
+    kernels/q8_1_fusion_test.cu kernels/attention_test.cpp
   DEPS kernels kernels_arch LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp
   DEPS runtime LABELS unit)
@@ -117,7 +117,7 @@ if(AUTOMOE_BUILD_ORACLE)
   automoe_test(kernels_oracle
     SOURCES kernels/matmul_oracle_test.cpp kernels/ops_oracle_test.cpp kernels/hc_oracle_test.cpp
       kernels/gdn_oracle_test.cpp kernels/qsa_oracle_test.cpp kernels/cpu_quant_oracle_test.cpp
-      kernels/vision_oracle_test.cpp kernels/dflash_oracle_test.cpp
+      kernels/vision_oracle_test.cpp kernels/dflash_oracle_test.cpp kernels/attention_oracle_test.cpp
     DEPS kernels kernels_arch LABELS gpu oracle)
   target_link_libraries(kernels_oracle PRIVATE automoe_oracle)
   set_tests_properties(kernels_oracle PROPERTIES TIMEOUT 3600
@@ -127,6 +127,9 @@ if(AUTOMOE_BUILD_ORACLE)
   add_executable(kernels_matmul_bench oracle/matmul_bench.cpp)
   automoe_warnings(kernels_matmul_bench)
   target_link_libraries(kernels_matmul_bench PRIVATE automoe_doctest_main automoe_kernels automoe_oracle)
+  add_executable(kernels_attention_bench oracle/attention_bench.cpp)
+  automoe_warnings(kernels_attention_bench)
+  target_link_libraries(kernels_attention_bench PRIVATE automoe_doctest_main automoe_kernels automoe_oracle)
 endif()
 
 # The same tests under a restricted affinity mask: detect_cpu must count only the allowed CPUs.

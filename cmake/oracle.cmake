@@ -18,11 +18,12 @@ function(automoe_fetch_ggml)
     EXCLUDE_FROM_ALL)
 
   # ggml's options, as normal variables scoped to this function: only the CUDA backend, no CPU backend,
-  # no flash attention, no NCCL, no tests or examples.
+  # no NCCL, no tests or examples. Flash attention (F16 K/V instances only) is the paged attention's oracle.
   set(BUILD_SHARED_LIBS OFF)
   set(GGML_CUDA ON)
   set(GGML_CPU OFF)
-  set(GGML_CUDA_FA OFF)
+  set(GGML_CUDA_FA ON)
+  set(GGML_CUDA_FA_ALL_QUANTS OFF)
   set(GGML_CUDA_NCCL OFF)
   set(GGML_CUDA_GRAPHS ON)
   set(GGML_NATIVE OFF)
