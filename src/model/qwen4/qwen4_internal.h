@@ -2,6 +2,9 @@
 
 #include "model/qwen4/qwen4.h"
 
+#include "model/activation_dump.h"
+#include "model/carver.h"
+
 #include "base/log.h"
 #include "base/time.h"
 #include "gguf/quant.h"
@@ -62,122 +65,6 @@ inline double gib(uint64_t bytes) {
 inline size_t align_up(size_t n, size_t align) {
     return ((n + align - 1) / align) * align;
 }
-
-// Carves 256-byte aligned pieces out of one allocation. With no base it only measures; a size that overflows
-// size_t marks the carver failed instead of wrapping.
-class Carver {
-public:
-    explicit Carver(std::byte* base) : base_(base) {}
-
-    template <class T>
-    T* take(size_t count) {
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(count, sizeof(T), &bytes))
-            failed_ = true;
-        return static_cast<T*>(take_bytes(bytes));
-    }
-
-    void* take_bytes(size_t bytes) {
-        void* ptr = base_ ? static_cast<void*>(base_ + used_) : nullptr;
-        size_t end = 0;
-        if (failed_ || __builtin_add_overflow(used_, bytes, &end) || end > SIZE_MAX - kScratchAlign) {
-            failed_ = true;
-            return nullptr;
-        }
-        used_ = align_up(std::max(end, used_ + 1), kScratchAlign);
-        return ptr;
-    }
-
-    size_t used() const { return used_; }
-    bool failed() const { return failed_; }
-
-private:
-    std::byte* base_;
-    size_t used_ = 0;
-    bool failed_ = false;
-};
-
-// Writes activation dumps in the llama.cpp fixture format (tools/fixtures/README.md), readable by DumpReader.
-class ActivationDumper {
-public:
-    static Result<ActivationDumper> open(const char* dir, int64_t n_tokens, std::span<const int32_t> tokens) {
-        ActivationDumper d;
-        std::error_code ec;
-        const std::filesystem::path root(dir);
-        std::filesystem::create_directories(root, ec);
-        if (ec)
-            return make_error("dump_dir '{}': create_directories failed: {}", dir, ec.message());
-
-        d.bin_.open(root / "tensors.bin", std::ios::binary | std::ios::trunc);
-        if (!d.bin_)
-            return make_error("dump_dir '{}': failed to open tensors.bin", dir);
-
-        d.idx_.open(root / "index.txt", std::ios::trunc);
-        if (!d.idx_)
-            return make_error("dump_dir '{}': failed to open index.txt", dir);
-        d.idx_ << "# name type ne0 ne1 ne2 ne3 offset rows\n";
-        d.idx_ << "# n_tokens " << n_tokens << "\n";
-
-        std::ofstream tf(root / "tokens.txt", std::ios::trunc);
-        if (!tf)
-            return make_error("dump_dir '{}': failed to open tokens.txt", dir);
-        for (size_t i = 0; i < tokens.size(); ++i)
-            tf << (i ? " " : "") << tokens[i];
-        tf << "\n";
-        return d;
-    }
-
-    void write_f32(std::string_view name, const float* dev_ptr, std::array<int64_t, 4> ne, cudaStream_t stream) {
-        write_impl(name, "f32", dev_ptr, ne, stream);
-    }
-
-    void write_i32(std::string_view name, const int32_t* dev_ptr, std::array<int64_t, 4> ne, cudaStream_t stream) {
-        write_impl(name, "i32", dev_ptr, ne, stream);
-    }
-
-    // Rows of `ne[0]` floats separated by `row_stride` floats: the interleaved tap scratch dumps as a contiguous
-    // [n_embd, rows] tensor, the fixture's layout.
-    Status write_f32_strided(std::string_view name, const float* dev_ptr, int64_t row_stride,
-                             std::array<int64_t, 4> ne, cudaStream_t stream) {
-        const int64_t rows = ne[1] * ne[2] * ne[3];
-        const size_t row_bytes = size_t(ne[0]) * sizeof(float);
-        const size_t nbytes = row_bytes * size_t(rows);
-        host_buf_.resize(nbytes);
-        if (nbytes > 0) {
-            // A failed copy leaves no index entry or binary rows behind: the step fails instead.
-            AM_CHECK(gpu::copy_2d_async(host_buf_.data(), row_bytes, dev_ptr, size_t(row_stride) * sizeof(float),
-                                        row_bytes, size_t(rows), stream));
-            gpu::sync_stream(stream);
-        }
-        write_host(name, "f32", ne, nbytes);
-        return {};
-    }
-
-private:
-    void write_host(std::string_view name, const char* type_str, std::array<int64_t, 4> ne, size_t nbytes) {
-        if (nbytes > 0)
-            bin_.write(reinterpret_cast<const char*>(host_buf_.data()), std::streamsize(nbytes));
-        idx_ << name << ' ' << type_str << ' ' << ne[0] << ' ' << ne[1] << ' ' << ne[2] << ' ' << ne[3] << ' '
-             << offset_ << " all\n";
-        offset_ += nbytes;
-    }
-
-    void write_impl(std::string_view name, const char* type_str, const void* dev_ptr, std::array<int64_t, 4> ne,
-                    cudaStream_t stream) {
-        const size_t nbytes = size_t(ne[0] * ne[1] * ne[2] * ne[3]) * 4;
-        host_buf_.resize(nbytes);
-        if (nbytes > 0) {
-            gpu::copy_async(host_buf_.data(), dev_ptr, nbytes, stream);
-            gpu::sync_stream(stream);
-        }
-        write_host(name, type_str, ne, nbytes);
-    }
-
-    std::ofstream bin_;
-    std::ofstream idx_;
-    uint64_t offset_ = 0;
-    std::vector<std::byte> host_buf_;
-};
 
 // Pointers into the step buffers, carved by layout_step_buffers().
 struct StepBuffers {
@@ -403,14 +290,14 @@ struct Qwen4::Impl {
                                        cudaStream_t stream);
     Result<const float*> enqueue_pipelined(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream);
     void run_ple(const qwen4_detail::StepBuffers& b, int il, int ple_idx, const ModelRuntime& rt, const qwen4_detail::StepMeta& meta,
-                 float* residual, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper);
+                 float* residual, cudaStream_t stream, ActivationDumper* dumper);
     void run_layer(const qwen4_detail::StepBuffers& b, int il, const LayerConfig& lc, const LayerWeights& lw, int gdn_idx,
                    int qsa_idx, const ModelRuntime& rt, const qwen4_detail::StepMeta& meta, float* residual, bool have_pre_norm,
-                   const float* next_norm_gamma, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper, int32_t* router_ids_out,
+                   const float* next_norm_gamma, cudaStream_t stream, ActivationDumper* dumper, int32_t* router_ids_out,
                    float* router_weights_out, int tier_stage_slot = 0, int tier_stage_slots = 1);
     const float* run_head(const qwen4_detail::StepBuffers& b, const qwen4_detail::StepMeta& meta, const float* residual, bool have_pre_norm,
                           const DenseWeight& hc_norm, const DenseWeight& hc_down, const DenseWeight& hc_up,
-                          const ModelRuntime* rt, cudaStream_t stream, qwen4_detail::ActivationDumper* dumper);
+                          const ModelRuntime* rt, cudaStream_t stream, ActivationDumper* dumper);
 };
 
 
