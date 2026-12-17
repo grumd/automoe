@@ -1,6 +1,7 @@
 #pragma once
 
-// Small elementwise activations and gates: SwiGLU and sigmoid output gate.
+// Small elementwise activations and gates: gated linear units (SwiGLU, GeGLU), sigmoid output gate, scale and
+// softcap.
 
 #include "kernels/q8_1_out.h"
 
@@ -9,13 +10,18 @@
 
 namespace am::kernels {
 
-// out[r, c] = silu(gate[r, c]) * up[r, c], where silu(x) = x / (1 + exp(-x)).
-// Separate contiguous [n_rows, row_size] inputs:
-void swiglu(const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
-            const Q8_1Out& q8_1 = {});
+// The activation applied to the gate half of a gated linear unit:
+// - Silu: silu(g) = g / (1 + exp(-g)) (SwiGLU).
+// - GeluTanh: gelu(g) = 0.5 g (1 + tanh(sqrt(2 / pi) g (1 + 0.044715 g^2))) (GeGLU with the tanh GELU, ggml_geglu).
+enum class GluAct : uint8_t { Silu, GeluTanh };
+
+// out[r, c] = act(gate[r, c]) * up[r, c].
+// Separate contiguous [n_rows, row_size] inputs (out may alias up: each element is read before it is written):
+void glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
+         cudaStream_t stream, const Q8_1Out& q8_1 = {});
 // Merged [n_rows, 2 * row_size] input laid out as [gate | up] per row:
-void swiglu(const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
-            const Q8_1Out& q8_1 = {});
+void glu(GluAct act, const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
+         const Q8_1Out& q8_1 = {});
 
 // out[i] = x[i] * sigmoid(gate[i]), where sigmoid(g) = 1 / (1 + exp(-g)).
 // Flat contiguous form over n elements (out may alias x):
@@ -25,6 +31,13 @@ void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n, cudaS
 // x and out are contiguous [n_rows, row_size]; gate rows are gate_stride floats apart (out may alias x).
 void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n_rows, int64_t row_size, int64_t gate_stride,
                  cudaStream_t stream, const Q8_1Out& q8_1 = {});
+
+// out[i] = s * x[i] over n contiguous elements (out may alias x), as ggml_scale.
+void scale(const float* x, float* out, int64_t n, float s, cudaStream_t stream);
+
+// out[i] = tanh(x[i] * (1 / cap)) * cap over n contiguous elements (out may alias x): ggml's scale(1 / cap), tanh,
+// scale(cap), which its CUDA backend fuses into this one expression. Requires cap > 0.
+void softcap(const float* x, float* out, int64_t n, float cap, cudaStream_t stream);
 
 // dst[i] += src[i] over n contiguous elements. Materialises an all-reduce peer partial before a debug dump.
 void add_inplace(float* dst, const float* src, int64_t n, cudaStream_t stream);

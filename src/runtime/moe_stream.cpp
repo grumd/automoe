@@ -170,11 +170,11 @@ void MoeExecutor::Impl::run_streamed(int layer, const float* x, const int32_t* t
 
         if (gate_up.data != nullptr) {
             gate_up_mm(gate_up, ids_t, sc.gate_buf);
-            kernels::swiglu(sc.gate_buf, sc.act_buf, nr, n_ff, stream);
+            kernels::glu(kernels::GluAct::Silu, sc.gate_buf, sc.act_buf, nr, n_ff, stream);
         } else {
             gate_up_mm(gate, ids_t, sc.gate_buf);
             gate_up_mm(up, ids_t, sc.up_buf);
-            kernels::swiglu(sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
+            kernels::glu(kernels::GluAct::Silu, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
         }
         kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids_t, nr, 1, sc.routed_buf, ws, stream);
         kernels::moe_combine(sc.routed_buf, w_t, ids_t, sh_t, sgl_t, shared_gate_stride, out_t, nt, top_k, n_embd,

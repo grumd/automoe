@@ -1,5 +1,6 @@
 // Ops against upstream ggml (llama.cpp c59af87cb) on its CUDA backend at T = 1, 7, 512, 4096:
-// RMS norm family, RoPE (including IMRoPE rope_multi reduction check), SwiGLU, sigmoid gate, router top-k, MoE combine.
+// RMS norm family, RoPE (including IMRoPE rope_multi reduction check and frequency factors), SwiGLU and GeGLU, sigmoid
+// gate, scale and softcap, router top-k (with and without a per-expert scale), MoE combine.
 
 #include "../gpu/gpu_test.h"
 #include "ggml_oracle.h"
@@ -301,6 +302,80 @@ TEST_CASE("rope_neox matches ggml rope_multi (IMRoPE with equal text positions) 
     }
 }
 
+TEST_CASE("rope_neox with freq_factors matches ggml rope_ext bit-identically") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    // A proportional layout (the first quarter of the pairs rotate, the rest carry 1e30 and stay put) over a full
+    // 512-wide head, and random factors in [1, 8) on a partial rotation.
+    struct Case {
+        const char* name;
+        int64_t n_heads;
+        int64_t head_dim;
+        int64_t rope_dims;
+        float base;
+        bool proportional;
+    };
+    const Case cases[] = {
+        {"prop_8x512", 8, 512, 512, 1e6f, true},
+        {"rand_4x256/128", 4, 256, 128, 1e4f, false},
+    };
+    for (const Case& c : cases) {
+        ErrorMetrics worst{};
+        std::vector<float> ff(size_t(c.rope_dims / 2));
+        for (size_t p = 0; p < ff.size(); ++p)
+            ff[p] = c.proportional ? (p < ff.size() / 4 ? 1.0f : 1e30f) : 1.0f + 7.0f * float((p * 37) % 64) / 64.0f;
+        const auto d_ff = upload(ff, stream);
+        const std::vector<float> ones(ff.size(), 1.0f);
+        const auto d_ones = upload(ones, stream);
+        for (int64_t T : kOpTokens) {
+            CAPTURE(c.name);
+            CAPTURE(T);
+            auto x = random_floats(size_t(T * c.n_heads * c.head_dim), uint64_t(T * 89 + c.n_heads));
+            std::vector<int32_t> pos(static_cast<size_t>(T));
+            for (int64_t t = 0; t < T; ++t)
+                pos[size_t(t)] = int32_t(t * 5 + 3);
+            auto d_x = upload(x, stream);
+            auto d_pos = upload(pos, stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+            kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_out.data()), T, c.n_heads,
+                               c.head_dim, c.rope_dims, c.base, stream.get(), as<float>(d_ff.data()));
+            const auto got = download<float>(d_out, x.size(), stream);
+
+            // All-ones factors are bit-identical to no factors.
+            kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_out.data()), T, c.n_heads,
+                               c.head_dim, c.rope_dims, c.base, stream.get(), as<float>(d_ones.data()));
+            const auto got_ones = download<float>(d_out, x.size(), stream);
+            kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_out.data()), T, c.n_heads,
+                               c.head_dim, c.rope_dims, c.base, stream.get());
+            CHECK(compare_f32(got_ones, download<float>(d_out, x.size(), stream)).exact_mismatches == 0);
+
+            // In place gives the same bits.
+            kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_pos.data()), as<float>(d_x.data()), T, c.n_heads,
+                               c.head_dim, c.rope_dims, c.base, stream.get(), as<float>(d_ff.data()));
+            CHECK(compare_f32(download<float>(d_x, x.size(), stream), got).exact_mismatches == 0);
+
+            const oracle::Input in[] = {
+                {GGML_TYPE_F32, {c.head_dim, c.n_heads, T, 1}, x.data()},
+                {GGML_TYPE_I32, {T, 1, 1, 1}, pos.data()},
+                {GGML_TYPE_F32, {int64_t(ff.size()), 1, 1, 1}, ff.data()},
+            };
+            const auto ref = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return ggml_rope_ext(ctx, t[0], t[1], t[2], int(c.rope_dims), GGML_ROPE_TYPE_NEOX, 0, c.base, 1.0f,
+                                     0.0f, 1.0f, 0.0f, 0.0f);
+            });
+            const ErrorMetrics m = compare_f32(got, ref);
+            worst.rel_rms = std::max(worst.rel_rms, m.rel_rms);
+            worst.max_abs = std::max(worst.max_abs, m.max_abs);
+            worst.exact_mismatches += m.exact_mismatches;
+            CHECK(m.exact_mismatches == 0);
+        }
+        std::printf("[oracle] rope_ff   %-14s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", c.name, worst.rel_rms,
+                    worst.max_abs, worst.exact_mismatches);
+    }
+}
+
 TEST_CASE("rope_mrope matches ggml IMROPE on grid positions and rope_neox bit-identically on equal ones") {
     gpu::set_device(0);
     must(kernels::init());
@@ -393,12 +468,14 @@ TEST_CASE("rope_mrope matches ggml IMROPE on grid positions and rope_neox bit-id
     }
 }
 
-TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
+TEST_CASE("glu (SwiGLU, GeGLU), sigmoid_mul, scale and softcap match ggml oracle at T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    SUBCASE("swiglu separate and merged [gate | up]") {
+    for (const kernels::GluAct act : {kernels::GluAct::Silu, kernels::GluAct::GeluTanh}) {
+        const bool silu = act == kernels::GluAct::Silu;
+        CAPTURE(silu);
         ErrorMetrics worst_sep{};
         ErrorMetrics worst_merged{};
         for (int64_t T : kOpTokens) {
@@ -420,9 +497,9 @@ TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
             auto d_out_sep = must(gpu::DeviceBuffer::create(0, gate.size() * sizeof(float)));
             auto d_out_merged = must(gpu::DeviceBuffer::create(0, gate.size() * sizeof(float)));
 
-            kernels::swiglu(as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out_sep.data()), n_rows, W,
-                            stream.get());
-            kernels::swiglu(as<float>(d_merged.data()), as<float>(d_out_merged.data()), n_rows, W, stream.get());
+            kernels::glu(act, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out_sep.data()), n_rows, W,
+                         stream.get());
+            kernels::glu(act, as<float>(d_merged.data()), as<float>(d_out_merged.data()), n_rows, W, stream.get());
             const auto got_sep = download<float>(d_out_sep, gate.size(), stream);
             const auto got_merged = download<float>(d_out_merged, gate.size(), stream);
 
@@ -430,8 +507,8 @@ TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
                 {GGML_TYPE_F32, {W, 8, T, 1}, gate.data()},
                 {GGML_TYPE_F32, {W, 8, T, 1}, up.data()},
             };
-            const auto ref = oracle::run(in, [](ggml_context* ctx, std::span<ggml_tensor* const> t) {
-                return ggml_swiglu_split(ctx, t[0], t[1]);
+            const auto ref = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return silu ? ggml_swiglu_split(ctx, t[0], t[1]) : ggml_geglu_split(ctx, t[0], t[1]);
             });
 
             const ErrorMetrics ms = compare_f32(got_sep, ref);
@@ -445,9 +522,10 @@ TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
             CHECK(ms.exact_mismatches == 0);
             CHECK(mm.exact_mismatches == 0);
         }
-        std::printf("[oracle] swiglu    %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "separate",
+        const char* name = silu ? "swiglu" : "geglu";
+        std::printf("[oracle] %-9s %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", name, "separate",
                     worst_sep.rel_rms, worst_sep.max_abs, worst_sep.exact_mismatches);
-        std::printf("[oracle] swiglu    %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "merged",
+        std::printf("[oracle] %-9s %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", name, "merged",
                     worst_merged.rel_rms, worst_merged.max_abs, worst_merged.exact_mismatches);
     }
 
@@ -483,6 +561,55 @@ TEST_CASE("swiglu and sigmoid_mul match ggml oracle at T = 1, 7, 512, 4096") {
         std::printf("[oracle] sig_mul   %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "4096_flat",
                     worst.rel_rms, worst.max_abs, worst.exact_mismatches);
     }
+}
+
+TEST_CASE("scale and softcap match ggml scale and scale-tanh-scale bit-identically at T = 1, 7, 512, 4096") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr float kScale = 53.0659f; // sqrt(2816), an embedding scale
+    constexpr float kCap = 30.0f;
+    ErrorMetrics worst_scale{};
+    ErrorMetrics worst_cap{};
+    for (int64_t T : kOpTokens) {
+        CAPTURE(T);
+        constexpr int64_t D = 4096;
+        auto x = random_floats(size_t(T * D), uint64_t(T * 101 + 3));
+        for (float& v : x)
+            v *= 100.0f; // reach tanh's saturated range, like final logits
+        auto d_x = upload(x, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+        const oracle::Input in[] = {{GGML_TYPE_F32, {D, T, 1, 1}, x.data()}};
+
+        kernels::scale(as<float>(d_x.data()), as<float>(d_out.data()), T * D, kScale, stream.get());
+        const auto got_scale = download<float>(d_out, x.size(), stream);
+        const auto ref_scale = oracle::run(
+            in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) { return ggml_scale(ctx, t[0], kScale); });
+
+        kernels::softcap(as<float>(d_x.data()), as<float>(d_out.data()), T * D, kCap, stream.get());
+        const auto got_cap = download<float>(d_out, x.size(), stream);
+        const auto ref_cap = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+            return ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, t[0], 1.0f / kCap)), kCap);
+        });
+        // In place gives the same bits.
+        kernels::softcap(as<float>(d_x.data()), as<float>(d_x.data()), T * D, kCap, stream.get());
+        CHECK(compare_f32(download<float>(d_x, x.size(), stream), got_cap).exact_mismatches == 0);
+
+        const ErrorMetrics ms = compare_f32(got_scale, ref_scale);
+        const ErrorMetrics mc = compare_f32(got_cap, ref_cap);
+        worst_scale.rel_rms = std::max(worst_scale.rel_rms, ms.rel_rms);
+        worst_scale.max_abs = std::max(worst_scale.max_abs, ms.max_abs);
+        worst_scale.exact_mismatches += ms.exact_mismatches;
+        worst_cap.rel_rms = std::max(worst_cap.rel_rms, mc.rel_rms);
+        worst_cap.max_abs = std::max(worst_cap.max_abs, mc.max_abs);
+        worst_cap.exact_mismatches += mc.exact_mismatches;
+        CHECK(ms.exact_mismatches == 0);
+        CHECK(mc.exact_mismatches == 0);
+    }
+    std::printf("[oracle] scale     %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "4096", worst_scale.rel_rms,
+                worst_scale.max_abs, worst_scale.exact_mismatches);
+    std::printf("[oracle] softcap   %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "4096_cap30",
+                worst_cap.rel_rms, worst_cap.max_abs, worst_cap.exact_mismatches);
 }
 
 TEST_CASE("router_topk matches ggml fused topk-moe bit-identically at T = 1, 7, 512, 4096") {
@@ -585,6 +712,84 @@ TEST_CASE("router_topk matches ggml fused topk-moe bit-identically at T = 1, 7, 
         std::vector<int32_t> ref_ids(ref_ids_raw.begin(), ref_ids_raw.begin() + top_k);
         CHECK(got_ids == ref_ids);
         CHECK(compare_f32(got_w, outs[0].as_f32()).exact_mismatches == 0);
+    }
+}
+
+TEST_CASE("router_topk expert_scale folds a per-expert scale into the renormalized weights at T = 1, 7, 512, 4096") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int top_k = 8;
+    for (const int n_expert : {128, 256}) {
+        std::vector<float> scale(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e)
+            scale[size_t(e)] = 0.25f + float((e * 53) % 97) / 32.0f;
+        const auto d_scale = upload(scale, stream);
+        ErrorMetrics worst_fold{};
+        ErrorMetrics worst_graph{};
+        size_t id_mismatches = 0;
+        for (int64_t T : kOpTokens) {
+            CAPTURE(n_expert);
+            CAPTURE(T);
+            auto logits = random_floats(size_t(T * n_expert), uint64_t(T * 137 + n_expert));
+            auto d_logits = upload(logits, stream);
+            auto d_ids = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+            auto d_w = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(float)));
+            auto d_ids_s = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+            auto d_w_s = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(float)));
+            kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_w.data()), T,
+                                 n_expert, top_k, 0, stream.get());
+            kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids_s.data()), as<float>(d_w_s.data()), T,
+                                 n_expert, top_k, 0, stream.get(), as<float>(d_scale.data()));
+            const auto ids = download<int32_t>(d_ids, size_t(T * top_k), stream);
+            const auto w = download<float>(d_w, size_t(T * top_k), stream);
+            const auto ids_s = download<int32_t>(d_ids_s, size_t(T * top_k), stream);
+            const auto w_s = download<float>(d_w_s, size_t(T * top_k), stream);
+            CHECK(ids_s == ids);
+
+            // The unscaled weights are ggml's fused topk-moe bits (test above); the scale multiplies them in fp32.
+            std::vector<float> fold(w.size());
+            for (size_t i = 0; i < w.size(); ++i)
+                fold[i] = w[i] * scale[size_t(ids[i])];
+
+            // llama.cpp's graph: renormalized weights times the gathered per-expert scale (ggml_div, so not fused).
+            const oracle::Input in[] = {
+                {GGML_TYPE_F32, {n_expert, T, 1, 1}, logits.data()},
+                {GGML_TYPE_F32, {1, n_expert, 1, 1}, scale.data()},
+            };
+            const auto outs = oracle::run_multi(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                ggml_tensor* probs = ggml_soft_max(ctx, t[0]);
+                ggml_tensor* selected = ggml_argsort_top_k(ctx, probs, top_k);
+                ggml_tensor* weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, T), selected);
+                weights = ggml_reshape_2d(ctx, weights, top_k, T);
+                ggml_tensor* wsum = ggml_sum_rows(ctx, weights);
+                wsum = ggml_clamp(ctx, wsum, kernels::kRouterNormClamp, INFINITY);
+                weights = ggml_div(ctx, weights, wsum);
+                weights = ggml_reshape_3d(ctx, weights, 1, top_k, T);
+                ggml_tensor* sel = ggml_reshape_1d(ctx, ggml_cont(ctx, selected), top_k * T);
+                weights = ggml_mul(ctx, weights, ggml_reshape_3d(ctx, ggml_get_rows(ctx, t[1], sel), 1, top_k, T));
+                return std::vector<ggml_tensor*>{weights, selected};
+            });
+            const auto ref_ids_raw = outs[1].as_i32();
+            for (int64_t t = 0; t < T; ++t)
+                for (int j = 0; j < top_k; ++j)
+                    if (ids_s[size_t(t * top_k + j)] != ref_ids_raw[size_t(t * n_expert + j)])
+                        ++id_mismatches;
+            const ErrorMetrics mf = compare_f32(w_s, fold);
+            const ErrorMetrics mg = compare_f32(w_s, outs[0].as_f32());
+            worst_fold.exact_mismatches += mf.exact_mismatches;
+            worst_graph.rel_rms = std::max(worst_graph.rel_rms, mg.rel_rms);
+            worst_graph.max_abs = std::max(worst_graph.max_abs, mg.max_abs);
+            worst_graph.exact_mismatches += mg.exact_mismatches;
+            CHECK(mf.exact_mismatches == 0);
+            CHECK(mg.rel_rms <= 1e-6);
+        }
+        CHECK(id_mismatches == 0);
+        std::printf(
+            "[oracle] router_s  %3d->8        vs ggml graph rel_rms=%.3e max_abs=%.3e bit_diffs=%zu id_diffs=%zu; "
+            "vs fold bit_diffs=%zu\n",
+            n_expert, worst_graph.rel_rms, worst_graph.max_abs, worst_graph.exact_mismatches, id_mismatches,
+            worst_fold.exact_mismatches);
     }
 }
 

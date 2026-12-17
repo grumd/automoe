@@ -335,7 +335,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
             dumper->write_i32(std::format("ffn_moe_topk-{}", il), ids_dst, {c.n_expert_used, T, 1, 1}, stream);
 
         kernels::matmul_pair(fw.shared_gate.view(), fw.shared_up.view(), xq_x2, b.sh_gate, b.sh_up, T, ws, stream);
-        kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream, q8_1_out(b.q8_1_tmp, c.shared_ffn));
+        kernels::glu(kernels::GluAct::Silu, b.sh_gate, b.sh_up, b.sh_act, T, c.shared_ffn, stream,
+                     q8_1_out(b.q8_1_tmp, c.shared_ffn));
         kernels::Q8_1Activations xq_act = make_q8_1(b.sh_act, b.q8_1_tmp, c.shared_ffn);
         mm_x(xq_act, fw.shared_down.view(), b.sh_out);
 
@@ -344,7 +345,8 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     } else {
         const DenseFfnWeights& dfw = lw.dense_ffn;
         kernels::matmul_pair(dfw.gate.view(), dfw.up.view(), xq_x2, b.sh_gate, b.sh_up, T, ws, stream);
-        kernels::swiglu(b.sh_gate, b.sh_up, b.sh_act, T, c.dense_ffn, stream, q8_1_out(b.q8_1_tmp, c.dense_ffn));
+        kernels::glu(kernels::GluAct::Silu, b.sh_gate, b.sh_up, b.sh_act, T, c.dense_ffn, stream,
+                     q8_1_out(b.q8_1_tmp, c.dense_ffn));
         kernels::Q8_1Activations xq_act = make_q8_1(b.sh_act, b.q8_1_tmp, c.dense_ffn);
         mm_x(xq_act, dfw.down.view(), b.blk_out);
     }

@@ -161,8 +161,8 @@ void check_moe_ffn_layer(const DumpReader& dump, int il, const gpu::Stream& stre
         auto d_gate = upload(gate, stream);
         auto d_up = upload(up, stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
-        kernels::swiglu(as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out.data()), T * top_k, 512,
-                        stream.get());
+        kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out.data()),
+                     T * top_k, 512, stream.get());
         const auto got = download<float>(d_out, ref.size(), stream);
         const Metrics m = compare_f32(got, ref);
         std::printf("[parity] L%02d swiglu_routed   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, m.rel_rms,
@@ -176,8 +176,8 @@ void check_moe_ffn_layer(const DumpReader& dump, int il, const gpu::Stream& stre
         auto d_gate = upload(gate, stream);
         auto d_up = upload(up, stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, ref.size() * sizeof(float)));
-        kernels::swiglu(as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out.data()), T, 512,
-                        stream.get());
+        kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_out.data()),
+                     T, 512, stream.get());
         const auto got = download<float>(d_out, ref.size(), stream);
         const Metrics m = compare_f32(got, ref);
         std::printf("[parity] L%02d swiglu_shared   rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", il, m.rel_rms,

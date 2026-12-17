@@ -52,8 +52,8 @@ TEST_CASE("small ops handle zero tokens cleanly") {
 
     kernels::rms_norm(nullptr, nullptr, nullptr, 0, 128, 1, 1e-6f, stream.get());
     kernels::rope_neox(nullptr, nullptr, nullptr, 0, 16, 256, 64, 1e7f, stream.get());
-    kernels::swiglu(nullptr, nullptr, nullptr, 0, 512, stream.get());
-    kernels::swiglu(nullptr, nullptr, 0, 512, stream.get());
+    kernels::glu(kernels::GluAct::Silu, nullptr, nullptr, nullptr, 0, 512, stream.get());
+    kernels::glu(kernels::GluAct::Silu, nullptr, nullptr, 0, 512, stream.get());
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, stream.get());
     kernels::sigmoid_mul(nullptr, nullptr, nullptr, 0, 256, 512, stream.get());
     kernels::router_topk(nullptr, nullptr, nullptr, 0, 256, 8, 257, stream.get());
@@ -209,7 +209,7 @@ TEST_CASE("all kernels are CUDA-graph capturable") {
                       kernels::RmsNormEpilogue{as<float>(d_gate.data()), 1.0f, 0}, stream.get());
     kernels::rope_neox(as<float>(d_q.data()), as<int32_t>(d_pos.data()), as<float>(d_q.data()), T, 16, 256, 64, 1e7f,
                        stream.get());
-    kernels::swiglu(as<float>(d_gu.data()), as<float>(d_glu_out.data()), T * 8, 512, stream.get());
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_gu.data()), as<float>(d_glu_out.data()), T * 8, 512, stream.get());
     kernels::sigmoid_mul(as<float>(d_norm_out.data()), as<float>(d_gate.data()), as<float>(d_norm_out.data()), T * 2048,
                          stream.get());
     kernels::router_topk(as<float>(d_logits.data()), as<int32_t>(d_ids.data()), as<float>(d_weights.data()), T, 256, 8,

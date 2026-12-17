@@ -526,7 +526,8 @@ Status DflashModel::Impl::run_block(int slot, int64_t n_done, int32_t anchor, cu
         auto* up = static_cast<float*>(ffn_up.data());
         kernels::matmul(l.ffn_gate.view(), ffn_conv_in_p, gate, B, ws, stream);
         kernels::matmul(l.ffn_up.view(), ffn_conv_in_p, up, B, ws, stream);
-        kernels::swiglu(gate, up, up, B, c.n_ff, stream); // up holds silu(gate) * up, read before write
+        // up holds silu(gate) * up, read before write
+        kernels::glu(kernels::GluAct::Silu, gate, up, up, B, c.n_ff, stream);
         auto* ffn_out_p = static_cast<float*>(ffn_out.data());
         kernels::matmul(l.ffn_down.view(), up, ffn_out_p, B, ws, stream);
         if (ld != nullptr)

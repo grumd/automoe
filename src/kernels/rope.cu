@@ -21,10 +21,11 @@ constexpr int kRopeBlockSize = 256;
 // The mrope template flag only changes the position lookup: text reads one position per token, IMROPE picks the
 // section of the rotated pair p. With four equal values both paths compute the same float expression, so their
 // output is bit-identical.
-template <bool inplace, bool mrope>
+// has_ff divides pair p's angle by freq_factors[p]; without it the expression is the one rope_neox always had.
+template <bool inplace, bool mrope, bool has_ff>
 __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ positions, float* out, int n_heads,
-                            int head_dim, int half_rope, float theta_scale, int64_t n_tokens,
-                            MropeSections sections) {
+                            int head_dim, int half_rope, float theta_scale, int64_t n_tokens, MropeSections sections,
+                            const float* __restrict__ freq_factors) {
     const int p = int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x);
     const int half_dim = head_dim / 2;
     if (p >= half_dim)
@@ -43,7 +44,14 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
                 return float(positions[tok]);
             }
         }();
-        const float theta = base * powf(theta_scale, float(p));
+        // ggml divides the base angle by the pair's factor (rope_yarn with freq_scale 1 and no extrapolation).
+        const float theta = [&] {
+            if constexpr (has_ff) {
+                return base * powf(theta_scale, float(p)) / freq_factors[p];
+            } else {
+                return base * powf(theta_scale, float(p));
+            }
+        }();
         const float cos_t = cosf(theta);
         const float sin_t = sinf(theta);
         const float x0 = xr[p];
@@ -60,7 +68,7 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
 } // namespace
 
 void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
-               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream) {
+               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream, const float* freq_factors) {
     if (n_tokens <= 0 || n_heads <= 0)
         return;
     if (head_dim <= 0 || (head_dim & 1) != 0)
@@ -82,12 +90,22 @@ void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_t
     const dim3 grid(unsigned(n_rows), unsigned(grid_y), 1);
 
     const MropeSections sections{};
-    if (inplace)
-        k_rope_neox<true, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                               half_rope, theta_scale, 0, sections);
-    else
-        k_rope_neox<false, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                                half_rope, theta_scale, 0, sections);
+    const int nh = int(n_heads), hd = int(head_dim);
+    if (freq_factors == nullptr) {
+        if (inplace)
+            k_rope_neox<true, false, false>
+                <<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope, theta_scale, 0, sections, nullptr);
+        else
+            k_rope_neox<false, false, false>
+                <<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope, theta_scale, 0, sections, nullptr);
+    } else {
+        if (inplace)
+            k_rope_neox<true, false, true><<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope,
+                                                                         theta_scale, 0, sections, freq_factors);
+        else
+            k_rope_neox<false, false, true><<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope,
+                                                                          theta_scale, 0, sections, freq_factors);
+    }
 
     gpu::check_last_error("rope_neox");
 }
@@ -121,11 +139,11 @@ void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_
     const dim3 grid(unsigned(n_rows), unsigned(grid_y), 1);
 
     if (inplace)
-        k_rope_neox<true, true><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                              half_rope, theta_scale, n_tokens, sec);
+        k_rope_neox<true, true, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
+                                                                     half_rope, theta_scale, n_tokens, sec, nullptr);
     else
-        k_rope_neox<false, true><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                               half_rope, theta_scale, n_tokens, sec);
+        k_rope_neox<false, true, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
+                                                                      half_rope, theta_scale, n_tokens, sec, nullptr);
 
     gpu::check_last_error("rope_mrope");
 }

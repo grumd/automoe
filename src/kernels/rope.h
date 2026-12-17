@@ -12,8 +12,12 @@ namespace am::kernels {
 // - Dimensions [rope_dims, head_dim) are copied unchanged (untouched when out == x).
 // - positions[t] is the int32 position for token t (shared across all n_heads of token t).
 // - head_dim and rope_dims must be even, with 0 < rope_dims <= head_dim.
+// - freq_factors, when non-null, is [rope_dims / 2] fp32 on the device: pair p's angle is divided by
+//   freq_factors[p] (ggml_rope_ext's freq factors; a huge factor leaves that pair unrotated). nullptr divides by
+//   nothing.
 void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
-               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream);
+               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream,
+               const float* freq_factors = nullptr);
 
 // IMROPE (ggml GGML_ROPE_TYPE_IMROPE) over x[n_tokens, n_heads, head_dim]:
 // - positions is section-major [4][n_tokens]: section s of token t is positions[s * n_tokens + t]. Sections are

@@ -1,6 +1,7 @@
 #pragma once
 
-// Fused MoE router: softmax over experts, top-k selection (ties to lower id), and weight renormalization.
+// Fused MoE router: softmax over experts, top-k selection (ties to lower id), weight renormalization and an optional
+// per-expert scale.
 
 #include <cstdint>
 #include <driver_types.h>
@@ -16,7 +17,10 @@ inline constexpr float kRouterNormClamp = 6.103515625e-5f;
 // - ids: [n_tokens, top_k] int32, contiguous.
 // - weights: [n_tokens, top_k] fp32, contiguous.
 // - Requires 1 <= top_k <= n_expert <= 512.
+// - expert_scale, when non-null, is [n_expert] fp32 on the device: after renormalization each weight is multiplied by
+//   its expert's scale, weights[t, j] *= expert_scale[ids[t, j]] (a per-expert output scale folded into the routing
+//   weight). nullptr leaves the weights as renormalized.
 void router_topk(const float* logits, int32_t* ids, float* weights, int64_t n_tokens, int n_expert, int top_k,
-                 int64_t logits_stride, cudaStream_t stream);
+                 int64_t logits_stride, cudaStream_t stream, const float* expert_scale = nullptr);
 
 } // namespace am::kernels

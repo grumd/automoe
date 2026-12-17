@@ -217,11 +217,12 @@ std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& 
     const cudaStream_t s = stream.get();
     if (fused) {
         kernels::matmul_ids(b.gate_up, b.gate_up.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
-        kernels::swiglu(as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s);
+        kernels::glu(kernels::GluAct::Silu, as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s);
     } else {
         kernels::matmul_ids(b.gate, b.gate.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
         kernels::matmul_ids(b.up, b.up.n_matrices, x, ids, T, top_k, as<float>(up.data()), ws, s);
-        kernels::swiglu(as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows, n_ff, s);
+        kernels::glu(kernels::GluAct::Silu, as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows,
+                     n_ff, s);
     }
     kernels::matmul_ids(b.down, b.down.n_matrices, as<float>(act.data()), ids, n_rows, 1, as<float>(routed.data()), ws,
                         s);
