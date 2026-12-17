@@ -15,6 +15,10 @@
   (`gpu` is the only module calling CUDA runtime/driver APIs, except `<<<>>>` launches and startup `cudaFuncSetAttribute` in `kernels`.)
 - **Living docs only.** Update `ARCHITECTURE.md` in place when module boundaries or interfaces change. Do not create decision records, changelogs, or per-task status logs.
 
+## Model support status
+
+See [docs/models/index.md](docs/models/index.md).
+
 ## Code Style
 
 - **C++20**, formatted with `.clang-format` (`snake_case` functions/variables, `PascalCase` types).
