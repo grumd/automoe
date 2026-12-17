@@ -363,6 +363,7 @@ struct Engine::Impl {
     int kv_step_pages = 0;
     int initial_kv_pages = 0;
     size_t cache_cap_bytes = 0;   // 0 = uncapped (up to moe->max_cache_bytes()); >0 = --debug cache-mib
+    bool window_free = true;      // false = --debug window-free=off: keep pages behind sliding windows (A/B)
     size_t image_rows_in_use = 0; // rows of the per-GPU vision headroom held by admitted image requests
     std::string dump_dir;         // --debug dump: served steps only, not the warm-up
     // cpu_pools (one per rank over that rank's sliced store) and tp outlive ranks (~MoeExecutor
@@ -684,6 +685,8 @@ struct Engine::Impl {
     bool make_room_slots(int slots) { return make_room(engine_detail::TablePages(kv_layout.size(), 0), slots); }
     bool reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages);
     bool grow_pages(engine_detail::Sequence& s, int64_t end_tok);
+    // Frees the pages behind each windowed table's window after a committed step (cells [0, s.n_done)).
+    void reclaim_kv_pages(engine_detail::Sequence& s);
     bool spill_one();
     bool take_ram(int pages, int slots, std::vector<int32_t>& host_pages, int& host_slot);
     int retire_snapshot_to_ram(int vram_slot);

@@ -162,6 +162,67 @@ TEST_CASE("kv_accounting_error catches drift per table") {
     CHECK(kv_accounting_error(layout, pools.used, 2, holds).find("page tables") != std::string::npos);
 }
 
+TEST_CASE("windowed table demand counts live pages") {
+    const KvLayout layout = two_tables();
+    // A full table keeps every page; the windowed one only ceil((W - 1 + chunk) / P) + 1, capped by the context.
+    TablePages pages = context_table_pages(layout, 4096, 32768);
+    CHECK(pages == TablePages{4096, 529});
+    CHECK(context_table_pages(layout, 4096, 512) == TablePages{4096, 25});
+    CHECK(context_table_pages(layout, 2, 128) == TablePages{2, 2});
+    CHECK(context_table_pages(layout, 0, 0) == TablePages{0, 0});
+    CHECK(table_live_pages_for(layout, 1, 1000) == 16);
+    CHECK(table_live_pages_for(layout, 1, 2048) == 16);
+    CHECK(table_first_live_page(layout, 1, 2048) == 16);
+    CHECK(table_first_live_page(layout, 0, 2048) == 0);
+}
+
+TEST_CASE("SeqPages reclaims pages behind a sliding window and keeps the logical table") {
+    const KvLayout layout = two_tables();
+    FakePools pools(2, 64);
+    SeqPages s;
+    s.reset(2);
+    const auto alloc = [&](size_t t) { return pools.alloc(t); };
+    const auto release = [&](size_t t, int32_t p) { pools.release(t, p); };
+
+    s.grow(layout, 2048, alloc);
+    CHECK(pools.used == std::vector<int>{32, 32});
+    s.reclaim(layout, 2048, release);
+    CHECK(pools.used == std::vector<int>{32, 16});
+    CHECK(s.size(1) == 32);
+    CHECK(s.live(1) == 16);
+    CHECK(s.table(1)[0] == -1);
+    CHECK(s.table(1)[15] == -1);
+    CHECK(s.table(1)[16] >= 0);
+    CHECK(s.table(0)[0] >= 0);
+    std::vector<SeqHold> holds{{.pages = &s, .cached_pages = 0, .n_done = 2048}};
+    CHECK(kv_accounting_error(layout, pools.used, 0, holds).empty());
+
+    // A verify step grows a tail for rejected tokens; trim returns only the new pages and keeps the hole.
+    s.grow(layout, 2240, alloc);
+    CHECK(pools.used == std::vector<int>{35, 19});
+    CHECK(s.size(1) == 35);
+    s.trim(layout, 2048, release);
+    CHECK(pools.used == std::vector<int>{32, 16});
+    CHECK(s.size(1) == 32);
+    CHECK(s.table(1)[0] == -1);
+
+    // After 2240 committed cells the next window pages go; the accounting check requires it when window_free is on
+    // and permits the dead pages only with window_free off.
+    s.grow(layout, 2240, alloc);
+    CHECK(kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/false).empty());
+    holds[0].n_done = 2240;
+    CHECK(!kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/true).empty());
+    s.reclaim(layout, 2240, release);
+    CHECK(pools.used == std::vector<int>{35, 16});
+    CHECK(s.live(1) == 16);
+    CHECK(s.table(1)[19] >= 0);
+    CHECK(kv_accounting_error(layout, pools.used, 0, holds, /*window_free=*/true).empty());
+
+    s.release_own(0, release);
+    CHECK(pools.used == std::vector<int>{0, 0});
+    CHECK(s.size(1) == 0);
+}
+
 TEST_CASE("kv_growth_targets and kv_chunks_for size each table on its own") {
     // Table 0 has 10 mapped pages, 9 used; table 1 has 10 mapped, 2 used.
     const std::vector<KvTableUse> use{{.n_pages = 10, .used = 9, .max = 40}, {.n_pages = 10, .used = 2, .max = 40}};

@@ -107,6 +107,10 @@ Status parse_debug(std::string_view list, EngineOptions& eng) {
             if (value != "on" && value != "off")
                 return make_error("--debug prefix-cache={}: expected on or off", value);
             eng.prefix_cache = value == "on";
+        } else if (key == "window-free") {
+            if (value != "on" && value != "off")
+                return make_error("--debug window-free={}: expected on or off", value);
+            eng.window_free = value == "on";
         } else if (key == "cpu-threads") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 1024)
@@ -116,7 +120,7 @@ Status parse_debug(std::string_view list, EngineOptions& eng) {
             return make_error(
                 "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, pipeline=on|off, "
                 "logit-dump=FILE, autotune=on|off, decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, "
-                "cpu-threads=N, prefix-cache=on|off)",
+                "cpu-threads=N, prefix-cache=on|off, window-free=on|off)",
                 key);
         }
     }

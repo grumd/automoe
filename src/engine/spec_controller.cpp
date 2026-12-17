@@ -192,6 +192,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
         note_decode(s, 1, round.clock.elapsed_ms());
         ++s.n_done;
         s.next_pos = s.pos4_of_cell(s.n_done)[0];
+        reclaim_kv_pages(s);
         take_token(s, ids.value()[0]);
         return;
     }
@@ -234,6 +235,7 @@ void Engine::Impl::spec_decode_single(Sequence& s) {
     step.kind = TargetStep::Kind::Verify;
     step.kv_pages = s.pages.spans();
     drafts.after_step(step);
+    reclaim_kv_pages(s);
     note_decode(s, L, drafts.end_round(round, W, L, verify_ms, s.spec_stats));
 
     for (int j = 0; j < L && !s.done; ++j)

@@ -120,6 +120,7 @@ struct EngineOptions {
     std::vector<DraftConfig> drafts = {};
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
     KvType kv_type = KvType::F16;                     // --kv-cache-type f16|q8_0
+    bool window_free = true;                          // --debug window-free=on|off: free pages behind a KV window
 };
 
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions

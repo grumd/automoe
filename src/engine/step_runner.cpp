@@ -567,6 +567,7 @@ void Engine::Impl::prefill_step(Sequence& s) {
     s.prefill_speed.observe(n, chunk_sw.elapsed_ms());
     log_prefill(s);
     s.tip_written = s.tip_written || hook;
+    reclaim_kv_pages(s);
     if (last)
         take_token(s, ids.value()[0]);
 }
@@ -657,6 +658,7 @@ void Engine::Impl::decode_step() {
         note_decode(*batch[i], 1, step_ms);
         ++batch[i]->n_done;
         batch[i]->next_pos = batch[i]->pos4_of_cell(batch[i]->n_done)[0];
+        reclaim_kv_pages(*batch[i]);
         take_token(*batch[i], ids.value()[i]);
     }
 }

@@ -39,6 +39,26 @@ int table_pages_for(const KvLayout& layout, size_t t, int64_t cells) {
     return int((std::max<int64_t>(cells, 0) + p - 1) / p);
 }
 
+TablePages context_table_pages(const KvLayout& layout, int context_pages, int64_t chunk_tokens) {
+    TablePages pages(layout.size(), 0);
+    for (size_t t = 0; t < layout.size(); ++t) {
+        const KvGeometry& g = layout[t];
+        if (context_pages <= 0) {
+            pages[t] = 0;
+            continue;
+        }
+        if (g.window <= 0) {
+            pages[t] = context_pages;
+            continue;
+        }
+        const int64_t p = g.page_tokens;
+        const int64_t chunk = std::min<int64_t>(chunk_tokens, int64_t(context_pages) * p);
+        const int64_t peak = (g.window - 1 + chunk + p - 1) / p + 1;
+        pages[t] = int(std::min<int64_t>(context_pages, peak));
+    }
+    return pages;
+}
+
 uint64_t kv_bytes_for(const KvLayout& layout, int64_t cells) {
     uint64_t bytes = 0;
     for (size_t t = 0; t < layout.size(); ++t)
@@ -46,13 +66,35 @@ uint64_t kv_bytes_for(const KvLayout& layout, int64_t cells) {
     return bytes;
 }
 
+int table_live_pages_for(const KvLayout& layout, size_t t, int64_t cells) {
+    return table_pages_for(layout, t, cells) - int(table_first_live_page(layout, t, cells));
+}
+
+int64_t table_first_live_page(const KvLayout& layout, size_t t, int64_t cells) {
+    const KvGeometry& g = layout[t];
+    if (g.window <= 0)
+        return 0;
+    return std::max<int64_t>(0, cells - g.window + 1) / g.page_tokens;
+}
+
 void SeqPages::reset(size_t n_tables) {
     tables_.assign(n_tables, {});
     views_.clear();
+    freed_.assign(n_tables, 0);
 }
 
 void SeqPages::assign_cached(std::vector<int32_t> pages) {
     tables_[0] = std::move(pages);
+    if (freed_.empty())
+        freed_.assign(tables_.size(), 0);
+    freed_[0] = 0;
+}
+
+int SeqPages::live(size_t t) const {
+    int n = 0;
+    for (int32_t page : tables_[t])
+        n += page >= 0 ? 1 : 0;
+    return n;
 }
 
 KvPageTables SeqPages::spans() const {
@@ -97,7 +139,7 @@ size_t kv_chunks_for(std::span<const int> pages, std::span<const size_t> page_by
 }
 
 std::string kv_accounting_error(const KvLayout& layout, std::span<const int> used_pages, int cache_vram_pages,
-                                std::span<const SeqHold> seqs) {
+                                std::span<const SeqHold> seqs, bool window_free) {
     TablePages held(layout.size(), 0);
     held[0] = cache_vram_pages;
     for (size_t i = 0; i < seqs.size(); ++i) {
@@ -116,7 +158,17 @@ std::string kv_accounting_error(const KvLayout& layout, std::span<const int> use
             if (int(h.pages->size(t)) < table_pages_for(layout, t, h.n_done))
                 return std::format("sequence {}: table {} has {} pages for {} written cells", i, t, h.pages->size(t),
                                    h.n_done);
-            held[t] += int(h.pages->size(t)) - (t == 0 ? h.cached_pages : 0);
+            if (window_free) {
+                const int64_t first_live = table_first_live_page(layout, t, h.n_done);
+                for (int64_t p = 0; p < first_live; ++p)
+                    if (h.pages->table(t)[size_t(p)] >= 0)
+                        return std::format("sequence {}: table {} page {} is behind the window but still allocated",
+                                           i, t, p);
+                for (int64_t p = first_live; p < int64_t(h.pages->size(t)); ++p)
+                    if (h.pages->table(t)[size_t(p)] < 0)
+                        return std::format("sequence {}: table {} live page {} is freed", i, t, p);
+            }
+            held[t] += h.pages->live(t) - (t == 0 ? h.cached_pages : 0);
         }
     }
     for (size_t t = 0; t < layout.size(); ++t)

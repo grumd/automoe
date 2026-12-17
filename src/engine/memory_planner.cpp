@@ -417,14 +417,33 @@ bool Engine::Impl::make_room(const TablePages& pages, int slots) {
 bool Engine::Impl::reserve_for_admission(int64_t prompt_tokens, int cached_vram_pages) {
     TablePages pages(kv_layout.size(), 0);
     TablePages missing;
-    for (size_t t = 0; t < kv_layout.size(); ++t)
-        pages[t] = table_pages_for(kv_layout, t, prompt_tokens) - (t == 0 ? cached_vram_pages : 0);
+    // A windowed table needs only the pages live during a prefill chunk, not one per prompt page.
+    for (size_t t = 0; t < kv_layout.size(); ++t) {
+        if (!window_free || kv_layout[t].window <= 0) {
+            pages[t] = table_pages_for(kv_layout, t, prompt_tokens) - (t == 0 ? cached_vram_pages : 0);
+        } else {
+            const int64_t chunk = std::min<int64_t>(prompt_tokens, plan.max_chunk);
+            pages[t] = std::min(table_pages_for(kv_layout, t, prompt_tokens),
+                                table_pages_for(kv_layout, t, chunk) -
+                                    int(table_first_live_page(kv_layout, t, 0)));
+        }
+    }
     for (const Sequence& s : running) {
         if (s.done)
             continue;
         s.pages.missing(kv_layout, s.n_prompt, missing);
-        for (size_t t = 0; t < kv_layout.size(); ++t)
-            pages[t] += missing[t];
+        for (size_t t = 0; t < kv_layout.size(); ++t) {
+            if (!window_free || kv_layout[t].window <= 0) {
+                pages[t] += missing[t];
+            } else {
+                // Peak live pages while its next chunk is in flight minus the pages it already holds.
+                const int64_t remaining = std::max<int64_t>(0, s.n_prompt - s.n_done);
+                const int64_t chunk = std::min<int64_t>(remaining, plan.max_chunk);
+                const int64_t peak = table_pages_for(kv_layout, t, s.n_done + chunk) -
+                                     table_first_live_page(kv_layout, t, s.n_done);
+                pages[t] += std::max(0, int(peak) - s.pages.live(t));
+            }
+        }
     }
     return make_room(pages, 1);
 }
@@ -437,6 +456,11 @@ bool Engine::Impl::grow_pages(Sequence& s, int64_t end_tok) {
         return false;
     s.pages.grow(kv_layout, end_tok, [&](size_t t) { return alloc_kv_page(t); });
     return true;
+}
+
+void Engine::Impl::reclaim_kv_pages(Sequence& s) {
+    if (window_free)
+        s.pages.reclaim(kv_layout, s.n_done, [&](size_t t, int32_t page) { release_kv_page(t, page); });
 }
 
 // Moves the least recently used unlocked tip to RAM (its snapshot and the VRAM pages only it needs), dropping the
@@ -707,8 +731,8 @@ void Engine::Impl::check_kv_accounting() const {
     for (const Sequence& s : running)
         if (!s.done)
             holds.push_back({.pages = &s.pages, .cached_pages = s.cached_tokens / kPageTokens, .n_done = s.n_done});
-    if (const std::string err = kv_accounting_error(kv_layout, used, cache ? cache->pages(PageLocation::Vram) : 0,
-                                                    holds);
+    if (const std::string err =
+            kv_accounting_error(kv_layout, used, cache ? cache->pages(PageLocation::Vram) : 0, holds, window_free);
         !err.empty())
         fatal("Engine: KV page accounting: {}", err);
 }

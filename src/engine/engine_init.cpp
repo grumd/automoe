@@ -73,6 +73,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.device = devs[0];
     m.dump_dir = o.dump_dir;
     m.cache_cap_bytes = o.cache_bytes;
+    m.window_free = o.window_free;
     m.kv_step_pages = std::max(1, (o.kv_step_tokens + kPageTokens - 1) / kPageTokens);
     m.ranks.resize(devs.size());
     for (size_t r = 0; r < devs.size(); ++r)
@@ -342,10 +343,18 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     plan.cache_floor = min_cache_floor;
     const size_t floor_chunks = vram_resident_experts ? full_expert_chunks : min_floor_chunks;
     const size_t kv_page_bytes = use_kv_tier ? side_kv_page_bytes : full_kv_page_bytes;
-    // VRAM chunks of `pages` pages in every table: each pool maps whole chunks of its own.
-    const auto kv_chunks_at = [&](int pages) {
-        return use_kv_tier ? ceil_div(size_t(pages) * side_kv_page_bytes, unit)
-                           : kv_chunks_for(TablePages(n_kv_tables, pages), table_page_bytes, unit);
+    // VRAM chunks of a context of `pages` pages and a prefill chunk of `chunk_tokens` tokens: each pool maps whole
+    // chunks of its own. Windowed tables count only their live pages (context_table_pages).
+    const auto kv_chunks_at = [&](int pages, int64_t chunk_tokens) {
+        if (use_kv_tier)
+            return ceil_div(size_t(pages) * side_kv_page_bytes, unit);
+        return kv_chunks_for(o.window_free ? context_table_pages(sp.kv, pages, chunk_tokens)
+                                           : TablePages(n_kv_tables, pages),
+                             table_page_bytes, unit);
+    };
+    // The prefill chunk a context of `pages` pages can have at most.
+    const auto chunk_for = [&](int pages) {
+        return std::min<int64_t>(plan.max_chunk, int64_t(pages) * kPageTokens);
     };
     const size_t tier_vram_est = use_kv_tier ? size_t(tier_slab_est) : 0;
 
@@ -647,14 +656,14 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                                      ? 0
                                      : max_pf_model_chunks + max_pf_moe_chunks;
     const size_t max_useful_chunks =
-        kv_chunks_at(est_max_pages) +
+        kv_chunks_at(est_max_pages, chunk_for(est_max_pages)) +
         (has_state ? ceil_div(size_t(cap * seq_slots) * state_bytes, unit) : 0) +
         (has_moe ? MoeExecutor::cache_chunks_for(*m.r0().store, max_cache_req, unit) : 0) + max_pf_chunks;
     size_t pool_chunks = std::min(size_t(avail_for_pool) / unit, max_useful_chunks);
     if (o.max_pool_bytes > 0)
         pool_chunks = std::min(pool_chunks, size_t(o.max_pool_bytes / unit));
     const size_t one_state_chunks = has_state ? ceil_div(size_t(seq_slots) * state_bytes, unit) : 0;
-    const size_t min_kv_chunks = kv_chunks_at(1);
+    const size_t min_kv_chunks = kv_chunks_at(1, kPageTokens);
     const size_t min_pool_chunks = floor_chunks + one_state_chunks + min_kv_chunks;
     if (pool_chunks < min_pool_chunks)
         return make_error("too little memory for the minimum configuration: the elastic pool needs at least {:.0f} MiB "
@@ -702,15 +711,24 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         pool_chunks > floor_chunks + one_state_chunks + pf_reserve_chunks
             ? pool_chunks - floor_chunks - one_state_chunks - pf_reserve_chunks
             : (pool_chunks > floor_chunks + one_state_chunks ? pool_chunks - floor_chunks - one_state_chunks : 0);
-    // Each table beyond the first may leave a partly used chunk.
-    const size_t kv_round_chunks = std::min(avail_kv_chunks, n_kv_tables - 1);
-    const int max_kv_pages_by_vram =
-        int(std::min<uint64_t>((uint64_t(avail_kv_chunks - kv_round_chunks) * uint64_t(unit)) / uint64_t(kv_page_bytes),
-                               uint64_t(model_max_pages)));
+    // Largest context whose per-table mapped pages fit avail_kv_chunks (each table maps whole chunks of its own;
+    // a windowed table only its live pages for the largest prefill chunk).
+    int max_kv_pages_by_vram = 0;
+    {
+        int lo = 0, hi = model_max_pages;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo + 1) / 2;
+            if (kv_chunks_at(mid, chunk_for(mid)) <= avail_kv_chunks)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        max_kv_pages_by_vram = lo;
+    }
     int max_pages = 0;
     if (o.max_context > 0) {
         const int req_pages = o.max_context / kPageTokens;
-        const size_t req_kv_chunks = kv_chunks_at(req_pages);
+        const size_t req_kv_chunks = kv_chunks_at(req_pages, chunk_for(req_pages));
         if (floor_chunks + one_state_chunks + req_kv_chunks > pool_chunks)
             return make_error("--max-context {} ({} pages, {:.2f} GiB KV) does not fit in the {:.2f} GiB elastic "
                               "VRAM pool alongside the {:.2f} GiB expert cache floor and {} state slots (max fitting "
