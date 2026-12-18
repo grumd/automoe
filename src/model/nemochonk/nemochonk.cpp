@@ -319,6 +319,10 @@ const float* Nemochonk::h_nextn_ptr() const {
     return impl_->last_h_nextn_dev;
 }
 
+const float* Nemochonk::decode_h_ptr() const {
+    return impl_->scratch.b.x;
+}
+
 Result<const float*> Nemochonk::forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                         const char* dump_dir) {
     AM_TRY(const StepShape shape, prepare(plan, rt));

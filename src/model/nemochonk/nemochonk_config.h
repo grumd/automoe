@@ -107,4 +107,8 @@ struct NemochonkConfig {
 // an MTP-only draft file.
 bool has_target_layout(const GgufModel& model);
 
+// Checks that a standalone MTP draft config matches the target's dimensions and block layout. Shape/type/tokenizer
+// checks of the draft tensors belong to the loader before upload.
+Status validate_nemochonk_mtp_config(const NemochonkConfig& target, const NemochonkConfig& draft);
+
 } // namespace am

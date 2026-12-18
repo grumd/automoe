@@ -22,12 +22,12 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-cache-type TYPE       KV cache storage type: f16 or q8_0 (default f16)
-  --kv-ram-offload MODE      QSA K/V RAM tier: auto, on, or off (default auto)
+  --kv-ram-offload MODE      sparse-attention K/V RAM tier: auto, on, or off (default auto)
   --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
   --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
-  --draft-model PATH         DFlash2 draft GGUF; required with --spec dflash and rejected otherwise
+  --draft-model PATH         separate draft GGUF: required with --spec dflash, or an MTP draft with --spec mtp
   --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
   --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
   --help                     this text
@@ -280,8 +280,8 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
         return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
     if (has_kind("dflash") && cfg.draft_model.empty())
         return make_error("--spec dflash needs --draft-model PATH (see --help)");
-    if (!has_kind("dflash") && !cfg.draft_model.empty())
-        return make_error("--draft-model is only valid with --spec dflash (see --help)");
+    if (!has_kind("dflash") && !cfg.draft_model.empty() && !has_kind("mtp"))
+        return make_error("--draft-model is only valid with --spec mtp or --spec dflash (see --help)");
     for (const std::string& k : spec_kinds)
         cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : spec_dflash);
 

@@ -100,7 +100,7 @@ int run(int argc, char** argv) {
         }
         draft_model.emplace(std::move(draft).value());
         for (am::DraftConfig& d : engine_options.drafts)
-            if (d.kind == "dflash")
+            if (d.kind == "dflash" || d.kind == "mtp")
                 d.model = &*draft_model;
     }
 

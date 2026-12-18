@@ -35,11 +35,13 @@ Status check_nano_vision(const nemochonk::vision::Config& v, int text_embd) {
 } // namespace
 
 Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_rank, int tp_size, bool load_mtp,
-                                  int page_tokens, KvType kv_type) {
+                                  int page_tokens, KvType kv_type, const GgufModel* mtp_draft) {
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
         return make_error("Nemochonk::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     if (tp_size != 1)
         return make_error("Nemochonk::load: tensor parallelism (tp_size {}) is not supported yet", tp_size);
+    if (mtp_draft != nullptr && !load_mtp)
+        return make_error("Nemochonk::load: an MTP draft model requires load_mtp=true");
 
     auto impl = std::make_unique<Impl>();
     impl->device = device;
@@ -47,14 +49,35 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
     impl->tp_size = tp_size;
     // Params and bindings are validated before any GPU work so invalid files fail early with the offending key/tensor.
     AM_TRY(impl->config, NemochonkConfig::from_gguf(model));
-    const NemochonkConfig& c = impl->config;
+    NemochonkConfig& c = impl->config;
     if (c.has_mtp && !has_target_layout(model))
         return make_error("{}: an MTP-only draft GGUF cannot be loaded as a target model", model.files().front());
     if (model.has_mmproj()) {
         AM_TRY(const nemochonk::vision::Config vc, nemochonk::vision::Config::from_mmproj(model));
         AM_CHECK(check_nano_vision(vc, c.n_embd));
     }
-    AM_TRY(std::vector<DenseWeight*> dense, bind_nemochonk_weights(model, c, impl->weights, load_mtp));
+    NemochonkConfig draft_config;
+    if (mtp_draft != nullptr) {
+        if (c.has_mtp)
+            return make_error("Nemochonk::load: the target already carries an inline MTP block; do not also pass a "
+                              "standalone draft model");
+        AM_TRY(draft_config, NemochonkConfig::from_gguf(*mtp_draft));
+        AM_CHECK(validate_nemochonk_mtp_config(c, draft_config));
+    }
+    std::vector<DenseWeight*> dense;
+    if (load_mtp && mtp_draft == nullptr) {
+        AM_TRY(dense, bind_nemochonk_weights(model, c, impl->weights, /*load_mtp=*/true));
+    } else {
+        AM_TRY(dense, bind_nemochonk_weights(model, c, impl->weights, /*load_mtp=*/false));
+        if (mtp_draft != nullptr) {
+            AM_TRY(std::vector<DenseWeight*> mtp_dense,
+                   bind_nemochonk_mtp_weights(*mtp_draft, draft_config, impl->weights));
+            dense.insert(dense.end(), mtp_dense.begin(), mtp_dense.end());
+            c.has_mtp = true;
+            c.mtp_block = c.n_layer;
+            c.mtp_layer = draft_config.mtp_layer;
+        }
+    }
 
     gpu::set_device(device);
     AM_CHECK(kernels::arch_init());
@@ -113,8 +136,8 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
     sp.n_ctx_train = c.n_ctx_train;
     sp.n_embd = c.n_embd;
     sp.page_tokens = page_tokens;
-    // The MTP KV layer is reserved when the MTP block is loaded into this model; a standalone draft model
-    // will need to reserve it here too once that packaging is wired.
+    // The MTP KV layer is reserved whenever the MTP block is loaded into this model (inline, companion, or a
+    // standalone draft merged in at load).
     sp.kv = {c.kv_geometry(page_tokens, w.has_mtp, kv_type)};
     sp.state = c.state_layout();
     sp.max_select_blocks = c.index_top_k;

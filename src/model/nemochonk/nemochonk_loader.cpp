@@ -1,5 +1,6 @@
 #include "model/nemochonk/nemochonk_loader.h"
 
+#include "model/nemochonk/mtp_draft.h"
 #include "model/nemochonk/nemochonk.h"
 #include "model/nemochonk/nemochonk_config.h"
 #include "model/nemochonk/nemochonk_weights.h"
@@ -16,43 +17,7 @@ namespace {
 Status validate_mtp_draft(const GgufModel& target, const NemochonkConfig& tc, const GgufModel& draft) {
     NemochonkConfig dc;
     AM_TRY(dc, NemochonkConfig::from_gguf(draft));
-    if (!dc.has_mtp)
-        return make_error("--draft-model: the draft GGUF has no MTP block (nextn_predict_layers is 0)");
-    if (dc.n_layer != tc.n_layer)
-        return make_error("--draft-model: the draft has {} trunk layers, the target has {}", dc.n_layer, tc.n_layer);
-    const auto mismatch = [&](const char* what, auto a, auto b) -> Status {
-        if (a == b)
-            return {};
-        return make_error("--draft-model: the draft's {} ({}) differs from the target's ({})", what, a, b);
-    };
-    AM_CHECK(mismatch("embedding length", dc.n_embd, tc.n_embd));
-    AM_CHECK(mismatch("vocabulary", dc.n_vocab, tc.n_vocab));
-    AM_CHECK(mismatch("context length", dc.n_ctx_train, tc.n_ctx_train));
-    AM_CHECK(mismatch("RMS epsilon", dc.rms_eps, tc.rms_eps));
-    AM_CHECK(mismatch("indexer LayerNorm epsilon", dc.index_norm_eps, tc.index_norm_eps));
-    AM_CHECK(mismatch("residual stream count", dc.n_stream, tc.n_stream));
-    AM_CHECK(mismatch("attention head count", dc.n_head, tc.n_head));
-    AM_CHECK(mismatch("attention KV head count", dc.n_head_kv, tc.n_head_kv));
-    AM_CHECK(mismatch("attention head dim", dc.head_dim, tc.head_dim));
-    AM_CHECK(mismatch("indexer head count", dc.index_n_head, tc.index_n_head));
-    AM_CHECK(mismatch("indexer head dim", dc.index_head_dim, tc.index_head_dim));
-    AM_CHECK(mismatch("indexer top-k", dc.index_top_k, tc.index_top_k));
-    AM_CHECK(mismatch("GDP conv width", dc.ssm_conv_kernel, tc.ssm_conv_kernel));
-    AM_CHECK(mismatch("GDP inner size", dc.ssm_inner, tc.ssm_inner));
-    AM_CHECK(mismatch("GDP state size", dc.ssm_state, tc.ssm_state));
-    AM_CHECK(mismatch("GDP time-step rank", dc.ssm_n_v_head, tc.ssm_n_v_head));
-    AM_CHECK(mismatch("GDP group count", dc.ssm_n_k_head, tc.ssm_n_k_head));
-    AM_CHECK(mismatch("expert count", dc.n_expert, tc.n_expert));
-    AM_CHECK(mismatch("expert used count", dc.n_expert_used, tc.n_expert_used));
-    AM_CHECK(mismatch("expert shared count", dc.n_expert_shared, tc.n_expert_shared));
-    AM_CHECK(mismatch("dense FFN width", dc.dense_ffn, tc.dense_ffn));
-    AM_CHECK(mismatch("expert FFN width", dc.expert_ffn, tc.expert_ffn));
-    AM_CHECK(mismatch("MoE latent size", dc.moe_latent, tc.moe_latent));
-    AM_CHECK(mismatch("expert scale", dc.expert_scale, tc.expert_scale));
-    const auto bias_name = [](kernels::RouterBiasSpace space) {
-        return space == kernels::RouterBiasSpace::Score ? "score" : "logit";
-    };
-    AM_CHECK(mismatch("router bias space", bias_name(dc.router_bias_space), bias_name(tc.router_bias_space)));
+    AM_CHECK(validate_nemochonk_mtp_config(tc, dc));
 
     // The draft shares the target's embedding table, LM head and tokenizer. The MTP-only file may omit the
     // embedding/head tensors or carry copies; when present they must match the target's shape and type.
@@ -85,7 +50,7 @@ Status validate_mtp_draft(const GgufModel& target, const NemochonkConfig& tc, co
     }
 
     NemochonkWeights w;
-    AM_TRY(auto draft_dense, bind_nemochonk_weights(draft, dc, w, /*load_mtp=*/true, /*draft_only=*/true));
+    AM_TRY(auto draft_dense, bind_nemochonk_mtp_weights(draft, dc, w));
     (void)draft_dense;
     return {};
 }
@@ -128,25 +93,27 @@ public:
         if (want_mtp != nullptr && want_mtp->model != nullptr)
             AM_CHECK(validate_mtp_draft(gguf, tc, *want_mtp->model));
 
-        if (want_mtp != nullptr) {
+        if (want_mtp != nullptr && tc.has_mtp) {
             // Validate the MTP tensors of an inline/companion block before upload.
-            if (tc.has_mtp) {
-                NemochonkWeights probe;
-                AM_TRY(auto probe_dense,
-                       bind_nemochonk_weights(gguf, tc, probe, /*load_mtp=*/true, /*draft_only=*/false));
-                (void)probe_dense;
-            }
-            // The drafter itself is wired in the MTP phase; fail clearly instead of silently ignoring --spec mtp.
-            return make_error("--spec mtp: the nemochonk MTP drafter is not available yet");
+            NemochonkWeights probe;
+            AM_TRY(auto probe_dense, bind_nemochonk_weights(gguf, tc, probe, /*load_mtp=*/true));
+            (void)probe_dense;
         }
 
         const int tp_size = int(req.devices.size());
         if (tp_size != 1)
             return make_error("nemochonk: tensor parallelism (--gpus {}) is not supported yet", tp_size);
-        AM_TRY(Nemochonk m,
-               Nemochonk::load(gguf, req.devices[0], 0, 1, /*load_mtp=*/false, req.page_tokens, req.kv_type));
+        const GgufModel* mtp_draft = want_mtp != nullptr && want_mtp->model != nullptr ? want_mtp->model : nullptr;
+        AM_TRY(Nemochonk m, Nemochonk::load(gguf, req.devices[0], 0, 1, /*load_mtp=*/want_mtp != nullptr,
+                                            req.page_tokens, req.kv_type, mtp_draft));
         LoadedModel out;
         out.ranks.push_back(std::make_unique<Nemochonk>(std::move(m)));
+        if (want_mtp != nullptr) {
+            std::vector<nemochonk::MtpDraft::Rank> views{
+                {.model = static_cast<Nemochonk*>(out.ranks[0].get()), .device = req.devices[0]}};
+            AM_TRY(std::unique_ptr<nemochonk::MtpDraft> d, nemochonk::MtpDraft::create(std::move(views), *want_mtp));
+            out.drafters.push_back(std::move(d));
+        }
         return out;
     }
 };

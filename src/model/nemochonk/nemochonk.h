@@ -21,10 +21,13 @@ namespace am {
 class Nemochonk : public Model {
 public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on `device`
-    // and describes the routed experts to the runtime (moe_layers()). When `load_mtp` is true and the GGUF carries
-    // an MTP block (inline or companion), binds/uploads it too. `model` must outlive the Nemochonk.
+    // and describes the routed experts to the runtime (moe_layers()). When `load_mtp` is true, binds/uploads the
+    // target's inline or companion MTP block if present; otherwise, if `mtp_draft` is non-null, binds/uploads the
+    // standalone MTP draft GGUF's block and nextn heads into the same arena and reserves the MTP KV layer. `model`
+    // and `mtp_draft` must outlive the Nemochonk.
     static Result<Nemochonk> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1,
-                                  bool load_mtp = false, int page_tokens = 64, KvType kv_type = KvType::F16);
+                                  bool load_mtp = false, int page_tokens = 64, KvType kv_type = KvType::F16,
+                                  const GgufModel* mtp_draft = nullptr);
     Nemochonk(Nemochonk&&) noexcept;
     Nemochonk& operator=(Nemochonk&&) noexcept;
     ~Nemochonk() override;
@@ -45,6 +48,8 @@ public:
 
     const float* residual_ptr() const; // device streams [T, n_stream, n_embd] from the last eager step
     const float* h_nextn_ptr() const;  // device final normed readout [T, n_embd] before the LM head
+    // Fixed decode/verify hidden readout [T, n_embd] (survives decode graph replays, unlike h_nextn_ptr()).
+    const float* decode_h_ptr() const;
 
     // Step buffer & elastic prefill lifecycle.
     Status reserve(const StepLimits& limits) override;

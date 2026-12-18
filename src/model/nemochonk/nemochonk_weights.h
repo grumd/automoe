@@ -78,11 +78,16 @@ struct NemochonkWeights {
 
 // Binds every tensor of `model` to exactly one role in `w`, checking each shape and type against `config`, and
 // returns the dense weights in binding order (the upload list). With `load_mtp && config.has_mtp`, binds the inline
-// or companion-pack MTP block and its nextn heads; otherwise ignores MTP block tensors. With `draft_only`, binds only
-// a standalone MTP draft's MTP block/nextn heads (plus optional token_embd/output shape/type validation) and rejects
-// any trunk tensors. Fails on a missing, unexpected or wrong-shape/type tensor or an mmproj mismatch.
+// or companion-pack MTP block and its nextn heads; otherwise ignores MTP block tensors. Fails on a missing,
+// unexpected or wrong-shape/type tensor or an mmproj mismatch.
 Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model, const NemochonkConfig& config,
-                                                         NemochonkWeights& w, bool load_mtp = false,
-                                                         bool draft_only = false);
+                                                         NemochonkWeights& w, bool load_mtp = false);
+
+// Binds a standalone MTP draft GGUF's MTP block and nextn heads onto an already bound target weight set `w`
+// (whose trunk/global weights stay from the target), returning the appended dense upload list. Optional copies of
+// the shared token_embd/output tensors are validated against `config` (shape, type and GPU role) but not bound;
+// unexpected draft tensors fail.
+Result<std::vector<DenseWeight*>> bind_nemochonk_mtp_weights(const GgufModel& model, const NemochonkConfig& config,
+                                                             NemochonkWeights& w);
 
 } // namespace am

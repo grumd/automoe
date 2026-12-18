@@ -325,7 +325,8 @@ std::string load_error(const TinyNemochonk& tiny, bool load_mtp = false, bool dr
     if (!c)
         return c.error().message;
     NemochonkWeights w;
-    auto b = bind_nemochonk_weights(m, c.value(), w, load_mtp, draft_only);
+    auto b =
+        draft_only ? bind_nemochonk_mtp_weights(m, c.value(), w) : bind_nemochonk_weights(m, c.value(), w, load_mtp);
     return b ? std::string() : b.error().message;
 }
 
@@ -809,7 +810,7 @@ TEST_CASE("NemoChonk MTP binding covers inline, companion-pack and standalone dr
         const NemochonkConfig c = NemochonkConfig::from_gguf(m).value();
         CHECK(c.has_mtp);
         NemochonkWeights w;
-        auto r = bind_nemochonk_weights(m, c, w, /*load_mtp=*/true, /*draft_only=*/true);
+        auto r = bind_nemochonk_mtp_weights(m, c, w);
         REQUIRE_MESSAGE(r.ok(), r.error().message);
         CHECK(w.layers.empty());
         CHECK(w.moe.size() == 1);
@@ -1021,19 +1022,19 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("blk.4.nextn.shared_head_norm.weight") != std::string::npos);
     }
-    SUBCASE("a valid inline mtp request reaches the unavailable-drafter error") {
+    SUBCASE("a valid inline mtp request passes validation and reaches TP rejection before GPU work") {
         TempDir dir;
         TinyNemochonk tiny;
         tiny.mtp_meta = true;
         tiny.write_mtp = true;
         GgufModel m = open_model(tiny, dir);
-        const int devs[1] = {0};
+        const int devs[2] = {0, 1};
         const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f};
         auto r = loader.load(m, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("drafter is not available yet") != std::string::npos);
+        CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
     }
-    SUBCASE("a valid separate mtp draft request reaches the unavailable-drafter error") {
+    SUBCASE("a valid separate mtp draft request passes validation and reaches TP rejection before GPU work") {
         TempDir dir;
         GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
         TinyNemochonk draft;
@@ -1043,11 +1044,11 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         draft.write_output_norm = false;
         draft.write_hc_head_read = false;
         GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[1] = {0};
+        const int devs[2] = {0, 1};
         const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
         auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("drafter is not available yet") != std::string::npos);
+        CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
     }
     SUBCASE("a broken target missing output_norm is not called an MTP-only draft") {
         TempDir dir;

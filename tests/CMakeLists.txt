@@ -81,6 +81,8 @@ automoe_test(engine_unit SOURCES engine/kv_pages_test.cpp engine/kv_tier_policy_
   engine/spec_test.cpp DEPS engine LABELS unit)
 automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine model_qwen4 LABELS gpu)
 automoe_test(nemochonk_engine SOURCES engine/nemochonk_engine_test.cpp DEPS engine model_nemochonk LABELS gpu)
+automoe_test(nemochonk_mtp SOURCES engine/nemochonk_mtp_test.cpp DEPS engine model_nemochonk LABELS gpu)
+automoe_test(cli_unit SOURCES app/cli_test.cpp ../src/app/cli.cpp DEPS engine LABELS unit)
 automoe_test(engine_tp_multigpu SOURCES engine/engine_tp_test.cpp DEPS engine model_qwen4 LABELS gpu multigpu)
 set_tests_properties(engine_tp_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(engine_parity SOURCES engine/engine_parity_test.cpp DEPS engine model_qwen4 text LABELS gpu parity)

@@ -1,8 +1,10 @@
 #pragma once
 
 // A tiny forward-valid NemoChonk GGUF for GPU/engine tests: 4 trunk layers covering every block kind
-// (GDP+dense, GDP-only, GDP+MoE, sparse-MQA+MoE), with an optional inline MTP block after them. Payloads are
-// overwritten with finite, small weights so matmuls and RMS/LayerNorm stay well conditioned.
+// (GDP+dense, GDP-only, GDP+MoE, sparse-MQA+MoE), with an optional inline MTP block after them. With `mtp_only`,
+// writes just the standalone MTP draft block and nextn heads (same metadata layout, no trunk tensors/output norm),
+// optionally carrying copies of the shared token_embd/output tensors. Payloads are overwritten with finite, small
+// weights so matmuls and RMS/LayerNorm stay well conditioned.
 #include "../support/gguf_writer.h"
 #include "gguf/gguf.h"
 
@@ -16,7 +18,8 @@
 namespace am::test {
 
 inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mtp = false, bool mtp_pre_norm = true,
-                                                bool all_f32 = false, int64_t index_top_k = 32) {
+                                                bool all_f32 = false, int64_t index_top_k = 32, bool mtp_only = false,
+                                                bool draft_shared_tensors = false) {
     constexpr int64_t E = 64, S = 3;
     constexpr int64_t n_head = 4, head_dim = 64, index_heads = 2, index_dim = 16;
     constexpr int64_t ssm_conv = 4, ssm_state = 16, ssm_heads = 2, ssm_inner = 32;
@@ -26,9 +29,10 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
     using Q = QuantType;
     GgufWriter w;
     const auto key = [](std::string_view s) { return std::string("nemochonk.") + std::string(s); };
+    const bool mtp_present = with_mtp || mtp_only;
     w.str("general.architecture", "nemochonk");
-    w.u32(key("block_count"), uint32_t(4 + (with_mtp ? 1 : 0)));
-    if (with_mtp)
+    w.u32(key("block_count"), uint32_t(4 + (mtp_present ? 1 : 0)));
+    if (mtp_present)
         w.u32(key("nextn_predict_layers"), 1);
     w.u32(key("context_length"), uint32_t(context));
     w.u32(key("embedding_length"), uint32_t(E));
@@ -59,12 +63,13 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
     const std::vector<int32_t> dense = {int32_t(dense_ffn), 0, 0, 0};
     const std::vector<int32_t> expert = {0, 0, int32_t(expert_ffn), int32_t(expert_ffn)};
     w.array<int32_t>(key("attention.head_count_kv"), GgufType::I32,
-                     with_mtp ? std::vector<int32_t>{0, 0, 0, 1, 1} : kv);
+                     mtp_present ? std::vector<int32_t>{0, 0, 0, 1, 1} : kv);
     w.array<int32_t>(key("feed_forward_length"), GgufType::I32,
-                     with_mtp ? std::vector<int32_t>{int32_t(dense_ffn), 0, 0, 0, 0} : dense);
-    w.array<int32_t>(
-        key("expert_feed_forward_length"), GgufType::I32,
-        with_mtp ? std::vector<int32_t>{0, 0, int32_t(expert_ffn), int32_t(expert_ffn), int32_t(expert_ffn)} : expert);
+                     mtp_present ? std::vector<int32_t>{int32_t(dense_ffn), 0, 0, 0, 0} : dense);
+    w.array<int32_t>(key("expert_feed_forward_length"), GgufType::I32,
+                     mtp_present
+                         ? std::vector<int32_t>{0, 0, int32_t(expert_ffn), int32_t(expert_ffn), int32_t(expert_ffn)}
+                         : expert);
     std::vector<std::string> tokens(static_cast<size_t>(n_vocab));
     for (int64_t i = 0; i < n_vocab; ++i)
         tokens[static_cast<size_t>(i)] = "t" + std::to_string(i);
@@ -74,10 +79,14 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
         // The embedding table stays Q8_0: F32 has no row-gather kernel.
         w.tensor(name, all_f32 && name != "token_embd.weight" ? Q::F32 : type, std::move(ne));
     };
-    add("token_embd.weight", Q::Q8_0, {E, n_vocab});
-    add("output.weight", Q::Q8_0, {E, n_vocab});
-    add("output_norm.weight", Q::F32, {E});
-    add("hc_head_read.weight", Q::F32, {S});
+    if (!mtp_only || draft_shared_tensors) {
+        add("token_embd.weight", Q::Q8_0, {E, n_vocab});
+        add("output.weight", Q::Q8_0, {E, n_vocab});
+    }
+    if (!mtp_only) {
+        add("output_norm.weight", Q::F32, {E});
+        add("hc_head_read.weight", Q::F32, {S});
+    }
 
     const int64_t q_dim = n_head * head_dim;
     const int64_t kv_dim = head_dim;
@@ -145,11 +154,13 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
         add(n("ffn_up_exps.weight"), Q::MXFP4, {moe_latent, expert_ffn, n_expert});
         add(n("ffn_down_exps.weight"), Q::MXFP4, {expert_ffn, moe_latent, n_expert});
     };
-    write_layer(0, 0, false);
-    write_layer(1, 1, false);
-    write_layer(2, 2, false);
-    write_layer(3, 3, false);
-    if (with_mtp) {
+    if (!mtp_only) {
+        write_layer(0, 0, false);
+        write_layer(1, 1, false);
+        write_layer(2, 2, false);
+        write_layer(3, 3, false);
+    }
+    if (mtp_present) {
         write_layer(4, 3, true);
         const auto n = [&](std::string_view part) { return "blk.4.nextn." + std::string(part); };
         add(n("eh_proj.weight"), Q::Q8_0, {2 * E, E});
@@ -158,9 +169,11 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
         add(n("shared_head_norm.weight"), Q::F32, {E});
     }
 
-    const std::string path = dir.file(with_mtp  ? "tiny_nemochonk_mtp.gguf"
-                                      : all_f32 ? "tiny_nemochonk_f32.gguf"
-                                                : "tiny_nemochonk.gguf");
+    const std::string path =
+        dir.file(mtp_only   ? (draft_shared_tensors ? "tiny_nemochonk_draft_shared.gguf" : "tiny_nemochonk_draft.gguf")
+                 : with_mtp ? "tiny_nemochonk_mtp.gguf"
+                 : all_f32  ? "tiny_nemochonk_f32.gguf"
+                            : "tiny_nemochonk.gguf");
     std::vector<std::byte> buf = w.bytes();
     {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);

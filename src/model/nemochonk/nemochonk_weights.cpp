@@ -151,43 +151,39 @@ Status check_optional_global(WeightBinder& b, const GgufModel& model, std::strin
     return {};
 }
 
+// Binds the MTP block and its nextn attachment heads from `model` into an existing weight set. The MTP block is
+// always the layer after the trunk (`config.n_layer`).
+Status bind_mtp_block(WeightBinder& b, const GgufModel& model, const NemochonkConfig& c, NemochonkWeights& w) {
+    AM_CHECK(bind_layer(b, model, w.mtp.layer, w.moe, c, c.n_layer, c.mtp_layer, /*is_mtp=*/true));
+    const auto name = [&](std::string_view part) { return std::format("blk.{}.nextn.{}", c.n_layer, part); };
+    AM_CHECK(b.dense(w.mtp.eh_proj, name("eh_proj.weight"), WeightRole::Matrix, {2 * int64_t(c.n_embd), c.n_embd}));
+    AM_CHECK(b.dense(w.mtp.enorm, name("enorm.weight"), WeightRole::F32, {c.n_embd}));
+    AM_CHECK(b.dense(w.mtp.hnorm, name("hnorm.weight"), WeightRole::F32, {c.n_embd}));
+    AM_CHECK(b.dense(w.mtp.shared_head_norm, name("shared_head_norm.weight"), WeightRole::F32, {c.n_embd}));
+    w.has_mtp = true;
+    return {};
+}
+
 } // namespace
 
 Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model, const NemochonkConfig& c,
-                                                         NemochonkWeights& w, bool load_mtp, bool draft_only) {
-    if (draft_only && !c.has_mtp)
-        return make_error("the draft GGUF has no MTP block (nextn_predict_layers is 0)");
-    if (!draft_only && load_mtp && !c.has_mtp)
+                                                         NemochonkWeights& w, bool load_mtp) {
+    if (load_mtp && !c.has_mtp)
         return make_error("the GGUF has no MTP block (nextn_predict_layers is 0 and no companion MTP pack)");
-    const bool bind_mtp = draft_only || (load_mtp && c.has_mtp);
+    const bool bind_mtp = load_mtp && c.has_mtp;
 
     std::vector<DenseWeight*> dense;
     WeightBinder b(model, dense);
-
-    if (!draft_only) {
-        AM_CHECK(bind_global(b, w.global, c));
-    } else {
-        AM_CHECK(check_optional_global(b, model, "token_embd.weight", WeightRole::Rows, {c.n_embd, c.n_vocab}));
-        AM_CHECK(check_optional_global(b, model, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
-    }
+    AM_CHECK(bind_global(b, w.global, c));
 
     w.layers.clear();
     w.moe.clear();
     w.has_mtp = false;
-    if (!draft_only) {
-        w.layers.assign(size_t(c.n_layer), {});
-        for (int il = 0; il < c.n_layer; ++il)
-            AM_CHECK(bind_layer(b, model, w.layers[size_t(il)], w.moe, c, il, c.layers[size_t(il)], /*is_mtp=*/false));
-    }
-    if (bind_mtp) {
-        AM_CHECK(bind_layer(b, model, w.mtp.layer, w.moe, c, c.n_layer, c.mtp_layer, /*is_mtp=*/true));
-        const auto name = [&](std::string_view part) { return std::format("blk.{}.nextn.{}", c.n_layer, part); };
-        AM_CHECK(b.dense(w.mtp.eh_proj, name("eh_proj.weight"), WeightRole::Matrix, {2 * int64_t(c.n_embd), c.n_embd}));
-        AM_CHECK(b.dense(w.mtp.enorm, name("enorm.weight"), WeightRole::F32, {c.n_embd}));
-        AM_CHECK(b.dense(w.mtp.hnorm, name("hnorm.weight"), WeightRole::F32, {c.n_embd}));
-        AM_CHECK(b.dense(w.mtp.shared_head_norm, name("shared_head_norm.weight"), WeightRole::F32, {c.n_embd}));
-        w.has_mtp = true;
-    }
+    w.layers.assign(size_t(c.n_layer), {});
+    for (int il = 0; il < c.n_layer; ++il)
+        AM_CHECK(bind_layer(b, model, w.layers[size_t(il)], w.moe, c, il, c.layers[size_t(il)], /*is_mtp=*/false));
+    if (bind_mtp)
+        AM_CHECK(bind_mtp_block(b, model, c, w));
 
     const TensorInfo* t = b.first_unbound([&](const TensorInfo& x) {
         if (model.has_mmproj() && x.file_index == model.mmproj_file())
@@ -198,8 +194,26 @@ Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model,
         return false;
     });
     if (t != nullptr)
-        return make_error("unknown tensor '{}': not part of the nemochonk {} layout this engine loads", t->name,
-                          draft_only ? "MTP draft" : "text");
+        return make_error("unknown tensor '{}': not part of the nemochonk text layout this engine loads", t->name);
+    return dense;
+}
+
+Result<std::vector<DenseWeight*>> bind_nemochonk_mtp_weights(const GgufModel& model, const NemochonkConfig& c,
+                                                             NemochonkWeights& w) {
+    if (!c.has_mtp)
+        return make_error("the draft GGUF has no MTP block (nextn_predict_layers is 0)");
+    std::vector<DenseWeight*> dense;
+    WeightBinder b(model, dense);
+    // The standalone draft may carry copies of the shared embedding table and LM head; validate their shapes/types
+    // here and keep the target's own bound tensors.
+    AM_CHECK(check_optional_global(b, model, "token_embd.weight", WeightRole::Rows, {c.n_embd, c.n_vocab}));
+    AM_CHECK(check_optional_global(b, model, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
+    w.has_mtp = false;
+    AM_CHECK(bind_mtp_block(b, model, c, w));
+    const TensorInfo* t =
+        b.first_unbound([&](const TensorInfo& x) { return model.has_mmproj() && x.file_index == model.mmproj_file(); });
+    if (t != nullptr)
+        return make_error("unknown tensor '{}': not part of the nemochonk MTP draft layout this engine loads", t->name);
     return dense;
 }
 
