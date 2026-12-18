@@ -2,11 +2,13 @@
 // $AUTOMOE_TEST_DATA/fixtures/qwen4-35b-a3b-ud-q4_k_xl (tools/fixtures/README.md). The model comes from
 // $AUTOMOE_TEST_MODEL_DIR.
 #include "../gpu/gpu_test.h"
+#include "../support/nemochonk_env.h"
 #include "../support/reference_model.h"
 #include "../support/test_env.h"
 #include "base/time.h"
 #include "text/chat_template.h"
 #include "text/families/gemma/gemma_output.h"
+#include "text/families/nemochonk/nemochonk_output.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/tokenizer.h"
 
@@ -397,4 +399,190 @@ TEST_CASE("Gemma 4: every prefix of the parser cases parses as llama.cpp's parse
         ++n;
     }
     CHECK(n > 5000);
+}
+
+// NemoChonk: the Tekken v15 tokenizer/chat goldens and Mistral parser cases in
+// $AUTOMOE_TEST_DATA/fixtures/nemochonk-nano (tools/fixtures/nemochonk_text_fixtures.py). The model comes from
+// $AUTOMOE_TEST_NEMOCHONK_DIR.
+namespace {
+
+struct NemochonkInputs {
+    fs::path model;
+    fs::path fixtures;
+};
+
+std::optional<NemochonkInputs> nemochonk_inputs() {
+    const std::optional<std::string> model = am::test::nemochonk_model_path();
+    if (!model) {
+        am::test::skip("AUTOMOE_TEST_NEMOCHONK_DIR is not set");
+        return std::nullopt;
+    }
+    const std::optional<fs::path> fixtures = am::test::nemochonk_fixture_root();
+    if (!fixtures) {
+        am::test::skip("AUTOMOE_TEST_DATA (or .temp-data) has no NemoChonk fixtures");
+        return std::nullopt;
+    }
+    return NemochonkInputs{*model, *fixtures};
+}
+
+const Reference& nemochonk_reference() {
+    static const Reference ref = [] {
+        am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{*am::test::nemochonk_model_path()}));
+        am::Tokenizer tokenizer = must(am::Tokenizer::from_gguf(model));
+        return Reference{std::move(model), std::move(tokenizer)};
+    }();
+    return ref;
+}
+
+} // namespace
+
+TEST_CASE("NemoChonk: the corpus tokenizes as llama-tokenize does, with forced BOS") {
+    const auto in = nemochonk_inputs();
+    if (!in)
+        return;
+    const am::Tokenizer& t = nemochonk_reference().tokenizer;
+    CHECK(t.vocab_size() == 262144);
+    CHECK(t.eos() == 2);
+    CHECK(t.bos() == 1);
+    CHECK(t.end_of_generation() == std::vector<int32_t>{2});
+
+    const std::vector<std::string> corpus = lines(slurp(repo_fixtures / "tokenizer_corpus.txt"));
+    const auto special = golden_tokens(in->fixtures / "tokenizer" / "tokens_special.txt");
+    const auto plain = golden_tokens(in->fixtures / "tokenizer" / "tokens_plain.txt");
+    REQUIRE(corpus.size() == 291);
+    REQUIRE(special.size() == corpus.size());
+    REQUIRE(plain.size() == corpus.size());
+    for (size_t i = 0; i < corpus.size(); ++i) {
+        CAPTURE(i);
+        CAPTURE(corpus[i]);
+        CHECK(t.encode(corpus[i], true) == special[i]);
+        const std::vector<int32_t> ids = t.encode(corpus[i], false, /*add_special=*/false);
+        CHECK(ids == plain[i]);
+        std::string text;
+        for (int32_t id : ids)
+            text += t.token_to_piece(id);
+        CHECK(text == corpus[i]);
+    }
+
+    // Runs of newlines, which a corpus line cannot hold.
+    using Json = nlohmann::ordered_json;
+    const Json cases = Json::parse(slurp(in->fixtures / "tokenizer" / "newlines.json"));
+    REQUIRE(cases.size() > 10);
+    for (const Json& c : cases) {
+        const std::string text = c.at("text").get<std::string>();
+        CAPTURE(text);
+        CHECK(t.encode(text, true) == c.at("special").get<std::vector<int32_t>>());
+        CHECK(t.encode(text, false, false) == c.at("plain").get<std::vector<int32_t>>());
+    }
+}
+
+TEST_CASE("NemoChonk: the chat goldens render and tokenize as llama-server does") {
+    const auto in = nemochonk_inputs();
+    if (!in)
+        return;
+    const Reference& ref = nemochonk_reference();
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(ref.model, ref.tokenizer));
+    size_t n = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(repo_fixtures / "chats_nemochonk")) {
+        const std::string name = e.path().stem().string();
+        CAPTURE(name);
+        const auto body = nlohmann::ordered_json::parse(slurp(e.path()));
+        const std::string prompt = must(tmpl.apply(body, true));
+        CHECK(prompt == slurp(in->fixtures / "chat" / (name + ".prompt.txt")));
+        CHECK(ref.tokenizer.encode(prompt, true) == parse_ids(slurp(in->fixtures / "chat" / (name + ".tokens.txt"))));
+        ++n;
+    }
+    CHECK(n == 11);
+}
+
+namespace {
+
+struct NemochonkReply {
+    std::string reasoning;
+    std::string content;
+    std::vector<std::pair<std::string, std::string>> calls;
+};
+
+NemochonkReply nemochonk_reply_of(const nlohmann::ordered_json& msg) {
+    using Json = nlohmann::ordered_json;
+    NemochonkReply r;
+    r.reasoning = msg.value("reasoning_content", std::string());
+    while (!r.reasoning.empty() && (r.reasoning.back() == ' ' || r.reasoning.back() == '\n' ||
+                                    r.reasoning.back() == '\r' || r.reasoning.back() == '\t'))
+        r.reasoning.pop_back();
+    r.content = msg.contains("content") && msg["content"].is_string() ? msg["content"].get<std::string>() : "";
+    for (const Json& c : msg.value("tool_calls", Json::array())) {
+        const Json& fn = c.contains("function") ? c["function"] : c;
+        r.calls.emplace_back(fn.at("name").get<std::string>(), fn.at("arguments").get<std::string>());
+    }
+    if (!r.calls.empty()) {
+        // The Mistral reference trims content when tool calls are parsed; llama.cpp's parser may leave whitespace.
+        const size_t b = r.content.find_first_not_of(" \t\r\n");
+        const size_t e = r.content.find_last_not_of(" \t\r\n");
+        r.content = b == std::string::npos ? std::string() : r.content.substr(b, e - b + 1);
+    }
+    return r;
+}
+
+void check_reply(const am::ParsedMessage& m, const NemochonkReply& want) {
+    CHECK(m.reasoning == want.reasoning);
+    CHECK(m.content == want.content);
+    REQUIRE(m.tool_calls.size() == want.calls.size());
+    for (size_t i = 0; i < want.calls.size(); ++i) {
+        CHECK(m.tool_calls[i].name == want.calls[i].first);
+        CHECK(m.tool_calls[i].arguments_json == want.calls[i].second);
+    }
+}
+
+} // namespace
+
+TEST_CASE("NemoChonk: the recorded replies parse to the golden messages") {
+    const auto in = nemochonk_inputs();
+    if (!in)
+        return;
+    using Json = nlohmann::ordered_json;
+    const fs::path dir = in->fixtures / "parser";
+    if (!fs::is_directory(dir)) {
+        am::test::skip("the NemoChonk parser goldens are not present");
+        return;
+    }
+    const auto parser = am::make_output_parser("nemochonk");
+    size_t n = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(dir)) {
+        if (e.path().extension() != ".json")
+            continue;
+        CAPTURE(e.path().stem().string());
+        const Json golden = Json::parse(slurp(e.path()));
+        const Json tools = golden.at("request").value("tools", Json());
+        const bool open = parser->reasoning_open_from_prompt(golden.at("prompt").get<std::string>());
+        const am::ParsedMessage m = am::parse_nemochonk_output(golden.at("raw").get<std::string>(), open, tools, true);
+        check_reply(m, nemochonk_reply_of(golden.at("message")));
+        ++n;
+    }
+    CHECK(n == 8);
+}
+
+TEST_CASE("NemoChonk: every prefix of the parser cases parses as the golden parser does") {
+    const auto in = nemochonk_inputs();
+    if (!in)
+        return;
+    using Json = nlohmann::ordered_json;
+    const fs::path path = in->fixtures / "cases" / "prefixes.jsonl";
+    if (!fs::exists(path)) {
+        am::test::skip("the NemoChonk parser case goldens are not present");
+        return;
+    }
+    std::istringstream file(slurp(path));
+    size_t n = 0;
+    for (std::string line; std::getline(file, line);) {
+        const Json c = Json::parse(line);
+        const std::string text = c.at("text").get<std::string>();
+        const Json tools = c.value("tools", Json());
+        CAPTURE(c.at("name").get<std::string>());
+        CAPTURE(text);
+        const am::ParsedMessage m = am::parse_nemochonk_output(text, false, tools, !c.at("partial").get<bool>());
+        check_reply(m, nemochonk_reply_of(c.at("message")));
+        ++n;
+    }
+    CHECK(n > 500);
 }

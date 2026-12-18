@@ -15,6 +15,13 @@
 
 namespace am::nemochonk::vision {
 
+// Optional per-block capture for the parity tests: encode copies each block's output [n_patch, hidden] into the
+// matching buffer right after the block, so the caller reads them all after one synchronization. A null pointer or
+// null layer entry is skipped.
+struct EncodeCapture {
+    float* const* layer_out = nullptr; // [block_count] block outputs
+};
+
 // The loaded Pixtral-style projector: config, weights in one device arena and the fixed tower workspace sized for
 // the largest image. In TP=2, attention Q/K/V heads and O-proj, FFN gate/up/down, the patch merger's input feature
 // slice and the adapter are tensor-sharded across ranks; the patch conv, norms, residual stream and img_break vector
@@ -31,10 +38,11 @@ public:
     // Everything is enqueued on `stream` and nothing is synchronized; the workspace and every buffer are fixed at
     // load. The image data is staged through the tower's pinned buffer, so consecutive encodes must be serialized
     // (encode_image_copy waits for the staging read).
-    Result<const float*> encode(const am::vision::Preprocessed& image, cudaStream_t stream, const TpComm* tp = nullptr);
+    Result<const float*> encode(const am::vision::Preprocessed& image, cudaStream_t stream, const TpComm* tp = nullptr,
+                                EncodeCapture* capture = nullptr);
     Result<const float*> encode_preprocessed(const am::vision::Preprocessed& image, cudaStream_t stream,
                                              const TpComm* tp = nullptr) override {
-        return encode(image, stream, tp);
+        return encode(image, stream, tp, nullptr);
     }
     // Encodes one image and copies its [image_tokens, projection_dim] block to `dst`, waiting for the copy so the
     // pinned staging buffer can be reused by the next encode.

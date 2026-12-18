@@ -21,7 +21,7 @@ CORPUS = PROMPTS / 'corpus.txt'
 
 def offsets_path(model='qwen4'):
     """The calibrated token-boundary offsets of `model` under prompts/ (qwen4: offsets.json, gemma4:
-    offsets_gemma4.json)."""
+    offsets_gemma4.json, nemochonk: offsets_nemochonk.json)."""
     return PROMPTS / model_entry(model)['offsets']
 
 

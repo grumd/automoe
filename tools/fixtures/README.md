@@ -211,3 +211,43 @@ The model files are chaotic under q8_1 activation rounding at this quant: llama.
 - `chat/`: `/apply-template` and `/tokenize` for `chats/` and `chats_gemma4/` (nested tool schemas, parallel calls and results, a tool result that closes its turn with thinking on and off, reasoning in history and `preserve_thinking`, content parts). llama-server drops the template's leading `<bos>` because the tokenizer adds it; so does `ChatTemplate`. Two inputs are left out: a last assistant message (llama-server continues it, a server feature) and a last assistant message with tool calls (HTTP 400).
 - `parser/`: real greedy generations for `parser_chats/` on the GPU.
 - `cases/prefixes.jsonl`: `parse_oracle` on every prefix of the texts in `gemma4_parser_cases.json` (reasoning, content, single and parallel calls, string/number/boolean/null/nested/array arguments, quoted keys, schemas with `$ref`/`anyOf`, wrong order, unknown keys and tools), thinking on and off, partial and final. The one left-out deviation is described in the script.
+
+
+## NemoChonk fixtures
+
+The NemoChonk Nano fixtures come from `$AUTOMOE_TEST_NEMOCHONK_DIR/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf` (the
+native BF16/F16 dense + packed MXFP4 GGUF; optional `mmproj-*.gguf` and `mtp-*.gguf` companions) and live under
+`$AUTOMOE_TEST_DATA/fixtures/nemochonk-nano/`. They are split into three scripts (also reachable through
+`generate.py --model nemochonk` with combined steps `build prompts tokenizer chat parser short code long greedy vision
+cases manifest`):
+
+- `nemochonk_text_fixtures.py` (steps `build tokenizer chat parser cases manifest`; manifest
+  `nemochonk_text_manifest.sha256`):
+  - `tokenizer/`: `llama-tokenize` ids for `tokenizer_corpus.txt` (`tokens_special.txt` with the tokenizer's BOS and
+    special parsing, `tokens_plain.txt` with `--no-bos --no-parse-special`) and `newlines.json` for runs of newlines.
+  - `chat/`: `/apply-template` and `/tokenize` for `chats_nemochonk/` (v15 template: system messages, multi-turn,
+    tool calls and parallel tool results, reasoning in history, `reasoning_effort` low/high/max/default and via
+    `chat_template_kwargs`, text content parts, empty system). Image content is rendered through
+    `<__media__>`/`[IMG]` in the vision fixtures and server e2e path (llama-server `/apply-template` refuses
+    `image_url` parts without a loaded projector).
+  - `parser/`: real greedy generations for `parser_chats/` on the GPU with the raw `__verbose.content`, parsed
+    llama-server message, prompt, finish reason and usage. Not in the manifest.
+  - `cases/prefixes.jsonl`: `parse_oracle` on every prefix of `nemochonk_parser_cases.json` (reasoning, content,
+    single/parallel/tool-after-reasoning calls, nested arguments, malformed/argument-less cases, no tools). The kept
+    cases exclude documented llama.cpp Ministral3 vs Mistral-reference divergences: stray `[/THINK]` and content before
+    `[THINK]`, malformed/argument-less call forms, and reasoning trailing-whitespace handling. The parser follows the
+    Mistral reference where they differ.
+- `nemochonk_model_fixtures.py` (steps `build prompts short code long greedy manifest`; manifest
+  `nemochonk_model_manifest.sha256`): `prompts/` (rendered chat prompt and 20 greedy prompts), `dump/{short,code,long}`
+  from `llama_dump` with `-ngl 99 -ot exps=CPU -fa on -fit off -t 8` and `GGML_CUDA_DISABLE_FUSION=1` (`attn_norm`,
+  `l_out` per layer, `indexer_score`/`indexer_top_k`, `result_norm`, `result_output`; `code` and `long` keep first/last
+  64 token rows and last-64 logits; `long` uses `prompts/dflash_8k.txt` past the top-2048 boundary), and `greedy/` with
+  per-step top-2 log-probabilities like the Gemma fixtures.
+- `nemochonk_vision_fixtures.py` (steps `fetch build run manifest`; manifest `nemochonk_vision_manifest.sha256`):
+  `vision/<mmproj>/<image>/` for each `mmproj-*.gguf` x the three open images, using `vision_dump` with
+  `GGML_CUDA_DISABLE_FUSION=1`. Pixtral `image_embd` keeps the row-break embeddings in the image chunk; the fixtures'
+  `inp_raw`/`image_embd` and target size feed `nemochonk_vision_parity`. The manifest grid is 0x0 for non-M-RoPE
+  Pixtral; the grid is `target_size / (patch * spatial_merge)` from the mmproj config.
+
+NemoChonk fixtures need `AUTOMOE_TEST_NEMOCHONK_DIR`; the vision script also needs `AUTOMOE_TEST_VISION_IMAGES` (the
+same images as the Qwen vision fixtures).

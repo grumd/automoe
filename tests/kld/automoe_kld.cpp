@@ -2,13 +2,15 @@
 // Reuses the exact binary reference format and KLD scoring math from tools/kld/kld.cpp.
 //
 // Usage:
-//   automoe_kld --model <gguf> [--ple <engram.gguf>] --ref <prefix> --out <file.json> [--chunk N] [--device D]
+//   automoe_kld --model <gguf> [--ple <engram.gguf>] --mmproj <mmproj.gguf> --ref <prefix> --out <file.json>
+//               [--chunk N] [--device D]
 //               [--cache-mib N] [--kv-cache-type f16|q8_0]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> [--parts p1,p2,...] [--chunk
 //   N] [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] [--chunk N]
 //               [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
-// --cache-mib sets the VRAM expert cache; the default is the cache floor.
+// --cache-mib sets the VRAM expert cache; the default is all VRAM left after the model, KV/state and step workspace
+// (with fixed headroom; pass `--cache-mib` to cap it explicitly).
 // --corpus records an automoe-kld 1 reference: one `.ids` sequence per line, `label first gen id ...`.
 
 #include "../support/page_tables.h"
@@ -22,6 +24,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "model/gemma4/gemma4.h"
+#include "model/nemochonk/nemochonk.h"
 #include "model/qwen4/qwen4.h"
 #include "model/vision_image.h"
 #include "runtime/kv_pool.h"
@@ -275,8 +278,8 @@ bool read_ids_corpus(const std::string& path, std::vector<Sequence>& seqs) {
         ss >> s.label >> s.first >> s.gen;
         for (int32_t t = 0; ss >> t;)
             s.tokens.push_back(t);
-        if (!ss.eof() || s.tokens.size() < 2 || s.first < 0 || s.gen < 0 ||
-            s.gen > int64_t(s.tokens.size()) || s.first > int64_t(s.tokens.size()) - 2) {
+        if (!ss.eof() || s.tokens.size() < 2 || s.first < 0 || s.gen < 0 || s.gen > int64_t(s.tokens.size()) ||
+            s.first > int64_t(s.tokens.size()) - 2) {
             std::fprintf(stderr, "error: %s: bad line for sequence %s\n", path.c_str(), s.label.c_str());
             return false;
         }
@@ -329,9 +332,7 @@ struct KldPages {
     std::vector<std::vector<int32_t>> logical;
     std::vector<int> freed;
 
-    static int pages_for(int64_t cells, int p) {
-        return int((std::max<int64_t>(cells, 0) + p - 1) / p);
-    }
+    static int pages_for(int64_t cells, int p) { return int((std::max<int64_t>(cells, 0) + p - 1) / p); }
 
     void init(const am::KvLayout& l, int p, int chunk, std::vector<am::KvPool>& kv) {
         layout = &l;
@@ -539,6 +540,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         model = std::make_unique<am::Gemma4>(std::move(g_r).value());
+    } else if (arch == "nemochonk") {
+        auto n_r = am::Nemochonk::load(gguf, device, 0, 1, false, kPageTokens, kv_type);
+        if (!n_r) {
+            std::fprintf(stderr, "error: Nemochonk::load: %s\n", n_r.error().message.c_str());
+            return 1;
+        }
+        model = std::make_unique<am::Nemochonk>(std::move(n_r).value());
     } else {
         std::fprintf(stderr, "error: unsupported architecture '%s'\n", arch.c_str());
         return 1;
@@ -568,8 +576,7 @@ int main(int argc, char** argv) {
             }
             for (const Sequence& s : job.ref.seqs) {
                 if (s.media && model->vision() == nullptr) {
-                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n",
-                                 s.label.c_str());
+                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
                     return 1;
                 }
             }
@@ -584,21 +591,14 @@ int main(int argc, char** argv) {
     }
     am::ExpertStore store = std::move(store_r).value();
 
-    const size_t cache_bytes = cache_mib > 0 ? cache_mib << 20 : am::MoeExecutor::cache_floor_bytes(store);
-    auto moe_r = am::MoeExecutor::create(store, device, chunk_size, cache_bytes);
-    if (!moe_r) {
-        std::fprintf(stderr, "error: MoeExecutor::create: %s\n", moe_r.error().message.c_str());
-        return 1;
-    }
-    am::MoeExecutor moe = std::move(moe_r).value();
-
     const int n_pages = std::max(1, int((max_seq_len + kPageTokens - 1) / kPageTokens));
     std::vector<am::KvPool> kv;
     for (size_t t = 0; t < sp.kv.size(); ++t) {
         const int full_pages = std::max(1, n_pages);
         int capacity = full_pages;
         if (sp.kv[t].window > 0) {
-            const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(chunk_size, std::max<int64_t>(max_seq_len, 1)));
+            const int64_t chunk =
+                std::max<int64_t>(1, std::min<int64_t>(chunk_size, std::max<int64_t>(max_seq_len, 1)));
             const int64_t peak = (sp.kv[t].window - 1 + chunk + kPageTokens - 1) / kPageTokens + 3;
             capacity = int(std::min<int64_t>(full_pages, std::max<int64_t>(peak, 1)));
         }
@@ -637,6 +637,35 @@ int main(int argc, char** argv) {
         return 1;
     }
     const am::gpu::Stream& stream = stream_r.value();
+
+    // --cache-mib N caps the cache explicitly; otherwise use all VRAM left after the dense arena, KV/state pools,
+    // step workspace and this stream (keeping a fixed headroom for driver allocations). This raises the expert
+    // cache well above the floor on a 20 GB card without guessing the model's fixed footprint.
+    size_t cache_bytes = 0;
+    if (cache_mib > 0) {
+        cache_bytes = cache_mib << 20;
+    } else {
+        const size_t floor = am::MoeExecutor::cache_floor_bytes(store);
+        constexpr size_t kHeadroom = size_t(512) << 20;
+        const size_t free_now = am::gpu::vram_free(device);
+        const size_t upper = std::min(store.bytes(), free_now > kHeadroom ? free_now - kHeadroom : size_t(0));
+        size_t scratch = am::MoeExecutor::scratch_bytes_for(store, chunk_size, upper);
+        if (scratch == SIZE_MAX)
+            scratch = am::MoeExecutor::scratch_bytes_for(store, chunk_size, floor);
+        if (scratch == SIZE_MAX)
+            scratch = 0;
+        if (free_now > scratch + kHeadroom + floor)
+            cache_bytes = std::min(store.bytes(), free_now - scratch - kHeadroom);
+        else
+            cache_bytes = floor;
+        cache_bytes = std::max(cache_bytes, floor);
+    }
+    auto moe_r = am::MoeExecutor::create(store, device, chunk_size, cache_bytes);
+    if (!moe_r) {
+        std::fprintf(stderr, "error: MoeExecutor::create: %s\n", moe_r.error().message.c_str());
+        return 1;
+    }
+    am::MoeExecutor moe = std::move(moe_r).value();
 
     const am::ModelRuntime rt{
         .moe = &moe,
@@ -745,7 +774,9 @@ int main(int argc, char** argv) {
                     std::vector<int32_t>& ix = idx[size_t(tid)];
                     ix.resize(size_t(n_vocab));
                     std::iota(ix.begin(), ix.end(), 0);
-                    const auto before = [l](int32_t a, int32_t b2) { return l[a] > l[b2] || (l[a] == l[b2] && a < b2); };
+                    const auto before = [l](int32_t a, int32_t b2) {
+                        return l[a] > l[b2] || (l[a] == l[b2] && a < b2);
+                    };
                     if (record_k < n_vocab)
                         std::nth_element(ix.begin(), ix.begin() + record_k, ix.end(), before);
                     std::sort(ix.begin(), ix.begin() + record_k, before);
@@ -760,8 +791,7 @@ int main(int argc, char** argv) {
                     auto* lp = reinterpret_cast<float*>(r + 4 + 4 * size_t(record_k));
                     for (int j = 0; j < record_k; ++j)
                         lp[j] = float(double(l[ix[size_t(j)]]) - lse);
-                    lp[record_k] = rest > 0 ? float(std::log(rest / sum))
-                                            : -std::numeric_limits<float>::infinity();
+                    lp[record_k] = rest > 0 ? float(std::log(rest / sum)) : -std::numeric_limits<float>::infinity();
                 });
                 if (bad_logits) {
                     std::fprintf(stderr, "error: %s: non-finite logits at pos %lld\n", s.label.c_str(),
@@ -807,8 +837,7 @@ int main(int argc, char** argv) {
               << "\n";
         if (!write_file(out_path + ".txt", h.str()))
             return 1;
-        const double sec =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_record_start).count();
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_record_start).count();
         std::printf("recorded %s (%s KV) in %.1f s\n", out_path.c_str(), am::kv_type_name(kv_type), sec);
         return 0;
     }
@@ -884,8 +913,7 @@ int main(int argc, char** argv) {
                 }
                 const am::VisionEncoder* encoder = model->vision();
                 if (encoder == nullptr) {
-                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n",
-                                 s.label.c_str());
+                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
                     return 1;
                 }
                 auto pre_r = am::vision::preprocess(img_r.value(), encoder->preprocess_config());
@@ -894,13 +922,14 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const am::vision::Preprocessed& pre = pre_r.value();
-                if (pre.grid.nx != md.nx || pre.grid.ny != md.ny || pre.image_tokens() != md.n_image) {
+                if (pre.grid.nx != md.nx || pre.grid.ny != md.ny ||
+                    (md.nx > 0 && md.ny > 0 ? pre.image_tokens() != md.nx * md.ny : pre.image_tokens() != md.n_image)) {
                     std::fprintf(stderr, "error: %s: preprocessed %dx%d (%d tokens), the reference has %dx%d\n",
                                  md.path.c_str(), pre.grid.nx, pre.grid.ny, pre.image_tokens(), md.nx, md.ny);
                     return 1;
                 }
                 auto buf_r =
-                    am::gpu::DeviceBuffer::create(device, size_t(md.n_image) * size_t(n_embd) * sizeof(float));
+                    am::gpu::DeviceBuffer::create(device, size_t(pre.image_tokens()) * size_t(n_embd) * sizeof(float));
                 if (!buf_r) {
                     std::fprintf(stderr, "error: image buffer: %s\n", buf_r.error().message.c_str());
                     return 1;
@@ -911,9 +940,20 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "error: encode_image_copy: %s\n", emb_r.error().message.c_str());
                     return 1;
                 }
-                image_cells.reserve(size_t(md.n_image));
-                for (int32_t r = 0; r < md.n_image; ++r)
-                    image_cells.push_back(int32_t(md.image_start) + r);
+                // RowsBreakEnd keeps [IMG_BREAK]/[IMG_END] cells between the image cells; only the nx*ny image
+                // cells receive tower rows.
+                const bool rows_break = encoder->prompt_spec().layout == am::vision::PromptLayout::RowsBreakEnd;
+                image_cells.reserve(size_t(pre.image_tokens()));
+                for (int row = 0; row < pre.grid.ny; ++row)
+                    for (int col = 0; col < pre.grid.nx; ++col)
+                        image_cells.push_back(int32_t(md.image_start) +
+                                              (rows_break ? row * (pre.grid.nx + 1) + col : row * pre.grid.nx + col));
+                for (int32_t cell : image_cells)
+                    if (cell < 0 || size_t(cell) >= s.tokens.size()) {
+                        std::fprintf(stderr, "error: %s: image cell %d is outside the reference tokens\n",
+                                     md.path.c_str(), cell);
+                        return 1;
+                    }
                 image_slice = am::ImageSlice{.cells = image_cells,
                                              .embeddings = {static_cast<const float*>(image_buf->data()), nullptr}};
             }

@@ -2,12 +2,12 @@
 """Golden-output regression harness: records greedy outputs and last-prefill logits of an automoe binary across a
 set of server configurations, and compares two recordings bit-for-bit.
 
-  python3 -I tools/dev/golden.py record --bin build/release/bin/automoe --out DIR [--model qwen4|gemma4]
+  python3 -I tools/dev/golden.py record --bin build/release/bin/automoe --out DIR [--model qwen4|gemma4|nemochonk]
         [--configs a,b] [--port 18200]
   python3 -I tools/dev/golden.py compare DIR_A DIR_B
 
-Needs the environment of .env (AUTOMOE_TEST_MODEL_DIR for qwen4, AUTOMOE_TEST_GEMMA4_DIR for gemma4; qwen4 also
-uses AUTOMOE_TEST_VISION_IMAGES). Takes /tmp/automoe-gpu.lock for the whole record run. Every config writes
+Needs the environment of .env (AUTOMOE_TEST_MODEL_DIR for qwen4, AUTOMOE_TEST_GEMMA4_DIR for gemma4,
+AUTOMOE_TEST_NEMOCHONK_DIR for nemochonk; vision configs also need AUTOMOE_TEST_VISION_IMAGES). Takes /tmp/automoe-gpu.lock for the whole record run. Every config writes
 DIR/<config>.json and DIR/<config>.log (server log, including the speculative accept stats, which are part of the
 golden record). `compare` checks the accept-stat counters parsed from the per-request speculate lines (timings
 excluded) and the startup `memory plan:` / `speculative decoding:` lines (ms values masked). Recordings carry the
@@ -29,7 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from dev_env import model_dir, model_entry  # noqa: E402
+from dev_env import model_dir, model_entry, model_path, nemochonk_mmproj, nemochonk_mtp  # noqa: E402
 
 PROMPTS = HERE.parent / 'bench' / 'prompts'
 LOCK = '/tmp/automoe-gpu.lock'
@@ -73,7 +73,26 @@ GEMMA4_CONFIGS = {
                    'logits_comparable': False},
     'kvq8': {'flags': ['--gpus', '0', '--kv-cache-type', 'q8_0'], 'requests': 'standard', 'deterministic': True},
 }
-MODEL_CONFIGS = {'qwen4': CONFIGS, 'gemma4': GEMMA4_CONFIGS}
+# NemoChonk is text+vision+TP=2 with an optional separate MTP draft. Configs that need an optional model file name
+# it in `requires`; the default record run takes only the configs whose required files are present.
+NEMOCHONK_CONFIGS = {
+    'base': {'flags': ['--gpus', '0'], 'requests': 'standard', 'deterministic': True},
+    'tp2': {'flags': ['--gpus', '0,1'], 'requests': 'standard', 'deterministic': True},
+    'ngram': {'flags': ['--gpus', '0', '--spec', 'ngram'], 'requests': 'ngram', 'deterministic': True},
+    'tp2_ngram': {'flags': ['--gpus', '0,1', '--spec', 'ngram'], 'requests': 'ngram', 'deterministic': True},
+    'kvq8': {'flags': ['--gpus', '0', '--kv-cache-type', 'q8_0'], 'requests': 'standard', 'deterministic': True},
+    'concurrent': {'flags': ['--gpus', '0'], 'requests': 'concurrent', 'deterministic': False,
+                   'logits_comparable': False},
+    'vision': {'flags': ['--gpus', '0'], 'extra_models': ['{mmproj}'], 'requests': 'vision',
+               'requires': ['mmproj', 'images'], 'deterministic': True},
+    'tp2_vision': {'flags': ['--gpus', '0,1'], 'extra_models': ['{mmproj}'], 'requests': 'vision',
+                   'requires': ['mmproj', 'images'], 'deterministic': True},
+    'mtp': {'flags': ['--gpus', '0', '--spec', 'mtp', '--draft-model', '{mtp}'], 'requests': 'standard',
+            'requires': ['mtp'], 'deterministic': True},
+    'tp2_mtp': {'flags': ['--gpus', '0,1', '--spec', 'mtp', '--draft-model', '{mtp}'], 'requests': 'standard',
+                'requires': ['mtp'], 'deterministic': True},
+}
+MODEL_CONFIGS = {'qwen4': CONFIGS, 'gemma4': GEMMA4_CONFIGS, 'nemochonk': NEMOCHONK_CONFIGS}
 
 
 def die(msg):
@@ -84,6 +103,18 @@ def die(msg):
 def env_paths(model='qwen4'):
     if model == 'gemma4':
         return {'model': model_dir('gemma4') / model_entry('gemma4')['q4']}
+    if model == 'nemochonk':
+        paths = {'model': model_path('nemochonk', 'native')}
+        mmproj = nemochonk_mmproj()
+        mtp = nemochonk_mtp()
+        if mmproj is not None:
+            paths['mmproj'] = mmproj
+        if mtp is not None:
+            paths['mtp'] = mtp
+        images = os.environ.get('AUTOMOE_TEST_VISION_IMAGES')
+        if images and all((Path(images) / f).is_file() for f in VISION_IMAGES.values()):
+            paths['images'] = {name: Path(images) / f for name, f in VISION_IMAGES.items()}
+        return paths
     root = os.environ.get('AUTOMOE_TEST_MODEL_DIR')
     if not root:
         die('AUTOMOE_TEST_MODEL_DIR is not set (source .env)')
@@ -329,10 +360,16 @@ def cmd_record(args):
     for k in (('model', 'ple', 'draft', 'mmproj') if model == 'qwen4' else ('model',)):
         if not paths[k].is_file():
             die(f'missing {k}: {paths[k]}')
-    names = args.configs.split(',') if args.configs else list(configs)
-    for n in names:
-        if n not in configs:
-            die(f'unknown config {n} (known: {", ".join(configs)})')
+    if args.configs:
+        names = args.configs.split(',')
+        for n in names:
+            if n not in configs:
+                die(f'unknown config {n} (known: {", ".join(configs)})')
+            missing = [k for k in configs[n].get('requires', []) if k not in paths]
+            if missing:
+                die(f'config {n} needs {", ".join(missing)}, which is not configured')
+    else:
+        names = [n for n in configs if all(k in paths for k in configs[n].get('requires', []))]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     lock = open(LOCK, 'w')
@@ -427,8 +464,9 @@ def compare_order(a, b):
             except (OSError, json.JSONDecodeError):
                 continue
             models.add(rec.get('model', 'qwen4'))
-    order = list(GEMMA4_CONFIGS) if models == {'gemma4'} else list(CONFIGS)
-    for n in [*CONFIGS, *GEMMA4_CONFIGS]:
+    order = list(GEMMA4_CONFIGS) if models == {'gemma4'} else (
+        list(NEMOCHONK_CONFIGS) if models == {'nemochonk'} else list(CONFIGS))
+    for n in [*CONFIGS, *GEMMA4_CONFIGS, *NEMOCHONK_CONFIGS]:
         if n not in order:
             order.append(n)
     return order
@@ -510,7 +548,8 @@ def main():
     r.add_argument('--bin', required=True)
     r.add_argument('--out', required=True)
     r.add_argument('--configs', help=f'comma list, default all of the model family: {",".join(CONFIGS)} (qwen4), '
-                                     f'{",".join(GEMMA4_CONFIGS)} (gemma4)')
+                                     f'{",".join(GEMMA4_CONFIGS)} (gemma4), '
+                                     f'{",".join(NEMOCHONK_CONFIGS)} (nemochonk)')
     r.add_argument('--port', type=int, default=18200)
     r.set_defaults(fn=cmd_record)
     c = sub.add_parser('compare')

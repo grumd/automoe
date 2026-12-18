@@ -62,9 +62,15 @@ automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model_qwen4 LAB
 automoe_test(nemochonk_vision_unit SOURCES model/nemochonk_vision_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_unit SOURCES model/nemochonk_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
+automoe_test(nemochonk_vision_parity SOURCES model/nemochonk_vision_parity_test.cpp DEPS model_nemochonk LABELS gpu parity)
+set_tests_properties(nemochonk_vision_parity PROPERTIES TIMEOUT 1800)
 automoe_test(nemochonk_gpu SOURCES model/nemochonk_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
 automoe_test(nemochonk_tp SOURCES model/nemochonk_tp_test.cpp DEPS model_nemochonk LABELS gpu multigpu)
 set_tests_properties(nemochonk_tp PROPERTIES TIMEOUT 300)
+automoe_test(nemochonk_layer_parity SOURCES model/nemochonk_layer_parity_test.cpp DEPS model_nemochonk LABELS gpu parity)
+set_tests_properties(nemochonk_layer_parity PROPERTIES TIMEOUT 1800)
+automoe_test(nemochonk_parity SOURCES model/nemochonk_parity_test.cpp DEPS model_nemochonk engine LABELS gpu parity)
+set_tests_properties(nemochonk_parity PROPERTIES TIMEOUT 3600)
 automoe_test(vision_image_test SOURCES model/vision_image_test.cpp DEPS model LABELS unit)
 automoe_test(gemma4_unit SOURCES model/gemma4_unit_test.cpp DEPS model_gemma4 LABELS unit)
 automoe_test(gemma4_layer_parity SOURCES model/gemma4_layer_parity_test.cpp DEPS model_gemma4 LABELS gpu parity)
@@ -99,11 +105,14 @@ target_include_directories(server_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third
 automoe_test(server_vision_e2e SOURCES server/server_vision_e2e_test.cpp DEPS server model_qwen4 LABELS gpu e2e)
 target_compile_definitions(server_vision_e2e PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_include_directories(server_vision_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+automoe_test(nemochonk_server_e2e SOURCES server/nemochonk_server_e2e_test.cpp DEPS server model_nemochonk text LABELS gpu e2e)
+target_compile_definitions(nemochonk_server_e2e PRIVATE AUTOMOE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_include_directories(nemochonk_server_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 
 # End-to-end KLD evaluation runner: standalone binary, never adds flags to automoe.
 add_executable(automoe_kld kld/automoe_kld.cpp)
 automoe_warnings(automoe_kld)
-target_link_libraries(automoe_kld PRIVATE automoe_model_qwen4 automoe_model_gemma4 automoe_text)
+target_link_libraries(automoe_kld PRIVATE automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk automoe_text)
 
 # Decode benchmark: standalone like automoe_kld.
 add_executable(automoe_decode bench/automoe_decode.cpp)

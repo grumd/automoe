@@ -2,7 +2,7 @@
 """A scripted agent session: prefix reuse and small-prefill latency (third measure).
 
 Usage: python3 -I tools/bench/agent_turns.py --server NAME --model-file FILE --server-cmd CMD --gpus N --out FILE.jsonl
-       [--url URL] [--model qwen4|gemma4] [--turns 20] [--seed 9] [--repeat 3]
+       [--url URL] [--model qwen4|gemma4|nemochonk] [--turns 20] [--seed 9] [--repeat 3]
 
 A session starts with prompts/agent_system.txt and a user task. Every turn appends a scripted assistant message with a
 tool call, then that call's tool result of 50-2,000 corpus tokens (lengths and positions fixed by the seed), and asks

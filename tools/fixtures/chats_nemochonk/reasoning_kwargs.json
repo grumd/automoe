@@ -1,0 +1,51 @@
+{
+  "chat_template_kwargs": {
+    "reasoning_effort": "high"
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "lookup",
+        "description": "Look up a fact.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "q": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Look up the speed of light."
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "I should call lookup.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "a",
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "arguments": "{\"q\": \"speed of light\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "299792458 m/s"
+    }
+  ]
+}

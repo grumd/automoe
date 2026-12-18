@@ -1,0 +1,201 @@
+{
+ "tools": {
+  "get_weather": {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  "add": {
+   "type": "function",
+   "function": {
+    "name": "add",
+    "description": "Add numbers",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "a": {
+       "type": "number"
+      },
+      "b": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "a",
+      "b"
+     ]
+    }
+   }
+  },
+  "ping": {
+   "type": "function",
+   "function": {
+    "name": "ping",
+    "description": "Ping",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  }
+ },
+ "cases": [
+  {
+   "name": "plain_text",
+   "text": "Hello there, how are you?",
+   "tools": []
+  },
+  {
+   "name": "think_then_content",
+   "text": "[THINK]Let me think.\nStep 2[/THINK]The answer is 4.",
+   "tools": []
+  },
+  {
+   "name": "think_only",
+   "text": "[THINK]hmm",
+   "tools": []
+  },
+  {
+   "name": "empty_think",
+   "text": "[THINK][/THINK]Answer",
+   "tools": []
+  },
+  {
+   "name": "duplicate_think_open",
+   "text": "[THINK]a[THINK]b[/THINK]c",
+   "tools": []
+  },
+  {
+   "name": "stray_think_close",
+   "text": "abc[/THINK]def",
+   "tools": []
+  },
+  {
+   "name": "content_before_think",
+   "text": "Before [THINK]r[/THINK] After",
+   "tools": []
+  },
+  {
+   "name": "multiline_think",
+   "text": "[THINK]line1\nline2[/THINK]content\nline2",
+   "tools": []
+  },
+  {
+   "name": "unicode",
+   "text": "[THINK]üñí ✓ 日本[/THINK]héllo 🌍",
+   "tools": []
+  },
+  {
+   "name": "tool_single",
+   "text": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "tool_single_no_sep",
+   "text": "[TOOL_CALLS]get_weather{\"city\": \"Paris\"}",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "tool_parallel",
+   "text": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"A\"}[TOOL_CALLS]add[ARGS]{\"a\": 1, \"b\": 2}",
+   "tools": [
+    "get_weather",
+    "add"
+   ]
+  },
+  {
+   "name": "tool_after_think",
+   "text": "[THINK]plan[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "tool_after_think_content",
+   "text": "[THINK]plan[/THINK]Sure.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+   "tools": [
+    "get_weather"
+   ]
+  },
+  {
+   "name": "tool_nested_args",
+   "text": "[TOOL_CALLS]add[ARGS]{\"a\": 1, \"b\": {\"n\": [1, 2, 3]}}",
+   "tools": [
+    "add"
+   ]
+  },
+  {
+   "name": "tool_name_only",
+   "text": "[TOOL_CALLS]ping",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "tool_args_tag_only",
+   "text": "[TOOL_CALLS]ping[ARGS]",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "tool_no_args_sep_at_eof",
+   "text": "[TOOL_CALLS]ping[ARGS]  ",
+   "tools": [
+    "ping"
+   ]
+  },
+  {
+   "name": "tool_malformed_args",
+   "text": "[TOOL_CALLS]add[ARGS]{not valid json",
+   "tools": [
+    "add"
+   ]
+  },
+  {
+   "name": "tool_text_after_args",
+   "text": "[TOOL_CALLS]add[ARGS]{\"a\": 1}Estimating the weather...",
+   "tools": [
+    "add"
+   ]
+  },
+  {
+   "name": "tool_without_tool_defs",
+   "text": "[TOOL_CALLS]add[ARGS]{\"a\": 1}",
+   "tools": []
+  },
+  {
+   "name": "tool_think_without_tool_defs",
+   "text": "[THINK]plan[TOOL_CALLS]add[ARGS]{\"a\": 1}",
+   "tools": []
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "tools": []
+  }
+ ]
+}

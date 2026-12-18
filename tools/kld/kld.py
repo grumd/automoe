@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The BF16 KLD reference: corpus, chat transcripts, top-K records, scores. See README.md.
 
-Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4] <step> [args]
+Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk] <step> [args]
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
@@ -14,19 +14,26 @@ Steps:
   record [part ...]  the BF16 reference, unfused, into ref/<part>.{txt,bin} (both GPUs, under the lock)
   score RUN [part ...]
                      score a candidate (a key of RUNS) against the reference into scores/RUN/<part>.json
+  automoe [part ...] score automoe_kld against the reference into scores/automoe/<part>.json (default: fast)
+  fast               the Tier 3 stratified tier: corpus fast, reference record, llama.cpp baseline and automoe
   table RUN ...      print the Markdown tables of finished score runs
   manifest           rewrite the model's manifest from the corpus and reference files
 
---model selects the model family (default qwen4). qwen4 uses $AUTOMOE_TEST_DATA/kld and all parts including
-vision; gemma4 uses $AUTOMOE_TEST_DATA/kld-gemma4, has the five text parts only and rejects the vision and kcheck
-steps. Every step skips what is already done (a finished part, a finished transcript), so a stopped run resumes
-where it left off. Delete an output to redo it.
+`fast` builds corpus/fast.ids from the same sources as the full parts: 2x2048 wiki, 2x2048 code, 2x1024 text,
+8 chat prompts (<=512 tokens each, rendered with the model's template but no BF16 generation) and 4096 long
+(past NemoChonk's 2048-token indexer), about 16k tokens; its reference uses K = 512 and is scored by llama.cpp's
+`<baseline run>` and automoe (chunk 512 for NemoChonk). `--model` selects the model family (default qwen4). qwen4
+uses $AUTOMOE_TEST_DATA/kld and all parts including vision; gemma4 uses $AUTOMOE_TEST_DATA/kld-gemma4, has the five
+text parts only and rejects the vision and kcheck steps; nemochonk uses $AUTOMOE_TEST_DATA/kld-nemochonk with the
+native BF16/F16 dense + packed MXFP4 GGUF (one native checkpoint file, no engram), has the five text parts only (vision
+parity is covered by the vision fixtures, not this KLD runner) and rejects the vision and kcheck steps. Every step skips
+what is already done (a finished part, a finished transcript), so a stopped run resumes where it left off. Delete an
+output to redo it.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR (the Qwen4-35B-A3B snapshot directory) and
-AUTOMOE_TEST_GEMMA4_DIR (the gemma-4-26B-A4B-it snapshot directory); for the qwen4 vision part also
-AUTOMOE_TEST_VISION_IMAGES (the images, see tools/fixtures/vision_fixtures.py fetch) and
-AUTOMOE_TEST_VISION_Q8_MMPROJ.
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR or AUTOMOE_TEST_NEMOCHONK_DIR (the
+model snapshot directory); for vision also AUTOMOE_TEST_VISION_IMAGES (the images, see
+tools/fixtures/vision_fixtures.py fetch) and, for qwen4, AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
 import concurrent.futures
 import fcntl
@@ -56,6 +63,20 @@ SAMPLING = {'temperature': 1.0, 'top_k': 20, 'top_p': 0.95, 'min_p': 0.0}
 # Entries per position in the reference files, chosen by `kcheck` from KCHECK.
 KCHECK = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 K = 2048
+# The fast stratified tier: ~16k tokens in five parts from the same sources, chat prompts without BF16 answers,
+# and K=512 (the KLD difference from K=2048 is negligible; the reference file is 4x smaller and the run fits a
+# daily iteration window). Full parts stay at K=2048. See `corpus fast` / `record fast` / `score RUN fast` / `fast`.
+FAST = 'fast'
+FAST_K = 512
+FAST_PLAN = {
+    # part: [(source label, sequences, tokens per sequence), ...]
+    'wiki': [('wikitext', 2, 2048)],
+    'code': [('cpp', 1, 2048), ('python', 1, 2048)],
+    'text': [('math-calculus', 1, 1024), ('zh-xiyouji', 1, 1024)],
+    'long': [('prose', 1, 4096)],
+}
+FAST_CHAT_PROMPTS = 8
+FAST_CHAT_KEEP = 512
 BATCH = ['-b', '4096', '-ub', '4096']  # added to the model arguments
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
 
@@ -80,6 +101,10 @@ HAS_VISION = False
 VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = VISION_MMPROJS = VISION_RUNS = None
 MANIFEST = None
 MODEL = 'qwen4'
+AUTOMOE_MODEL = AUTOMOE_PLE = AUTOMOE_MMPROJ = None
+AUTOMOE_CHUNK = 4096
+AUTOMOE_DIR = None
+BASELINE_RUN = None
 
 
 def configure(name):
@@ -87,18 +112,23 @@ def configure(name):
     global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, CORPUS, CHAT
     global GEN_ARGS, BF16_ARGS, Q4_ARGS, REFERENCE, RUNS, HAS_VISION
     global VISION_PROMPTS, VISION_RUN_FLAGS, VISION_ARGS, VISION_MMPROJS, VISION_RUNS, MANIFEST
+    global AUTOMOE_MODEL, AUTOMOE_PLE, AUTOMOE_MMPROJ, AUTOMOE_CHUNK, AUTOMOE_DIR, BASELINE_RUN
     MODEL = name
     DATA = data_root()
     LLAMA = llama_cpp()
     BIN = LLAMA / 'build' / 'bin'
     entry = model_entry(name)
     root = model_dir(name)
-    BF16 = root / entry['bf16']
-    Q4 = root / entry['q4']
     OUT = DATA / entry['kld']
     CORPUS = OUT / 'corpus'
     CHAT = CORPUS / 'chat'
+    AUTOMOE_DIR = OUT / 'scores' / 'automoe'
+    AUTOMOE_MODEL = AUTOMOE_PLE = AUTOMOE_MMPROJ = None
+    AUTOMOE_CHUNK = 4096
+    BASELINE_RUN = 'q4-fused'
     if name == 'qwen4':
+        BF16 = root / entry['bf16']
+        Q4 = root / entry['q4']
         ENGRAM = root / entry['engram']
         # BF16 on both GPUs, routed experts in RAM behind llama.cpp's GPU expert cache, 16 slots
         GEN_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8', '-fit', 'off', '-ngl', '99', '-cmoe', '--moe-cache-mib',
@@ -134,8 +164,14 @@ def configure(name):
             'q4-vision-f16': (Q4_ARGS, {}, 'f16'),
             'q4-vision-q8_0': (Q4_ARGS, {}, 'q8_0'),
         }
+        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, ENGRAM
+        AUTOMOE_MMPROJ = VISION_MMPROJS['bf16']
+        AUTOMOE_CHUNK = 4096
+        BASELINE_RUN = 'q4-fused'
         MANIFEST = HERE / 'manifest.sha256'
     elif name == 'gemma4':
+        BF16 = root / entry['bf16']
+        Q4 = root / entry['q4']
         ENGRAM = None
         GEN_ARGS = ['-m', BF16, *GEMMA4_GEN_FLAGS]
         BF16_ARGS = ['-m', BF16, *GEMMA4_BF16_FLAGS]
@@ -152,7 +188,46 @@ def configure(name):
         VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
         VISION_MMPROJS = {}
         VISION_RUNS = {}
+        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, None
+        AUTOMOE_MMPROJ = None
+        AUTOMOE_CHUNK = 4096
+        BASELINE_RUN = 'q4-fused'
         MANIFEST = HERE / 'manifest_gemma4.sha256'
+    elif name == 'nemochonk':
+        NATIVE_FLAGS = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
+        ENGRAM = None
+        BF16 = root / entry['native']
+        Q4 = BF16
+        GEN_ARGS = ['-m', BF16, *NATIVE_FLAGS, '-c', str(4 * 6144), '-np', '4']
+        # The reference is the native file itself, unfused. The candidate runs are the same native file with
+        # llama.cpp's default fusions and repeats (there is no second converted quant in the family entry).
+        BF16_ARGS = ['-m', BF16, *NATIVE_FLAGS]
+        Q4_ARGS = BF16_ARGS
+        REFERENCE = (BF16_ARGS, UNFUSED)
+        RUNS = {
+            'native-unfused': REFERENCE,
+            'native-fused': (BF16_ARGS, {}),
+            'native-fused-repeat': (BF16_ARGS, {}),
+        }
+        # Vision KLD is Qwen4-only: kld.cpp's vision reference builder expands the Qwen <|image_pad|> grid and M-RoPE
+        # positions, while NemoChonk uses [IMG]/[IMG_BREAK]/[IMG_END] row-break cells without M-RoPE. Its tower and
+        # prompt expansion are covered by nemochonk_vision_parity / nemochonk_server_e2e.
+        HAS_VISION = False
+        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
+        VISION_MMPROJS = {}
+        VISION_RUNS = {}
+        AUTOMOE_MODEL, AUTOMOE_PLE = BF16, None
+        AUTOMOE_MMPROJ = None
+        AUTOMOE_CHUNK = 512
+        BASELINE_RUN = 'native-fused'
+        MANIFEST = HERE / 'manifest_nemochonk.sha256'
+        # The native GGUF is 55 GiB with packed MXFP4 experts in CPU RAM; a 2048-token ubatch keeps the sparse-MQA
+        # compute graph and the long 128k KV cache inside a 20 GB RTX 3080.
+        BATCH[:] = ['-b', '2048', '-ub', '2048']
+
+
+def vision_reference_mmproj():
+    return VISION_MMPROJS.get('bf16') or next(iter(VISION_MMPROJS.values()))
 
 
 def log(msg):
@@ -265,11 +340,69 @@ def corpus_chat():
     write_ids('chat', seqs)
 
 
+def corpus_fast():
+    """corpus/fast.ids: a deterministic ~16k-token stratified subset of the five parts. Text parts come from the
+    same source slices as the full corpus; chat uses 8 rendered prompts without generated answers (no BF16
+    generation); the long part is 4096 tokens so the last ~2048 exercise the sparse-MQA/indexer path."""
+    cfg = json.loads((HERE / 'sources.json').read_text(encoding='utf-8'))
+    (CORPUS / 'fast').mkdir(parents=True, exist_ok=True)
+    seqs = []
+    for part, plan in FAST_PLAN.items():
+        by_label = {e['label']: e for e in cfg['parts'][part]}
+        for label, n_seq, length in plan:
+            if label not in by_label:
+                sys.exit(f'fast corpus: no {part} source {label!r}')
+            e = by_label[label]
+            files = source_files(fetch(e['source'], cfg['sources'][e['source']]), e.get('files'))
+            if 'comment' in e:
+                text = ''.join(f'{e["comment"]} {name}\n{body.rstrip()}\n\n' for name, body in files)
+            else:
+                text = ''.join(body for _, body in files)
+            text = text.replace('\r\n', '\n').lstrip('\ufeff')
+            if 'cut' in e:
+                text = cut(text, e['cut'])
+            dst = CORPUS / 'fast' / f'{part}-{label}.txt'
+            write_atomic(dst, text[:8 * n_seq * length].encode('utf-8'))
+            ids = tokenize_file(dst)
+            if len(ids) < n_seq * length:
+                sys.exit(f'{dst}: {len(ids)} tokens, {n_seq} x {length} needed')
+            for s in range(n_seq):
+                seqs.append((f'fast.{part}.{label}.{s}', length, ids[s * length:(s + 1) * length]))
+    prompts = sorted((HERE / 'prompts').glob('*.json'))
+    stride = max(1, len(prompts) // FAST_CHAT_PROMPTS)
+    picks = prompts[::stride][:FAST_CHAT_PROMPTS]
+    if all((CHAT / f'{p.stem}.json').exists() for p in picks):
+        seqs.extend((f'fast.chat.{p.stem}', min(FAST_CHAT_KEEP, len(rec['prompt_ids'])),
+                     rec['prompt_ids'][:FAST_CHAT_KEEP])
+                    for p in picks
+                    for rec in [json.loads((CHAT / f'{p.stem}.json').read_text(encoding='utf-8'))])
+    else:
+        log('corpus fast: rendering chat prompts with llama-server (template and tokenizer only)')
+        CHAT.mkdir(parents=True, exist_ok=True)
+        server = Server(['-m', str(BF16), '-c', '512', '-np', '1', '-ngl', '0', '-fit', 'off'],
+                        CHAT / 'fast-template-server.log')
+        with server:
+            for p in picks:
+                body = json.loads(p.read_text(encoding='utf-8'))
+                prompt = post('/apply-template', body)['prompt']
+                ids = post('/tokenize', {'content': prompt, 'add_special': True, 'parse_special': True})['tokens']
+                ids = ids[:FAST_CHAT_KEEP]
+                if len(ids) < 2:
+                    sys.exit(f'fast corpus: rendered prompt {p.stem} has {len(ids)} tokens')
+                seqs.append((f'fast.chat.{p.stem}', len(ids), ids))
+    write_ids('fast', seqs)
+
+
 def step_corpus(*parts):
     cfg = json.loads((HERE / 'sources.json').read_text(encoding='utf-8'))
     for part in parts or PARTS:
+        if part not in (*PARTS, FAST):
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)} {FAST}')
         if (CORPUS / f'{part}.ids').exists():
             log(f'corpus {part}: done')
+            continue
+        if part == FAST:
+            corpus_fast()
             continue
         if part == 'chat':
             corpus_chat()
@@ -443,13 +576,18 @@ def write_vision_prompts():
 
 def require_vision(step):
     if not HAS_VISION:
-        sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision part')
+        if MODEL == 'gemma4':
+            sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
+        if MODEL == 'nemochonk':
+            sys.exit(f'{step} is not supported for {MODEL}: the KLD gate covers the text parts; use '
+                     'tools/fixtures/nemochonk_vision_fixtures.py and nemochonk_vision_parity for vision')
+        sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
 
 
 def step_vision_generate():
     """The BF16 answers of the 12 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
     require_vision('vision-generate')
-    mmproj = VISION_MMPROJS['bf16']
+    mmproj = vision_reference_mmproj()
     if not mmproj.is_file():
         sys.exit(f'{mmproj} is missing')
     write_vision_prompts()
@@ -478,8 +616,8 @@ def step_record(*parts):
     for part in parts or PARTS:
         if part == 'vision' and not HAS_VISION:
             require_vision('record vision')
-        if part != 'vision' and part not in PARTS:
-            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)}{" vision" if HAS_VISION else ""}')
+        if part not in (*PARTS, FAST, 'vision'):
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)} {FAST}{" vision" if HAS_VISION else ""}')
         if (ref / f'{part}.txt').exists():
             log(f'record {part}: done')
             continue
@@ -488,10 +626,13 @@ def step_record(*parts):
             if not corpus.exists():
                 sys.exit(f'{corpus} is missing: run the vision-corpus step first')
             tool('record', ['--vision-corpus', corpus, '--out', ref / part, '--k', K,
-                            '--mmproj', VISION_MMPROJS['bf16']], VISION_ARGS, env, ref / f'{part}.log')
+                            '--mmproj', vision_reference_mmproj()], VISION_ARGS, env, ref / f'{part}.log')
             continue
         ids = CORPUS / f'{part}.ids'
-        tool('record', ['--corpus', ids, '--out', ref / part, '--k', K], [*args, *BATCH, '-c', context(ids)], env,
+        if not ids.exists():
+            sys.exit(f'{ids} is missing: run the corpus step first')
+        k = FAST_K if part == FAST else K
+        tool('record', ['--corpus', ids, '--out', ref / part, '--k', k], [*args, *BATCH, '-c', context(ids)], env,
              ref / f'{part}.log')
 
 
@@ -513,15 +654,64 @@ def step_score(name, *parts):
         return
     args, env = RUNS[name]
     for part in parts or PARTS:
-        if part not in PARTS:
-            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)}')
+        if part not in (*PARTS, FAST):
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)} {FAST}')
         if (out / f'{part}.json').exists():
             log(f'score {name} {part}: done')
             continue
         prefix = OUT / 'ref' / part
+        if not Path(f'{prefix}.txt').exists():
+            sys.exit(f'{prefix}.txt is missing: run the record step first')
         tool('score', ['--ref', prefix, '--out', out / f'{part}.json'],
              [*args, *BATCH, '-c', context(Path(f'{prefix}.txt'))],
              env, out / f'{part}.log')
+
+
+def step_automoe(*parts):
+    """Scores automoe_kld against the recorded reference using the family's candidate model, into
+    scores/automoe/<part>.json. Defaults to the fast part. AUTOMOE_KLD_CACHE_MIB overrides --cache-mib."""
+    automoe_bin = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
+    if not automoe_bin.is_file():
+        sys.exit(f'{automoe_bin} is missing: build the automoe_kld target first')
+    AUTOMOE_DIR.mkdir(parents=True, exist_ok=True)
+    for part in parts or (FAST,):
+        if part not in (*PARTS, FAST, 'vision'):
+            sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)} {FAST} vision')
+        if part == 'vision':
+            require_vision('automoe vision')
+            if AUTOMOE_MMPROJ is None or not Path(AUTOMOE_MMPROJ).is_file():
+                sys.exit(f'vision requires an mmproj for {MODEL}')
+        prefix = OUT / 'ref' / part
+        if not Path(f'{prefix}.txt').exists():
+            sys.exit(f'{prefix}.txt is missing: run the record step first')
+        out_file = AUTOMOE_DIR / f'{part}.json'
+        if out_file.exists():
+            log(f'automoe {part}: done')
+            continue
+        cmd = [automoe_bin, '--model', AUTOMOE_MODEL, '--ref', prefix, '--out', out_file,
+               '--chunk', AUTOMOE_CHUNK]
+        if AUTOMOE_PLE is not None:
+            cmd += ['--ple', AUTOMOE_PLE]
+        if part == 'vision':
+            if AUTOMOE_MMPROJ is None or not Path(AUTOMOE_MMPROJ).is_file():
+                sys.exit(f'vision requires an mmproj for {MODEL}')
+            cmd += ['--mmproj', AUTOMOE_MMPROJ]
+        if cache := os.environ.get('AUTOMOE_KLD_CACHE_MIB'):
+            cmd += ['--cache-mib', cache]
+        log(' '.join(str(c) for c in cmd))
+        started = time.time()
+        with open(AUTOMOE_DIR / f'{part}.log', 'w') as logf:
+            run(['flock', GPU_LOCK, *cmd], stdout=logf, stderr=subprocess.STDOUT)
+        log(f'automoe {part}: {time.time() - started:.0f} s')
+
+
+def step_fast():
+    """Runs the fast stratified tier: corpus fast, the reference record, llama.cpp's baseline score and automoe's
+    score. Every finished artifact is reused."""
+    step_corpus(FAST)
+    step_record(FAST)
+    step_score(BASELINE_RUN, FAST)
+    step_automoe(FAST)
 
 
 def step_kcheck():
@@ -607,7 +797,7 @@ def step_table(*names):
         print(f'\n### {name}\n')
         print('| part ' + head.replace('\n', '\n|---'))
         depth, chat = None, None
-        for part in PARTS:
+        for part in (*PARTS, FAST):
             f = OUT / 'scores' / name / f'{part}.json'
             if not f.exists():
                 continue
@@ -644,8 +834,8 @@ def step_manifest():
 
 # ------------------------------------------------------------------------------------------------------------ main
 
-STEPS = ['build', 'corpus', 'generate', 'vision-generate', 'vision-corpus', 'kcheck', 'record', 'score', 'table',
-         'manifest']
+STEPS = ['build', 'corpus', 'generate', 'vision-generate', 'vision-corpus', 'kcheck', 'record', 'score', 'automoe',
+         'fast', 'table', 'manifest']
 
 
 def parse_model(argv):
@@ -655,15 +845,15 @@ def parse_model(argv):
         a = argv[i]
         if a == '--model':
             if i + 1 >= len(argv):
-                sys.exit('--model needs a value (qwen4 or gemma4)')
+                sys.exit('--model needs a value (qwen4, gemma4 or nemochonk)')
             model, i = argv[i + 1], i + 2
         elif a.startswith('--model='):
             model, i = a.split('=', 1)[1], i + 1
         else:
             rest.append(a)
             i += 1
-    if model not in ('qwen4', 'gemma4'):
-        sys.exit(f'unknown model {model}; models: qwen4 gemma4')
+    if model not in ('qwen4', 'gemma4', 'nemochonk'):
+        sys.exit(f'unknown model {model}; models: qwen4 gemma4 nemochonk')
     return model, rest
 
 

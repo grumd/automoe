@@ -2,6 +2,8 @@
 - AUTOMOE_TEST_DATA: generated data root; default <repo>/.temp-data (git-ignored).
 - AUTOMOE_TEST_MODEL_DIR: the Qwen4-35B-A3B-GGUF snapshot directory.
 - AUTOMOE_TEST_GEMMA4_DIR: the unsloth/gemma-4-26B-A4B-it-GGUF snapshot directory.
+- AUTOMOE_TEST_NEMOCHONK_DIR: the NemoChonk Nano GGUF directory (native text GGUF plus optional mmproj/*.gguf and
+  mtp-*.gguf companions).
 - AUTOMOE_TEST_LLAMA_CPP: a llama.cpp checkout at the pinned commit (build/ and gguf-py/ live under it).
 - AUTOMOE_TEST_VISION_IMAGES: the directory of the vision reference images (never part of the repository).
 
@@ -34,6 +36,19 @@ MODELS = {
         'kld': 'kld-gemma4',
         'offsets': 'offsets_gemma4.json',
     },
+    'nemochonk': {
+        'env': 'AUTOMOE_TEST_NEMOCHONK_DIR',
+        'what': 'the NemoChonk Nano GGUF directory',
+        # Built by llama.cpp's convert_hf_to_gguf.py from the native checkpoint: BF16/F16 dense trunk + packed MXFP4
+        # routed experts. The optional vision projector and separate MTP draft are found by their prefixes when the
+        # exact names below are not present.
+        'native': 'NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
+        'mmproj': 'mmproj-NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
+        'mtp': 'mtp-NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
+        'fixture': 'nemochonk-nano',
+        'kld': 'kld-nemochonk',
+        'offsets': 'offsets_nemochonk.json',
+    },
 }
 MODEL_NAMES = tuple(MODELS)
 
@@ -61,12 +76,42 @@ def model_dir(name='qwen4'):
     return _required(entry['env'], entry['what'])
 
 
+_FILE_KINDS = ('q4', 'bf16', 'engram', 'native', 'mmproj', 'mtp')
+
+
 def model_path(name, kind):
-    """Absolute path of model file `kind` ('q4', 'bf16', 'engram') of family `name`."""
+    """Absolute path of model file `kind` ('q4', 'bf16', 'engram', 'native', 'mmproj' or 'mtp') of family
+    `name`."""
     entry = model_entry(name)
-    if kind not in ('q4', 'bf16', 'engram') or kind not in entry:
+    if kind not in _FILE_KINDS or kind not in entry:
         raise SystemExit(f'model {name!r} has no {kind!r} file')
     return model_dir(name) / entry[kind]
+
+
+def optional_model_path(name, kind, prefix=None):
+    """The known file of `kind`, or the first file matching `prefix*.gguf` in the model directory; None when the
+    model directory is not configured or no such file exists."""
+    entry = model_entry(name)
+    if kind not in _FILE_KINDS or kind not in entry:
+        raise SystemExit(f'model {name!r} has no {kind!r} file')
+    env = entry['env']
+    if not os.environ.get(env):
+        return None
+    root = model_dir(name)
+    exact = root / entry[kind]
+    if exact.is_file():
+        return exact
+    pattern = prefix or ('mmproj' if kind == 'mmproj' else 'mtp')
+    matches = sorted(root.glob(f'{pattern}*.gguf'))
+    return matches[0] if matches else None
+
+
+def nemochonk_mmproj():
+    return optional_model_path('nemochonk', 'mmproj', 'mmproj')
+
+
+def nemochonk_mtp():
+    return optional_model_path('nemochonk', 'mtp', 'mtp')
 
 
 def gemma4_dir():

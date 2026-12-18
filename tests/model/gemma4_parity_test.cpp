@@ -263,8 +263,10 @@ TEST_CASE("gemma4 greedy generation through the engine vs llama-server") {
 // and Gemma's q8_1 activations make that a different-but-valid numerical path; the exact schedule is the gate.)
 TEST_CASE("gemma4 prefix cache resumes at the turn edge and reproduces the uncached tokens") {
     const std::optional<std::string> path = test::gemma4_model_path();
-    if (!path)
+    if (!path) {
         test::skip("AUTOMOE_TEST_GEMMA4_DIR is required");
+        return;
+    }
     const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
     Engine engine = must(Engine::create(model, gemma4_loader(),
                                         {.keep_free_vram_bytes = uint64_t(1024) << 20,

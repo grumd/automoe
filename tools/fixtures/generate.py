@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerates the llama.cpp reference fixtures of a model family. See tools/fixtures/README.md.
 
-Usage: python3 -I tools/fixtures/generate.py [--model qwen4|gemma4] [step ...]
+Usage: python3 -I tools/fixtures/generate.py [--model qwen4|gemma4|nemochonk] [step ...]
 
 Steps, in order (default: all of them): build chat tokenizer parser short code long manifest
   build      configure and build llama_dump and parse_oracle against the llama.cpp build
@@ -19,10 +19,13 @@ check.
 With --model gemma4 the steps dispatch to tools/fixtures/gemma4_model_fixtures.py and
 tools/fixtures/gemma4_text_fixtures.py (which keep working standalone); Gemma's steps are:
 build prompts tokenizer chat parser short code long greedy cases manifest.
-The qwen4 steps are unchanged.
+With --model nemochonk they dispatch to tools/fixtures/nemochonk_{model,text,vision}_fixtures.py; NemoChonk's steps
+are: build prompts tokenizer chat parser short code long greedy vision cases manifest (vision is skipped when no
+mmproj-*.gguf is configured). The qwen4 steps are unchanged.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR or AUTOMOE_TEST_GEMMA4_DIR (the model snapshot directory).
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR or AUTOMOE_TEST_NEMOCHONK_DIR (the
+model snapshot directory).
 """
 import argparse
 import concurrent.futures
@@ -299,13 +302,53 @@ def run_gemma4(steps):
                 fn(*args)
 
 
+# ---------------------------------------------------------------------------------------------------- nemochonk
+
+NEMOCHONK_STEPS = ['build', 'prompts', 'tokenizer', 'chat', 'parser', 'short', 'code', 'long', 'greedy', 'vision',
+                   'cases', 'manifest']
+
+
+def run_nemochonk(steps):
+    import nemochonk_model_fixtures as model_fx
+    import nemochonk_text_fixtures as text_fx
+    import nemochonk_vision_fixtures as vision_fx
+    for s in steps:
+        if s not in NEMOCHONK_STEPS:
+            sys.exit(f'unknown step {s} for nemochonk; steps: {" ".join(NEMOCHONK_STEPS)}')
+    has_vision = any(model_fx.MODEL.parent.glob('mmproj*.gguf'))
+    dispatch = {
+        'build': [(model_fx.step_build, ()), (text_fx.step_build, ())] + ([(vision_fx.step_build, ([],))] if has_vision else []),
+        'prompts': [(model_fx.step_prompts, ())],
+        'tokenizer': [(text_fx.step_tokenizer, ())],
+        'chat': [(text_fx.step_chat, ())],
+        'parser': [(text_fx.step_parser, ())],
+        'greedy': [(model_fx.step_greedy, ())],
+        'vision': [(vision_fx.step_fetch, ([],)), (vision_fx.step_run, ([],))],
+        'cases': [(text_fx.step_cases, ())],
+        'manifest': [(model_fx.step_manifest, ()), (text_fx.step_manifest, ())] +
+                    ([(vision_fx.step_manifest, ([],))] if has_vision else []),
+    }
+    for s in steps:
+        if s == 'vision' and not has_vision:
+            log('nemochonk: no mmproj-*.gguf in AUTOMOE_TEST_NEMOCHONK_DIR; skipping vision step')
+            continue
+        if s in model_fx.DUMPS:
+            model_fx.step_dump(s)
+        else:
+            for fn, args in dispatch[s]:
+                fn(*args)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--model', choices=('qwen4', 'gemma4'), default='qwen4', help='model family (default qwen4)')
+    ap.add_argument('--model', choices=('qwen4', 'gemma4', 'nemochonk'), default='qwen4',
+                    help='model family (default qwen4)')
     ap.add_argument('steps', nargs='*', help='steps to run (default: all)')
     args = ap.parse_args()
     if args.model == 'gemma4':
         run_gemma4(args.steps or GEMMA4_STEPS)
+    elif args.model == 'nemochonk':
+        run_nemochonk(args.steps or NEMOCHONK_STEPS)
     else:
         run_qwen4(args.steps or STEPS)
 

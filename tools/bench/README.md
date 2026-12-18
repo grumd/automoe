@@ -24,7 +24,7 @@ Common arguments (all scripts):
 | `--gpus` | how many GPUs the server uses |
 | `--out` | JSONL file the records are appended to (large result sets go in `$AUTOMOE_TEST_DATA/bench/`) |
 | `--repeat` | timed runs per measurement (default 3) |
-| `--model` | model family whose prompt offsets to use: `qwen4` (default) or `gemma4`; selects `prompts/offsets.json` or `prompts/offsets_gemma4.json` |
+| `--model` | model family whose prompt offsets to use: `qwen4` (default), `gemma4` or `nemochonk`; selects `prompts/offsets.json`, `prompts/offsets_gemma4.json` or `prompts/offsets_nemochonk.json` |
 
 Every request is a streamed chat completion at temperature 0 with `chat_template_kwargs: {"enable_thinking": false}` and `stream_options: {"include_usage": true}`; a server that sends no `usage` is an error, since the token counts come from it. Speed doesn't depend on whether the model thinks, and replies without a reasoning part are shorter to read in the records.
 
@@ -51,7 +51,7 @@ One JSON object per line and per request (plus a `turn: "total"` line per agent 
 ## Prompts
 
 - `prompts/corpus.txt`: *The Adventures of Sherlock Holmes* (Project Gutenberg #1661, SHA-256 `922e2a12ccb43a4c9544c260b2166c6ad2097aeb5957faeee113f173bb857cd0`) followed by *Pride and Prejudice* (#1342, SHA-256 `3f6bb9d6f78e0293b56acd4714dd68cb7d6d1d293402031ce9d5a216bcaf9d75`), both public domain, fetched from `https://www.gutenberg.org/cache/epub/<n>/pg<n>.txt` on 2026-12-05. The Project Gutenberg header and licence are removed, line ends are LF, the books are separated by two empty lines, and the text is cut at the first paragraph end after 266,240 tokens: 266,244 tokens, 1,109,039 bytes, SHA-256 `8decc569f22d546d2c82553615d613bced2e63a5f9ab642e7ff52354d67b5e2f`.
-- `prompts/offsets.json` (qwen4) and `prompts/offsets_gemma4.json` (gemma4): the byte offset of every 256th token boundary of the corpus in the target model's tokenizer, and the bytes-per-token ratio (4.17 for Qwen4) for cuts between them. Written by `calibrate.py --model <family>` through llama.cpp's `/tokenize`, so every server gets the same text for a given depth. Regenerate when the corpus or the target model changes (the Gemma 4 offsets are calibrated the same way with `--model gemma4`):
+- `prompts/offsets.json` (qwen4), `prompts/offsets_gemma4.json` (gemma4) and `prompts/offsets_nemochonk.json` (nemochonk): the byte offset of every 256th token boundary of the corpus in the target model's tokenizer, and the bytes-per-token ratio (4.17 for Qwen4) for cuts between them. Written by `calibrate.py --model <family>` through llama.cpp's `/tokenize`, so every server gets the same text for a given depth. Regenerate when the corpus or the target model changes (the Gemma 4 and NemoChonk offsets are calibrated the same way with `--model gemma4`/`--model nemochonk`):
 
   ```
   llama-server -m <model.gguf> -dev none -ngl 0 -fit off --no-warmup -c 4096 --port 8080 &

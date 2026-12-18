@@ -2,12 +2,13 @@
 """Records where prompts/corpus.txt can be cut into whole tokens of the target model.
 
 Usage: python3 -I tools/bench/calibrate.py --tokenizer "<model file and server build>"
-       [--model qwen4|gemma4] [--url http://127.0.0.1:8080]
+       [--model qwen4|gemma4|nemochonk] [--url http://127.0.0.1:8080]
 
 Tokenizes the corpus through a llama.cpp server's /tokenize (any llama-server with the target GGUF loaded, CPU-only
-is enough) and writes the model family's offsets file: prompts/offsets.json for qwen4 (default) and
-prompts/offsets_gemma4.json for gemma4. The file holds the byte offset of every `step`-th token boundary, the token
-count and the bytes-per-token ratio used for cuts between those boundaries.
+is enough) and writes the model family's offsets file: prompts/offsets.json for qwen4 (default),
+prompts/offsets_gemma4.json for gemma4 and prompts/offsets_nemochonk.json for nemochonk. The file holds the byte
+offset of every `step`-th token boundary, the token count and the bytes-per-token ratio used for cuts between those
+boundaries.
 """
 import argparse
 import http.client

@@ -4,14 +4,14 @@ The end-to-end quality reference: a multi-domain corpus, the `BF16` GGUF's top-K
 
 - `kld.cpp`, `CMakeLists.txt`: the `kld` program, three modes (`record`, `generate`, `score`). It links the `.so` files of the llama.cpp build at `$AUTOMOE_TEST_LLAMA_CPP/build` (commit `c59af87cb`, with `libmtmd`) and takes llama.cpp's own command line after `--`, like `tools/fixtures/llama_dump`. Never part of the main build.
 - The vision part: `vision_prompts.json` holds the 12 questions (3 open images x 4); `vision-generate` writes one `$AUTOMOE_TEST_DATA/kld/vision-prompts/vision-<image>-<kind>.json` per question (it holds the absolute image path, so it lives in the data root) and fills in the rendered prompt, its ids, the image grid/hash and the BF16 greedy answer. `ref/vision.*` is the BF16 main + BF16 mmproj reference over them.
-- `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. `--model qwen4|gemma4` selects the family (default `qwen4`; see "Gemma 4" below). Every step skips what is already done, per part or per transcript, so a stopped run resumes.
+- `kld.py`: the driver (standard library only, `python3 -I`), one step per stage. `--model qwen4|gemma4|nemochonk` selects the family (default `qwen4`; see "Gemma 4" and "NemoChonk" below). Every step skips what is already done, per part or per transcript, so a stopped run resumes.
 - `sources.json`: every downloaded source with its URL, SHA-256 and licence, and how each corpus part is cut from them.
 - `prompts/*.json`: the 40 chat requests BF16 answers for the `chat` part.
 - `manifest.sha256`: SHA-256 of the corpus and the reference files, paths relative to `$AUTOMOE_TEST_DATA`. Check with `cd $AUTOMOE_TEST_DATA && sha256sum -c <repo>/tools/kld/manifest.sha256`.
 
 ## Data
 
-All of the Qwen4 data lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`. Gemma 4 uses `$AUTOMOE_TEST_DATA/kld-gemma4/` with the same layout and `tools/kld/manifest_gemma4.sha256`.
+All of the Qwen4 data lives in `$AUTOMOE_TEST_DATA/kld/` (default `$AUTOMOE_TEST_DATA` is `.temp-data/` at the repo root); downloads in `$AUTOMOE_TEST_DATA/downloads/kld/`. Gemma 4 uses `$AUTOMOE_TEST_DATA/kld-gemma4/` with the same layout and `tools/kld/manifest_gemma4.sha256`; NemoChonk uses `$AUTOMOE_TEST_DATA/kld-nemochonk/` with `tools/kld/manifest_nemochonk.sha256`.
 
 | path | what |
 |---|---|
@@ -80,6 +80,54 @@ python3 -I tools/kld/kld.py --model gemma4 table q4-fused
 `--model` is accepted before or after the step. Fill the `GEMMA4_LLAMA_CPP` table in `tools/dev/kld_gate.py` from the
 `table q4-fused` output; `kld_gate.py` infers the family from the score JSON's `model`/`reference_model` paths or
 takes `--model gemma4`.
+
+## NemoChonk
+
+`--model nemochonk` scores the native NemoChonk Nano GGUF (BF16/F16 dense trunk with packed MXFP4 routed experts,
+converted from the native checkpoint with llama.cpp's `convert_hf_to_gguf.py`) in `$AUTOMOE_TEST_NEMOCHONK_DIR`:
+
+- The reference is the native GGUF itself, recorded unfused with K = 2048; candidate runs in `RUNS` are
+  `native-unfused`, `native-fused` and `native-fused-repeat` (there is no second quant in the fixture directory).
+- Five text parts `wiki`, `code`, `text`, `chat`, `long` are tokenized with the GGUF's Tekken v15 tokenizer; the
+  `long` part has two 131,072-token sequences (128k positions). `kld.py` adds `-ot exps=CPU` so the packed experts stay in
+  CPU RAM and uses a 2048-token batch/ubatch for the 20 GB cards.
+- The `chat` part uses `tools/kld/prompts/*.json` rendered with the embedded v15 template (`reasoning_effort` default
+  high, 16 prompts at low effort); regenerate its transcripts with this tokenizer before recording `chat`.
+- Vision KLD is Qwen4-only: `kld.cpp`'s vision reference builder expands the Qwen `<|image_pad|>` grid and M-RoPE
+  positions, whereas NemoChonk uses `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` row-break cells without M-RoPE. The
+  `vision*` and `record vision` steps exit with a clear error for `nemochonk`; its tower and prompt expansion are
+  covered by `tools/fixtures/nemochonk_vision_fixtures.py`, `nemochonk_vision_parity` and `nemochonk_server_e2e`.
+  `kcheck` is Qwen4-only.
+- `tools/dev/kld_gate.py --model nemochonk` uses `NEMOCHONK_LLAMA_CPP` filled from
+  `table native-fused`; because native-vs-native llama.cpp KLD can be near zero, an absolute 0.010 KLD floor replaces
+  the ill-conditioned ratio when llama.cpp's mean is below that floor.
+- `tests/kld/automoe_kld.cpp` has an `arch == "nemochonk"` branch and uses `--chunk 512` (2048 on larger GPUs) so
+  `chunk * 262144 * 4` logits plus the dense arena and 128k sparse KV fit on one 20 GB RTX 3080.
+
+## Fast stratified tier
+
+The full corpus is 604,707 tokens (including two 131,072-token `long` sequences); running it on the native 95B-A7B
+NemoChonk model takes hours per pass, so daily/kernel iteration uses the `fast` part instead. It is built from the
+same sources and chat prompts and has about 15k tokens: 2x2048 wiki, 2x2048 code (C++ and Python), 2x1024 text
+(math and Chinese prose), 8 chat prompts (<=512 tokens each; rendered by the model's template without BF16 answer
+generation) and 4096 long (past NemoChonk's `index_topk=2048`). Its reference is recorded with `k=512` (the
+coarsening is negligible; the files are 4x smaller), and both llama.cpp's baseline and automoe score the same
+tokens.
+
+```
+python3 -I tools/kld/kld.py --model nemochonk fast              # corpus fast + record fast + llama baseline + automoe
+python3 -I tools/dev/kld_gate.py .temp-data/kld-nemochonk/scores/automoe --parts fast --model nemochonk --record
+```
+
+`fast` runs `corpus fast`, `record fast`, `score <baseline run> fast` and `automoe fast` in order and skips
+finished outputs. The baseline run is `q4-fused` for qwen4/gemma4 and `native-fused` for nemochonk. `automoe`
+defaults to the fast part and accepts explicit parts (`wiki`, `vision`, ...); it uses a 512-token chunk for
+nemochonk and `AUTOMOE_KLD_CACHE_MIB` maps to `--cache-mib` (by default `automoe_kld` sizes the expert cache to all
+VRAM left after the dense arena, KV/state and step workspace). `tools/dev/baselines/<family>.json` stores the recorded
+llama.cpp and automoe means, p99, same-top and PPL for the fast part; `kld_gate.py --parts fast` applies the native
+absolute bounds and the automoe ratchet from that file. Full parts remain the release/nightly gate (`--model
+nemochonk` with `--parts wiki,code,...` still uses the `NEMOCHONK_LLAMA_CPP` table and prompts for a full
+`table native-fused` run).
 
 ## Format
 

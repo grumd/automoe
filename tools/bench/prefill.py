@@ -2,7 +2,7 @@
 """Cold prefill: time to first token and prefill tok/s (second measure).
 
 Usage: python3 -I tools/bench/prefill.py --server NAME --model-file FILE --server-cmd CMD --gpus N --out FILE.jsonl
-       [--url URL] [--model qwen4|gemma4] [--sizes 1024,4096,16384] [--repeat 3]
+       [--url URL] [--model qwen4|gemma4|nemochonk] [--sizes 1024,4096,16384] [--repeat 3]
 
 Every request starts with a unique line, so no prefix cache can serve any of it, and generates one token.
 Prefill tok/s is prompt tokens / TTFT, so it includes the request overhead and the first token's sampling.

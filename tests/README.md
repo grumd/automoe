@@ -8,7 +8,7 @@ automoe_test(base_unit SOURCES base/result_test.cpp base/cpu_test.cpp DEPS base 
 
 It links the listed modules and the shared doctest main, applies the project warnings and registers the executable with ctest under its labels.
 
-Helpers used by more than one module's tests live in `tests/support/` (the synthetic GGUF writer). `model_parity` and `text_parity` read the reference files from `$AUTOMOE_TEST_MODEL_DIR` (the `Qwen4-35B-A3B-GGUF` snapshot directory); the Gemma 4 tests read the GGUF from `$AUTOMOE_TEST_GEMMA4_DIR` and fixtures and goldens from `$AUTOMOE_TEST_DATA` (default `.temp-data/` at the repo root). `text_parity` also reads the Gemma 4 tokenizer and chat goldens (`tools/fixtures/README.md`).
+Helpers used by more than one module's tests live in `tests/support/` (the synthetic GGUF writer). `model_parity` and `text_parity` read the reference files from `$AUTOMOE_TEST_MODEL_DIR` (the `Qwen4-35B-A3B-GGUF` snapshot directory); the Gemma 4 tests read the GGUF from `$AUTOMOE_TEST_GEMMA4_DIR` and fixtures and goldens from `$AUTOMOE_TEST_DATA` (default `.temp-data/` at the repo root); the NemoChonk tests read the native GGUF (and optional `mmproj-*.gguf`/`mtp-*.gguf` companions) from `$AUTOMOE_TEST_NEMOCHONK_DIR` and fixtures from `$AUTOMOE_TEST_DATA/fixtures/nemochonk-nano`. `text_parity` also reads the Gemma 4 and NemoChonk tokenizer and chat goldens (`tools/fixtures/README.md`).
 
 The inputs come from the environment (see `.env.example`). A test whose required variable is unset prints `[SKIP]` and CTest reports it as skipped; a variable that is set but does not point at the named files fails. `AUTOMOE_TEST_LLAMA_CPP` is only needed to build the oracle tests (otherwise they clone the pinned llama.cpp) and by the tools.
 

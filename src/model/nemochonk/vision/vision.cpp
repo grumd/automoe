@@ -254,7 +254,8 @@ Model::Model(Model&&) noexcept = default;
 Model& Model::operator=(Model&&) noexcept = default;
 Model::~Model() = default;
 
-Result<const float*> Model::encode(const am::vision::Preprocessed& image, cudaStream_t stream, const TpComm* tp) {
+Result<const float*> Model::encode(const am::vision::Preprocessed& image, cudaStream_t stream, const TpComm* tp,
+                                  EncodeCapture* capture) {
     const Config& c = impl_->config;
     const Work& w = impl_->work;
     const int tp_rank = impl_->tp_rank;
@@ -335,6 +336,8 @@ Result<const float*> Model::encode(const am::vision::Preprocessed& image, cudaSt
         if (tp_size > 1)
             tp->all_reduce_f32(tp_rank, w.norm, n_patch * hidden, stream);
         kernels::add_inplace(w.x, w.norm, n_patch * hidden, stream);
+        if (capture != nullptr && capture->layer_out != nullptr && capture->layer_out[il] != nullptr)
+            gpu::copy_async(capture->layer_out[il], w.x, size_t(n_patch * hidden) * sizeof(float), stream);
     }
 
     kernels::rms_norm(w.x, f32_of(impl_->weights.pre_mm_norm), w.norm, n_patch, hidden, 1, c.eps, stream);

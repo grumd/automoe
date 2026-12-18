@@ -25,7 +25,7 @@
 #   --run NAME              score directory name; default derived from the model file name
 #   --parts CSV             wiki,code,text,chat,long (default all); "all" means all five
 #   --llama-extra "..."     extra llama.cpp arguments, split on whitespace; repeatable
-#   --automoe-cache-mib N   automoe VRAM expert cache (--cache-mib); default is automoe's cache floor
+#   --automoe-cache-mib N   automoe VRAM expert cache (--cache-mib); default is all free VRAM after the model
 #   --skip-llama            reuse llama.cpp part JSONs; fail if one is missing
 #   --skip-automoe          reuse automoe part JSONs; fail if one is missing
 #   --out-root DIR          score root (default $AUTOMOE_TEST_DATA/kld/scores)

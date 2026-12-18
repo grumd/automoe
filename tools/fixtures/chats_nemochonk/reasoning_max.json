@@ -1,0 +1,13 @@
+{
+  "reasoning_effort": "max",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You reason carefully."
+    },
+    {
+      "role": "user",
+      "content": "Prove that the sum of two even numbers is even."
+    }
+  ]
+}
