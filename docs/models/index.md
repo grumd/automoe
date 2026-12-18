@@ -6,3 +6,4 @@ Internal tracking for agents and contributors. The user-facing `README.md` curre
 
 - [Qwen4-35B-A3B](qwen4.md) — architecture `qwen4exp`; supported.
 - [Gemma 4 26B-A4B](gemma4.md) — architecture `gemma4`; internal/experimental, not advertised in `README.md` yet.
+- [NemoChonk Nano 95B-A7B](nemochonk.md) — architecture `nemochonk`; internal/experimental, not advertised in `README.md` yet (text, vision, native MXFP4, MTP and TP=2; full release KLD/golden/benchmarks unrecorded).

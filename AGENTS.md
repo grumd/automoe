@@ -5,7 +5,7 @@
 ## Core Principles
 
 - **Correctness and speed are the hard constraints.** Never regress inference parity, KLD (`<= 1.02x` llama.cpp per part), or `tools/bench/` throughput.
-- **Clean boundaries over premature shortcuts.** Keep model-specific logic (Qwen4, GDN, QSA, PLE, HC, MTP, DFlash, vision) inside `src/model/` and `src/kernels/arch/`. `engine`, `runtime`, `gguf`, `text`, and `server` must stay model-agnostic behind clean interfaces.
+- **Clean boundaries over premature shortcuts.** Keep model-specific logic (Qwen4, Gemma 4, NemoChonk GDP/DSA/wide-residual/Pixtral, GDN, QSA, PLE, HC, MTP, DFlash, vision) inside `src/model/` and `src/kernels/arch/`. `engine`, `runtime`, `gguf`, `text`, and `server` must stay model-agnostic behind clean interfaces.
 - **Cohesive files.** Split files when they mix distinct responsibilities (target ~300-600 LOC per translation unit, not 2,000+ LOC god files).
 - **No hardware constants in `src/`.** Measure or query hardware properties at startup/runtime (PCIe, GPU count/P2P, VRAM, cores/SMT, CPU ISA, RAM bandwidth). CPU kernels dispatch on ISA at runtime.
 - **One implementation per concern.** Delete replaced paths; no legacy fallbacks or compat shims.

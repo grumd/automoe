@@ -42,10 +42,12 @@ ARCH_PATTERNS = {
     "mtp": re.compile(r"\bmtp[a-z0-9_]*\b|\bnextn\b", re.IGNORECASE),
     "dflash": re.compile(r"\bdflash[a-z0-9_]*\b", re.IGNORECASE),
     "vision": re.compile(r"\b(?:vision|mmproj|image_embed|qwen3vl)[a-z0-9_]*\b", re.IGNORECASE),
+    "nemochonk": re.compile(r"\b(?:nemochonk|pixtral|gdp_[a-z0-9_]+|dsa_[a-z0-9_]+|"
+                            r"wide_residual)[a-z0-9_]*\b", re.IGNORECASE),
 }
 
 QUANT_ENUM_RE = re.compile(
-    r"\b(?:Q4_K|Q5_K|Q6_K|Q8_0|Q5_1|Q2_K|Q3_K|IQ4_NL|IQ4_XS|IQ3_S|IQ3_XXS|IQ2_S|IQ2_XS|IQ2_XXS|IQ1_S|IQ1_M|BF16|F16)\b"
+    r"\b(?:Q4_K|Q5_K|Q6_K|Q8_0|Q5_1|Q2_K|Q3_K|IQ4_NL|IQ4_XS|IQ3_S|IQ3_XXS|IQ2_S|IQ2_XS|IQ2_XXS|IQ1_S|IQ1_M|BF16|F16|MXFP4)\b"
 )
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
 
