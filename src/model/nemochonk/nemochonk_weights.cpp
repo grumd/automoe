@@ -36,11 +36,11 @@ Status bind_gdp(WeightBinder& b, NemochonkGdpWeights& g, const NemochonkConfig& 
     if (g.conv1d.tensor->type != QuantType::F32)
         return make_error("tensor '{}' has type {}, expected F32 for GDP conv1d", g.conv1d.tensor->name,
                           quant_info(g.conv1d.tensor->type)->name);
-    AM_CHECK(b.dense(g.alpha, name("ssm_alpha.weight"), WeightRole::Matrix, {c.n_embd, c.ssm_n_k_head}));
+    AM_CHECK(b.dense(g.alpha, name("ssm_alpha.weight"), WeightRole::Matrix, {c.n_embd, c.ssm_n_v_head}));
     AM_CHECK(b.dense(g.beta, name("ssm_beta.weight"), WeightRole::Matrix,
-                     {c.n_embd, int64_t(c.ssm_n_k_head) * c.gdp_householder}));
-    AM_CHECK(b.dense(g.a, name("ssm_a.weight"), WeightRole::F32, {c.ssm_n_k_head}));
-    AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), WeightRole::F32, {c.ssm_n_k_head}));
+                     {c.n_embd, int64_t(c.ssm_n_v_head) * c.gdp_householder}));
+    AM_CHECK(b.dense(g.a, name("ssm_a.weight"), WeightRole::F32, {c.ssm_n_v_head}));
+    AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), WeightRole::F32, {c.ssm_n_v_head}));
     AM_CHECK(b.dense(g.norm, name("ssm_norm.weight"), WeightRole::F32, {c.ssm_inner}));
     return {};
 }

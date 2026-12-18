@@ -62,6 +62,7 @@ automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model_qwen4 LAB
 automoe_test(nemochonk_vision_unit SOURCES model/nemochonk_vision_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_unit SOURCES model/nemochonk_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
+automoe_test(nemochonk_gpu SOURCES model/nemochonk_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
 automoe_test(vision_image_test SOURCES model/vision_image_test.cpp DEPS model LABELS unit)
 automoe_test(gemma4_unit SOURCES model/gemma4_unit_test.cpp DEPS model_gemma4 LABELS unit)
 automoe_test(gemma4_layer_parity SOURCES model/gemma4_layer_parity_test.cpp DEPS model_gemma4 LABELS gpu parity)
@@ -79,6 +80,7 @@ automoe_test(layer_parity SOURCES model/layer_parity_test.cpp DEPS model_qwen4 t
 automoe_test(engine_unit SOURCES engine/kv_pages_test.cpp engine/kv_tier_policy_test.cpp engine/prefix_cache_test.cpp
   engine/spec_test.cpp DEPS engine LABELS unit)
 automoe_test(engine_test SOURCES engine/engine_test.cpp DEPS engine model_qwen4 LABELS gpu)
+automoe_test(nemochonk_engine SOURCES engine/nemochonk_engine_test.cpp DEPS engine model_nemochonk LABELS gpu)
 automoe_test(engine_tp_multigpu SOURCES engine/engine_tp_test.cpp DEPS engine model_qwen4 LABELS gpu multigpu)
 set_tests_properties(engine_tp_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(engine_parity SOURCES engine/engine_parity_test.cpp DEPS engine model_qwen4 text LABELS gpu parity)

@@ -51,7 +51,8 @@ automoe_module(model_gemma4 SOURCES
     model/gemma4/gemma4_layer.cpp model/gemma4/gemma4_loader.cpp model/gemma4/gemma4_weights.cpp
   DEPS base gguf gpu kernels runtime model)
 automoe_module(model_nemochonk SOURCES
-    model/nemochonk/nemochonk.cpp model/nemochonk/nemochonk_config.cpp
+    model/nemochonk/nemochonk.cpp model/nemochonk/nemochonk_buffers.cpp
+    model/nemochonk/nemochonk_config.cpp model/nemochonk/nemochonk_layer.cpp
     model/nemochonk/nemochonk_load.cpp model/nemochonk/nemochonk_loader.cpp
     model/nemochonk/nemochonk_weights.cpp
     model/nemochonk/vision/vision.cpp model/nemochonk/vision/vision_config.cpp

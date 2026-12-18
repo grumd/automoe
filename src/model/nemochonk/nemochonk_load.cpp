@@ -76,6 +76,27 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
         arena.upload(i, dense[i]->tensor->data, stream.get());
         dense[i]->data = arena.at(i);
     }
+    std::vector<float> diag;
+    if (c.n_layer > 0) {
+        const size_t width = size_t(c.n_stream);
+        diag.resize(size_t(c.n_layer) * 2 * width);
+        for (int il = 0; il < c.n_layer; ++il) {
+            const NemochonkLayerWeights& lw = impl->weights.layers[size_t(il)];
+            const auto* attn = lw.hc_attn_mix.tensor != nullptr
+                                   ? reinterpret_cast<const float*>(lw.hc_attn_mix.tensor->data)
+                                   : nullptr;
+            const auto* ffn =
+                lw.hc_ffn_mix.tensor != nullptr ? reinterpret_cast<const float*>(lw.hc_ffn_mix.tensor->data) : nullptr;
+            float* dst = diag.data() + size_t(il) * 2 * width;
+            for (size_t s = 0; s < width; ++s) {
+                dst[s] = attn != nullptr ? attn[s * width + s] : 0.0f;
+                dst[width + s] = ffn != nullptr ? ffn[s * width + s] : 0.0f;
+            }
+        }
+        AM_TRY(gpu::DeviceBuffer buf, gpu::DeviceBuffer::create(device, diag.size() * sizeof(float)));
+        gpu::copy_async(buf.data(), diag.data(), diag.size() * sizeof(float), stream.get());
+        impl->hc_diag.emplace(std::move(buf));
+    }
     stream.sync();
     impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();

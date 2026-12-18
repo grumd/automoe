@@ -1,0 +1,189 @@
+// Engine integration on a tiny forward-valid NemoChonk model: greedy output, concurrent sequences, n-gram
+// speculation, Q8_0 KV, KV RAM offload and prefix-cache reuse.
+#include "../gpu/gpu_test.h"
+#include "../model/tiny_nemochonk.h"
+#include "engine/engine.h"
+#include "gpu/device.h"
+#include "kernels/kernels.h"
+#include "model/nemochonk/nemochonk_loader.h"
+
+#include <chrono>
+#include <doctest.h>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+using am::test::must;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Output {
+    std::vector<int32_t> tokens;
+    am::Finish finish;
+};
+
+Output collect(am::Channel& ch, std::chrono::seconds limit = 120s) {
+    Output out;
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        am::Channel::Events ev = ch.read(100ms);
+        out.tokens.insert(out.tokens.end(), ev.tokens.begin(), ev.tokens.end());
+        if (ev.finish) {
+            out.finish = *ev.finish;
+            return out;
+        }
+        if (std::chrono::steady_clock::now() > deadline)
+            FAIL("no finish event within the time limit");
+    }
+}
+
+struct Running {
+    am::Engine engine;
+    std::thread thread;
+    explicit Running(am::Engine e) : engine(std::move(e)), thread([this] { engine.run(); }) {}
+    ~Running() {
+        engine.stop();
+        thread.join();
+    }
+    std::shared_ptr<am::Channel> submit(am::Request r) { return engine.submit(std::move(r)); }
+};
+
+struct Fixture {
+    am::test::TempDir dir;
+    std::string path;
+    std::optional<am::GgufModel> model;
+    explicit Fixture(bool with_mtp = false) {
+        am::gpu::set_device(0);
+        must(am::kernels::init());
+        path = am::test::write_forward_tiny_nemochonk(dir, with_mtp, true, /*all_f32=*/true);
+        model.emplace(must(am::GgufModel::open(std::vector<std::string>{path})));
+    }
+    am::Engine create(am::EngineOptions o) {
+        o.probe_min_h2d_s = 0.0;
+        return must(am::Engine::create(*model, am::nemochonk_loader(), o));
+    }
+};
+
+am::Request greedy(std::vector<int32_t> prompt, int max_tokens) {
+    return {.prompt = std::move(prompt),
+            .sampling = {},
+            .max_tokens = max_tokens,
+            .images = {},
+            .image_spans = {},
+            .stop_tokens = {}};
+}
+
+std::vector<int32_t> prompt_of(int n, int salt = 0) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i)
+        p.push_back(int32_t((i * 5 + salt * 7 + 1) % 32));
+    return p;
+}
+
+std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
+    o.probe_min_h2d_s = 0.0;
+    Running r(must(am::Engine::create(model, am::nemochonk_loader(), o)));
+    const Output out = collect(*r.submit(std::move(req)));
+    REQUIRE(out.finish.reason == am::FinishReason::Length);
+    return out.tokens;
+}
+
+} // namespace
+
+TEST_CASE("NemoChonk engine: greedy output matches across chunk sizes and graph modes") {
+    Fixture fx;
+    const std::vector<int32_t> prompt = prompt_of(10);
+    const std::vector<int32_t> base = run_once(
+        *fx.model, {.max_seqs = 1, .max_context = 256, .max_chunk = 4, .decode_graphs = false}, greedy(prompt, 5));
+    const std::vector<int32_t> graph = run_once(
+        *fx.model, {.max_seqs = 1, .max_context = 256, .max_chunk = 4, .decode_graphs = true}, greedy(prompt, 5));
+    const std::vector<int32_t> big_chunk = run_once(
+        *fx.model, {.max_seqs = 1, .max_context = 256, .max_chunk = 16, .decode_graphs = false}, greedy(prompt, 5));
+    CHECK(base.size() == 5);
+    CHECK(graph == base);
+    CHECK(big_chunk == base);
+}
+
+TEST_CASE("NemoChonk engine: concurrent sequences and n-gram speculation") {
+    Fixture fx;
+    const std::vector<int32_t> pa = prompt_of(9, 1);
+    const std::vector<int32_t> pb = prompt_of(7, 3);
+    const am::EngineOptions opts{.max_seqs = 2, .max_context = 256, .max_chunk = 8, .decode_graphs = true};
+    const std::vector<int32_t> base_a = run_once(*fx.model, opts, greedy(pa, 4));
+    const std::vector<int32_t> base_b = run_once(*fx.model, opts, greedy(pb, 4));
+    {
+        am::EngineOptions o = opts;
+        o.probe_min_h2d_s = 0.0;
+        Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
+        auto ca = r.submit(greedy(pa, 4));
+        auto cb = r.submit(greedy(pb, 4));
+        const Output oa = collect(*ca);
+        const Output ob = collect(*cb);
+        CHECK(oa.tokens == base_a);
+        CHECK(ob.tokens == base_b);
+    }
+    {
+        am::EngineOptions o = opts;
+        o.probe_min_h2d_s = 0.0;
+        const am::DraftConfig d{.kind = "ngram", .n_max = 3, .p_min = 0.0f};
+        o.drafts = {d};
+        Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
+        std::vector<int32_t> repeated;
+        for (int i = 0; i < 4; ++i)
+            for (int t : {1, 2, 3, 4})
+                repeated.push_back(t);
+        am::EngineOptions plain_opts = opts;
+        plain_opts.probe_min_h2d_s = 0.0;
+        const std::vector<int32_t> plain = run_once(*fx.model, plain_opts, greedy(repeated, 6));
+        const Output out = collect(*r.submit(greedy(repeated, 6)));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.tokens == plain);
+    }
+}
+
+TEST_CASE("NemoChonk engine: Q8_0 KV, prefix cache and KV RAM offload") {
+    Fixture fx;
+    const std::vector<int32_t> prompt = prompt_of(100, 5);
+    const std::vector<int32_t> base = run_once(
+        *fx.model, {.max_seqs = 1, .max_context = 256, .max_chunk = 8, .decode_graphs = false}, greedy(prompt, 4));
+
+    // Second identical request reuses the prefix cache and produces the same tokens.
+    {
+        am::EngineOptions o{.max_seqs = 1, .max_context = 256, .max_chunk = 8, .decode_graphs = true};
+        o.probe_min_h2d_s = 0.0;
+        Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
+        const Output first = collect(*r.submit(greedy(prompt, 4)));
+        const Output second = collect(*r.submit(greedy(prompt, 4)));
+        CHECK(first.tokens == base);
+        CHECK(second.tokens == base);
+        CHECK(second.finish.cached_tokens == 64);
+    }
+
+    // KV RAM offload with both F16 and Q8_0 KV, and graphs enabled (warm-up captures the tier path). Each mode
+    // must produce the same greedy tokens as its VRAM-resident baseline.
+    const std::vector<int32_t> q8_base = run_once(*fx.model,
+                                                  {.max_seqs = 2,
+                                                   .max_context = 256,
+                                                   .max_chunk = 8,
+                                                   .decode_graphs = false,
+                                                   .kv_ram_offload = am::KvRamOffload::Off,
+                                                   .kv_type = am::KvType::Q8_0},
+                                                  greedy(prompt, 4));
+    for (am::KvType kv_type : {am::KvType::F16, am::KvType::Q8_0}) {
+        CAPTURE(int(kv_type));
+        am::EngineOptions o{.max_seqs = 2,
+                            .max_context = 256,
+                            .max_chunk = 8,
+                            .decode_graphs = true,
+                            .kv_ram_offload = am::KvRamOffload::On,
+                            .kv_type = kv_type};
+        o.probe_min_h2d_s = 0.0;
+        Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
+        const Output out = collect(*r.submit(greedy(prompt, 4)));
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        CHECK(out.tokens == (kv_type == am::KvType::F16 ? base : q8_base));
+        CHECK(r.engine.elastic_snapshot().mapped_kv_bytes > 0);
+    }
+}

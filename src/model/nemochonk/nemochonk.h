@@ -17,7 +17,7 @@ namespace am {
 // NemoChonk (Mistral 5 Nano): 40-block hybrid wide-residual transformer with GDP linear-attention and sparse-MQA
 // blocks, latent shortcut MoE, clamped squared-ReLU FFNs, a sparse indexer, optional inline/companion MTP and a
 // Pixtral vision projector. This class owns the family's config, dense weights (one arena), routed expert
-// descriptors and optional vision encoder; step execution is added in the following phase.
+// descriptors, optional vision encoder and the single-GPU step buffers/forward pass.
 class Nemochonk : public Model {
 public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on `device`
@@ -43,7 +43,10 @@ public:
                                            const TpComm* tp = nullptr) override;
     float* logits_ptr() const override;
 
-    // Step buffer & elastic prefill lifecycle (implemented with the forward pass).
+    const float* residual_ptr() const; // device streams [T, n_stream, n_embd] from the last eager step
+    const float* h_nextn_ptr() const;  // device final normed readout [T, n_embd] before the LM head
+
+    // Step buffer & elastic prefill lifecycle.
     Status reserve(const StepLimits& limits) override;
     Status reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode_limits,
                            const StepLimits& max_prefill_limits) override;
@@ -63,6 +66,22 @@ public:
     Result<const float*> enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
                                  const char* dump_dir = nullptr) override;
     void fence_staging(cudaStream_t stream) override;
+
+    // Runs the MTP block (blk.<n_layer>) on `plan`'s tokens and trunk/prev-draft hidden `h_dev` [T, n_embd].
+    // Writes the MTP block's normalized output [T, n_embd] to `h_out_dev` when non-null. When `need_logits` is
+    // true, projects the shared LM head and returns device logits [n_out, n_vocab]; otherwise returns nullptr.
+    Result<const float*> mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
+                                     cudaStream_t stream, bool need_logits = true, float* h_out_dev = nullptr);
+
+    // Runs a single trunk layer `layer` in isolation, updating device streams `residual_dev`
+    // [n_tokens, n_stream, n_embd] in place to the layer's output (`l_out`). Optional router outputs receive
+    // [n_tokens, n_expert_used] on device.
+    Status forward_layer_for_test(int layer, const StepPlan& plan, const ModelRuntime& rt, float* residual_dev,
+                                  cudaStream_t stream, int32_t* router_ids_out = nullptr,
+                                  float* router_weights_out = nullptr, const char* dump_dir = nullptr);
+    // Runs the final HC readout, output norm and LM head on device streams `residual_dev`
+    // [n_tokens, n_stream, n_embd], returning device logits [n_out, n_vocab].
+    Result<const float*> forward_head_for_test(const StepPlan& plan, const float* residual_dev, cudaStream_t stream);
 
 private:
     struct Impl;

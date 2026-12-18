@@ -1,0 +1,331 @@
+#include "base/log.h"
+#include "gguf/quant.h"
+#include "kernels/activations.h"
+#include "kernels/arch/dsa.h"
+#include "kernels/arch/gdp.h"
+#include "kernels/arch/vision.h"
+#include "kernels/arch/wide_residual.h"
+#include "kernels/kernels.h"
+#include "kernels/norm.h"
+#include "kernels/router.h"
+#include "model/nemochonk/nemochonk_internal.h"
+
+#include <algorithm>
+#include <array>
+#include <format>
+
+namespace am {
+
+using namespace nemochonk_detail;
+
+namespace {
+
+int32_t* router_ids_dst(const StepBuffers& b, int32_t* router_ids_out) {
+    return router_ids_out != nullptr ? router_ids_out : b.topk_ids;
+}
+
+float* router_weights_dst(const StepBuffers& b, float* router_weights_out) {
+    return router_weights_out != nullptr ? router_weights_out : b.topk_weights;
+}
+
+} // namespace
+
+Status Nemochonk::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
+                              ActivationDumper* dumper) const {
+    const NemochonkConfig& c = config;
+    const DenseWeight& e = weights.global.token_embd;
+    kernels::get_rows(e.tensor->type, e.data, row_bytes(*quant_info(e.tensor->type), c.n_embd), c.n_embd, meta.d_tokens,
+                      meta.T, b.x, stream);
+    if (!scratch.image_copies.empty()) {
+        for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
+            if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)
+                return make_error("Nemochonk::forward: image copy rows [{}, {}) -> [{}, {}) outside the step",
+                                  copy.src_row, copy.src_row + copy.n_rows, copy.dst_row, copy.dst_row + copy.n_rows);
+            gpu::copy_async(b.x + copy.dst_row * c.n_embd, copy.embeddings + copy.src_row * c.n_embd,
+                            size_t(copy.n_rows) * size_t(c.n_embd) * sizeof(float), stream);
+        }
+    }
+    if (dumper != nullptr)
+        dumper->write_f32("inp_embed", b.x, {c.n_embd, meta.T, 1, 1}, stream);
+    kernels::wide_residual_init(b.x, b.residual, c.n_embd, c.n_stream, meta.T, stream);
+    return {};
+}
+
+Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers& b, const ModelRuntime& rt,
+                                const StepMeta& meta, int gdp_idx, int il, cudaStream_t stream,
+                                ActivationDumper* dumper) const {
+    const NemochonkConfig& c = config;
+    const int64_t T = meta.T;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const int64_t q_width = c.gdp_q_dim();
+    const int64_t k_width = c.gdp_k_dim();
+    const int64_t v_width = c.gdp_v_dim();
+    const int64_t conv_dim = c.gdp_conv_dim();
+    const auto dump = [&](const char* name, const float* ptr, std::array<int64_t, 4> ne) {
+        if (dumper != nullptr)
+            dumper->write_f32(std::format("{}-{}", name, il), ptr, ne, stream);
+    };
+
+    // Pack [Q | K(householder-major) | V(householder-major)] per token through one projection scratch buffer.
+    kernels::matmul(gw.q.view(), b.xn, b.gdp_tmp, T, ws, stream);
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv, size_t(conv_dim) * sizeof(float), b.gdp_tmp, size_t(q_width) * sizeof(float),
+                                size_t(q_width) * sizeof(float), size_t(T), stream));
+    kernels::matmul(gw.k.view(), b.xn, b.gdp_tmp, T, ws, stream);
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width, size_t(conv_dim) * sizeof(float), b.gdp_tmp,
+                                size_t(k_width) * sizeof(float), size_t(k_width) * sizeof(float), size_t(T), stream));
+    kernels::matmul(gw.v.view(), b.xn, b.gdp_tmp, T, ws, stream);
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width + k_width, size_t(conv_dim) * sizeof(float), b.gdp_tmp,
+                                size_t(v_width) * sizeof(float), size_t(v_width) * sizeof(float), size_t(T), stream));
+    dump("gdp_qkv", b.gdp_qkv, {conv_dim, T, 1, 1});
+    // The projection scratch is free after packing; the gate projection reuses it.
+    kernels::matmul(gw.gate.view(), b.xn, b.gdp_tmp, T, ws, stream);
+    kernels::matmul(gw.alpha.view(), b.xn, b.gdp_alpha, T, ws, stream);
+    kernels::matmul(gw.beta.view(), b.xn, b.gdp_beta_logit, T, ws, stream);
+    kernels::gdp_gates(b.gdp_alpha, b.gdp_beta_logit, gw.a.f32(), gw.dt_bias.f32(), b.gdp_g, b.gdp_beta, T,
+                       c.ssm_n_v_head, c.gdp_householder, c.gdp_decay_clamp, c.gdp_decay_min, stream);
+
+    float* conv_state = rt.states->region_base(NemochonkConfig::kRegionGdpConv, gdp_idx);
+    const int64_t conv_stride = rt.states->region_slot_stride(NemochonkConfig::kRegionGdpConv);
+    float* conv_snap = meta.snapshot_slot < 0 ? nullptr : conv_state + meta.snapshot_slot * conv_stride;
+    float* stash_conv = rt.verify_scratch != nullptr
+                            ? rt.verify_scratch->region_base(NemochonkConfig::kRegionGdpConv, gdp_idx)
+                            : nullptr;
+    const int64_t stash_stride = rt.verify_scratch != nullptr ? rt.verify_scratch->entry_stride() : 0;
+    const int64_t stash_w = rt.verify_scratch != nullptr ? rt.verify_scratch->max_width() : 0;
+    kernels::gdp_conv_silu(b.gdp_qkv, conv_dim, gw.conv1d.f32(), conv_state, conv_stride, meta.d_slot_ids, b.gdp_conv,
+                           stash_conv, stash_stride, stash_w, meta.snapshot_tokens, conv_snap, 0, meta.n_seqs,
+                           meta.n_seq_tokens, conv_dim, stream);
+    dump("gdp_conv", b.gdp_conv, {conv_dim, T, 1, 1});
+
+    const float* q = b.gdp_conv;
+    const float* k = b.gdp_conv + q_width;
+    const float* v = b.gdp_conv + q_width + k_width;
+    float* state = rt.states->region_base(NemochonkConfig::kRegionGdpState, gdp_idx);
+    const int64_t state_stride = rt.states->region_slot_stride(NemochonkConfig::kRegionGdpState);
+    const int64_t value_dim = c.gdp_value_dim();
+    if (rt.verify_scratch != nullptr) {
+        float* stash_state = rt.verify_scratch->region_base(NemochonkConfig::kRegionGdpState, gdp_idx);
+        kernels::gdp_recurrent(q, conv_dim, k, conv_dim, v, conv_dim, b.gdp_g, b.gdp_beta, state, state_stride,
+                               meta.d_slot_ids, b.gdp_rec, stash_state, stash_stride, stash_w, meta.n_seqs,
+                               meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, value_dim,
+                               c.gdp_householder, stream);
+    } else {
+        float* state_snap = meta.snapshot_slot < 0 ? nullptr : state + meta.snapshot_slot * state_stride;
+        kernels::gdp_prefill_recurrent(q, conv_dim, k, conv_dim, v, conv_dim, b.gdp_g, b.gdp_beta, state, state_stride,
+                                       meta.d_slot_ids, b.gdp_rec, meta.snapshot_tokens, state_snap, 0, meta.n_seqs,
+                                       meta.n_seq_tokens, c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, value_dim,
+                                       c.gdp_householder, stream);
+    }
+
+    // out * silu(gate), then per-head RMS norm over value_dim with ssm_norm (head-major [n_v_heads, value_dim]).
+    kernels::glu(kernels::GluAct::Silu, b.gdp_tmp, b.gdp_rec, b.gdp_rec, T, c.ssm_inner, stream);
+    dump("gdp_gated", b.gdp_rec, {c.ssm_inner, T, 1, 1});
+    kernels::rms_norm(b.gdp_rec, gw.norm.f32(), b.gdp_rec, T * c.ssm_n_v_head, value_dim, c.ssm_n_v_head, c.rms_eps,
+                      stream);
+    dump("gdp_normed", b.gdp_rec, {c.ssm_inner, T, 1, 1});
+    kernels::matmul(gw.out.view(), b.gdp_rec, b.blk_out, T, ws, stream);
+    dump("gdp_out", b.blk_out, {c.n_embd, T, 1, 1});
+    return {};
+}
+
+Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepBuffers& b, const ModelRuntime& rt,
+                                const StepMeta& meta, int sparse_idx, int il, bool reset_tier_cache,
+                                cudaStream_t stream, ActivationDumper* dumper) const {
+    const NemochonkConfig& c = config;
+    const int64_t T = meta.T;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const auto dump = [&](const char* name, const float* ptr, std::array<int64_t, 4> ne) {
+        if (dumper != nullptr)
+            dumper->write_f32(std::format("{}-{}", name, il), ptr, ne, stream);
+    };
+    KvPool& kv = rt.kv[0];
+    const int64_t page_tokens = kv.geometry().page_tokens;
+    const KvType kv_type = kv.geometry().kv_type;
+    const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
+    const int64_t n_sel_max = c.index_top_k;
+
+    kernels::matmul(qw.q.view(), b.xn, b.mqa_q, T, ws, stream);
+    kernels::matmul(qw.k.view(), b.xn, b.mqa_k, T, ws, stream);
+    kernels::matmul(qw.v.view(), b.xn, b.mqa_v, T, ws, stream);
+    kernels::layer_norm(b.xn, qw.index_q_norm.f32(), qw.index_q_norm_bias.f32(), b.idx_q_in, T, c.n_embd,
+                        c.index_norm_eps, stream);
+    kernels::matmul(qw.index_q.view(), b.idx_q_in, b.idx_q, T, ws, stream);
+    kernels::matmul(qw.index_k.view(), b.xn, b.idx_k_raw, T, ws, stream);
+    kernels::matmul(qw.index_proj.view(), b.xn, b.idx_weights, T, ws, stream);
+
+    const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
+    const bool tier_stage_prefill =
+        kv.is_tiered() && T > kKvTierStageMinTokens && active_pages <= kv.tier_stage_capacity_pages(1);
+    const int32_t* tier_b2s = (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(sparse_idx) : nullptr;
+    void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(sparse_idx) : nullptr;
+    void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(sparse_idx) : nullptr;
+    kernels::dsa_append_kv(b.mqa_k, b.mqa_v, b.idx_k_raw, qw.index_k_norm.f32(), qw.index_k_norm_bias.f32(),
+                           c.index_norm_eps, meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
+                           kv.k_base(sparse_idx), kv.k_page_stride_bytes(), kv.v_base(sparse_idx),
+                           kv.v_page_stride_bytes(), kv.side_raw_base(sparse_idx), kv.side_raw_page_stride(), T,
+                           page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim, stream, tier_b2s, tier_k, tier_v,
+                           kv.geometry().block_tokens, kv_type);
+    kernels::dsa_indexer_select(b.idx_q, b.idx_weights, kv.side_raw_base(sparse_idx), kv.side_raw_page_stride(),
+                                meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.sel_pos,
+                                b.sel_cnt, T, meta.max_context, page_tokens, c.index_n_head, c.index_head_dim,
+                                c.index_top_k, ws, stream);
+
+    if (kv.is_tiered()) {
+        if (tier_stage_prefill) {
+            if (reset_tier_cache)
+                kv.tier_reset_cache(stream);
+            kv.tier_stage_layer(sparse_idx, active_pages, stream, 0, 1);
+            kernels::dsa_attend_sparse(b.mqa_q, kv.tier_stage_k(0, 1), kv.tier_stage_page_stride_bytes(),
+                                       kv.tier_stage_v(0, 1), kv.tier_stage_page_stride_bytes(), b.sel_pos, b.sel_cnt,
+                                       seq_ids_arg, meta.d_page_table, meta.page_table_stride, b.mqa_attn, T, n_sel_max,
+                                       page_tokens, c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream, kv_type);
+        } else {
+            const int64_t block_tokens = kv.geometry().block_tokens;
+            const int64_t cache_tokens = int64_t(kv.tier_cache_blocks()) * block_tokens;
+            const int64_t blocks_per_tok = std::max<int64_t>(1, (n_sel_max + block_tokens - 1) / block_tokens);
+            const int64_t step_cap = std::max<int64_t>(
+                1, std::min<int64_t>(kKvTierCachedStepMaxTokens, int64_t(kv.tier_cache_blocks()) / blocks_per_tok));
+            for (int64_t t0 = 0; t0 < T; t0 += step_cap) {
+                const int64_t nt = std::min(step_cap, T - t0);
+                const int32_t* sub_seq = seq_ids_arg != nullptr ? seq_ids_arg + t0 : nullptr;
+                int32_t* sub_sel = b.sel_pos + t0 * n_sel_max;
+                kv.tier_resolve(sparse_idx, sub_sel, sub_seq, meta.d_page_table, meta.page_table_stride, sub_sel, nt,
+                                n_sel_max, stream);
+                kernels::dsa_attend_sparse(
+                    b.mqa_q + t0 * c.mqa_q_dim(), kv.tier_k_vram(sparse_idx), 0, kv.tier_v_vram(sparse_idx), 0, sub_sel,
+                    b.sel_cnt + t0, nullptr, kv.tier_zero_page(), 1, b.mqa_attn + t0 * c.mqa_q_dim(), nt, n_sel_max,
+                    int(cache_tokens), c.n_head, c.n_head_kv, c.head_dim, 0.0f, ws, stream, kv_type);
+            }
+        }
+    } else {
+        kernels::dsa_attend_sparse(b.mqa_q, kv.k_base(sparse_idx), kv.k_page_stride_bytes(), kv.v_base(sparse_idx),
+                                   kv.v_page_stride_bytes(), b.sel_pos, b.sel_cnt, seq_ids_arg, meta.d_page_table,
+                                   meta.page_table_stride, b.mqa_attn, T, n_sel_max, page_tokens, c.n_head, c.n_head_kv,
+                                   c.head_dim, 0.0f, ws, stream, kv_type);
+    }
+    kernels::matmul(qw.out.view(), b.mqa_attn, b.blk_out, T, ws, stream);
+    dump("attn_output", b.blk_out, {c.n_embd, T, 1, 1});
+    return {};
+}
+
+Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const StepBuffers& b, int64_t T,
+                                const float* ffn_input, const float* routed_input, const ModelRuntime& rt,
+                                cudaStream_t stream, ActivationDumper* dumper, int32_t* router_ids_out,
+                                float* router_weights_out) const {
+    const NemochonkConfig& c = config;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    if (rt.moe == nullptr)
+        return make_error("Nemochonk::forward: MoE layer {} needs an MoeExecutor", layer);
+    const auto dump_f32 = [&](const char* name, const float* ptr, std::array<int64_t, 4> ne) {
+        if (dumper != nullptr)
+            dumper->write_f32(std::format("{}-{}", name, layer), ptr, ne, stream);
+    };
+    const auto dump_i32 = [&](const char* name, const int32_t* ptr, std::array<int64_t, 4> ne) {
+        if (dumper != nullptr)
+            dumper->write_i32(std::format("{}-{}", name, layer), ptr, ne, stream);
+    };
+
+    // Router and latent shortcut both read the shortcut normed input; the shared expert reads the FFN input.
+    kernels::matmul(mw.router.view(), routed_input, b.router_logits, T, ws, stream);
+    kernels::matmul(mw.latent_down.view(), routed_input, b.moe_latent_in, T, ws, stream);
+    kernels::matmul(mw.shared_up.view(), ffn_input, b.ffn_tmp, T, ws, stream);
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.expert_ffn, stream);
+    // The routed shortcut is dead now; reuse its buffer for the shared-expert output.
+    kernels::matmul(mw.shared_down.view(), b.ffn_tmp, b.shortcut, T, ws, stream);
+
+    int32_t* ids = router_ids_dst(b, router_ids_out);
+    float* probs = router_weights_dst(b, router_weights_out);
+    kernels::router_sigmoid_topk(b.router_logits, mw.probs_bias.f32(), ids, probs, T, c.n_expert, c.n_expert_used, 0,
+                                 c.router_bias_space, c.expert_scale, stream);
+    dump_f32("ffn_moe_logits", b.router_logits, {c.n_expert, T, 1, 1});
+    dump_i32("ffn_moe_topk", ids, {c.n_expert_used, T, 1, 1});
+
+    rt.moe->run(layer, b.moe_latent_in, ids, probs, T, b.moe_latent_out, stream);
+    kernels::rms_norm(b.moe_latent_out, mw.routed_norm.f32(), b.moe_latent_out, T, c.moe_latent, 1, c.rms_eps, stream);
+    kernels::matmul(mw.latent_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
+    return {};
+}
+
+Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int sparse_idx, bool reset_tier_cache,
+                                  const ModelRuntime& rt, const StepMeta& meta, cudaStream_t stream,
+                                  ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) const {
+    const NemochonkConfig& c = config;
+    const NemochonkLayerConfig& lc = c.layers[size_t(il)];
+    const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
+    const int64_t T = meta.T;
+    const int64_t E = c.n_embd;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const auto dump = [&](const char* name, const float* ptr, std::array<int64_t, 4> ne) {
+        if (dumper != nullptr)
+            dumper->write_f32(std::format("{}-{}", name, il), ptr, ne, stream);
+    };
+
+    kernels::wide_residual_read_norm(b.residual, lw.hc_attn_read.f32(), lw.attn_norm.f32(), c.rms_eps, b.xn, E,
+                                     c.n_stream, T, stream);
+    dump("attn_norm", b.xn, {E, T, 1, 1});
+    // The MoE shortcut reads the pre-attention streams, before the attention update is written.
+    if (lc.ffn == NemochonkFfnKind::Moe)
+        kernels::wide_residual_read_norm(b.residual, lw.hc_moe_read.f32(), lw.moe.pre_exp_norm.f32(), c.rms_eps,
+                                         b.shortcut, E, c.n_stream, T, stream);
+
+    if (lc.mixer == NemochonkMixerKind::Gdp)
+        AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, dumper));
+    else
+        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, il, reset_tier_cache, stream, dumper));
+    kernels::wide_residual_write(b.residual, b.blk_out, nullptr, lw.hc_attn_write.f32(), hc_retention(il, true), E,
+                                 c.n_stream, T, stream);
+
+    if (lc.ffn != NemochonkFfnKind::None) {
+        kernels::wide_residual_read_norm(b.residual, lw.hc_ffn_read.f32(), lw.ffn_norm.f32(), c.rms_eps, b.xn, E,
+                                         c.n_stream, T, stream);
+        if (lc.ffn == NemochonkFfnKind::Dense) {
+            kernels::matmul(lw.dense_ffn.up.view(), b.xn, b.ffn_tmp, T, ws, stream);
+            kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.dense_ffn, stream);
+            kernels::matmul(lw.dense_ffn.down.view(), b.ffn_tmp, b.blk_out, T, ws, stream);
+            kernels::wide_residual_write(b.residual, b.blk_out, nullptr, lw.hc_ffn_write.f32(), hc_retention(il, false),
+                                         E, c.n_stream, T, stream);
+        } else {
+            AM_CHECK(
+                run_moe(lw.moe, il, b, T, b.xn, b.shortcut, rt, stream, dumper, router_ids_out, router_weights_out));
+            kernels::wide_residual_write(b.residual, b.shortcut, b.blk_out, lw.hc_ffn_write.f32(),
+                                         hc_retention(il, false), E, c.n_stream, T, stream);
+        }
+    }
+    dump("l_out", b.residual, {E, c.n_stream, T, 1});
+    return {};
+}
+
+const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
+                                       ActivationDumper* dumper) {
+    const NemochonkConfig& c = config;
+    const NemochonkWeights& w = weights;
+    const int64_t E = c.n_embd;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    const DenseWeight& out = w.global.output;
+    const int64_t T = meta.T;
+    kernels::wide_residual_read_norm(b.residual, w.global.hc_head_read.f32(), w.global.output_norm.f32(), c.rms_eps,
+                                     b.x, E, c.n_stream, T, stream);
+    if (dumper != nullptr)
+        dumper->write_f32("result_norm", b.x, {E, T, 1, 1}, stream);
+    const float* lm_in = b.x;
+    int64_t n_out = T;
+    if (!meta.all_logits) {
+        n_out = meta.n_seqs;
+        if (meta.n_seqs == 1) {
+            lm_in = b.x + (T - 1) * E;
+        } else {
+            for (int64_t s = 0; s < meta.n_seqs; ++s) {
+                const int64_t last_t = (s + 1) * meta.n_seq_tokens - 1;
+                gpu::copy_async(b.lm_in + s * E, b.x + last_t * E, size_t(E) * sizeof(float), stream);
+            }
+            lm_in = b.lm_in;
+        }
+    }
+    kernels::matmul(out.view(), lm_in, b.logits, n_out, ws, stream);
+    if (dumper != nullptr)
+        dumper->write_f32("result_output", b.logits, {c.n_vocab, n_out, 1, 1}, stream);
+    last_h_nextn_dev = b.x;
+    return b.logits;
+}
+
+} // namespace am

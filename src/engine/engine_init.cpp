@@ -456,6 +456,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     // more than two GPUs above. An explicit --debug CPU share forces creation so the A/B switches stay
     // meaningful on a fully resident config.
     const bool cpu_has_moe = has_moe && !vram_resident_experts && m.r0().store && m.r0().store->layer_end() > 0;
+    // Conservative cache-bound sizing for the CPU offload pool; the advertised context itself follows plan.max_context.
     const int cpu_target_context = o.max_context > 0 ? est_max_context : std::min(est_max_context, 262144);
     uint64_t cpu_max_store_bytes = 0;
     for (const Rank& rk : m.ranks)
