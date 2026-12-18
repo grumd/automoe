@@ -28,6 +28,17 @@ float* router_weights_dst(const StepBuffers& b, float* router_weights_out) {
     return router_weights_out != nullptr ? router_weights_out : b.topk_weights;
 }
 
+// Sums a replicated tensor's partials in place on each rank (no-op single GPU).
+Status reduce_full(const ModelRuntime& rt, int tp_rank, int tp_size, float* x, int64_t n_elems,
+                   cudaStream_t stream) {
+    if (tp_size <= 1 || n_elems <= 0)
+        return {};
+    if (rt.tp == nullptr)
+        return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
+    rt.tp->all_reduce_f32(tp_rank, x, n_elems, stream);
+    return {};
+}
+
 } // namespace
 
 Status Nemochonk::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
@@ -124,6 +135,7 @@ Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers
                       stream);
     dump("gdp_normed", b.gdp_rec, {c.ssm_inner, T, 1, 1});
     kernels::matmul(gw.out.view(), b.gdp_rec, b.blk_out, T, ws, stream);
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.blk_out, T * c.n_embd, stream));
     dump("gdp_out", b.blk_out, {c.n_embd, T, 1, 1});
     return {};
 }
@@ -204,6 +216,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
                                    c.head_dim, 0.0f, ws, stream, kv_type);
     }
     kernels::matmul(qw.out.view(), b.mqa_attn, b.blk_out, T, ws, stream);
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.blk_out, T * c.n_embd, stream));
     dump("attn_output", b.blk_out, {c.n_embd, T, 1, 1});
     return {};
 }
@@ -241,8 +254,12 @@ Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const 
     dump_i32("ffn_moe_topk", ids, {c.n_expert_used, T, 1, 1});
 
     rt.moe->run(layer, b.moe_latent_in, ids, probs, T, b.moe_latent_out, stream);
+    // Routed experts and the shared expert are column-sharded, so their outputs are partial sums; reduce the
+    // narrower latent routed output before the replicated fc2_latent, then the shared output in n_embd.
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.moe_latent_out, T * c.moe_latent, stream));
     kernels::rms_norm(b.moe_latent_out, mw.routed_norm.f32(), b.moe_latent_out, T, c.moe_latent, 1, c.rms_eps, stream);
     kernels::matmul(mw.latent_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.shortcut, T * c.n_embd, stream));
     return {};
 }
 
@@ -282,6 +299,7 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
             kernels::matmul(lw.dense_ffn.up.view(), b.xn, b.ffn_tmp, T, ws, stream);
             kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.dense_ffn, stream);
             kernels::matmul(lw.dense_ffn.down.view(), b.ffn_tmp, b.blk_out, T, ws, stream);
+            AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.blk_out, T * c.n_embd, stream));
             kernels::wide_residual_write(b.residual, b.blk_out, nullptr, lw.hc_ffn_write.f32(), hc_retention(il, false),
                                          E, c.n_stream, T, stream);
         } else {
@@ -295,13 +313,24 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
     return {};
 }
 
-const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
-                                       ActivationDumper* dumper) {
+const float* Nemochonk::Impl::lm_head(const StepBuffers& b, const float* lm_in, int64_t n_out,
+                                     const ModelRuntime* rt, cudaStream_t stream) const {
+    const DenseWeight& out = weights.global.output;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    if (tp_size == 1) {
+        kernels::matmul(out.view(), lm_in, b.logits, n_out, ws, stream);
+        return b.logits;
+    }
+    kernels::matmul(out.view(), lm_in, b.local_logits, n_out, ws, stream);
+    rt->tp->gather_logits_f32(tp_rank, b.local_logits, n_out, local_vocab, vocab_offset, config.n_vocab, stream);
+    return tp_rank == 0 ? b.logits : b.local_logits;
+}
+
+const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& meta, const ModelRuntime* rt,
+                                       cudaStream_t stream, ActivationDumper* dumper) {
     const NemochonkConfig& c = config;
     const NemochonkWeights& w = weights;
     const int64_t E = c.n_embd;
-    const kernels::Workspace ws{b.ws, b.ws_bytes};
-    const DenseWeight& out = w.global.output;
     const int64_t T = meta.T;
     kernels::wide_residual_read_norm(b.residual, w.global.hc_head_read.f32(), w.global.output_norm.f32(), c.rms_eps,
                                      b.x, E, c.n_stream, T, stream);
@@ -321,11 +350,11 @@ const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& met
             lm_in = b.lm_in;
         }
     }
-    kernels::matmul(out.view(), lm_in, b.logits, n_out, ws, stream);
-    if (dumper != nullptr)
-        dumper->write_f32("result_output", b.logits, {c.n_vocab, n_out, 1, 1}, stream);
+    const float* logits = lm_head(b, lm_in, n_out, rt, stream);
+    if (dumper != nullptr && (tp_size == 1 || tp_rank == 0))
+        dumper->write_f32("result_output", logits, {c.n_vocab, n_out, 1, 1}, stream);
     last_h_nextn_dev = b.x;
-    return b.logits;
+    return logits;
 }
 
 } // namespace am

@@ -60,7 +60,8 @@ size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stri
 
 Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, const StepLimits& L, int64_t max_pages,
                                                       size_t ws_bytes, std::byte* dev, std::byte* host, StepBuffers& b,
-                                                      bool reuse_fixed_logits) {
+                                                      bool reuse_fixed_logits, int tp_rank, int tp_size,
+                                                      int64_t local_vocab) {
     bool overflow = false;
     const auto mul = [&](size_t a, size_t d) {
         size_t r = 0;
@@ -156,7 +157,11 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
     b.ws = cv.take_bytes(ws_bytes);
     b.ws_bytes = ws_bytes;
     b.lm_in = cv.take<float>(mul(size_t(L.max_logit_rows), E));
-    b.logits = reuse_fixed_logits ? nullptr : cv.take<float>(mul(size_t(L.max_logit_rows), size_t(c.n_vocab)));
+    b.logits = (!reuse_fixed_logits && (tp_size == 1 || tp_rank == 0))
+                   ? cv.take<float>(mul(size_t(L.max_logit_rows), size_t(c.n_vocab)))
+                   : nullptr;
+    b.local_logits =
+        (tp_size > 1) ? cv.take<float>(mul(size_t(L.max_logit_rows), size_t(local_vocab))) : nullptr;
     int32_t *tok = nullptr, *cells = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
     b.meta_bytes = layout_meta(nullptr, L.max_tokens, L.max_seqs, max_pages, &tok, &cells, &seq, &slot, &pt);
     if (b.meta_bytes == SIZE_MAX)
@@ -217,7 +222,8 @@ size_t Nemochonk::step_bytes(const StepLimits& limits) const {
         return SIZE_MAX;
     StepBuffers b;
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
-    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b, false);
+    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b, false,
+                                     impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
     return sizes ? sizes.value().first : SIZE_MAX;
 }
 
@@ -228,8 +234,8 @@ size_t Nemochonk::prefill_chunks_for(const StepLimits& limits, size_t chunk_byte
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
     const bool reuse_fixed_logits =
         impl_->scratch.limits.max_tokens == 0 || limits.max_logit_rows <= impl_->scratch.limits.max_logit_rows;
-    auto sizes =
-        layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b, reuse_fixed_logits);
+    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b,
+                                     reuse_fixed_logits, impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
     if (!sizes)
         return SIZE_MAX;
     const size_t bytes = sizes.value().first;
@@ -310,12 +316,14 @@ Status Nemochonk::reserve(const StepLimits& limits) {
     const int64_t max_pages = max_pages_of(limits);
     const size_t ws = compute_step_ws(m.config, m.weights, limits);
     StepBuffers b;
-    AM_TRY(const auto sizes, layout_step_buffers(m.config, limits, max_pages, ws, nullptr, nullptr, b, false));
+    AM_TRY(const auto sizes, layout_step_buffers(m.config, limits, max_pages, ws, nullptr, nullptr, b, false,
+                                                 m.tp_rank, m.tp_size, m.local_vocab));
     clear_reservation(s);
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(sizes.second));
     AM_CHECK(layout_step_buffers(m.config, limits, max_pages, ws, static_cast<std::byte*>(dev.data()),
-                                 static_cast<std::byte*>(host.host()), b, false));
+                                 static_cast<std::byte*>(host.host()), b, false, m.tp_rank, m.tp_size,
+                                 m.local_vocab));
     if (!s.host_staging_done) {
         AM_TRY(gpu::Event ev, gpu::Event::create(m.device, /*timing=*/false));
         s.host_staging_done.emplace(std::move(ev));
@@ -344,14 +352,16 @@ Status Nemochonk::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     const size_t dec_ws = compute_step_ws(m.config, m.weights, decode_limits);
     StepBuffers dec_b;
     AM_TRY(const auto dec_sizes,
-           layout_step_buffers(m.config, decode_limits, max_pages, dec_ws, nullptr, nullptr, dec_b, false));
+           layout_step_buffers(m.config, decode_limits, max_pages, dec_ws, nullptr, nullptr, dec_b, false, m.tp_rank,
+                               m.tp_size, m.local_vocab));
     size_t prefill_va_bytes = 0;
     if (max_prefill_limits.max_tokens > decode_limits.max_tokens) {
         StepBuffers pf_b;
         const bool reuse_logits = max_prefill_limits.max_logit_rows <= decode_limits.max_logit_rows;
         AM_TRY(const auto pf_sizes, layout_step_buffers(m.config, max_prefill_limits, max_pages,
                                                         compute_step_ws(m.config, m.weights, max_prefill_limits),
-                                                        nullptr, nullptr, pf_b, reuse_logits));
+                                                        nullptr, nullptr, pf_b, reuse_logits, m.tp_rank, m.tp_size,
+                                                        m.local_vocab));
         prefill_va_bytes = pf_sizes.first;
     }
     int32_t *tok = nullptr, *cells = nullptr, *seq = nullptr, *slot = nullptr, *pt = nullptr;
@@ -365,7 +375,8 @@ Status Nemochonk::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, dec_sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(host_bytes));
     AM_CHECK(layout_step_buffers(m.config, decode_limits, max_pages, dec_ws, static_cast<std::byte*>(dev.data()),
-                                 static_cast<std::byte*>(host.host()), dec_b, false));
+                                 static_cast<std::byte*>(host.host()), dec_b, false, m.tp_rank, m.tp_size,
+                                 m.local_vocab));
     if (prefill_va_bytes > 0) {
         AM_TRY(gpu::VirtualBuffer vb, gpu::VirtualBuffer::reserve(pool, prefill_va_bytes, {m.device}));
         s.prefill_device.emplace(std::move(vb));
@@ -408,10 +419,11 @@ Status Nemochonk::resize_prefill(int max_tokens, bool split) {
     const bool reuse_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
     StepBuffers b;
-    AM_TRY(const auto sizes, layout_step_buffers(m.config, cur, s.max_pages, ws, nullptr, nullptr, b, reuse_logits));
+    AM_TRY(const auto sizes, layout_step_buffers(m.config, cur, s.max_pages, ws, nullptr, nullptr, b, reuse_logits,
+                                                 m.tp_rank, m.tp_size, m.local_vocab));
     AM_CHECK(s.prefill_device->resize(sizes.first));
     AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, ws, static_cast<std::byte*>(s.prefill_device->data()),
-                                 nullptr, b, reuse_logits));
+                                 nullptr, b, reuse_logits, m.tp_rank, m.tp_size, m.local_vocab));
     if (reuse_logits)
         b.logits = s.b.logits;
     b.meta_host = s.b.meta_host;

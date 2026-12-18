@@ -521,4 +521,29 @@ TEST_CASE("the synthetic tiny Pixtral tower runs TP=2 and matches single-GPU") {
     const double rms = rel_rms(got0, Vec(ref.begin(), ref.end()));
     std::printf("[nemochonk vision tiny] TP=2 vs TP=1 rel-RMS %.3e\n", rms);
     CHECK(rms <= 2e-3);
+
+    // encode_image_copy (the engine's path) serializes the per-rank pinned staging and copies the TP result;
+    // both ranks must drive its all-reduces concurrently.
+    auto dst0 = must(am::gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto dst1 = must(am::gpu::DeviceBuffer::create(1, n * sizeof(float)));
+    std::vector<float> cp0(n), cp1(n);
+    std::thread copy_worker([&] {
+        am::gpu::set_device(1);
+        auto res = r1.encode_image_copy(img, static_cast<float*>(dst1.data()), s1.get(), &comm);
+        if (!res) {
+            rank1_status = res.error();
+            return;
+        }
+        am::gpu::copy_async(cp1.data(), dst1.data(), n * sizeof(float), s1);
+        s1.sync();
+    });
+    am::gpu::set_device(0);
+    const float* cp = must(r0.encode_image_copy(img, static_cast<float*>(dst0.data()), s0.get(), &comm));
+    REQUIRE(cp == dst0.data());
+    am::gpu::copy_async(cp0.data(), dst0.data(), n * sizeof(float), s0);
+    s0.sync();
+    copy_worker.join();
+    REQUIRE(rank1_status.ok());
+    CHECK(std::memcmp(cp0.data(), cp1.data(), n * sizeof(float)) == 0);
+    CHECK(rel_rms(cp0, Vec(ref.begin(), ref.end())) <= 2e-3);
 }

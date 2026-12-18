@@ -82,6 +82,13 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
     return p;
 }
 
+bool have_two_p2p_gpus() {
+    auto devs = am::gpu::list_devices();
+    if (!devs || devs.value().size() < 2)
+        return false;
+    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+}
+
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
     o.probe_min_h2d_s = 0.0;
     Running r(must(am::Engine::create(model, am::nemochonk_loader(), o)));
@@ -186,4 +193,41 @@ TEST_CASE("NemoChonk engine: Q8_0 KV, prefix cache and KV RAM offload") {
         CHECK(out.tokens == (kv_type == am::KvType::F16 ? base : q8_base));
         CHECK(r.engine.elastic_snapshot().mapped_kv_bytes > 0);
     }
+}
+
+TEST_CASE("NemoChonk engine: TP=2 greedy output and prefix cache match 1-GPU") {
+    if (!have_two_p2p_gpus())
+        return;
+    Fixture fx;
+    const std::vector<int32_t> prompt = prompt_of(100, 7);
+    const am::EngineOptions base{.max_seqs = 2,
+                                 .max_context = 256,
+                                 .max_chunk = 8,
+                                 .decode_graphs = true,
+                                 .autotune = false,
+                                 .probe_min_h2d_s = 0.0,
+                                 .prefix_cache = true};
+    am::EngineOptions tp = base;
+    tp.devices = {0, 1};
+    const std::vector<int32_t> single = run_once(*fx.model, base, greedy(prompt, 6));
+    const std::vector<int32_t> two_gpu = run_once(*fx.model, tp, greedy(prompt, 6));
+    CHECK(two_gpu == single);
+
+    // A second shared-prefix request reuses the TP prefix cache and matches the 1-GPU continuation.
+    am::Engine eng1 = must(am::Engine::create(*fx.model, am::nemochonk_loader(), base));
+    am::Engine eng2 = must(am::Engine::create(*fx.model, am::nemochonk_loader(), tp));
+    std::thread t1([&] { eng1.run(); });
+    std::thread t2([&] { eng2.run(); });
+    const Output a = collect(*eng1.submit(greedy(prompt, 4)));
+    const Output b = collect(*eng2.submit(greedy(prompt, 4)));
+    const Output a2 = collect(*eng1.submit(greedy(prompt, 4)));
+    const Output b2 = collect(*eng2.submit(greedy(prompt, 4)));
+    eng1.stop();
+    eng2.stop();
+    t1.join();
+    t2.join();
+    CHECK(a.tokens == b.tokens);
+    CHECK(a2.tokens == b2.tokens);
+    CHECK(b2.finish.cached_tokens == a2.finish.cached_tokens);
+    CHECK(b2.finish.cached_tokens > 0);
 }

@@ -68,7 +68,8 @@ struct StepBuffers {
     void* ws = nullptr;
     size_t ws_bytes = 0;
     float* lm_in = nullptr;  // [max_logit_rows, n_embd]
-    float* logits = nullptr; // [max_logit_rows, n_vocab]
+    float* logits = nullptr; // [max_logit_rows, n_vocab] (rank 0 or tp_size == 1)
+    float* local_logits = nullptr; // sharded [max_logit_rows, local_vocab] (tp_size > 1 only)
 
     std::byte* meta_dev = nullptr;
     size_t meta_bytes = 0;
@@ -124,7 +125,8 @@ size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stri
                    int32_t** seq_ids, int32_t** slot_ids, int32_t** page_table);
 Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, const StepLimits& L, int64_t max_pages,
                                                       size_t ws_bytes, std::byte* dev, std::byte* host, StepBuffers& b,
-                                                      bool reuse_fixed_logits);
+                                                      bool reuse_fixed_logits, int tp_rank = 0, int tp_size = 1,
+                                                      int64_t local_vocab = 0);
 Status check_limits(const StepLimits& L);
 
 inline int64_t max_pages_of(const StepLimits& L) {
@@ -137,6 +139,8 @@ struct Nemochonk::Impl {
     int device = 0;
     int tp_rank = 0;
     int tp_size = 1;
+    int64_t local_vocab = 0;
+    int64_t vocab_offset = 0;
     ModelSpec spec;
     NemochonkConfig config;
     NemochonkWeights weights;
@@ -172,8 +176,10 @@ struct Nemochonk::Impl {
     Status run_moe(const NemochonkMoeWeights& mw, int layer, const nemochonk_detail::StepBuffers& b, int64_t T,
                    const float* ffn_input, const float* routed_input, const ModelRuntime& rt, cudaStream_t stream,
                    ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) const;
+    const float* lm_head(const nemochonk_detail::StepBuffers& b, const float* lm_in, int64_t n_out,
+                         const ModelRuntime* rt, cudaStream_t stream) const;
     const float* run_head(const nemochonk_detail::StepBuffers& b, const nemochonk_detail::StepMeta& meta,
-                          cudaStream_t stream, ActivationDumper* dumper);
+                          const ModelRuntime* rt, cudaStream_t stream, ActivationDumper* dumper);
 };
 
 } // namespace am

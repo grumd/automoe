@@ -63,6 +63,8 @@ automoe_test(nemochonk_vision_unit SOURCES model/nemochonk_vision_unit_test.cpp 
 automoe_test(nemochonk_unit SOURCES model/nemochonk_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
 automoe_test(nemochonk_gpu SOURCES model/nemochonk_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
+automoe_test(nemochonk_tp SOURCES model/nemochonk_tp_test.cpp DEPS model_nemochonk LABELS gpu multigpu)
+set_tests_properties(nemochonk_tp PROPERTIES TIMEOUT 300)
 automoe_test(vision_image_test SOURCES model/vision_image_test.cpp DEPS model LABELS unit)
 automoe_test(gemma4_unit SOURCES model/gemma4_unit_test.cpp DEPS model_gemma4 LABELS unit)
 automoe_test(gemma4_layer_parity SOURCES model/gemma4_layer_parity_test.cpp DEPS model_gemma4 LABELS gpu parity)

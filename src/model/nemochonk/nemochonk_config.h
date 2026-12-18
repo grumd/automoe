@@ -111,4 +111,8 @@ bool has_target_layout(const GgufModel& model);
 // checks of the draft tensors belong to the loader before upload.
 Status validate_nemochonk_mtp_config(const NemochonkConfig& target, const NemochonkConfig& draft);
 
+// Checks that the model's shardable dimensions split evenly across `tp_size` ranks (1 or 2). Quant block
+// alignment of the sliced rows is checked from the bound tensor types in Nemochonk::load.
+Status validate_nemochonk_tp_config(const NemochonkConfig& c, int tp_size);
+
 } // namespace am

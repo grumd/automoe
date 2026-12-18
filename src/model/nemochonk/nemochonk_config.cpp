@@ -366,4 +366,29 @@ Status validate_nemochonk_mtp_config(const NemochonkConfig& target, const Nemoch
     return {};
 }
 
+Status validate_nemochonk_tp_config(const NemochonkConfig& c, int tp_size) {
+    if (tp_size == 1)
+        return {};
+    if (tp_size < 1 || tp_size > 2)
+        return make_error("nemochonk: tensor parallelism supports tp_size 1 or 2, got {}", tp_size);
+    const auto divisible = [&](const char* what, int64_t value) -> Status {
+        if (value % tp_size != 0)
+            return make_error("nemochonk: tensor parallelism (tp_size {}) requires {} {} to be divisible by {}",
+                              tp_size, what, value, tp_size);
+        return {};
+    };
+    AM_CHECK(divisible("attention.head_count", c.n_head));
+    AM_CHECK(divisible("ssm.group_count", c.ssm_n_k_head));
+    AM_CHECK(divisible("ssm.time_step_rank", c.ssm_n_v_head));
+    AM_CHECK(divisible("ssm.inner_size", c.ssm_inner));
+    if (c.dense_ffn > 0)
+        AM_CHECK(divisible("feed_forward_length", c.dense_ffn));
+    if (c.expert_ffn > 0)
+        AM_CHECK(divisible("expert_feed_forward_length", c.expert_ffn));
+    if (c.n_vocab < tp_size)
+        return make_error("nemochonk: tensor parallelism (tp_size {}) needs at least {} tokens of vocabulary, got {}",
+                          tp_size, tp_size, c.n_vocab);
+    return {};
+}
+
 } // namespace am

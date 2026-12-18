@@ -60,8 +60,13 @@ public:
     std::string_view arch() const override { return "nemochonk"; }
 
     Result<LoadedModel> load(const GgufModel& gguf, const LoadRequest& req) const override {
+        const int tp_size = int(req.devices.size());
         if (req.devices.empty() || req.devices.size() > 2)
             return make_error("nemochonk: expected 1 or 2 GPUs, got {}", req.devices.size());
+        for (int r = 0; r < tp_size; ++r)
+            for (int s = 0; s < r; ++s)
+                if (req.devices[size_t(r)] == req.devices[size_t(s)])
+                    return make_error("nemochonk: duplicate device ordinal {} in --gpus", req.devices[size_t(r)]);
 
         const DraftConfig* want_mtp = nullptr;
         for (const DraftConfig& d : req.drafts) {
@@ -80,6 +85,7 @@ public:
         // All family/config/draft checks happen before any weight is uploaded.
         NemochonkConfig tc;
         AM_TRY(tc, NemochonkConfig::from_gguf(gguf));
+        AM_CHECK(validate_nemochonk_tp_config(tc, tp_size));
         if (tc.has_mtp && !has_target_layout(gguf))
             return make_error("nemochonk: {} is an MTP-only draft GGUF; load it with --draft-model alongside a text "
                               "target model",
@@ -100,20 +106,26 @@ public:
             (void)probe_dense;
         }
 
-        const int tp_size = int(req.devices.size());
-        if (tp_size != 1)
-            return make_error("nemochonk: tensor parallelism (--gpus {}) is not supported yet", tp_size);
         const GgufModel* mtp_draft = want_mtp != nullptr && want_mtp->model != nullptr ? want_mtp->model : nullptr;
-        AM_TRY(Nemochonk m, Nemochonk::load(gguf, req.devices[0], 0, 1, /*load_mtp=*/want_mtp != nullptr,
-                                            req.page_tokens, req.kv_type, mtp_draft));
+        std::vector<std::unique_ptr<Nemochonk>> ranks;
+        ranks.reserve(size_t(tp_size));
+        for (int r = 0; r < tp_size; ++r) {
+            AM_TRY(Nemochonk m, Nemochonk::load(gguf, req.devices[size_t(r)], r, tp_size, /*load_mtp=*/want_mtp != nullptr,
+                                                req.page_tokens, req.kv_type, mtp_draft));
+            ranks.push_back(std::make_unique<Nemochonk>(std::move(m)));
+        }
         LoadedModel out;
-        out.ranks.push_back(std::make_unique<Nemochonk>(std::move(m)));
         if (want_mtp != nullptr) {
-            std::vector<nemochonk::MtpDraft::Rank> views{
-                {.model = static_cast<Nemochonk*>(out.ranks[0].get()), .device = req.devices[0]}};
+            std::vector<nemochonk::MtpDraft::Rank> views;
+            views.reserve(size_t(tp_size));
+            for (int r = 0; r < tp_size; ++r)
+                views.push_back({.model = ranks[size_t(r)].get(), .device = req.devices[size_t(r)]});
             AM_TRY(std::unique_ptr<nemochonk::MtpDraft> d, nemochonk::MtpDraft::create(std::move(views), *want_mtp));
             out.drafters.push_back(std::move(d));
         }
+        out.ranks.reserve(ranks.size());
+        for (std::unique_ptr<Nemochonk>& m : ranks)
+            out.ranks.push_back(std::move(m));
         return out;
     }
 };

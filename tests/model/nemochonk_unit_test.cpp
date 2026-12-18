@@ -1022,19 +1022,22 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("blk.4.nextn.shared_head_norm.weight") != std::string::npos);
     }
-    SUBCASE("a valid inline mtp request passes validation and reaches TP rejection before GPU work") {
+    SUBCASE("an inline mtp request with non-divisible TP dimensions fails before GPU work") {
         TempDir dir;
         TinyNemochonk tiny;
         tiny.mtp_meta = true;
         tiny.write_mtp = true;
+        tiny.n_head = 3; // TP=2 needs an even head count
         GgufModel m = open_model(tiny, dir);
         const int devs[2] = {0, 1};
         const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f};
         auto r = loader.load(m, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
+        CHECK(r.error().message.find("attention.head_count") != std::string::npos);
+        CHECK(r.error().message.find("3") != std::string::npos);
     }
-    SUBCASE("a valid separate mtp draft request passes validation and reaches TP rejection before GPU work") {
+    SUBCASE("duplicate pair-rank devices are rejected before GPU work") {
         TempDir dir;
         GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
         TinyNemochonk draft;
@@ -1044,11 +1047,11 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         draft.write_output_norm = false;
         draft.write_hc_head_read = false;
         GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[2] = {0, 1};
+        const int devs[2] = {0, 0};
         const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
         auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
+        CHECK(r.error().message.find("duplicate device") != std::string::npos);
     }
     SUBCASE("a broken target missing output_norm is not called an MTP-only draft") {
         TempDir dir;
@@ -1108,12 +1111,58 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("1 or 2") != std::string::npos);
     }
-    SUBCASE("TP=2 is rejected before uploading in this phase") {
+    SUBCASE("TP=2 with non-divisible shard dimensions is rejected before uploading") {
         TempDir dir;
-        GgufModel m = open_model(TinyNemochonk{}, dir);
+        TinyNemochonk tiny;
+        tiny.n_head = 3; // odd head count: TP=2 cannot split the Q heads evenly
+        GgufModel m = open_model(tiny, dir);
         const int devs[2] = {0, 1};
         auto r = loader.load(m, {.devices = devs, .drafts = {}});
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
+        CHECK(r.error().message.find("attention.head_count") != std::string::npos);
+        CHECK(r.error().message.find("3") != std::string::npos);
+    }
+}
+
+TEST_CASE("NemoChonk TP config validation rejects non-divisible sharded dimensions") {
+    const NemochonkConfig base = parse(TinyNemochonk{});
+    CHECK(validate_nemochonk_tp_config(base, 1).ok());
+    CHECK(validate_nemochonk_tp_config(base, 2).ok());
+    CHECK_FALSE(validate_nemochonk_tp_config(base, 3).ok());
+
+    auto check_bad = [&](NemochonkConfig c, std::string_view needle) {
+        const auto r = validate_nemochonk_tp_config(c, 2);
+        REQUIRE_FALSE(r.ok());
+        CHECK(r.error().message.find("tensor parallelism") != std::string::npos);
+        CHECK_MESSAGE(r.error().message.find(needle) != std::string::npos, "'", needle, "' not in: ",
+                      r.error().message);
+    };
+    {
+        NemochonkConfig c = base;
+        c.n_head = 3;
+        check_bad(c, "attention.head_count");
+    }
+    {
+        NemochonkConfig c = base;
+        c.ssm_n_k_head = 3;
+        c.ssm_n_v_head = 3;
+        c.ssm_inner = 30;
+        check_bad(c, "ssm.group_count");
+    }
+    {
+        NemochonkConfig c = base;
+        c.dense_ffn = 27;
+        check_bad(c, "feed_forward_length");
+    }
+    {
+        NemochonkConfig c = base;
+        c.expert_ffn = 27;
+        check_bad(c, "expert_feed_forward_length");
+    }
+    {
+        NemochonkConfig c = base;
+        c.n_vocab = 1;
+        check_bad(c, "vocabulary");
     }
 }

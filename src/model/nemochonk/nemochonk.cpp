@@ -14,8 +14,10 @@ namespace am {
 using namespace nemochonk_detail;
 
 Status Nemochonk::Impl::check_runtime(const ModelRuntime& rt, int64_t T) const {
-    if (rt.tp != nullptr)
-        return make_error("Nemochonk::forward: tensor parallelism is not supported on this single-GPU path");
+    if (tp_size > 1 && rt.tp == nullptr)
+        return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
+    if (tp_size == 1 && rt.tp != nullptr)
+        return make_error("Nemochonk::forward: single-GPU model got a tensor-parallel communicator");
     if (rt.kv.size() != spec.kv.size())
         return make_error("Nemochonk::forward: ModelRuntime needs {} KV pool(s), got {}", spec.kv.size(), rt.kv.size());
     if (spec.kv.size() != 1)
@@ -366,7 +368,7 @@ Result<const float*> Nemochonk::enqueue(const StepShape& shape, const ModelRunti
         rt.moe->end_prefill(stream);
     }
     m.last_residual_dev = b.residual;
-    return m.run_head(b, meta, stream, dump);
+    return m.run_head(b, meta, &rt, stream, dump);
 }
 
 void Nemochonk::fence_staging(cudaStream_t stream) {
@@ -431,19 +433,21 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
 
     const float* logits = nullptr;
     if (need_logits) {
-        const DenseWeight& out = m.weights.global.output;
-        if (meta.all_logits) {
-            kernels::matmul(out.view(), b.xn, b.logits, T, ws, stream);
-        } else if (meta.n_seqs == 1) {
-            kernels::matmul(out.view(), b.xn + (T - 1) * E, b.logits, 1, ws, stream);
-        } else {
-            for (int64_t s = 0; s < meta.n_seqs; ++s) {
-                const int64_t last_t = (s + 1) * meta.n_seq_tokens - 1;
-                gpu::copy_async(b.lm_in + s * E, b.xn + last_t * E, size_t(E) * sizeof(float), stream);
+        const float* lm_in = b.xn;
+        int64_t n_out = T;
+        if (!meta.all_logits) {
+            n_out = meta.n_seqs;
+            if (meta.n_seqs > 1) {
+                for (int64_t s = 0; s < meta.n_seqs; ++s) {
+                    const int64_t last_t = (s + 1) * meta.n_seq_tokens - 1;
+                    gpu::copy_async(b.lm_in + s * E, b.xn + last_t * E, size_t(E) * sizeof(float), stream);
+                }
+                lm_in = b.lm_in;
+            } else {
+                lm_in = b.xn + (T - 1) * E;
             }
-            kernels::matmul(out.view(), b.lm_in, b.logits, meta.n_seqs, ws, stream);
         }
-        logits = b.logits;
+        logits = m.lm_head(b, lm_in, n_out, &rt, stream);
     }
     fence_staging(stream);
     return logits;
@@ -486,6 +490,10 @@ Result<const float*> Nemochonk::forward_head_for_test(const StepPlan& plan, cons
     Impl& m = *impl_;
     if (residual_dev == nullptr)
         return make_error("Nemochonk::forward_head_for_test: residual_dev is null");
+    if (m.tp_size > 1)
+        return make_error("Nemochonk::forward_head_for_test: TP={} needs ModelRuntime::tp (run forward() with both "
+                          "ranks)",
+                          m.tp_size);
     AM_TRY(const StepShape shape, m.stage(plan, nullptr, /*need_logits=*/true));
     AM_TRY(const StepBuffers* sbuf, m.select_buffers(shape, true));
     gpu::set_device(m.device);
@@ -493,7 +501,7 @@ Result<const float*> Nemochonk::forward_head_for_test(const StepPlan& plan, cons
     const StepMeta meta = m.upload_meta(b, shape, stream);
     const size_t bytes = size_t(meta.T) * size_t(m.config.n_stream) * size_t(m.config.n_embd) * sizeof(float);
     gpu::copy_async(b.residual, residual_dev, bytes, stream);
-    const float* logits = m.run_head(b, meta, stream, nullptr);
+    const float* logits = m.run_head(b, meta, nullptr, stream, nullptr);
     fence_staging(stream);
     return logits;
 }

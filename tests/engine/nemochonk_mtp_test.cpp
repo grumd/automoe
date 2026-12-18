@@ -78,6 +78,13 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
     return p;
 }
 
+bool have_two_p2p_gpus() {
+    auto devs = am::gpu::list_devices();
+    if (!devs || devs.value().size() < 2)
+        return false;
+    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+}
+
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
     o.probe_min_h2d_s = 0.0;
     Running r(must(am::Engine::create(model, am::nemochonk_loader(), o)));
@@ -236,5 +243,58 @@ TEST_CASE("NemoChonk MTP: depth 3 runs with KV RAM offload and tiered prefill") 
         const am::SpecTotals totals = engine.spec_totals();
         CHECK(totals.rounds > 0);
         CHECK(totals.drafted >= 3);
+    }
+}
+
+TEST_CASE("NemoChonk MTP: TP=2 inline and separate drafts match plain greedy decode") {
+    if (!have_two_p2p_gpus())
+        return;
+    const std::vector<int32_t> prompt = prompt_of(30, 9);
+    const am::EngineOptions base{.max_seqs = 2,
+                                 .max_context = 256,
+                                 .max_chunk = 16,
+                                 .decode_graphs = true,
+                                 .autotune = false,
+                                 .probe_min_h2d_s = 0.0,
+                                 .prefix_cache = false,
+                                 .kv_ram_offload = am::KvRamOffload::Off};
+    am::EngineOptions tp = base;
+    tp.devices = {0, 1};
+    {
+        Fixture fx(true);
+        const std::vector<int32_t> plain = run_once(*fx.model, base, greedy(prompt, 6));
+        am::EngineOptions o = tp;
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
+        am::Engine engine = must(am::Engine::create(*fx.model, am::nemochonk_loader(), o));
+        std::thread thread([&] { engine.run(); });
+        const Output out = collect(*engine.submit(greedy(prompt, 6)));
+        engine.stop();
+        thread.join();
+        CHECK(out.tokens == plain);
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        const am::SpecTotals totals = engine.spec_totals();
+        CHECK(totals.rounds > 0);
+        CHECK(totals.drafted > 0);
+    }
+    {
+        Fixture fx(false);
+        const std::string draft_path = am::test::write_forward_tiny_nemochonk(
+            fx.dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true, 32, /*mtp_only=*/true,
+            /*draft_shared_tensors=*/false);
+        const std::vector<std::string> draft_paths{draft_path};
+        am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+        const std::vector<int32_t> plain = run_once(*fx.model, tp, greedy(prompt, 6));
+        am::EngineOptions o = tp;
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f, .model = &draft}};
+        am::Engine engine = must(am::Engine::create(*fx.model, am::nemochonk_loader(), o));
+        std::thread thread([&] { engine.run(); });
+        const Output out = collect(*engine.submit(greedy(prompt, 6)));
+        engine.stop();
+        thread.join();
+        CHECK(out.tokens == plain);
+        CHECK(out.finish.reason == am::FinishReason::Length);
+        const am::SpecTotals totals = engine.spec_totals();
+        CHECK(totals.rounds > 0);
+        CHECK(totals.drafted > 0);
     }
 }
