@@ -758,8 +758,11 @@ void attention_dense_tc(const __half* q, const __half* k, const __half* v, float
         fatal("attention_dense_tc: head_dim {} is not the vision tower's {}", head_dim, kAttentionTcHeadDim);
     if (n_tokens > INT32_MAX || n_heads > INT32_MAX)
         fatal("attention_dense_tc: n_tokens {} or n_heads {} exceeds int", n_tokens, n_heads);
-    if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) % 8 != 0)
-        fatal("attention_dense_tc: q/k/v must be 8-byte aligned for the staged K/V copies");
+    if ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v) |
+         reinterpret_cast<uintptr_t>(out)) %
+            8 !=
+        0)
+        fatal("attention_dense_tc: q/k/v/out must be 8-byte aligned for the staged K/V copies and float2 stores");
     if (!vision_tc_supported())
         fatal("attention_dense_tc: no tensor-core attention compiled for this device (it needs SM 8.0+)");
     if (scale <= 0.0f)
@@ -767,7 +770,9 @@ void attention_dense_tc(const __half* q, const __half* k, const __half* v, float
 
     const dim3 grid(unsigned((n_tokens + attn_tc::kQueries - 1) / attn_tc::kQueries), unsigned(n_heads), 1);
     const dim3 block(WARP_SIZE, attn_tc::kWarps, 1);
-    attn_tc::k_attention<<<grid, block, attn_tc::kSmemBytes, stream>>>(q, k, v, out, n_tokens, int(n_heads), scale);
+    attn_tc::k_attention<kAttentionTcHeadDim>
+        <<<grid, block, attn_tc::Geometry<kAttentionTcHeadDim>::kSmemBytes, stream>>>(q, k, v, out, n_tokens,
+                                                                                       int(n_heads), scale);
     gpu::check_last_error("attention_dense_tc");
 }
 

@@ -13,6 +13,7 @@
 #include "gpu/stream.h"
 #include "kernels/kernels.h"
 #include "kernels/arch/arch.h"
+#include "kernels/arch/pixtral_vision.h"
 #include "kernels/arch/vision.h"
 #include "matmul_test_util.h"
 
@@ -661,3 +662,87 @@ TEST_CASE("F16 float matmul matches ggml mul_mat") {
     }
     summary.print();
 }
+
+TEST_CASE("pixtral patch embed and 2D RoPE match ggml") {
+    Device& dev = device();
+    Summary summary;
+
+    SUBCASE("patch embed vs ggml conv_2d") {
+        struct Case {
+            int64_t patch, nx, ny, n_out;
+        };
+        for (const Case c : {Case{2, 3, 2, 32}, {14, 3, 2, 64}}) {
+            CAPTURE(c.patch);
+            CAPTURE(c.nx);
+            CAPTURE(c.ny);
+            const int64_t n_in = 3 * c.patch * c.patch, n_tokens = c.nx * c.ny;
+            const std::vector<float> w = test::random_floats(size_t(n_in * c.n_out), 211);
+            const std::vector<float> raw =
+                test::random_floats(size_t(3 * c.nx * c.patch * c.ny * c.patch), 212);
+            auto d_w = upload(w, dev.stream);
+            auto d_raw = upload(raw, dev.stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * c.n_out) * sizeof(float)));
+            const kernels::WeightView view{d_w.data(), QuantType::F32, n_in, c.n_out, size_t(n_in) * 4};
+            kernels::pixtral_patch_embed(test::as<float>(d_raw.data()), view, nullptr, test::as<float>(d_out.data()),
+                                         c.nx, c.ny, c.patch, dev.stream.get());
+            const std::vector<float> got = download<float>(d_out, size_t(n_tokens * c.n_out), dev.stream);
+
+            const oracle::Input in[] = {{GGML_TYPE_F32, {c.patch, c.patch, 3, c.n_out}, w.data()},
+                                        {GGML_TYPE_F32, {c.nx * c.patch, c.ny * c.patch, 3, 1}, raw.data()}};
+            const std::vector<float> conv = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return ggml_conv_2d(ctx, t[0], t[1], int(c.patch), int(c.patch), 0, 0, 1, 1);
+            });
+            std::vector<float> want(got.size());
+            for (int64_t o = 0; o < c.n_out; ++o)
+                for (int64_t t = 0; t < n_tokens; ++t)
+                    want[size_t(t * c.n_out + o)] = conv[size_t(o * n_tokens + t)];
+            const Err e = compare(got, want);
+            summary.add("pixtral patch_embed ggml", e);
+            CHECK(e.rel_rms <= 2e-3);
+        }
+    }
+
+    SUBCASE("2D RoPE vs two ggml rope_ext ops") {
+        struct Case {
+            int64_t n_tokens, n_heads, head_dim;
+        };
+        for (const Case c : {Case{1, 2, 4}, {7, 3, 16}, {55, 16, 128}}) {
+            CAPTURE(c.n_tokens);
+            CAPTURE(c.n_heads);
+            CAPTURE(c.head_dim);
+            const int64_t d = c.head_dim;
+            const std::vector<float> x = test::random_floats(size_t(c.n_tokens * c.n_heads * d), 221);
+            std::vector<int32_t> pos_y(size_t(c.n_tokens)), pos_x(size_t(c.n_tokens)), positions(size_t(2 * c.n_tokens));
+            for (int64_t t = 0; t < c.n_tokens; ++t) {
+                pos_y[size_t(t)] = int32_t(t / 7);
+                pos_x[size_t(t)] = int32_t(t % 7);
+                positions[size_t(t)] = pos_y[size_t(t)];
+                positions[size_t(c.n_tokens + t)] = pos_x[size_t(t)];
+            }
+            auto d_x = upload(x, dev.stream);
+            auto d_pos = upload(positions, dev.stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+            kernels::pixtral_rope_2d(test::as<float>(d_x.data()), test::as<int32_t>(d_pos.data()),
+                                     test::as<float>(d_out.data()), c.n_tokens, c.n_heads, d, 10000.0f,
+                                     dev.stream.get());
+            const std::vector<float> got = download<float>(d_out, x.size(), dev.stream);
+
+            const oracle::Input in[] = {{GGML_TYPE_F32, {d, c.n_heads, c.n_tokens, 1}, x.data()},
+                                        {GGML_TYPE_I32, {c.n_tokens, 1, 1, 1}, pos_y.data()},
+                                        {GGML_TYPE_I32, {c.n_tokens, 1, 1, 1}, pos_x.data()}};
+            const float freq_scale_odd = std::pow(10000.0f, -2.0f / float(d));
+            const std::vector<float> want = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                ggml_tensor* r = ggml_rope_ext(ctx, t[0], t[1], nullptr, int(d / 2), 0, 0, 10000.0f, 1.0f, 0.0f,
+                                               1.0f, 0.0f, 0.0f);
+                r = ggml_rope_ext(ctx, r, t[2], nullptr, int(d / 2), 0, 0, 10000.0f, freq_scale_odd, 0.0f, 1.0f,
+                                  0.0f, 0.0f);
+                return ggml_rope_set_offset(r, int(d / 2));
+            });
+            const Err e = compare(got, want);
+            summary.add("pixtral rope_2d ggml", e);
+            CHECK(e.rel_rms <= 1e-5);
+        }
+    }
+    summary.print();
+}
+

@@ -23,8 +23,8 @@ target_compile_options(automoe_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_f
 # Model-architecture kernels: linkable only by model families and the tests/tools that drive them directly.
 automoe_module(kernels_arch
   SOURCES kernels/arch/arch.cu kernels/arch/dflash.cu kernels/arch/dsa.cu kernels/arch/gdp.cu kernels/arch/gdn.cu
-    kernels/arch/hc.cu kernels/arch/ple.cu kernels/arch/qsa_attend.cu kernels/arch/qsa_indexer.cu
-    kernels/arch/vision.cu kernels/arch/wide_residual.cu
+    kernels/arch/hc.cu kernels/arch/pixtral_vision.cu kernels/arch/ple.cu kernels/arch/qsa_attend.cu
+    kernels/arch/qsa_indexer.cu kernels/arch/vision.cu kernels/arch/wide_residual.cu
   DEPS base gguf gpu kernels CUDA)
 target_compile_options(automoe_kernels_arch PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/host_tier.cpp
@@ -50,6 +50,10 @@ automoe_module(model_gemma4 SOURCES
     model/gemma4/gemma4.cpp model/gemma4/gemma4_buffers.cpp model/gemma4/gemma4_config.cpp
     model/gemma4/gemma4_layer.cpp model/gemma4/gemma4_loader.cpp model/gemma4/gemma4_weights.cpp
   DEPS base gguf gpu kernels runtime model)
+automoe_module(model_nemochonk SOURCES
+    model/nemochonk/vision/vision.cpp model/nemochonk/vision/vision_config.cpp
+    model/nemochonk/vision/vision_weights.cpp
+  DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/draft_arbiter.cpp engine/kv_pages.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp

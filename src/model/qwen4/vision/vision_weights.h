@@ -5,6 +5,7 @@
 #include "gpu/memory.h"
 #include "model/dense_arena.h"
 #include "model/qwen4/vision/vision_config.h"
+#include "model/vision_tp.h"
 
 #include <array>
 #include <cstddef>
@@ -57,24 +58,6 @@ struct UploadedWeights {
     uint64_t tensor_bytes = 0;
     std::string type_summary;
 };
-
-// Splits a 16-aligned dimension (such as ffn = 4304) into `tp_size` 16-aligned slices for float matmul K alignment.
-struct TpSlice {
-    int64_t start = 0;
-    int64_t count = 0;
-};
-constexpr int64_t kFloatMatmulAlign = 16;
-
-inline TpSlice tp_aligned_slice(int64_t total, int tp_rank, int tp_size) {
-    if (tp_size <= 1)
-        return {0, total};
-    const int64_t blocks = total / kFloatMatmulAlign;
-    const int64_t base = blocks / tp_size;
-    const int64_t rem = blocks % tp_size;
-    const int64_t start = (int64_t(tp_rank) * base + std::min<int64_t>(tp_rank, rem)) * kFloatMatmulAlign;
-    const int64_t count = (base + (tp_rank < rem ? 1 : 0)) * kFloatMatmulAlign;
-    return {start, count};
-}
 
 // Binds and uploads the mmproj weights to `device` for TP rank `tp_rank`/`tp_size`.
 Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Config& config, int device,
