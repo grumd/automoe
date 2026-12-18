@@ -30,9 +30,10 @@ public:
     ~Tokenizer();
 
     // With parse_special, special-token text such as "<|im_start|>" becomes that token; without it, it is
-    // tokenized as plain text. BOS and EOS are added when the vocab asks for them. Invalid UTF-8 is read as
+    // tokenized as plain text. BOS and EOS are added when the vocab asks for them and add_special is true; pass
+    // false to encode one segment of a larger prompt that adds its own BOS/EOS once. Invalid UTF-8 is read as
     // U+FFFD, one per bad byte.
-    std::vector<int32_t> encode(std::string_view text, bool parse_special) const;
+    std::vector<int32_t> encode(std::string_view text, bool parse_special, bool add_special = true) const;
 
     // The raw bytes of a token, possibly part of a UTF-8 character. Special tokens give their text, unused
     // tokens and ids out of range give nothing.

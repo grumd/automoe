@@ -66,23 +66,50 @@ Result<StepShape> Qwen4::Impl::stage(const StepPlan& plan, const ModelRuntime* r
         if (!sl.images.empty()) {
             if (sl.positions.empty())
                 return make_error("Qwen4::forward: seq {} has image embeddings without a position table", s_idx);
-            const int64_t image_start = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
+            const int64_t image_start = start_tok;
             const int64_t image_end = image_start + sl.n_tokens;
             for (size_t k = 0; k < sl.images.size(); ++k) {
                 const ImageSlice& image = sl.images[k];
-                if (image.n_tokens <= 0 || image.first_token < 0 || image.embeddings[size_t(tp_rank)] == nullptr)
-                    return make_error("Qwen4::forward: seq {} image {} has {} rows at cell {} on rank {} (null "
-                                      "embeddings)",
-                                      s_idx, k, image.n_tokens, image.first_token, tp_rank);
-                if (k > 0 && sl.images[k - 1].first_token + sl.images[k - 1].n_tokens > image.first_token)
+                if (image.cells.empty() || image.embeddings[size_t(tp_rank)] == nullptr)
+                    return make_error("Qwen4::forward: seq {} image {} has {} cells on rank {} (null embeddings)", s_idx,
+                                      k, image.cells.size(), tp_rank);
+                if (k > 0 && image.cells.front() <= sl.images[k - 1].cells.back())
                     return make_error("Qwen4::forward: seq {} images {} and {} overlap", s_idx, k - 1, k);
-                const int64_t begin = std::max(image.first_token, image_start);
-                const int64_t stop = std::min(image.first_token + image.n_tokens, image_end);
-                if (begin < stop)
-                    scratch.image_copies.push_back({.dst_row = sl.first_token + (begin - image_start),
-                                                    .src_row = begin - image.first_token,
-                                                    .n_rows = stop - begin,
-                                                    .embeddings = image.embeddings[size_t(tp_rank)]});
+                // Validate the cells are prompt cell indices in strictly increasing order, then coalesce consecutive
+                // cells inside this step into one copy: a contiguous image stays one copy, a row-break image one
+                // copy per row.
+                int64_t run_src = 0;
+                int64_t run_dst = 0;
+                int64_t run_rows = 0;
+                const auto flush = [&] {
+                    if (run_rows > 0)
+                        scratch.image_copies.push_back({.dst_row = run_dst,
+                                                        .src_row = run_src,
+                                                        .n_rows = run_rows,
+                                                        .embeddings = image.embeddings[size_t(tp_rank)]});
+                    run_rows = 0;
+                };
+                for (size_t row = 0; row < image.cells.size(); ++row) {
+                    const int64_t cell = image.cells[row];
+                    if (cell < 0 || (row > 0 && cell <= image.cells[row - 1]))
+                        return make_error("Qwen4::forward: seq {} image {} cells must be non-negative and strictly "
+                                          "increasing (cell {} at row {})",
+                                          s_idx, k, cell, row);
+                    if (cell >= image_start && cell < image_end) {
+                        const int64_t dst_row = sl.first_token + (cell - image_start);
+                        if (run_rows > 0 && dst_row == run_dst + run_rows) {
+                            ++run_rows;
+                        } else {
+                            flush();
+                            run_src = int64_t(row);
+                            run_dst = dst_row;
+                            run_rows = 1;
+                        }
+                    } else {
+                        flush();
+                    }
+                }
+                flush();
             }
         }
         max_context = std::max(max_context, start_tok + sl.n_tokens);

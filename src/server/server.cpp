@@ -121,10 +121,10 @@ Result<std::vector<std::byte>> read_image_url(std::string_view url) {
     return bytes;
 }
 
-Result<vision::Preprocessed> preprocess_image(std::string_view url) {
+Result<vision::Preprocessed> preprocess_image(std::string_view url, const vision::PreprocessConfig& config) {
     AM_TRY(const std::vector<std::byte> bytes, read_image_url(url));
     AM_TRY(const vision::Image image, vision::load(bytes));
-    return vision::preprocess(image, vision::PreprocessConfig{});
+    return vision::preprocess(image, config);
 }
 
 // One reply as it streams from the engine: the token channel, detokenization and the reply parser. HTTP thread.
@@ -258,21 +258,28 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
         prompt_text = prompt.value();
         ids = tokenizer.encode(prompt_text, true);
     } else {
+        const Result<vision::PreprocessConfig> preprocess_config = engine.vision_preprocess_config();
+        if (!preprocess_config)
+            return send_error(res, 500, preprocess_config.error().message);
         images.reserve(cr.image_urls.size());
         for (size_t i = 0; i < cr.image_urls.size(); ++i) {
-            Result<vision::Preprocessed> image = preprocess_image(cr.image_urls[i]);
+            Result<vision::Preprocessed> image = preprocess_image(cr.image_urls[i], preprocess_config.value());
             if (!image)
                 return send_error(res, 400, std::format("image {}: {}", i, image.error().message));
             images.push_back(std::move(image).value());
         }
-        Result<ImagePrompt> built = build_image_prompt(cr, chat_template, tokenizer, images);
+        const Result<vision::PromptSpec> prompt_spec = engine.vision_prompt_spec();
+        if (!prompt_spec)
+            return send_error(res, 500, prompt_spec.error().message);
+        Result<ImagePrompt> built = build_image_prompt(cr, chat_template, tokenizer, prompt_spec.value(), images);
         if (!built)
             return send_error(res, 400, built.error().message);
-        next_pos = built.value().next_pos;
-        prompt_text = std::move(built.value().text);
-        ids = std::move(built.value().tokens);
-        positions = std::move(built.value().positions);
-        image_spans = std::move(built.value().image_spans);
+        ImagePrompt prompt = std::move(built).value();
+        next_pos = prompt.next_pos;
+        prompt_text = std::move(prompt.text);
+        ids = std::move(prompt.tokens);
+        positions = std::move(prompt.positions);
+        image_spans = std::move(prompt.image_spans);
     }
     const int context = engine.memory_plan().max_context;
     if (ids.size() > size_t(context))
@@ -290,8 +297,8 @@ void Server::Impl::chat(const httplib::Request& req, httplib::Response& res) {
     if (!images.empty()) {
         request.images = std::move(images);
         request.image_spans.reserve(image_spans.size());
-        for (const ImagePromptSpan& span : image_spans)
-            request.image_spans.push_back({.first_token = span.first_token, .n_tokens = span.n_tokens});
+        for (ImagePromptSpan& span : image_spans)
+            request.image_spans.push_back({.cells = std::move(span.cells)});
     }
     const bool reasoning_open = output_parser->reasoning_open_from_prompt(prompt_text);
     auto reply = std::make_shared<Reply>(engine.submit(std::move(request)), tokenizer, *output_parser,

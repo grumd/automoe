@@ -315,7 +315,8 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         const fs::path source = manifest.at("image");
         REQUIRE_MESSAGE(fs::exists(source), "source image not found: ", source.string());
         am::vision::Image decoded = must(am::vision::load(read_bytes(source)));
-        am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
+        am::vision::Preprocessed prepared =
+            must(am::vision::preprocess(decoded, must(engine.vision_preprocess_config())));
         const auto grid = parse_size(manifest.at("grid"));
         const auto target = parse_size(manifest.at("target_size"));
         CHECK(prepared.grid.nx == grid[0]);
@@ -327,8 +328,8 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         // The oracle prompt, tokens and positions, built through the same API path the server uses.
         Json oracle_body = image_body("/tmp/not-read.png", kQuestion);
         const am::ChatRequest request = must(am::parse_chat_request(oracle_body, am::sampling_defaults(engine.sampling_defaults()), 1));
-        const am::ImagePrompt prompt =
-            must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{prepared}));
+        const am::ImagePrompt prompt = must(am::build_image_prompt(
+            request, tmpl, tok, must(engine.vision_prompt_spec()), std::vector<am::vision::Preprocessed>{prepared}));
         CHECK(prompt.text == slurp(dir / "prompt.txt"));
         std::vector<int32_t> text_tokens;
         for (int32_t id : prompt.tokens)
@@ -500,8 +501,8 @@ TEST_CASE("the vision API renders the oracle prompt and matches llama.cpp's firs
         const Reply r = post(cli, q);
         REQUIRE(r.status == 200);
         const am::ChatRequest request = must(am::parse_chat_request(q, am::sampling_defaults(engine.sampling_defaults()), 1));
-        const am::ImagePrompt expected =
-            must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{cases[2].image}));
+        const am::ImagePrompt expected = must(am::build_image_prompt(
+            request, tmpl, tok, must(engine.vision_prompt_spec()), std::vector<am::vision::Preprocessed>{cases[2].image}));
         CHECK(r.body["usage"]["prompt_tokens"] == int(expected.tokens.size()));
         CHECK(r.body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
         // A second identical image request must not reuse the prefix cache either.
@@ -644,9 +645,10 @@ TEST_CASE("the vision API answers one image on TP=2") {
 
     const am::ChatRequest request = must(am::parse_chat_request(body, am::sampling_defaults(engine.sampling_defaults()), 1));
     const am::vision::Image decoded = must(am::vision::load(read_bytes(source)));
-    const am::vision::Preprocessed prepared = must(am::vision::preprocess(decoded, am::vision::PreprocessConfig{}));
-    const am::ImagePrompt expected =
-        must(am::build_image_prompt(request, tmpl, tok, std::vector<am::vision::Preprocessed>{prepared}));
+    const am::vision::Preprocessed prepared =
+        must(am::vision::preprocess(decoded, must(engine.vision_preprocess_config())));
+    const am::ImagePrompt expected = must(am::build_image_prompt(
+        request, tmpl, tok, must(engine.vision_prompt_spec()), std::vector<am::vision::Preprocessed>{prepared}));
     CHECK(reply.body["usage"]["prompt_tokens"] == int(expected.tokens.size()));
 
     server->stop();

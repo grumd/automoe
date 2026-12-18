@@ -168,6 +168,9 @@ TEST_CASE("BOS is added when the vocab asks for it") {
     const am::Tokenizer t = must(am::Tokenizer::from_gguf(vocab_model(dir, with_bos())));
     CHECK(t.encode("hello", false) == std::vector<int32_t>{BOS, HELLO});
     CHECK(t.encode("", true) == std::vector<int32_t>{BOS});
+    // Interior segments of a multi-part prompt can omit the tokenizer's BOS/EOS.
+    CHECK(t.encode("hello", false, false) == std::vector<int32_t>{HELLO});
+    CHECK(t.encode("", true, false).empty());
 }
 
 TEST_CASE("an unsupported tokenizer model or pre-tokenizer fails, naming it") {
@@ -308,6 +311,7 @@ TEST_CASE("SPM-style BPE: specials, BOS and pieces") {
     am::test::TempDir dir;
     const am::Tokenizer t = must(am::Tokenizer::from_gguf(spm_model(dir, true), spm_family));
     CHECK(t.encode("a<turn> b", true) == std::vector<int32_t>{S_BOS, S_A, S_TURN, S_SPACE, S_B});
+    CHECK(t.encode("a<turn> b", true, false) == std::vector<int32_t>{S_A, S_TURN, S_SPACE, S_B});
     CHECK(t.encode("<turn>", true) == std::vector<int32_t>{S_BOS, S_TURN});
     CHECK(t.encode("<turn>", false) != std::vector<int32_t>{S_BOS, S_TURN}); // plain text without parse_special
     CHECK(t.is_special(S_TURN));

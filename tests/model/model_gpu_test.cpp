@@ -636,8 +636,10 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     am::gpu::DeviceBuffer embeddings =
         must(am::gpu::DeviceBuffer::create(0, size_t(kImageTokens) * size_t(c.n_embd) * sizeof(float)));
     must(q.encode_image_copy(image, static_cast<float*>(embeddings.data()), stream.get()));
-    const am::ImageSlice slice{.first_token = kFirstImage,
-                               .n_tokens = kImageTokens,
+    std::vector<int32_t> image_cells;
+    for (int32_t r = 0; r < kImageTokens; ++r)
+        image_cells.push_back(kFirstImage + r);
+    const am::ImageSlice slice{.cells = image_cells,
                                .embeddings = {static_cast<const float*>(embeddings.data()), nullptr}};
 
     am::test::TempDir dir;
@@ -712,4 +714,120 @@ TEST_CASE("a prefill chunk that starts inside an image copies only its subrange"
     // Cells 10..16 are image rows 5..11 in both dumps; they must be identical.
     CHECK(std::memcmp(full_embed.data() + 10 * c.n_embd, chunk_embed.data(), 7 * size_t(c.n_embd) * sizeof(float)) ==
           0);
+}
+
+TEST_CASE("Qwen4::forward splices an image into explicit non-contiguous cells across chunks") {
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir);
+    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
+    am::Qwen4 q = must(am::Qwen4::load(model, 0));
+    const am::Qwen4Config& c = q.config();
+    am::ExpertStore store =
+        must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+    am::MoeExecutor moe = must(am::MoeExecutor::create(store, 0, 16, am::MoeExecutor::cache_floor_bytes(store)));
+    am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(16), 4));
+    am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 2));
+    must(q.reserve({.max_tokens = 16, .max_seqs = 1, .max_context = 64, .max_logit_rows = 16, .page_tokens = 16}));
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
+
+    // 10 cells with a 3x2 image (6 rows) on cells {1,2,4,5,7,8}; cells 3 and 6 are row-break tokens and stay text.
+    constexpr int kTokens = 10;
+    const std::vector<int32_t> tokens(kTokens, 1);
+    const std::vector<int32_t> image_cells{1, 2, 4, 5, 7, 8};
+    std::vector<int32_t> flat_positions(size_t(4 * kTokens));
+    for (int i = 0; i < kTokens; ++i)
+        for (int s = 0; s < 4; ++s)
+            flat_positions[size_t(4 * i + s)] = i;
+    const size_t row_floats = size_t(c.n_embd);
+    std::vector<float> host_embeddings(image_cells.size() * row_floats);
+    for (size_t r = 0; r < image_cells.size(); ++r)
+        for (size_t d = 0; d < row_floats; ++d)
+            host_embeddings[r * row_floats + d] = float(int64_t(r) * 1000 + int64_t(d)) + 0.5f;
+    am::gpu::DeviceBuffer embeddings =
+        must(am::gpu::DeviceBuffer::create(0, host_embeddings.size() * sizeof(float)));
+    am::gpu::copy_async(embeddings.data(), host_embeddings.data(), host_embeddings.size() * sizeof(float), stream);
+    stream.sync();
+    const am::ImageSlice slice{.cells = image_cells,
+                               .embeddings = {static_cast<const float*>(embeddings.data()), nullptr}};
+
+    const int page_full = kv.allocate();
+    const int page_chunk = kv.allocate();
+    REQUIRE(page_full >= 0);
+    REQUIRE(page_chunk >= 0);
+    const am::test::OneTable pages_full(std::span<const int32_t>(&page_full, 1));
+    const am::test::OneTable pages_chunk(std::span<const int32_t>(&page_chunk, 1));
+    const int slot_full = states.allocate();
+    const int slot_chunk = states.allocate();
+    REQUIRE(slot_full >= 0);
+    REQUIRE(slot_chunk >= 0);
+    states.reset(slot_full, stream);
+    states.reset(slot_chunk, stream);
+
+    const std::filesystem::path full_dir = dir.path / "cells_full";
+    const std::filesystem::path chunk_dir = dir.path / "cells_chunk";
+    std::filesystem::create_directories(full_dir);
+    std::filesystem::create_directories(chunk_dir);
+    am::StepPlan full;
+    full.tokens = tokens;
+    full.seqs = {{.state_slot = slot_full,
+                  .first_token = 0,
+                  .n_tokens = kTokens,
+                  .start_pos = 0,
+                  .start_tok = 0,
+                  .positions = flat_positions,
+                  .kv_pages = pages_full,
+                  .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(full, rt, stream.get(), full_dir.string().c_str()));
+
+    // Chunks [0, 4) (image rows 1, 2) and [4, 10) (image rows 4, 5, 7, 8).
+    am::StepPlan first;
+    first.tokens = std::span(tokens).first(4);
+    first.seqs = {{.state_slot = slot_chunk,
+                   .first_token = 0,
+                   .n_tokens = 4,
+                   .start_pos = 0,
+                   .start_tok = 0,
+                   .positions = std::span(flat_positions).first(16),
+                   .kv_pages = pages_chunk,
+                   .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(first, rt, stream.get()));
+    am::StepPlan second;
+    second.tokens = std::span(tokens).subspan(4);
+    second.seqs = {{.state_slot = slot_chunk,
+                    .first_token = 0,
+                    .n_tokens = kTokens - 4,
+                    .start_pos = 4,
+                    .start_tok = 4,
+                    .positions = std::span(flat_positions).subspan(16),
+                    .kv_pages = pages_chunk,
+                    .images = std::span<const am::ImageSlice>(&slice, 1)}};
+    must(q.forward(second, rt, stream.get(), chunk_dir.string().c_str()));
+
+    const am::test::DumpReader full_dump = must(am::test::DumpReader::open(full_dir));
+    const am::test::DumpReader chunk_dump = must(am::test::DumpReader::open(chunk_dir));
+    const std::vector<float> full_embed = full_dump.read_f32("model.input_embed");
+    const std::vector<float> chunk_embed = chunk_dump.read_f32("model.input_embed");
+    REQUIRE(full_embed.size() == size_t(kTokens) * row_floats);
+    REQUIRE(chunk_embed.size() == size_t(kTokens - 4) * row_floats);
+    // The second chunk's rows match the full prefill's cells 4..9.
+    CHECK(std::memcmp(chunk_embed.data(), full_embed.data() + 4 * row_floats,
+                      chunk_embed.size() * sizeof(float)) == 0);
+    // Every image cell holds its embedding row; break cells do not.
+    for (size_t r = 0; r < image_cells.size(); ++r) {
+        const float* got = full_embed.data() + size_t(image_cells[r]) * row_floats;
+        CHECK(std::memcmp(got, host_embeddings.data() + r * row_floats, row_floats * sizeof(float)) == 0);
+    }
+
+    // Unsorted cells are rejected by the model too.
+    const std::vector<int32_t> bad_cells{2, 1, 4, 5, 7, 8};
+    const am::ImageSlice bad{.cells = bad_cells,
+                             .embeddings = {static_cast<const float*>(embeddings.data()), nullptr}};
+    am::StepPlan bad_plan = full;
+    bad_plan.seqs[0].images = std::span<const am::ImageSlice>(&bad, 1);
+    const auto bad_result = q.forward(bad_plan, rt, stream.get());
+    REQUIRE_FALSE(bad_result.ok());
+    CHECK(bad_result.error().message.find("strictly increasing") != std::string::npos);
 }

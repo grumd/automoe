@@ -1,5 +1,6 @@
 // Wide-residual stream kernels: init, read/readout, fused read + RMS norm, and in-place write with retention.
-// Formulas follow the Mistral vLLM reference (vllm/models/mistral/mistral_large5/nvidia/wide_residual.py).
+// Formulas follow the Mistral vLLM reference (vllm/models/mistral/mistral_large5/nvidia/wide_residual.py), with the
+// read/write/retention transforms pre-applied by the GGUF converter (see wide_residual.h).
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -18,10 +19,6 @@ bool aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
-__device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
 __global__ void k_wide_init(const float* __restrict__ embd, float* __restrict__ residual, int64_t n_embd,
                             int64_t n_streams, int64_t n_total) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -32,7 +29,7 @@ __global__ void k_wide_init(const float* __restrict__ embd, float* __restrict__ 
     residual[idx] = embd[t * n_embd + i];
 }
 
-__global__ void k_wide_read(const float* __restrict__ residual, const float* __restrict__ read_logit,
+__global__ void k_wide_read(const float* __restrict__ residual, const float* __restrict__ read_scale,
                             float* __restrict__ out, int64_t n_embd, int64_t n_streams, int64_t n_tokens) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * n_embd)
@@ -42,14 +39,14 @@ __global__ void k_wide_read(const float* __restrict__ residual, const float* __r
     const int64_t base = t * n_streams * n_embd + i;
     float mix = 0.0f;
     for (int64_t s = 0; s < n_streams; ++s)
-        mix = fmaf(sigmoid_f32(read_logit[s]), residual[base + s * n_embd], mix);
+        mix = fmaf(read_scale[s], residual[base + s * n_embd], mix);
     out[idx] = mix;
 }
 
 __global__ void k_wide_write(float* __restrict__ residual, const float* __restrict__ update,
-                             const float* __restrict__ extra_update, const float* __restrict__ write_logit,
-                             const float* __restrict__ retention_logit, float max_forget, int64_t n_embd,
-                             int64_t n_streams, int64_t n_total) {
+                             const float* __restrict__ extra_update, const float* __restrict__ write_scale,
+                             const float* __restrict__ retention, int64_t n_embd, int64_t n_streams,
+                             int64_t n_total) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_total)
         return;
@@ -60,14 +57,12 @@ __global__ void k_wide_write(float* __restrict__ residual, const float* __restri
     float upd = update[t * n_embd + i];
     if (extra_update != nullptr)
         upd += extra_update[t * n_embd + i];
-    const float write = 2.0f * sigmoid_f32(write_logit[s]);
-    const float retention = fmaf(-max_forget, sigmoid_f32(-retention_logit[s]), 1.0f);
-    residual[idx] = fmaf(upd, write, residual[idx] * retention);
+    residual[idx] = fmaf(upd, write_scale[s], residual[idx] * retention[s]);
 }
 
 // Fused read + RMS norm. One block per token row.
 template <int block_size, int vpt, bool do_vec, bool do_gamma>
-__global__ void k_wide_read_norm(const float* __restrict__ residual, const float* __restrict__ read_logit,
+__global__ void k_wide_read_norm(const float* __restrict__ residual, const float* __restrict__ read_scale,
                                  const float* __restrict__ gamma, float eps, float* __restrict__ out, int ncols,
                                  int64_t n_streams) {
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
@@ -87,7 +82,7 @@ __global__ void k_wide_read_norm(const float* __restrict__ residual, const float
                 float4 mix = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 for (int64_t s = 0; s < n_streams; ++s) {
                     const float4 x = r4[s * ncols4 + i];
-                    const float f = sigmoid_f32(read_logit[s]);
+                    const float f = read_scale[s];
                     mix.x = fmaf(f, x.x, mix.x);
                     mix.y = fmaf(f, x.y, mix.y);
                     mix.z = fmaf(f, x.z, mix.z);
@@ -121,7 +116,7 @@ __global__ void k_wide_read_norm(const float* __restrict__ residual, const float
         for (int col = tid; col < ncols; col += block_size) {
             float mix = 0.0f;
             for (int64_t s = 0; s < n_streams; ++s)
-                mix = fmaf(sigmoid_f32(read_logit[s]), rrow[s * ncols + col], mix);
+                mix = fmaf(read_scale[s], rrow[s * ncols + col], mix);
             tmp += mix * mix;
         }
         tmp = block_reduce_sum<block_size>(tmp, smem);
@@ -129,7 +124,7 @@ __global__ void k_wide_read_norm(const float* __restrict__ residual, const float
         for (int col = tid; col < ncols; col += block_size) {
             float mix = 0.0f;
             for (int64_t s = 0; s < n_streams; ++s)
-                mix = fmaf(sigmoid_f32(read_logit[s]), rrow[s * ncols + col], mix);
+                mix = fmaf(read_scale[s], rrow[s * ncols + col], mix);
             float v = scale * mix;
             if constexpr (do_gamma)
                 v *= gamma[col];
@@ -139,7 +134,7 @@ __global__ void k_wide_read_norm(const float* __restrict__ residual, const float
 }
 
 template <bool do_gamma>
-void launch_read_norm(const float* residual, const float* read_logit, const float* gamma, float eps, float* out,
+void launch_read_norm(const float* residual, const float* read_scale, const float* gamma, float eps, float* out,
                       int ncols, int64_t n_streams, int64_t n_tokens, cudaStream_t stream) {
     const dim3 grid(unsigned(n_tokens), 1, 1);
     bool vec = (ncols % 4 == 0) && aligned16(residual) && aligned16(out);
@@ -147,7 +142,7 @@ void launch_read_norm(const float* residual, const float* read_logit, const floa
         vec = vec && aligned16(gamma);
 
 #define AM_LAUNCH_WIDE_READ_NORM(BS, VPT, VEC)                                                                         \
-    k_wide_read_norm<BS, VPT, VEC, do_gamma><<<grid, BS, 0, stream>>>(residual, read_logit, gamma, eps, out, ncols,   \
+    k_wide_read_norm<BS, VPT, VEC, do_gamma><<<grid, BS, 0, stream>>>(residual, read_scale, gamma, eps, out, ncols,   \
                                                                        n_streams)
 
     const int n4 = ncols / 4;
@@ -191,21 +186,21 @@ void wide_residual_init(const float* embd, float* residual, int64_t n_embd, int6
     gpu::check_last_error("wide_residual_init");
 }
 
-void wide_residual_read(const float* residual, const float* read_logit, float* out, int64_t n_embd, int64_t n_streams,
-                        int64_t n_tokens, cudaStream_t stream) {
+void wide_residual_read(const float* residual, const float* read_scale, float* out, int64_t n_embd,
+                        int64_t n_streams, int64_t n_tokens, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || n_streams <= 0)
         fatal("wide_residual_read: invalid shape n_embd={} n_streams={}", n_embd, n_streams);
-    if (residual == nullptr || read_logit == nullptr || out == nullptr)
-        fatal("wide_residual_read: null residual, read_logit or out pointer");
+    if (residual == nullptr || read_scale == nullptr || out == nullptr)
+        fatal("wide_residual_read: null residual, read_scale or out pointer");
     const int64_t n_total = n_tokens * n_embd;
     const unsigned blocks = unsigned((n_total + kWideBlockSize - 1) / kWideBlockSize);
-    k_wide_read<<<blocks, kWideBlockSize, 0, stream>>>(residual, read_logit, out, n_embd, n_streams, n_tokens);
+    k_wide_read<<<blocks, kWideBlockSize, 0, stream>>>(residual, read_scale, out, n_embd, n_streams, n_tokens);
     gpu::check_last_error("wide_residual_read");
 }
 
-void wide_residual_read_norm(const float* residual, const float* read_logit, const float* gamma, float eps, float* out,
+void wide_residual_read_norm(const float* residual, const float* read_scale, const float* gamma, float eps, float* out,
                              int64_t n_embd, int64_t n_streams, int64_t n_tokens, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
@@ -213,32 +208,32 @@ void wide_residual_read_norm(const float* residual, const float* read_logit, con
         fatal("wide_residual_read_norm: invalid shape n_embd={} n_streams={}", n_embd, n_streams);
     if (eps < 0.0f)
         fatal("wide_residual_read_norm: negative eps {}", eps);
-    if (residual == nullptr || read_logit == nullptr || out == nullptr)
-        fatal("wide_residual_read_norm: null residual, read_logit or out pointer");
+    if (residual == nullptr || read_scale == nullptr || out == nullptr)
+        fatal("wide_residual_read_norm: null residual, read_scale or out pointer");
     if (gamma != nullptr)
-        launch_read_norm<true>(residual, read_logit, gamma, eps, out, int(n_embd), n_streams, n_tokens, stream);
+        launch_read_norm<true>(residual, read_scale, gamma, eps, out, int(n_embd), n_streams, n_tokens, stream);
     else
-        launch_read_norm<false>(residual, read_logit, nullptr, eps, out, int(n_embd), n_streams, n_tokens, stream);
+        launch_read_norm<false>(residual, read_scale, nullptr, eps, out, int(n_embd), n_streams, n_tokens, stream);
 }
 
-void wide_residual_readout(const float* residual, const float* read_logit, float* out, int64_t n_embd,
+void wide_residual_readout(const float* residual, const float* read_scale, float* out, int64_t n_embd,
                            int64_t n_streams, int64_t n_tokens, cudaStream_t stream) {
-    wide_residual_read(residual, read_logit, out, n_embd, n_streams, n_tokens, stream);
+    wide_residual_read(residual, read_scale, out, n_embd, n_streams, n_tokens, stream);
 }
 
-void wide_residual_write(float* residual, const float* update, const float* extra_update, const float* write_logit,
-                         const float* retention_logit, float max_forget, int64_t n_embd, int64_t n_streams,
-                         int64_t n_tokens, cudaStream_t stream) {
+void wide_residual_write(float* residual, const float* update, const float* extra_update, const float* write_scale,
+                         const float* retention, int64_t n_embd, int64_t n_streams, int64_t n_tokens,
+                         cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     if (n_embd <= 0 || n_streams <= 0)
         fatal("wide_residual_write: invalid shape n_embd={} n_streams={}", n_embd, n_streams);
-    if (residual == nullptr || update == nullptr || write_logit == nullptr || retention_logit == nullptr)
-        fatal("wide_residual_write: missing residual, update, write_logit or retention_logit");
+    if (residual == nullptr || update == nullptr || write_scale == nullptr || retention == nullptr)
+        fatal("wide_residual_write: missing residual, update, write_scale or retention");
     const int64_t n_total = n_tokens * n_streams * n_embd;
     const unsigned blocks = unsigned((n_total + kWideBlockSize - 1) / kWideBlockSize);
-    k_wide_write<<<blocks, kWideBlockSize, 0, stream>>>(residual, update, extra_update, write_logit,
-                                                        retention_logit, max_forget, n_embd, n_streams, n_total);
+    k_wide_write<<<blocks, kWideBlockSize, 0, stream>>>(residual, update, extra_update, write_scale, retention, n_embd,
+                                                        n_streams, n_total);
     gpu::check_last_error("wide_residual_write");
 }
 

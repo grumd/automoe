@@ -387,6 +387,25 @@ const Weights& Model::weights() const {
     return impl_->weights;
 }
 
+PreprocessConfig Model::preprocess_config() const {
+    const Config& c = impl_->config;
+    PreprocessConfig out;
+    out.patch = c.patch;
+    out.spatial_merge = c.spatial_merge;
+    out.mean = c.image_mean;
+    out.std = c.image_std;
+    return out;
+}
+
+PromptSpec Model::prompt_spec() const {
+    return {.layout = PromptLayout::StartPadsEnd,
+            .start_token = "<|vision_start|>",
+            .image_token = "<|image_pad|>",
+            .break_token = {},
+            .end_token = "<|vision_end|>",
+            .mrope = true};
+}
+
 const std::string& Model::path() const {
     return impl_->path;
 }

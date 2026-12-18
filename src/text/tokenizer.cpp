@@ -379,10 +379,10 @@ Result<Tokenizer> Tokenizer::from_gguf(const GgufModel& model, const TextFamily&
     return Tokenizer(std::move(impl));
 }
 
-std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special) const {
+std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special, bool add_special) const {
     const Impl& t = *impl_;
     std::vector<int32_t> out;
-    if (t.add_bos)
+    if (t.add_bos && add_special)
         out.push_back(*t.bos);
 
     // Split out special-token text, longest token first (llama.cpp's tokenizer_st_partition). A fragment is
@@ -430,7 +430,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
         else
             t.encode_text(text.substr(f.offset, f.length), scratch, out);
     }
-    if (t.add_eos)
+    if (t.add_eos && add_special)
         out.push_back(t.eos);
     return out;
 }

@@ -515,7 +515,8 @@ void Engine::Impl::prefill_step(Sequence& s) {
     StepLookahead next;
     const StepLookahead* next_ptr = nullptr;
     if (end_pos < s.n_prompt) {
-        const PrefillChoice c = choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, /*allow_split=*/!table);
+        const PrefillChoice c =
+            choose_prefill_chunk(end_pos, s.n_prompt, others_decoding, /*allow_split=*/!table && s.image_slices.empty());
         if (c.tokens > 0) {
             next = {.seq = &step_views[0], .first_cell = end_pos, .n_tokens = c.tokens};
             next_ptr = &next;
@@ -591,7 +592,7 @@ void Engine::Impl::decode_step() {
         return;
     // A table request runs as a plain batched decode in v1: the MTP/n-gram draft and verify plans would need the
     // same per-cell pool table before they can be exact (the image API wires image requests end to end).
-    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->prompt_positions.empty()) {
+    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->draft_slot >= 0) {
         spec_decode_single(*batch[0]);
         return;
     }

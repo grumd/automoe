@@ -198,7 +198,13 @@ TEST_CASE("an image marker expands to vision markers with IMROPE positions") {
     image.height = 96;
     image.grid = {2, 3};
     const std::vector<am::vision::Preprocessed> images{image};
-    const am::ImagePrompt prompt = must(am::build_image_prompt(request, tmpl, tokenizer, images));
+    const am::vision::PromptSpec qwen_spec{.layout = am::vision::PromptLayout::StartPadsEnd,
+                                           .start_token = "<|vision_start|>",
+                                           .image_token = "<|image_pad|>",
+                                           .break_token = {},
+                                           .end_token = "<|vision_end|>",
+                                           .mrope = true};
+    const am::ImagePrompt prompt = must(am::build_image_prompt(request, tmpl, tokenizer, qwen_spec, images));
     CHECK(prompt.text == "<__media__>hi");
     CHECK(prompt.tokens == std::vector<int32_t>{VISION_START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD,
                                                 IMAGE_PAD, VISION_END, 'h', 'i'});
@@ -212,8 +218,85 @@ TEST_CASE("an image marker expands to vision markers with IMROPE positions") {
     CHECK(prompt.positions[8] == std::array<int32_t, 4>{5, 5, 5, 0});
     CHECK(prompt.next_pos == 7);
     REQUIRE(prompt.image_spans.size() == 1);
-    CHECK(prompt.image_spans[0].first_token == 1);
-    CHECK(prompt.image_spans[0].n_tokens == 6);
+    CHECK(prompt.image_spans[0].cells == std::vector<int32_t>{1, 2, 3, 4, 5, 6});
+}
+
+TEST_CASE("a row-break image prompt marks explicit cells and adds BOS and EOS once") {
+    am::test::TempDir dir;
+    enum : int32_t {
+        VISION_START = 256,
+        IMAGE_PAD,
+        VISION_END,
+        IMG,
+        IMG_BREAK,
+        IMG_END,
+        BOS,
+        EOS,
+        N_TOKENS
+    };
+    std::vector<std::string> tokens;
+    for (int b = 0; b < 256; ++b)
+        tokens.emplace_back(am::unicode::byte_to_char(uint8_t(b)));
+    tokens.insert(tokens.end(), {"<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "[IMG]", "[IMG_BREAK]",
+                                "[IMG_END]", "<s>", "</s>"});
+    std::vector<int32_t> types(N_TOKENS, 1);
+    for (int32_t id : {VISION_START, IMAGE_PAD, VISION_END, IMG, IMG_BREAK, IMG_END, BOS, EOS})
+        types[size_t(id)] = 3;
+    am::test::GgufWriter w;
+    w.str("general.architecture", "test");
+    w.str("tokenizer.ggml.model", "gpt2");
+    w.str("tokenizer.ggml.pre", "qwen4");
+    w.str_array("tokenizer.ggml.tokens", tokens);
+    w.array("tokenizer.ggml.token_type", am::GgufType::I32, types);
+    w.str_array("tokenizer.ggml.merges", {});
+    w.u32("tokenizer.ggml.eos_token_id", EOS);
+    w.u32("tokenizer.ggml.bos_token_id", BOS);
+    w.scalar("tokenizer.ggml.add_bos_token", am::GgufType::Bool, uint8_t(1));
+    w.scalar("tokenizer.ggml.add_eos_token", am::GgufType::Bool, uint8_t(1));
+    w.str("tokenizer.chat_template", "{{ messages[0].content }}");
+    const std::string path = dir.file("vocab.gguf");
+    w.write(path);
+    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
+    const am::Tokenizer tokenizer = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tokenizer));
+
+    const am::ChatRequest request = parse(R"({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "/tmp/x.png"}}, {"type": "text", "text": "hi"}]}]})");
+    am::vision::Preprocessed image;
+    image.grid = {2, 3}; // nx = 2 columns, ny = 3 rows
+    const std::vector<am::vision::Preprocessed> images{image};
+
+    // BOS is added once before segment 0 and EOS once at the end; interior segments carry no specials.
+    const am::vision::PromptSpec qwen_spec{.layout = am::vision::PromptLayout::StartPadsEnd,
+                                           .start_token = "<|vision_start|>",
+                                           .image_token = "<|image_pad|>",
+                                           .break_token = {},
+                                           .end_token = "<|vision_end|>",
+                                           .mrope = true};
+    const am::ImagePrompt mrope =
+        must(am::build_image_prompt(request, tmpl, tokenizer, qwen_spec, images));
+    CHECK(mrope.tokens == std::vector<int32_t>{BOS, VISION_START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD,
+                                               IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, VISION_END, 'h', 'i', EOS});
+    REQUIRE(mrope.positions.size() == mrope.tokens.size());
+    CHECK(mrope.positions.front() == std::array<int32_t, 4>{0, 0, 0, 0});
+    CHECK(mrope.positions[1] == std::array<int32_t, 4>{1, 1, 1, 0}); // vision_start moved to temporal p = 1
+    CHECK(mrope.positions[8] == std::array<int32_t, 4>{5, 5, 5, 0}); // vision_end at p + 1 + max(nx, ny)
+    CHECK(mrope.next_pos == 9);
+    CHECK(mrope.image_spans[0].cells == std::vector<int32_t>{2, 3, 4, 5, 6, 7});
+
+    // Row-break layout: 2 image tokens then a break per row, the last row's break is the end token.
+    const am::vision::PromptSpec rows{.layout = am::vision::PromptLayout::RowsBreakEnd,
+                                      .start_token = {},
+                                      .image_token = "[IMG]",
+                                      .break_token = "[IMG_BREAK]",
+                                      .end_token = "[IMG_END]",
+                                      .mrope = false};
+    const am::ImagePrompt plain = must(am::build_image_prompt(request, tmpl, tokenizer, rows, images));
+    CHECK(plain.tokens == std::vector<int32_t>{BOS, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END,
+                                               'h', 'i', EOS});
+    CHECK(plain.positions.empty());
+    CHECK(plain.next_pos == int64_t(plain.tokens.size()));
+    CHECK(plain.image_spans[0].cells == std::vector<int32_t>{1, 2, 4, 5, 7, 8});
 }
 
 TEST_CASE("tools and reasoning effort map as llama-server maps them") {

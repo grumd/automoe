@@ -20,10 +20,11 @@
 
 namespace am {
 
-// One image's place in a prompt: N = nx*ny cells starting at `first_token`.
+// One image's place in a prompt: `cells` lists, in strictly increasing order, the prompt cells that receive rows
+// [0, cells.size()) of the image's embeddings. Cells need not be contiguous (row-break tokens can sit between image
+// rows).
 struct ImageSpan {
-    int first_token = 0;
-    int n_tokens = 0;
+    std::vector<int32_t> cells;
 };
 
 // One generation request, as tokens: the engine sits below `text`, so the server tokenizes (ARCHITECTURE.md 3).
@@ -38,8 +39,8 @@ struct Request {
     kernels::SamplingParams sampling; // the engine sets `step` to the position of each sampled token
     int max_tokens = 0;               // at least 1
     // A request with images carries the preprocessed pixels and one span per image (in prompt order). The engine
-    // encodes them on rank 0 at admission and splices the embeddings into the prompt before the first text layer.
-    // Such a request has a prompt_positions table and skips the prefix cache.
+    // encodes them on rank 0 at admission and splices the embeddings into the prompt's cells before the first text
+    // layer. Image requests skip the prefix cache; a model with M-RoPE positions also sends a prompt_positions table.
     std::vector<vision::Preprocessed> images;
     std::vector<ImageSpan> image_spans;
     std::vector<int32_t> stop_tokens; // empty: run to max_tokens (ignore_eos)
@@ -211,6 +212,9 @@ public:
     const SamplingDefaults& sampling_defaults() const;
     // Whether rank 0 loaded a vision projector (an image request without one is rejected by the server).
     bool has_vision() const;
+    // The loaded vision encoder's preprocessing config and prompt expansion spec. Errors without a vision projector.
+    Result<vision::PreprocessConfig> vision_preprocess_config() const;
+    Result<vision::PromptSpec> vision_prompt_spec() const;
     ElasticSnapshot elastic_snapshot() const;
     // Thread-safe: switches between plain GPU-only decode (`nullopt`) and CPU-split decode (`share` in [0, 1]) on the
     // next decode step without re-capturing CUDA graphs.

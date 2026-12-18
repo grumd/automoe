@@ -129,7 +129,8 @@ GdpRefResult gdp_reference(const GdpDims& d, const std::vector<float>& q, const 
                     x *= inv_q;
                 const double decay = std::exp(double(g[size_t(tok * d.n_v_heads + h)]));
                 for (int64_t j = 0; j < d.num_householder; ++j) {
-                    const float* k_row = k.data() + tok * k_width + (h_k * d.num_householder + j) * d.key_dim;
+                    // Converted GGUF weights are update-major: [householder][head].
+                    const float* k_row = k.data() + tok * k_width + (j * d.n_k_heads + h_k) * d.key_dim;
                     std::vector<double> kn(size_t(d.key_dim));
                     double kss = 0.0;
                     for (int64_t kk = 0; kk < d.key_dim; ++kk) {
@@ -143,8 +144,8 @@ GdpRefResult gdp_reference(const GdpDims& d, const std::vector<float>& q, const 
                         for (int64_t idx = 0; idx < d.value_dim * d.key_dim; ++idx)
                             st[idx] *= decay;
                     const float* v_row = v.data() + tok * v_width +
-                                         (h * d.num_householder + j) * d.value_dim;
-                    const double bj = double(beta[size_t((tok * d.n_v_heads + h) * d.num_householder + j)]);
+                                         (j * d.n_v_heads + h) * d.value_dim;
+                    const double bj = double(beta[size_t((tok * d.num_householder + j) * d.n_v_heads + h)]);
                     for (int64_t vc = 0; vc < d.value_dim; ++vc) {
                         double kv = 0.0;
                         for (int64_t kk = 0; kk < d.key_dim; ++kk)
@@ -183,7 +184,7 @@ TEST_CASE("gdp kernels handle zero tokens cleanly") {
     stream.sync();
 }
 
-TEST_CASE("gdp_gates matches softplus decay, sigmoid beta and optional lower bound") {
+TEST_CASE("gdp_gates matches softplus decay, stored ssm_a, sigmoid beta and optional lower bound") {
     gpu::set_device(0);
     must(kernels::init());
     must(kernels::arch_init());
@@ -198,11 +199,14 @@ TEST_CASE("gdp_gates matches softplus decay, sigmoid beta and optional lower bou
             auto decay = random_range(size_t(T * n_v_heads), uint64_t(T * 13 + 1), -5.0f, 5.0f);
             auto beta_logit = random_range(size_t(T * n_v_heads * hh), uint64_t(T * 13 + 2), -4.0f, 4.0f);
             auto a_log = random_range(size_t(n_v_heads), uint64_t(T * 13 + 3), -2.0f, 0.0f);
+            std::vector<float> ssm_a(static_cast<size_t>(n_v_heads));
+            for (int64_t h = 0; h < n_v_heads; ++h)
+                ssm_a[size_t(h)] = -std::exp(a_log[size_t(h)]);
             auto dt_bias = random_range(size_t(n_v_heads), uint64_t(T * 13 + 4), -2.0f, 2.0f);
             const float lower = -20.0f;
             auto d_decay = upload(decay, stream);
             auto d_beta = upload(beta_logit, stream);
-            auto d_a = upload(a_log, stream);
+            auto d_a = upload(ssm_a, stream);
             auto d_dt = upload(dt_bias, stream);
             auto d_g = must(gpu::DeviceBuffer::create(0, size_t(T * n_v_heads) * sizeof(float)));
             auto d_bo = must(gpu::DeviceBuffer::create(0, size_t(T * n_v_heads * hh) * sizeof(float)));
@@ -217,7 +221,7 @@ TEST_CASE("gdp_gates matches softplus decay, sigmoid beta and optional lower bou
             auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
             for (int64_t t = 0; t < T; ++t) {
                 for (int64_t h = 0; h < n_v_heads; ++h) {
-                    double g = -std::exp(double(a_log[size_t(h)])) *
+                    double g = double(ssm_a[size_t(h)]) *
                                softplus(double(decay[size_t(t * n_v_heads + h)]) + double(dt_bias[size_t(h)]));
                     if (clamp)
                         g = std::max(g, double(lower));

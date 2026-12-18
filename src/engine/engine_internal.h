@@ -238,12 +238,14 @@ struct Pending {
 };
 
 // A request's images after the tower ran on rank 0: the persistent per-rank embedding blocks and the prompt spans
-// that point into them.
+// that point into them. `cells` owns the explicit prompt cell lists backing each slice's span so it stays valid when
+// this struct or Sequence moves.
 struct EncodedImages {
-    std::vector<gpu::DeviceBuffer> buffers; // rank r's [total_rows, n_embd] block
-    std::vector<ImageSlice> slices;         // per-rank pointers into buffers
+    std::vector<gpu::DeviceBuffer> buffers;      // rank r's [total_rows, n_embd] block
+    std::vector<std::vector<int32_t>> cells;     // one cell list per image (backing storage for slices)
+    std::vector<ImageSlice> slices;              // per-rank pointers into buffers
     size_t rows = 0;
-    std::optional<gpu::Event> encode_start; // timing events on rank 0's stream, read after the first chunk
+    std::optional<gpu::Event> encode_start;      // timing events on rank 0's stream, read after the first chunk
     std::optional<gpu::Event> encode_end;
 };
 
@@ -257,7 +259,7 @@ struct Sequence {
     std::vector<std::array<int32_t, 4>> prompt_positions; // one (t,y,x,z) per prompt cell; empty for text
     int64_t gen_pos0 = 0;                                 // position of the first generated token
     int64_t next_pos = 0;                                 // position of tokens[n_done]
-    bool cache_this_request = true; // false for a request with a position table (prefix-cache v1)
+    bool cache_this_request = true; // false for an image or position-table request (prefix-cache v1)
     int n_prompt = 0;
     int64_t n_done = 0; // cells whose KV and state are written
     int n_generated = 0;
@@ -267,6 +269,7 @@ struct Sequence {
     // Image requests: the tower's embeddings, one [N, n_embd] block per rank, alive from admission until
     // the last prefill chunk is enqueued. Decode steps never see them.
     std::vector<gpu::DeviceBuffer> image_buffers;
+    std::vector<std::vector<int32_t>> image_cells; // backing storage for image_slices' cell spans
     std::vector<ImageSlice> image_slices;
     size_t image_rows = 0;                        // rows held in the engine's vision headroom (image_buffers' capacity)
     std::optional<gpu::Event> image_encode_start; // GPU encode time, reported after the first prefill chunk

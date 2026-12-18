@@ -411,17 +411,34 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
 }
 
 Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
-                                       const Tokenizer& tokenizer, const std::vector<vision::Preprocessed>& images) {
+                                       const Tokenizer& tokenizer, const vision::PromptSpec& prompt_spec,
+                                       const std::vector<vision::Preprocessed>& images) {
     if (images.empty())
         return make_error("build_image_prompt: no images");
     if (request.image_urls.size() != images.size())
         return make_error("build_image_prompt: {} image urls for {} images", request.image_urls.size(), images.size());
+    if (prompt_spec.layout == vision::PromptLayout::RowsBreakEnd && prompt_spec.mrope)
+        return make_error("prompt spec: a row-break image layout cannot carry M-RoPE positions");
+    const auto special_id = [&](const std::string& text, const char* what) -> Result<int32_t> {
+        if (text.empty())
+            return make_error("the vision prompt spec has no {} token", what);
+        const std::optional<int32_t> id = tokenizer.id_of(text);
+        if (!id)
+            return make_error("the tokenizer has no {} token '{}'", what, text);
+        return *id;
+    };
+    std::optional<int32_t> start_token;
+    if (prompt_spec.layout == vision::PromptLayout::StartPadsEnd) {
+        AM_TRY(start_token, special_id(prompt_spec.start_token, "image start"));
+    }
+    AM_TRY(const int32_t image_token, special_id(prompt_spec.image_token, "image"));
+    std::optional<int32_t> break_token;
+    if (prompt_spec.layout == vision::PromptLayout::RowsBreakEnd) {
+        AM_TRY(break_token, special_id(prompt_spec.break_token, "image row-break"));
+    }
+    AM_TRY(const int32_t end_token, special_id(prompt_spec.end_token, "image end"));
+
     AM_TRY(const std::string rendered, chat_template.apply(request.template_body, true));
-    const std::optional<int32_t> vision_start = tokenizer.id_of("<|vision_start|>");
-    const std::optional<int32_t> image_pad = tokenizer.id_of("<|image_pad|>");
-    const std::optional<int32_t> vision_end = tokenizer.id_of("<|vision_end|>");
-    if (!vision_start || !image_pad || !vision_end)
-        return make_error("the tokenizer has no vision marker tokens");
 
     // Split the rendered prompt at the media markers, as mtmd_tokenize does. A marker in the user's own text makes
     // the count disagree with the images: reject rather than guessing which marker is real.
@@ -442,23 +459,35 @@ Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTem
     ImagePrompt out;
     out.text = rendered;
     out.tokens.reserve(rendered.size());
-    int64_t position = 0;
+    int64_t position = 0; // scalar temporal position; advances all cells, or unique M-RoPE positions
     const auto check_position = [&](int64_t p) -> Status {
         if (p > std::numeric_limits<int32_t>::max())
             return make_error("image prompt position {} overflows int32", p);
         return {};
     };
-    for (size_t i = 0; i < text.size(); ++i) {
-        // Text keeps the scalar position in t, x and y (llama.cpp expands a token to [p, p, p, 0]); z is unused by
-        // this model's zero-width z section. Encoding each segment separately matches mtmd_tokenize's split at the
-        // marker: Qwen's GGUF sets add_bos/add_eos false, so no tokenizer special is inserted at a segment boundary.
-        // A model that adds BOS/EOS would need an encode-without-specials path here.
-        for (int32_t id : tokenizer.encode(text[i], true)) {
+    // A single text-like token (text segment or the BOS/EOS wrapper) at the current position.
+    const auto push_scalar = [&](int32_t id) -> Status {
+        if (prompt_spec.mrope) {
             AM_CHECK(check_position(position));
-            out.tokens.push_back(id);
             out.positions.push_back({int32_t(position), int32_t(position), int32_t(position), 0});
             ++position;
         }
+        out.tokens.push_back(id);
+        return {};
+    };
+    // Emit BOS once before segment 0 if the vocab asks for it; interior segments encode without specials.
+    if (tokenizer.adds_bos()) {
+        const std::optional<int32_t> bos = tokenizer.bos();
+        if (!bos)
+            return make_error("the tokenizer adds BOS but has no bos token id");
+        AM_CHECK(push_scalar(*bos));
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        // Text keeps the scalar position in t, x and y (llama.cpp expands a token to [p, p, p, 0]); z is unused by
+        // the zero-width z section. Encoding each segment separately matches mtmd_tokenize's split at the marker;
+        // add_special=false keeps BOS/EOS out of interior segments.
+        for (int32_t id : tokenizer.encode(text[i], true, /*add_special=*/false))
+            AM_CHECK(push_scalar(id));
         if (i == images.size())
             break;
         const vision::Preprocessed& image = images[i];
@@ -466,23 +495,46 @@ Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTem
         const int ny = image.grid.ny;
         if (nx <= 0 || ny <= 0)
             return make_error("image {} has an empty {}x{} token grid", i, nx, ny);
-        AM_CHECK(check_position(position + std::max(nx, ny) + 1));
-        const int32_t p = int32_t(position);
-        out.image_spans.push_back({int(out.tokens.size()) + 1, nx * ny});
-        out.tokens.push_back(*vision_start);
-        out.positions.push_back({p, p, p, 0});
-        for (int row = 0; row < ny; ++row) {
-            for (int col = 0; col < nx; ++col) {
-                out.tokens.push_back(*image_pad);
-                out.positions.push_back({p + 1, p + 1 + row, p + 1 + col, 0});
+        ImagePromptSpan span;
+        span.cells.reserve(size_t(nx) * size_t(ny));
+        if (prompt_spec.layout == vision::PromptLayout::StartPadsEnd) {
+            const int32_t p = int32_t(position);
+            if (prompt_spec.mrope)
+                AM_CHECK(check_position(position + std::max(nx, ny) + 1));
+            AM_CHECK(push_scalar(*start_token));
+            for (int row = 0; row < ny; ++row) {
+                for (int col = 0; col < nx; ++col) {
+                    if (prompt_spec.mrope) {
+                        out.positions.push_back({p + 1, p + 1 + row, p + 1 + col, 0});
+                        out.tokens.push_back(image_token);
+                    } else {
+                        AM_CHECK(push_scalar(image_token));
+                    }
+                    span.cells.push_back(int32_t(out.tokens.size() - 1));
+                }
+            }
+            const int32_t end = p + 1 + std::max(nx, ny);
+            if (prompt_spec.mrope) {
+                out.positions.push_back({end, end, end, 0});
+                out.tokens.push_back(end_token);
+                position = int64_t(end) + 1;
+            } else {
+                AM_CHECK(push_scalar(end_token));
+            }
+        } else {
+            for (int row = 0; row < ny; ++row) {
+                for (int col = 0; col < nx; ++col) {
+                    AM_CHECK(push_scalar(image_token));
+                    span.cells.push_back(int32_t(out.tokens.size() - 1));
+                }
+                AM_CHECK(push_scalar(row + 1 == ny ? end_token : *break_token));
             }
         }
-        const int32_t end = p + 1 + std::max(nx, ny);
-        out.tokens.push_back(*vision_end);
-        out.positions.push_back({end, end, end, 0});
-        position = int64_t(end) + 1;
+        out.image_spans.push_back(std::move(span));
     }
-    out.next_pos = position;
+    if (tokenizer.adds_eos())
+        AM_CHECK(push_scalar(tokenizer.eos()));
+    out.next_pos = prompt_spec.mrope ? position : int64_t(out.tokens.size());
     return out;
 }
 

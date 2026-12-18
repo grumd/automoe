@@ -44,11 +44,11 @@ class ChatTemplate;
 class Tokenizer;
 
 // The prompt of a request whose messages contain images: the rendered chat text with one <__media__> marker per
-// image, the token ids with each marker expanded to <|vision_start|> + nx*ny <|image_pad|> + <|vision_end|>, their
-// IMROPE 4-tuples (t, y, x, z), and the position of the first generated token. `images` must be in marker order.
+// image, the token ids with each marker expanded by the model's PromptSpec, the M-RoPE 4-tuples (t, y, x, z) when the
+// spec asks for them (none for a non-M-RoPE model), and the prompt cells that receive each image's embeddings.
+// `images` must be in marker order.
 struct ImagePromptSpan {
-    int first_token = 0; // prompt cell of the first <|image_pad|>
-    int n_tokens = 0;    // nx*ny
+    std::vector<int32_t> cells; // prompt cell of each image embedding row, row-major, strictly increasing
 };
 struct ImagePrompt {
     std::string text;
@@ -58,7 +58,8 @@ struct ImagePrompt {
     int64_t next_pos = 0;
 };
 Result<ImagePrompt> build_image_prompt(const ChatRequest& request, const ChatTemplate& chat_template,
-                                       const Tokenizer& tokenizer, const std::vector<vision::Preprocessed>& images);
+                                       const Tokenizer& tokenizer, const vision::PromptSpec& prompt_spec,
+                                       const std::vector<vision::Preprocessed>& images);
 
 // Validates the request body against the chat request JSON Schema and maps it to a ChatRequest. On
 // failure, the error message names the failing JSON pointer and rule; when error_param is non-null, it receives

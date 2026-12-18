@@ -154,8 +154,8 @@ Result<Engine::Impl::PrefillStepPlan> Engine::Impl::prepare_prefill_step(Sequenc
         s.tip_slot = take_slot();
 
     // A position table is prefill-only and cannot be split across the two pipeline halves (each half would need its
-    // own cell and position slices). Image-like requests always run the unpipelined eager path.
-    const bool allow_split = s.prompt_positions.empty();
+    // own cell and position slices). Image requests always run the unpipelined eager path too.
+    const bool allow_split = s.prompt_positions.empty() && s.image_slices.empty();
     const PrefillChoice c = choose_prefill_chunk(start, end_cap, others_decoding, allow_split, /*allow_probe=*/true);
     AM_CHECK(prepare_prefill_workspace(c.tokens, c.streamed, c.split));
 

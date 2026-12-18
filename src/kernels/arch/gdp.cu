@@ -30,7 +30,7 @@ __device__ __forceinline__ float softplus_f32(float x) {
 }
 
 __global__ void k_gdp_gates(const float* __restrict__ decay_logit, const float* __restrict__ beta_logit,
-                            const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                            const float* __restrict__ ssm_a, const float* __restrict__ dt_bias,
                             float* __restrict__ g_out, float* __restrict__ beta_out, int64_t n_tokens,
                             int64_t n_v_heads, int64_t n_householder, bool clamp_decay, float decay_lower_bound) {
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -38,10 +38,10 @@ __global__ void k_gdp_gates(const float* __restrict__ decay_logit, const float* 
     if (idx < beta_total) {
         const int64_t t = idx / (n_v_heads * n_householder);
         const int64_t rem = idx - t * (n_v_heads * n_householder);
-        const int64_t h = rem / n_householder;
-        const int64_t j = rem - h * n_householder;
+        const int64_t j = rem / n_v_heads;
+        const int64_t h = rem - j * n_v_heads;
         if (j == 0) {
-            const float g = -expf(a_log[h]) * softplus_f32(decay_logit[t * n_v_heads + h] + dt_bias[h]);
+            const float g = ssm_a[h] * softplus_f32(decay_logit[t * n_v_heads + h] + dt_bias[h]);
             g_out[t * n_v_heads + h] = clamp_decay ? fmaxf(g, decay_lower_bound) : g;
         }
         beta_out[idx] = sigmoid_f32(beta_logit[idx]);
@@ -85,7 +85,6 @@ __global__ void k_gdp_recurrent(const float* __restrict__ q, int64_t q_tok_strid
 
     for (int64_t t = 0; t < n_seq_tokens; ++t) {
         const int64_t tok = tok_base + t;
-        const int64_t gb_base = (tok * n_v_heads + h_v) * num_householder;
 
         // Load and L2-normalize q for this key head (used only after the last update).
         const float* q_row = q + tok * q_tok_stride + h_k * kKeyDim;
@@ -107,7 +106,7 @@ __global__ void k_gdp_recurrent(const float* __restrict__ q, int64_t q_tok_strid
                                 ? expf(g[tok * n_v_heads + h_v])
                                 : 1.0f;
         for (int64_t j = 0; j < num_householder; ++j) {
-            const float* k_row = k + tok * k_tok_stride + (h_k * num_householder + j) * kKeyDim;
+            const float* k_row = k + tok * k_tok_stride + (j * n_k_heads + h_k) * kKeyDim;
             float kr[kRPG];
             float kss = 0.0f;
 #pragma unroll
@@ -133,9 +132,9 @@ __global__ void k_gdp_recurrent(const float* __restrict__ q, int64_t q_tok_strid
                 kv = fmaf(s[m], kr[m], kv);
             kv = warp_reduce_sum<kRG>(kv);
 
-            const float* v_row = v + tok * v_tok_stride + (h_v * num_householder + j) * head_v_dim;
+            const float* v_row = v + tok * v_tok_stride + (j * n_v_heads + h_v) * head_v_dim;
             const float vv = active ? v_row[col] : 0.0f;
-            const float delta = (vv - kv) * beta[gb_base + j];
+            const float delta = (vv - kv) * beta[(tok * num_householder + j) * n_v_heads + h_v];
 #pragma unroll
             for (int m = 0; m < kRPG; ++m)
                 s[m] = fmaf(kr[m], delta, s[m]);
@@ -226,19 +225,19 @@ Status gdp_init() {
     return {};
 }
 
-void gdp_gates(const float* decay_logit, const float* beta_logit, const float* a_log, const float* dt_bias,
+void gdp_gates(const float* decay_logit, const float* beta_logit, const float* ssm_a, const float* dt_bias,
                float* g_out, float* beta_out, int64_t n_tokens, int64_t n_v_heads, int64_t num_householder,
                bool clamp_decay, float decay_lower_bound, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     if (n_v_heads <= 0 || num_householder <= 0)
         fatal("gdp_gates: invalid n_v_heads={} or num_householder={}", n_v_heads, num_householder);
-    if (decay_logit == nullptr || beta_logit == nullptr || a_log == nullptr || dt_bias == nullptr ||
+    if (decay_logit == nullptr || beta_logit == nullptr || ssm_a == nullptr || dt_bias == nullptr ||
         g_out == nullptr || beta_out == nullptr)
         fatal("gdp_gates: null input or output pointer");
     const int64_t n_total = n_tokens * n_v_heads * num_householder;
     const unsigned blocks = unsigned((n_total + kGdpBlockSize - 1) / kGdpBlockSize);
-    k_gdp_gates<<<blocks, kGdpBlockSize, 0, stream>>>(decay_logit, beta_logit, a_log, dt_bias, g_out, beta_out,
+    k_gdp_gates<<<blocks, kGdpBlockSize, 0, stream>>>(decay_logit, beta_logit, ssm_a, dt_bias, g_out, beta_out,
                                                       n_tokens, n_v_heads, num_householder, clamp_decay,
                                                       decay_lower_bound);
     gpu::check_last_error("gdp_gates");

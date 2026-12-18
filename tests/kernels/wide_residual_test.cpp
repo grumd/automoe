@@ -80,7 +80,7 @@ TEST_CASE("wide residual kernels handle zero tokens cleanly") {
     kernels::wide_residual_read(nullptr, nullptr, nullptr, 128, 3, 0, stream.get());
     kernels::wide_residual_read_norm(nullptr, nullptr, nullptr, 1e-6f, nullptr, 128, 3, 0, stream.get());
     kernels::wide_residual_readout(nullptr, nullptr, nullptr, 128, 3, 0, stream.get());
-    kernels::wide_residual_write(nullptr, nullptr, nullptr, nullptr, nullptr, 0.1f, 128, 3, 0, stream.get());
+    kernels::wide_residual_write(nullptr, nullptr, nullptr, nullptr, nullptr, 128, 3, 0, stream.get());
     stream.sync();
 }
 
@@ -101,7 +101,10 @@ TEST_CASE("wide residual init, read, readout and read_norm match the 3-stream re
         CAPTURE(c.n_streams);
         CAPTURE(c.T);
         auto embd = random_floats(size_t(c.T * c.n_embd), uint64_t(c.n_embd * 7 + c.T));
-        auto read_logit = random_floats(size_t(c.n_streams), uint64_t(c.n_embd * 11 + 3));
+        const auto read_logit = random_floats(size_t(c.n_streams), uint64_t(c.n_embd * 11 + 3));
+        std::vector<float> read_scale(size_t(c.n_streams));
+        for (size_t s = 0; s < size_t(c.n_streams); ++s)
+            read_scale[s] = float(sigmoid(double(read_logit[s])));
         auto gamma = random_floats(size_t(c.n_embd), uint64_t(c.n_embd * 13 + 5));
         const float eps = 1e-5f;
 
@@ -121,7 +124,7 @@ TEST_CASE("wide residual init, read, readout and read_norm match the 3-stream re
         // Randomize residual for read/write tests.
         const auto residual = random_floats(size_t(c.T * c.n_streams * c.n_embd), uint64_t(c.n_embd * 17 + c.T));
         auto d_res2 = upload(residual, stream);
-        auto d_read = upload(read_logit, stream);
+        auto d_read = upload(read_scale, stream);
         auto d_gamma = upload(gamma, stream);
         auto d_out = must(gpu::DeviceBuffer::create(0, size_t(c.T * c.n_embd) * sizeof(float)));
         auto d_out_norm = must(gpu::DeviceBuffer::create(0, size_t(c.T * c.n_embd) * sizeof(float)));
@@ -151,7 +154,7 @@ TEST_CASE("wide residual init, read, readout and read_norm match the 3-stream re
             for (int64_t i = 0; i < c.n_embd; ++i) {
                 double mix = 0.0;
                 for (int64_t s = 0; s < c.n_streams; ++s)
-                    mix += sigmoid(double(read_logit[size_t(s)])) *
+                    mix += double(read_scale[size_t(s)]) *
                            double(residual[size_t((t * c.n_streams + s) * c.n_embd + i)]);
                 ref_mix[size_t(t * c.n_embd + i)] = mix;
                 ss += mix * mix;
@@ -190,22 +193,27 @@ TEST_CASE("wide residual write applies retention and write discounts, including 
         const auto extra_up = random_floats(size_t(c.T * c.n_embd), uint64_t(c.n_embd + 41));
         const auto write_logit = random_floats(size_t(c.n_streams), uint64_t(c.n_embd + 43));
         const auto retention_logit = random_floats(size_t(c.n_streams), uint64_t(c.n_embd + 47));
+        std::vector<float> write_scale(size_t(c.n_streams)), retention(size_t(c.n_streams));
+        for (size_t s = 0; s < size_t(c.n_streams); ++s) {
+            write_scale[s] = float(2.0 * sigmoid(double(write_logit[s])));
+            retention[s] = float(1.0 - double(c.max_forget) * sigmoid(-double(retention_logit[s])));
+        }
 
         auto d_res = upload(residual, stream);
         auto d_upd = upload(update, stream);
         auto d_extra = upload(extra_up, stream);
-        auto d_write = upload(write_logit, stream);
-        auto d_ret = upload(retention_logit, stream);
+        auto d_write = upload(write_scale, stream);
+        auto d_ret = upload(retention, stream);
         kernels::wide_residual_write(as<float>(d_res.data()), as<float>(d_upd.data()),
                                      c.extra ? as<float>(d_extra.data()) : nullptr, as<float>(d_write.data()),
-                                     as<float>(d_ret.data()), c.max_forget, c.n_embd, c.n_streams, c.T, stream.get());
+                                     as<float>(d_ret.data()), c.n_embd, c.n_streams, c.T, stream.get());
         const auto got = download<float>(d_res, residual.size(), stream);
 
         std::vector<double> ref(residual.size());
         for (int64_t t = 0; t < c.T; ++t) {
             for (int64_t s = 0; s < c.n_streams; ++s) {
-                const double w = 2.0 * sigmoid(double(write_logit[size_t(s)]));
-                const double r = 1.0 - double(c.max_forget) * sigmoid(-double(retention_logit[size_t(s)]));
+                const double w = double(write_scale[size_t(s)]);
+                const double r = double(retention[size_t(s)]);
                 for (int64_t i = 0; i < c.n_embd; ++i) {
                     const size_t idx = size_t((t * c.n_streams + s) * c.n_embd + i);
                     double upd = update[size_t(t * c.n_embd + i)];

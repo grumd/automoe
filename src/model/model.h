@@ -46,12 +46,12 @@ inline SamplingDefaults sampling_defaults_from_gguf(const GgufModel& model) {
     return d;
 }
 
-// One image's embeddings in a prompt: prompt cells [first_token, first_token + n_tokens) receive rows
-// [0, n_tokens) of embeddings[rank], row-major [n_tokens, n_embd]. A prefill chunk that splits the image copies only
-// the rows it contains. In TP=2, the engine encodes across both ranks so each rank holds its own local copy.
+// One image's embeddings in a prompt: prompt cell cells[i] receives row i of embeddings[rank] (row-major
+// [cells.size(), n_embd]). Cells are prompt cell indices in increasing order and need not be contiguous (row-break
+// tokens can sit between image rows). A prefill chunk copies only the rows whose cells it contains. In TP=2, the
+// engine encodes across both ranks so each rank holds its own local copy.
 struct ImageSlice {
-    int64_t first_token = 0;
-    int n_tokens = 0;
+    std::span<const int32_t> cells;
     std::array<const float*, 2> embeddings{};
 };
 
@@ -81,8 +81,8 @@ struct SeqSlice {
     // One sequence per step, with snapshot_tok - start_tok in (0, n_tokens]. -1 when unused.
     int snapshot_slot = -1;
     int64_t snapshot_tok = -1;
-    // Image embeddings to splice over this slice's token embeddings after the token-embedding gather (prefill only,
-    // and only with a position table). Empty for text.
+    // Image embeddings to splice over this slice's token embeddings after the token-embedding gather (prefill only).
+    // Each slice's cells are prompt cells; empty for text.
     std::span<const ImageSlice> images{};
 };
 

@@ -32,6 +32,20 @@ bool Engine::has_vision() const {
     return impl_->r0().model && impl_->r0().model->vision() != nullptr;
 }
 
+Result<vision::PreprocessConfig> Engine::vision_preprocess_config() const {
+    const VisionEncoder* vision = impl_->r0().model ? impl_->r0().model->vision() : nullptr;
+    if (vision == nullptr)
+        return make_error("model has no vision encoder");
+    return vision->preprocess_config();
+}
+
+Result<vision::PromptSpec> Engine::vision_prompt_spec() const {
+    const VisionEncoder* vision = impl_->r0().model ? impl_->r0().model->vision() : nullptr;
+    if (vision == nullptr)
+        return make_error("model has no vision encoder");
+    return vision->prompt_spec();
+}
+
 ElasticSnapshot Engine::elastic_snapshot() const {
     std::lock_guard lock(impl_->mu);
     return impl_->snapshot;
@@ -89,23 +103,30 @@ std::shared_ptr<Channel> Engine::submit(Request request) {
     if (!request.images.empty()) {
         if (m.r0().model->vision() == nullptr)
             return reject("the model does not support image input");
-        if (request.prompt_positions.empty())
-            return reject("an image request needs a prompt position table");
+        int64_t previous_last = -1;
         for (size_t i = 0; i < request.images.size(); ++i) {
             const ImageSpan& span = request.image_spans[i];
             const int tokens = request.images[i].image_tokens();
             if (tokens <= 0)
                 return reject(std::format("image {} has an empty {}x{} token grid", i, request.images[i].grid.nx,
                                           request.images[i].grid.ny));
-            if (span.n_tokens != tokens)
-                return reject(std::format("image {} span has {} rows, the {}x{} grid has {}", i, span.n_tokens,
+            if (int64_t(span.cells.size()) != tokens)
+                return reject(std::format("image {} span has {} cells, the {}x{} grid has {}", i, span.cells.size(),
                                           request.images[i].grid.nx, request.images[i].grid.ny, tokens));
-            if (span.first_token < 0 || size_t(span.first_token) + size_t(span.n_tokens) > request.prompt.size())
-                return reject(std::format("image {} span [{}, {}) is outside the {}-token prompt", i, span.first_token,
-                                          span.first_token + span.n_tokens, request.prompt.size()));
-            if (i > 0 &&
-                request.image_spans[i - 1].first_token + request.image_spans[i - 1].n_tokens > span.first_token)
+            int64_t previous = -1;
+            for (size_t row = 0; row < span.cells.size(); ++row) {
+                const int32_t cell = span.cells[row];
+                if (cell < 0 || size_t(cell) >= request.prompt.size())
+                    return reject(std::format("image {} cell {} (row {}) is outside the {}-token prompt", i, cell, row,
+                                              request.prompt.size()));
+                if (int64_t(cell) <= previous)
+                    return reject(std::format("image {} cells are not strictly increasing: cell {} (row {}) follows {}",
+                                              i, cell, row, previous));
+                previous = cell;
+            }
+            if (i > 0 && span.cells.front() <= previous_last)
                 return reject(std::format("image spans {} and {} overlap", i - 1, i));
+            previous_last = span.cells.back();
         }
     }
     if (request.max_tokens < 1)

@@ -866,9 +866,10 @@ int main(int argc, char** argv) {
                                      s.positions[size_t(4 * i + 2)], s.positions[size_t(4 * i + 3)]});
             const am::SequenceView view{.tokens = s.tokens, .prompt_positions = table, .n_prompt = n, .gen_pos0 = n};
 
-            // Vision: preprocess and encode once, then splice the rows into the prefill chunks by cell.
+            // Vision: preprocess and encode once, then splice the rows into the prefill chunks by prompt cell.
             std::optional<am::gpu::DeviceBuffer> image_buf;
             std::optional<am::ImageSlice> image_slice;
+            std::vector<int32_t> image_cells;
             if (s.media) {
                 const Media& md = *s.media;
                 const std::vector<std::byte> bytes = read_bytes(md.path);
@@ -881,7 +882,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), img_r.error().message.c_str());
                     return 1;
                 }
-                auto pre_r = am::vision::preprocess(img_r.value(), am::vision::PreprocessConfig{});
+                const am::VisionEncoder* encoder = model->vision();
+                if (encoder == nullptr) {
+                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n",
+                                 s.label.c_str());
+                    return 1;
+                }
+                auto pre_r = am::vision::preprocess(img_r.value(), encoder->preprocess_config());
                 if (!pre_r) {
                     std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), pre_r.error().message.c_str());
                     return 1;
@@ -904,8 +911,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "error: encode_image_copy: %s\n", emb_r.error().message.c_str());
                     return 1;
                 }
-                image_slice = am::ImageSlice{.first_token = md.image_start,
-                                             .n_tokens = md.n_image,
+                image_cells.reserve(size_t(md.n_image));
+                for (int32_t r = 0; r < md.n_image; ++r)
+                    image_cells.push_back(int32_t(md.image_start) + r);
+                image_slice = am::ImageSlice{.cells = image_cells,
                                              .embeddings = {static_cast<const float*>(image_buf->data()), nullptr}};
             }
 

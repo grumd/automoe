@@ -60,6 +60,8 @@ public:
 
     const Config& config() const;
     const Weights& weights() const;
+    PreprocessConfig preprocess_config() const override;
+    PromptSpec prompt_spec() const override;
     const std::string& path() const override;         // the mmproj file
     uint64_t weight_bytes() const override;           // tensor bytes, alignment padding excluded
     size_t workspace_bytes() const override;          // the fixed tower workspace: activations, staging and matmul scratch

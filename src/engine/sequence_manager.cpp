@@ -117,9 +117,9 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     const int64_t n_embd = r0().model->spec().n_embd;
     size_t rows = 0;
     for (const ImageSpan& span : request.image_spans) {
-        if (size_t(span.n_tokens) > std::numeric_limits<size_t>::max() - rows)
+        if (span.cells.size() > std::numeric_limits<size_t>::max() - rows)
             return make_error("image token rows overflow a byte count");
-        rows += size_t(span.n_tokens);
+        rows += span.cells.size();
     }
     const size_t capacity = size_t(plan.max_seqs) * r0().model->vision_max_image_tokens();
     if (rows > capacity || image_rows_in_use > capacity - rows)
@@ -139,15 +139,18 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
     }
     gpu::set_device(device);
 
+    out.cells.reserve(request.images.size());
+    for (const ImageSpan& span : request.image_spans)
+        out.cells.push_back(span.cells);
     out.slices.reserve(request.images.size());
     size_t at = 0;
     for (size_t i = 0; i < request.images.size(); ++i) {
         const ImageSpan& span = request.image_spans[i];
-        ImageSlice slice{.first_token = span.first_token, .n_tokens = span.n_tokens, .embeddings = {}};
+        ImageSlice slice{.cells = out.cells[i], .embeddings = {}};
         for (size_t r = 0; r < ranks.size(); ++r)
             slice.embeddings[r] = static_cast<const float*>(out.buffers[r].data()) + at;
         out.slices.push_back(slice);
-        at += size_t(span.n_tokens) * size_t(n_embd);
+        at += span.cells.size() * size_t(n_embd);
     }
 
     AM_TRY(gpu::Event encode_start, gpu::Event::create(device, /*timing=*/true));
@@ -162,7 +165,7 @@ Status Engine::Impl::encode_images(const Request& request, EncodedImages& out) {
             AM_TRY(const float* copied,
                    rk.model->encode_image_copy(request.images[i], dst + off, rk.stream->get(), comm));
             (void)copied;
-            off += size_t(request.image_spans[i].n_tokens) * size_t(n_embd);
+            off += request.image_spans[i].cells.size() * size_t(n_embd);
         }
         return {};
     }));
@@ -185,6 +188,7 @@ void Engine::Impl::release_images(Sequence& s) {
         s.image_rows = 0;
     }
     s.image_slices.clear();
+    s.image_cells.clear();
     s.image_buffers.clear();
     s.request.images.clear();
 }
@@ -194,8 +198,9 @@ void Engine::Impl::release_images(Sequence& s) {
 Engine::Impl::AdmitResult Engine::Impl::try_admit(Pending& cand) {
     // Prefix-cache v1: the key is token ids only, so two images of the same size would collide.
     // Image-like requests skip matching (and finish() skips the tip insertion), leaving cached_tokens 0.
-    PrefixCache::Match hit =
-        cache && cand.request.prompt_positions.empty() ? cache->match(cand.request.prompt) : PrefixCache::Match{};
+    PrefixCache::Match hit = cache && cand.request.prompt_positions.empty() && cand.request.images.empty()
+                                 ? cache->match(cand.request.prompt)
+                                 : PrefixCache::Match{};
     // The hit stays locked while room is made, so it can't be evicted for it.
     if (!reserve_for_admission(int64_t(cand.request.prompt.size()), hit)) {
         if (cache)
@@ -234,14 +239,17 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
     s.n_prompt = int(s.tokens.size());
     s.request = std::move(p.request);
     s.image_buffers = std::move(images.buffers);
+    s.image_cells = std::move(images.cells);
     s.image_slices = std::move(images.slices);
+    for (size_t i = 0; i < s.image_slices.size(); ++i)
+        s.image_slices[i].cells = s.image_cells[i];
     s.image_rows = images.rows;
     s.image_encode_start = std::move(images.encode_start);
     s.image_encode_end = std::move(images.encode_end);
     image_rows_in_use += s.image_rows;
     s.prompt_positions = s.request.prompt_positions;
     s.gen_pos0 = s.request.next_pos;
-    s.cache_this_request = s.prompt_positions.empty();
+    s.cache_this_request = s.prompt_positions.empty() && s.image_slices.empty();
     s.slot = alloc_state_slot();
     if (has_state() && s.slot < 0)
         fatal("Engine: no free state slot for an admitted request ({} running, cap {})", running.size(), plan.max_seqs);
@@ -272,12 +280,12 @@ void Engine::Impl::admit(Pending p, PrefixCache::Match hit, EncodedImages images
         s.tip = PrefixCache::turn_edge(s.n_prompt, kPageTokens);
         s.pages.protect_window(kv_layout, s.tip);
     }
-    // v1: a position-table (image) request runs as a plain batched decode, so it holds no draft state at all.
+    // v1: an image request runs as a plain batched decode, so it holds no draft state at all.
     spec_on_admit(s, hit.tokens);
     // No sequence outgrows max_context by more than its last sampled token.
     s.tokens.reserve(size_t(std::min(s.n_prompt + int64_t(s.request.max_tokens), int64_t(plan.max_context) + 1)));
     if (!s.image_slices.empty() && drafts.active())
-        log_info("req {}: speculation is off for this image request (position table)", s.id);
+        log_info("req {}: speculation is off for this image request", s.id);
     running.push_back(std::move(s));
 }
 

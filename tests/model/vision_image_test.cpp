@@ -108,6 +108,12 @@ TEST_CASE("the three reference images preprocess like llama.cpp") {
     }
 
     const PreprocessConfig config;
+    const am::vision::PromptSpec qwen_spec{.layout = am::vision::PromptLayout::StartPadsEnd,
+                                           .start_token = "<|vision_start|>",
+                                           .image_token = "<|image_pad|>",
+                                           .break_token = {},
+                                           .end_token = "<|vision_end|>",
+                                           .mrope = true};
     double worst_max_abs = 0.0;
     double worst_rel_rms = 0.0;
     std::string worst_image;
@@ -134,12 +140,13 @@ TEST_CASE("the three reference images preprocess like llama.cpp") {
         CHECK(p.grid.nx == ref.grid_x);
         CHECK(p.grid.ny == ref.grid_y);
         CHECK(p.image_tokens() == ref.image_tokens);
-        CHECK(p.prompt_tokens() == ref.image_tokens + 2);
+        CHECK(qwen_spec.prompt_tokens(p.grid) == ref.image_tokens + 2);
 
         const std::vector<float> expected = dump.value().read_f32("inp_raw");
         const Metrics m = compare(p.data, expected);
         std::printf("%-28s target %4dx%-4d grid %2dx%-2d tokens %4d prompt %4d  max-abs %.3e  rel-rms %.3e\n", ref.stem,
-                    p.width, p.height, p.grid.nx, p.grid.ny, p.image_tokens(), p.prompt_tokens(), m.max_abs, m.rel_rms);
+                    p.width, p.height, p.grid.nx, p.grid.ny, p.image_tokens(), qwen_spec.prompt_tokens(p.grid),
+                    m.max_abs, m.rel_rms);
         CHECK_MESSAGE(m.max_abs <= kMaxAbs, ref.stem, ": max-abs ", m.max_abs, " exceeds ", kMaxAbs);
         if (worst_image.empty() || m.max_abs > worst_max_abs) {
             worst_max_abs = m.max_abs;
@@ -173,6 +180,81 @@ TEST_CASE("smart_resize clamps and half-even rounding") {
         CHECK(pre.value().grid.ny * 32 == c.target_height);
         CHECK(pre.value().data.size() == static_cast<size_t>(c.target_width) * c.target_height * 3);
     }
+}
+
+TEST_CASE("longest_edge target size follows the Pixtral rule") {
+    PreprocessConfig config;
+    config.target_size_rule = am::vision::TargetSizeRule::LongestEdge;
+    config.patch = 14;
+    config.spatial_merge = 2;
+    config.longest_edge = 1540;
+    config.min_pixels = 0;
+    config.max_pixels = 0;
+    // Cases from llama.cpp's longest-edge tests (including half-even rounding cases from NemoChonk PR #35028).
+    const std::array<TransformCase, 7> cases{{
+        {463, 463, 476, 476},
+        {463, 300, 476, 308},
+        {448, 280, 448, 280},
+        {2000, 1000, 1540, 784},
+        {2000, 110, 1540, 112},
+        {3080, 169, 1540, 84},
+        {4000, 1, 1540, 28},
+    }};
+    for (const TransformCase& c : cases) {
+        CAPTURE(c.width);
+        CAPTURE(c.height);
+        auto pre = am::vision::preprocess(synthetic_image(c.width, c.height), config);
+        REQUIRE_MESSAGE(pre.ok(), pre.error().message);
+        CHECK(pre.value().width == c.target_width);
+        CHECK(pre.value().height == c.target_height);
+        CHECK(pre.value().grid.nx * 28 == c.target_width);
+        CHECK(pre.value().grid.ny * 28 == c.target_height);
+    }
+    PreprocessConfig invalid = config;
+    invalid.longest_edge = 0;
+    auto bad = am::vision::preprocess(synthetic_image(16, 16), invalid);
+    REQUIRE_FALSE(bad.ok());
+    CHECK(bad.error().message.find("longest edge") != std::string::npos);
+    const am::vision::PromptSpec rows{.layout = am::vision::PromptLayout::RowsBreakEnd,
+                                      .start_token = {},
+                                      .image_token = "[IMG]",
+                                      .break_token = "[IMG_BREAK]",
+                                      .end_token = "[IMG_END]",
+                                      .mrope = false};
+    CHECK(rows.prompt_tokens(am::vision::Grid{3, 2}) == 8); // 6 patches + 2 row markers
+}
+
+TEST_CASE("FloatBicubic matches the OpenCV cubic checkerboard reference without clipping") {
+    // 2x2 checkerboard with red at (1, 0) and (0, 1), resized 4x to the Pixtral alignment. Expected values are
+    // cv2.resize(..., INTER_CUBIC) / 255 (llama.cpp test_pixtral_resize_opencv), including the cubic overshoot.
+    Image image;
+    image.width = 2;
+    image.height = 2;
+    image.rgb8.assign(2 * 2 * 3, 0);
+    const auto set_red = [&](int x, int y) {
+        const size_t at = (static_cast<size_t>(y) * 2 + x) * 3;
+        image.rgb8[at] = 255;
+    };
+    set_red(1, 0);
+    set_red(0, 1);
+    PreprocessConfig config;
+    config.patch = 2;
+    config.spatial_merge = 2;
+    config.target_size_rule = am::vision::TargetSizeRule::LongestEdge;
+    config.longest_edge = 4;
+    config.min_pixels = 0;
+    config.max_pixels = 0;
+    config.mean = {0.0f, 0.0f, 0.0f};
+    config.std = {1.0f, 1.0f, 1.0f};
+    config.resize_filter = am::vision::ResizeFilter::FloatBicubic;
+    auto pre = am::vision::preprocess(image, config);
+    REQUIRE_MESSAGE(pre.ok(), pre.error().message);
+    REQUIRE(pre.value().width == 4);
+    REQUIRE(pre.value().height == 4);
+    REQUIRE(pre.value().data.size() == 4 * 4 * 3);
+    const std::array<float, 4> expected{-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
+    for (int x = 0; x < 4; ++x)
+        CHECK(std::abs(pre.value().data[size_t(x)] - expected[size_t(x)]) < 1e-6f);
 }
 
 TEST_CASE("a degenerate aspect ratio is rejected before the resize") {

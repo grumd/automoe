@@ -1,5 +1,6 @@
 // GDP ops against upstream ggml (llama.cpp c59af87cb) on its CUDA backend where semantics agree:
-// - gdp_gates vs ggml sigmoid / softplus * (-exp(A_log)) at 24 heads, 3 Householders, T = 1, 7, 512
+// - gdp_gates vs ggml sigmoid / softplus * ssm_a (-exp(A_log), stored pre-transformed by conversion) at 24 heads,
+//   3 Householders, T = 1, 7, 512
 // - gdp_conv_silu vs ggml_ssm_conv + ggml_silu at GDP Nano's conv_dim = 16896, width 4, T = 1, 7, 64
 // - gdp_recurrent with 1 Householder vs ggml_gated_delta_net_ext (q/k normalized, 64/64 dims, T = 1, 7, 64).
 // The 3-Householder expansion itself is checked against Mistral's fp64 reference in gdp_test.cpp.
@@ -108,7 +109,7 @@ TEST_CASE("gdp_gates matches ggml sigmoid / softplus * ssm_a at 24 heads x 3 Hou
 
         auto d_decay = upload(decay, stream);
         auto d_beta = upload(beta_logit, stream);
-        auto d_a = upload(a_log, stream);
+        auto d_a = upload(ssm_a, stream);
         auto d_dt = upload(dt_bias, stream);
         auto d_g = must(gpu::DeviceBuffer::create(0, size_t(T * n_v_heads) * sizeof(float)));
         auto d_bo = must(gpu::DeviceBuffer::create(0, size_t(T * n_v_heads * hh) * sizeof(float)));
@@ -122,7 +123,7 @@ TEST_CASE("gdp_gates matches ggml sigmoid / softplus * ssm_a at 24 heads x 3 Hou
             {GGML_TYPE_F32, {n_v_heads, T, 1, 1}, decay.data()},
             {GGML_TYPE_F32, {n_v_heads, 1, 1, 1}, dt_bias.data()},
             {GGML_TYPE_F32, {n_v_heads, 1, 1, 1}, ssm_a.data()},
-            {GGML_TYPE_F32, {hh, n_v_heads, T, 1}, beta_logit.data()},
+            {GGML_TYPE_F32, {n_v_heads, hh, T, 1}, beta_logit.data()},
         };
         const auto outs = oracle::run_multi(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
             ggml_tensor* g_val = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, t[0], t[1])), t[2]);
