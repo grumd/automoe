@@ -1,7 +1,6 @@
 #include "server/api.h"
 
 #include "model/model.h"
-
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
 
@@ -354,18 +353,11 @@ Result<ChatRequest> parse_chat_request(const nlohmann::ordered_json& body, const
     }
 
     Json kwargs = field(body, "chat_template_kwargs") ? body.at("chat_template_kwargs") : Json::object();
-    // As llama-server: "none" and "off" turn thinking off, other levels go to the template, which checks them.
-    if (const Json* effort = field(body, "reasoning_effort")) {
-        const std::string e = effort->get<std::string>();
-        if (e == "none" || e == "off") {
-            kwargs["enable_thinking"] = false;
-            kwargs.erase("reasoning_effort");
-        } else {
-            kwargs["reasoning_effort"] = e;
-        }
-    }
     if (!kwargs.empty())
         r.template_body["chat_template_kwargs"] = std::move(kwargs);
+    // Raw: the family's request policy maps or validates it before rendering.
+    if (const Json* effort = field(body, "reasoning_effort"))
+        r.template_body["reasoning_effort"] = effort->get<std::string>();
 
     if (const Json* m = field(body, "model"))
         r.model = m->get<std::string>();

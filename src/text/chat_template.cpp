@@ -107,6 +107,7 @@ struct ChatTemplate::Impl {
     std::string eos_token;
     std::string_view closed_turn;
     std::string_view model_turn;
+    RequestPolicy request_policy = nullptr;
     bool strip_bos = false; // the tokenizer adds BOS itself, so the template's own is dropped (as llama.cpp does)
     bool strip_eos = false;
 };
@@ -132,21 +133,28 @@ Result<ChatTemplate> ChatTemplate::from_gguf(const GgufModel& model, const Token
     impl->strip_eos = tokenizer.adds_eos();
     impl->closed_turn = tokenizer.family().closed_turn;
     impl->model_turn = tokenizer.family().model_turn;
+    impl->request_policy = tokenizer.family().request_policy;
     return ChatTemplate(std::move(impl));
 }
 
 Result<std::string> ChatTemplate::apply(const nlohmann::ordered_json& body, bool add_generation_prompt) const {
     try {
+        nlohmann::ordered_json prepared = body;
+        if (impl_->request_policy) {
+            const Result<void> policy = impl_->request_policy(prepared);
+            if (!policy)
+                return policy.error();
+        }
         // The context llama-server builds: thinking on by default, the request's chat_template_kwargs on top,
         // bos_token and eos_token always from the model. It passes the date too; the Qwen4 template reads none.
-        Json ctx = {{"messages", normalize_messages(body.at("messages"))},
+        Json ctx = {{"messages", normalize_messages(prepared.at("messages"))},
                     {"bos_token", impl_->bos_token},
                     {"eos_token", impl_->eos_token},
                     {"enable_thinking", true}};
-        if (const auto it = body.find("tools"); it != body.end() && !it->is_null())
+        if (const auto it = prepared.find("tools"); it != prepared.end() && !it->is_null())
             if (Json tools = normalize_tools(*it); !tools.empty())
                 ctx["tools"] = std::move(tools);
-        if (const auto it = body.find("chat_template_kwargs"); it != body.end() && !it->is_null())
+        if (const auto it = prepared.find("chat_template_kwargs"); it != prepared.end() && !it->is_null())
             for (const auto& [key, value] : it->items())
                 ctx[key] = value;
         if (add_generation_prompt)

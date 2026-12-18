@@ -223,22 +223,12 @@ TEST_CASE("an image marker expands to vision markers with IMROPE positions") {
 
 TEST_CASE("a row-break image prompt marks explicit cells and adds BOS and EOS once") {
     am::test::TempDir dir;
-    enum : int32_t {
-        VISION_START = 256,
-        IMAGE_PAD,
-        VISION_END,
-        IMG,
-        IMG_BREAK,
-        IMG_END,
-        BOS,
-        EOS,
-        N_TOKENS
-    };
+    enum : int32_t { VISION_START = 256, IMAGE_PAD, VISION_END, IMG, IMG_BREAK, IMG_END, BOS, EOS, N_TOKENS };
     std::vector<std::string> tokens;
     for (int b = 0; b < 256; ++b)
         tokens.emplace_back(am::unicode::byte_to_char(uint8_t(b)));
     tokens.insert(tokens.end(), {"<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "[IMG]", "[IMG_BREAK]",
-                                "[IMG_END]", "<s>", "</s>"});
+                                 "[IMG_END]", "<s>", "</s>"});
     std::vector<int32_t> types(N_TOKENS, 1);
     for (int32_t id : {VISION_START, IMAGE_PAD, VISION_END, IMG, IMG_BREAK, IMG_END, BOS, EOS})
         types[size_t(id)] = 3;
@@ -273,10 +263,9 @@ TEST_CASE("a row-break image prompt marks explicit cells and adds BOS and EOS on
                                            .break_token = {},
                                            .end_token = "<|vision_end|>",
                                            .mrope = true};
-    const am::ImagePrompt mrope =
-        must(am::build_image_prompt(request, tmpl, tokenizer, qwen_spec, images));
-    CHECK(mrope.tokens == std::vector<int32_t>{BOS, VISION_START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD,
-                                               IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, VISION_END, 'h', 'i', EOS});
+    const am::ImagePrompt mrope = must(am::build_image_prompt(request, tmpl, tokenizer, qwen_spec, images));
+    CHECK(mrope.tokens == std::vector<int32_t>{BOS, VISION_START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD,
+                                               IMAGE_PAD, VISION_END, 'h', 'i', EOS});
     REQUIRE(mrope.positions.size() == mrope.tokens.size());
     CHECK(mrope.positions.front() == std::array<int32_t, 4>{0, 0, 0, 0});
     CHECK(mrope.positions[1] == std::array<int32_t, 4>{1, 1, 1, 0}); // vision_start moved to temporal p = 1
@@ -292,8 +281,8 @@ TEST_CASE("a row-break image prompt marks explicit cells and adds BOS and EOS on
                                       .end_token = "[IMG_END]",
                                       .mrope = false};
     const am::ImagePrompt plain = must(am::build_image_prompt(request, tmpl, tokenizer, rows, images));
-    CHECK(plain.tokens == std::vector<int32_t>{BOS, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END,
-                                               'h', 'i', EOS});
+    CHECK(plain.tokens ==
+          std::vector<int32_t>{BOS, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END, 'h', 'i', EOS});
     CHECK(plain.positions.empty());
     CHECK(plain.next_pos == int64_t(plain.tokens.size()));
     CHECK(plain.image_spans[0].cells == std::vector<int32_t>{1, 2, 4, 5, 7, 8});
@@ -310,14 +299,16 @@ TEST_CASE("tools and reasoning effort map as llama-server maps them") {
 
     for (const char* effort : {"none", "off"}) {
         CAPTURE(effort);
-        const am::ChatRequest r =
-            parse(std::string(R"({"messages": [], "chat_template_kwargs": {"reasoning_effort": "high"},
+        const auto body = std::string(R"({"messages": [], "chat_template_kwargs": {"reasoning_effort": "high"},
                                   "reasoning_effort": ")") +
-                  effort + R"("})");
-        CHECK(r.template_body["chat_template_kwargs"] == Json::parse(R"({"enable_thinking": false})"));
+                          effort + R"("})";
+        const am::ChatRequest r = parse(body);
+        // raw pass-through: the family's request policy maps it when the template is applied
+        CHECK(r.template_body["reasoning_effort"] == std::string(effort));
+        CHECK(r.template_body["chat_template_kwargs"] == Json::parse(R"({"reasoning_effort": "high"})"));
     }
-    CHECK(parse(R"({"messages": [], "reasoning_effort": "low"})").template_body["chat_template_kwargs"] ==
-          Json::parse(R"({"reasoning_effort": "low"})"));
+    CHECK(parse(R"({"messages": [], "reasoning_effort": "low"})").template_body ==
+          Json::parse(R"({"messages": [], "reasoning_effort": "low"})"));
 }
 
 TEST_CASE("invalid and unsupported requests are rejected with a JSON pointer") {
@@ -469,6 +460,46 @@ TEST_CASE("the reply stream sends reasoning, content and tool calls as they grow
         CHECK(s.message().tool_calls[0].id == id);
         CHECK(s.message().tool_calls[0].arguments_json == R"({"city":"Paris"})");
     }
+}
+
+TEST_CASE("the NemoChonk reply stream reconstructs reasoning, content and tool calls") {
+    const auto parser = am::make_output_parser("nemochonk");
+    const std::string full =
+        "[THINK]Need weather.[/THINK]\n\nChecking.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}";
+    const Json nemo_tools = Json::parse(tools);
+    am::ReplyStream s(*parser, {}, false, nemo_tools, 7);
+    std::string reasoning, content, name, args, id;
+    const auto add = [&](const am::MessageDelta& d) {
+        reasoning += d.reasoning;
+        content += d.content;
+        for (const auto& c : d.calls) {
+            if (c.index != 0)
+                continue;
+            if (!c.id.empty())
+                id = c.id;
+            if (!c.name.empty())
+                name = c.name;
+            args += c.arguments;
+        }
+    };
+    for (const char* piece : {"[TH", "INK]Need weather.[/TH", "INK]\n\nChecking.", "[TOOL_CALLS]get_weather[AR",
+                              "GS]{\"city\": \"Pa", "ris\"}"})
+        add(s.push(piece));
+    add(s.finish());
+    const am::ParsedMessage final_msg = parser->parse(full, false, nemo_tools, true);
+    CHECK(reasoning == final_msg.reasoning);
+    CHECK(content == final_msg.content);
+    CHECK(reasoning == "Need weather.");
+    CHECK(content == "Checking.");
+    REQUIRE(final_msg.tool_calls.size() == 1);
+    CHECK(name == final_msg.tool_calls[0].name);
+    CHECK(args == final_msg.tool_calls[0].arguments_json);
+    CHECK(args == R"({"city": "Paris"})");
+    REQUIRE(s.message().tool_calls.size() == 1);
+    CHECK(id.starts_with("call_"));
+    CHECK(s.message().tool_calls[0].id == id);
+    CHECK(s.message().reasoning == final_msg.reasoning);
+    CHECK(s.message().content == final_msg.content);
 }
 
 TEST_CASE("responses, chunks and SSE events have the OpenAI shapes") {

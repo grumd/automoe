@@ -74,12 +74,17 @@
 #include "server/api.h"
 #include "server/server.h"
 #include "text/chat_template.h"
+#include "text/families/nemochonk/nemochonk_output.h"
+#include "text/families/nemochonk/nemochonk_pre_tokenizer.h"
+#include "text/families/nemochonk/nemochonk_request.h"
+#include "text/families/nemochonk/nemochonk_vocab.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/families/qwen/qwen_pre_tokenizer.h"
 #include "text/families/qwen/qwen_vocab.h"
 #include "text/families/registry.h"
 #include "text/output_parser.h"
 #include "text/pre_tokenizer.h"
+#include "text/request_policy.h"
 #include "text/tokenizer.h"
 
 int main() {

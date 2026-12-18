@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/result.h"
 #include "text/output_parser.h"
 #include "text/pre_tokenizer.h"
 
@@ -13,6 +14,9 @@ namespace am {
 // How a BPE vocab spells text. Bytes: GPT-2 byte alphabet, one printable codepoint per byte. Spm: raw UTF-8 with
 // spaces escaped as U+2581 and unknown bytes as <0xXX> tokens (llama.cpp's gemma4 style BPE).
 enum class BpeKind { Bytes, Spm };
+
+// One model family's optional request policy: normalizes and validates the template body before rendering.
+using RequestPolicy = Result<void> (*)(nlohmann::ordered_json& template_body);
 
 // One model family's text behaviour. The registry table is the only place that lists families.
 struct TextFamily {
@@ -29,6 +33,7 @@ struct TextFamily {
     std::span<const std::string_view> eog_texts; // end-of-generation token texts beyond EOS/EOT/EOM
     bool (*matches_arch)(std::string_view arch);
     std::unique_ptr<OutputParser> (*make_parser)();
+    RequestPolicy request_policy = nullptr; // run before rendering the chat template; null: no policy
 };
 
 std::span<const TextFamily> text_families();

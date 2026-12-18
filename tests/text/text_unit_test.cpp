@@ -1,8 +1,11 @@
-// Tokenizer, Detokenizer and ChatTemplate on small synthetic vocabularies and templates, and the Qwen output parser.
+// Tokenizer, Detokenizer and ChatTemplate on small synthetic vocabularies and templates, and the output parsers.
 #include "../gpu/gpu_test.h"
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
 #include "text/families/gemma/gemma_output.h"
+#include "text/families/nemochonk/nemochonk_output.h"
+#include "text/families/nemochonk/nemochonk_pre_tokenizer.h"
+#include "text/families/nemochonk/nemochonk_vocab.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/families/registry.h"
 #include "text/tokenizer.h"
@@ -738,8 +741,9 @@ TEST_CASE("the Gemma parser reads tool calls by their schema") {
         CHECK(m.content.empty());
     }
     SUBCASE("typed, nested and escaped values") {
-        const std::string args = "attendees:[" + kQ + "a" + kQ + "," + kQ + "b" + kQ + "],flags:{n:null,w:true,x:-1.5e3}," +
-                                 "location:{name:" + kQ + "HQ" + kQ + "},title:" + kQ + "P \"q\"\nx" + kQ;
+        const std::string args = "attendees:[" + kQ + "a" + kQ + "," + kQ + "b" + kQ +
+                                 "],flags:{n:null,w:true,x:-1.5e3}," + "location:{name:" + kQ + "HQ" + kQ +
+                                 "},title:" + kQ + "P \"q\"\nx" + kQ;
         const am::ParsedMessage m = gparse(gcall("create_event", args), false, gemma_tools);
         check_calls(m, {{"create_event", R"({"attendees":["a","b"],"flags":{"n":null,"w":true,"x":-1.5e3},)"
                                          R"("location":{"name":"HQ"},"title":"P \"q\"\nx"})"}});
@@ -754,15 +758,14 @@ TEST_CASE("the Gemma parser reads tool calls by their schema") {
         check_calls(m, {{"get_weather", R"({"city":"A"})"}, {"get_weather", R"({"city":"B","days":2})"}});
     }
     SUBCASE("a call may end the thought channel") {
-        const am::ParsedMessage m =
-            gparse("<|channel>thought\nhmm" + gcall("ping", ""), false, gemma_tools);
+        const am::ParsedMessage m = gparse("<|channel>thought\nhmm" + gcall("ping", ""), false, gemma_tools);
         CHECK(m.reasoning == "hmm");
         check_calls(m, {{"ping", "{}"}});
     }
     SUBCASE("a tool without parameters, and one that takes any object") {
-        check_calls(gparse(gcall("any_args", "a:1,b:[1,{}],\"c d\":null,<|\"|>e<|\"|>:" + kQ + "x" + kQ), false,
-                           gemma_tools),
-                    {{"any_args", R"({"a":1,"b":[1,{}],"c d":null,"e":"x"})"}});
+        check_calls(
+            gparse(gcall("any_args", "a:1,b:[1,{}],\"c d\":null,<|\"|>e<|\"|>:" + kQ + "x" + kQ), false, gemma_tools),
+            {{"any_args", R"({"a":1,"b":[1,{}],"c d":null,"e":"x"})"}});
     }
     SUBCASE("arguments that break the schema drop the call") {
         // Properties come in name order, required ones must be there, and no others are allowed.
@@ -776,7 +779,8 @@ TEST_CASE("the Gemma parser reads tool calls by their schema") {
         check_calls(m, {{"get_weather", R"({"city":"Pa)"}});
     }
     SUBCASE("a tool schema llama.cpp cannot read gets any object") {
-        const Json tools = Json::parse(R"([{"type": "function", "function": {"name": "t", "parameters": {"type": "object",
+        const Json tools =
+            Json::parse(R"([{"type": "function", "function": {"name": "t", "parameters": {"type": "object",
             "properties": {"a": {"type": "integer", "minimum": "x"}}, "required": ["a"]}}}])");
         check_calls(gparse(gcall("t", "z:1"), false, tools), {{"t", R"({"z":1})"}});
     }
@@ -839,4 +843,425 @@ TEST_CASE("a family can force BOS over the GGUF's add_bos_token") {
     const am::GgufModel model = spm_model(dir, false);
     CHECK(must(am::Tokenizer::from_gguf(model, spm_family)).encode("a", false) == std::vector<int32_t>{S_A});
     CHECK(must(am::Tokenizer::from_gguf(model, forced)).encode("a", false) == std::vector<int32_t>{S_BOS, S_A});
+}
+
+// NemoChonk / Tekken v15: pre-tokenizer, family, request policy and output parser.
+namespace {
+
+std::vector<std::string> tekken_pieces(std::string_view text) {
+    std::vector<uint32_t> cpts;
+    am::unicode::decode_utf8(text, cpts);
+    std::vector<size_t> lengths;
+    am::split_tekken_num3(cpts, lengths);
+    std::vector<std::string> out;
+    size_t at = 0;
+    for (size_t len : lengths) {
+        std::string piece;
+        for (size_t i = 0; i < len; ++i)
+            am::unicode::append_utf8(cpts[at + i], piece);
+        out.push_back(std::move(piece));
+        at += len;
+    }
+    CHECK(at == cpts.size());
+    return out;
+}
+
+using NemoJson = nlohmann::ordered_json;
+
+const NemoJson nemo_parser_tools = NemoJson::parse(R"([
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+        "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+    {"type": "function", "function": {"name": "add", "parameters": {"type": "object",
+        "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}}}
+])");
+
+am::ParsedMessage nparse(std::string_view text, bool open = false, const NemoJson& tools = NemoJson()) {
+    return am::parse_nemochonk_output(text, open, tools, true);
+}
+
+} // namespace
+
+TEST_CASE("the Tekken num3 pre-tokenizer splits as llama.cpp's TEKKEN_NUM3 regex") {
+    CHECK(tekken_pieces("hello") == std::vector<std::string>{"hello"});
+    CHECK(tekken_pieces("Hello") == std::vector<std::string>{"Hello"});
+    CHECK(tekken_pieces("helloWorld") == std::vector<std::string>{"hello", "World"});
+    CHECK(tekken_pieces("XMLParser") == std::vector<std::string>{"XMLParser"});
+    CHECK(tekken_pieces("ABC") == std::vector<std::string>{"ABC"});
+    CHECK(tekken_pieces("AB\xc3\xa9"
+                        "C") == std::vector<std::string>{"AB\xc3\xa9", "C"});
+    CHECK(tekken_pieces("I'm") == std::vector<std::string>{"I", "'m"});
+    CHECK(tekken_pieces("1234567") == std::vector<std::string>{"1", "234", "567"});
+    CHECK(tekken_pieces("1234") == std::vector<std::string>{"1", "234"});
+    CHECK(tekken_pieces("12") == std::vector<std::string>{"12"});
+    CHECK(tekken_pieces("123") == std::vector<std::string>{"123"});
+    CHECK(tekken_pieces("a1234b") == std::vector<std::string>{"a", "1", "234", "b"});
+    CHECK(tekken_pieces("hello, world!") == std::vector<std::string>{"hello", ",", " world", "!"});
+    CHECK(tekken_pieces("a!!//\n") == std::vector<std::string>{"a", "!!//\n"});
+    CHECK(tekken_pieces("a  b") == std::vector<std::string>{"a", " ", " b"});
+    CHECK(tekken_pieces("a\nb") == std::vector<std::string>{"a", "\n", "b"});
+    CHECK(tekken_pieces("a \n \n b") == std::vector<std::string>{"a", " \n \n", " b"});
+    CHECK(tekken_pieces("caf\xc3\xa9"
+                        "!") == std::vector<std::string>{"caf\xc3\xa9", "!"});
+    CHECK(tekken_pieces("a\xcc\x81"
+                        "X") == std::vector<std::string>{"a\xcc\x81", "X"});
+}
+
+TEST_CASE("the NemoChonk family is found by pre and arch, forces BOS and owns its parser") {
+    const am::TextFamily* f = am::find_text_family("tekken-num3", "gpt2");
+    REQUIRE(f != nullptr);
+    CHECK(f == am::find_text_family_by_pre("tekken-num3"));
+    CHECK(f == am::find_text_family_by_arch("nemochonk"));
+    CHECK(f->bpe_kind == am::BpeKind::Bytes);
+    CHECK(f->pre.ignore_merges);
+    CHECK(f->force_bos);
+    CHECK(am::supported_tokenizer_names().find("tekken-num3") != std::string::npos);
+    CHECK(am::kNemochonkEogTexts.size() == 1);
+    CHECK(am::kNemochonkEogTexts[0] == "</s>");
+
+    am::test::TempDir dir;
+    VocabOptions o;
+    o.model = "gpt2";
+    o.pre = "tekken-num3";
+    o.add_bos = false;
+    const am::GgufModel model = vocab_model(dir, o);
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+    CHECK(t.adds_bos());
+    CHECK(t.encode("hello", false).front() == BOS);
+    CHECK(t.family().pre.name == "tekken-num3");
+
+    const auto parser = am::make_output_parser("nemochonk");
+    CHECK(parser->has_reasoning());
+    CHECK_FALSE(parser->reasoning_open_from_prompt("[INST]hi[/INST]"));
+    CHECK(parser->reasoning_open_from_prompt("[INST]hi[/INST][THINK]plan"));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("[THINK]plan[/THINK]answer"));
+    CHECK(parser->reasoning_open_from_prompt("[THINK]a[/THINK]b[THINK]c"));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("plain"));
+}
+
+TEST_CASE("the request policies map reasoning_effort before rendering") {
+    // Qwen: none/off turn thinking off, other levels go to the template.
+    {
+        am::test::TempDir dir;
+        const am::GgufModel model =
+            vocab_model(dir, with_template("{{ enable_thinking }}|{{ reasoning_effort | default('missing') }}"));
+        const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+        const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+        for (const char* effort : {"none", "off"}) {
+            CAPTURE(effort);
+            const std::string src =
+                std::string(R"({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": ")") + effort +
+                R"("})";
+            CHECK(must(tmpl.apply(NemoJson::parse(src), true)) == "False|missing");
+        }
+        CHECK(must(tmpl.apply(
+                  NemoJson::parse(R"({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"})"),
+                  true)) == "True|low");
+        CHECK(must(tmpl.apply(NemoJson::parse(
+                                  R"({"messages": [{"role": "user", "content": "hi"}],
+                      "chat_template_kwargs": {"reasoning_effort": "high"}, "reasoning_effort": "off"})"),
+                              true)) == "False|missing");
+        CHECK(must(tmpl.apply(NemoJson::parse(
+                                  R"({"messages": [{"role": "user", "content": "hi"}],
+                      "chat_template_kwargs": null, "reasoning_effort": "none"})"),
+                              true)) == "False|missing");
+    }
+    // Gemma 4 keeps the same mapping as before the policy hook moved out of parse_chat_request.
+    {
+        const am::TextFamily* gemma = am::find_text_family_by_arch("gemma4");
+        REQUIRE(gemma != nullptr);
+        REQUIRE(gemma->request_policy != nullptr);
+        NemoJson body =
+            NemoJson::parse(R"({"messages": [], "chat_template_kwargs": null, "reasoning_effort": "none"})");
+        CHECK(gemma->request_policy(body).ok());
+        CHECK(body["chat_template_kwargs"] == NemoJson::parse(R"({"enable_thinking": false})"));
+        NemoJson low = NemoJson::parse(R"({"messages": [], "reasoning_effort": "low"})");
+        CHECK(gemma->request_policy(low).ok());
+        CHECK(low["chat_template_kwargs"] == NemoJson::parse(R"({"reasoning_effort": "low"})"));
+    }
+    // NemoChonk: default high; low/high/max only; invalid or conflicting values fail.
+    {
+        am::test::TempDir dir;
+        VocabOptions o;
+        o.model = "gpt2";
+        o.pre = "tekken-num3";
+        o.chat_template = "{{ reasoning_effort }}|{{ enable_thinking }}";
+        const am::GgufModel model = vocab_model(dir, o);
+        const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+        const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+        const auto apply = [&](const char* body) { return tmpl.apply(NemoJson::parse(body), true); };
+        CHECK(must(apply(R"({"messages": []})")) == "high|True");
+        CHECK(must(apply(R"({"messages": [], "chat_template_kwargs": null})")) == "high|True");
+        CHECK(must(apply(R"({"messages": [], "chat_template_kwargs": null, "reasoning_effort": "low"})")) ==
+              "low|True");
+        CHECK(must(apply(R"({"messages": [], "reasoning_effort": "low"})")) == "low|True");
+        CHECK(must(apply(R"({"messages": [], "chat_template_kwargs": {"reasoning_effort": "max"}})")) == "max|True");
+        CHECK(must(apply(R"({"messages": [], "reasoning_effort": "low",
+                              "chat_template_kwargs": {"reasoning_effort": "low"}})")) == "low|True");
+        for (const char* effort : {"none", "off", "medium"}) {
+            CAPTURE(effort);
+            const auto r = apply((std::string(R"({"messages": [], "reasoning_effort": ")") + effort + R"("})").c_str());
+            REQUIRE_FALSE(r.ok());
+            CHECK(r.error().message.find("reasoning_effort") != std::string::npos);
+            CHECK(r.error().message.find(effort) != std::string::npos);
+        }
+        const auto nested = apply(R"({"messages": [], "chat_template_kwargs": {"reasoning_effort": "none"}})");
+        REQUIRE_FALSE(nested.ok());
+        CHECK(nested.error().message.find("chat_template_kwargs.reasoning_effort") != std::string::npos);
+        const auto conflict = apply(R"({"messages": [], "reasoning_effort": "low",
+                                         "chat_template_kwargs": {"reasoning_effort": "max"}})");
+        REQUIRE_FALSE(conflict.ok());
+        CHECK(conflict.error().message.find("conflict") != std::string::npos);
+    }
+}
+
+TEST_CASE("a NemoChonk-style v15 chat template renders settings, tools, reasoning and tool calls") {
+    const std::string source = R"JINJA(
+{%- macro content(message, state) -%}
+{%- set state.sep = '\n\n' if state.text else '' -%}
+{%- if message.content is string and message.content -%}{{- state.sep + message.content -}}{%- set state.text = true -%}
+{%- elif message.content -%}{%- for part in message.content -%}{%- if part.type == 'text' and part.text -%}{{- state.sep + part.text -}}{%- set state.sep = '' -%}{%- set state.text = true -%}{%- endif -%}{%- endfor -%}{%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(first_user=true, calls=[], results=[]) -%}
+{%- for message in messages -%}
+{%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
+{%- set last = loop.last or messages[loop.index].role != message.role -%}
+{%- if first or message.role == 'system' -%}{%- set ns.text = false -%}{%- endif -%}
+{%- if message.role == 'system' -%}[SYSTEM_PROMPT]{{ content(message, ns) }}[/SYSTEM_PROMPT]
+{%- elif message.role == 'user' -%}
+{%- if ns.first_user -%}{%- set ns.first_user = false -%}{%- if tools -%}[AVAILABLE_TOOLS][{%- for tool in tools -%}{{ {'type': 'function', 'function': tool.function} | tojson }}{%- if not loop.last %}, {% endif -%}{%- endfor -%}][/AVAILABLE_TOOLS]{%- endif -%}{%- set effort = reasoning_effort | default('high', true) -%}{%- if effort not in ['low', 'high', 'max'] -%}{{ raise_exception('reasoning_effort must be low, high or max') }}{%- endif -%}[MODEL_SETTINGS]{{ {'reasoning_effort': effort} | tojson }}[/MODEL_SETTINGS]{%- endif -%}
+{%- if first -%}[INST]{%- endif -%}{{ content(message, ns) }}{%- if last -%}[/INST]{%- endif -%}
+{%- elif message.role == 'assistant' -%}{%- if message.reasoning_content -%}[THINK]{{ message.reasoning_content }}[/THINK]{%- endif -%}{{ content(message, ns) }}{%- if first -%}{%- set ns.calls = [] -%}{%- endif -%}{%- set ns.calls = ns.calls + (message.tool_calls or []) -%}{%- if last -%}{%- for call in ns.calls -%}[TOOL_CALLS]{{ call.function.name }}[ARGS]{{ call.function.arguments if call.function.arguments is string else call.function.arguments | tojson }}{%- endfor -%}{{ eos_token }}{%- endif -%}
+{%- elif message.role == 'tool' -%}{%- set ns.results = ns.results + [message] -%}{%- if last -%}{%- set ids = ns.calls | map(attribute='id') | list -%}{%- for id in ids if id -%}{%- for result in ns.results if result.tool_call_id == id -%}[TOOL_RESULTS]{{ content(result, namespace(text=false)) }}[/TOOL_RESULTS]{%- endfor -%}{%- endfor -%}{%- endif -%}
+{%- endif -%}{%- endfor -%}
+)JINJA";
+    am::test::TempDir dir;
+    VocabOptions o;
+    o.model = "gpt2";
+    o.pre = "tekken-num3";
+    o.chat_template = source;
+    const am::GgufModel model = vocab_model(dir, o);
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+
+    const auto body = NemoJson::parse(R"({
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+            {"role": "assistant", "reasoning_content": "plan", "content": "hello",
+             "tool_calls": [{"type": "function", "id": "c1",
+                             "function": {"name": "f", "arguments": "{\"x\": 1}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "res"},
+            {"role": "user", "content": [{"type": "text", "text": "look"},
+                                          {"type": "image_url", "image_url": {"url": "/tmp/x.png"}}]}
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}],
+        "reasoning_effort": "low"
+    })");
+    const std::string prompt = must(tmpl.apply(body, true));
+    CHECK(
+        prompt ==
+        "[SYSTEM_PROMPT]be brief[/SYSTEM_PROMPT]"
+        R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}][/AVAILABLE_TOOLS])"
+        R"([MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS])"
+        "[INST]ab[/INST]"
+        "[THINK]plan[/THINK]hello[TOOL_CALLS]f[ARGS]{\"x\": 1}<|im_end|>"
+        "[TOOL_RESULTS]res[/TOOL_RESULTS]"
+        "[INST]look<__media__>[/INST]");
+
+    const auto invalid = NemoJson::parse(R"({"messages": [{"role": "user", "content": "hi"}],
+                                              "reasoning_effort": "none"})");
+    CHECK_FALSE(tmpl.apply(invalid, true).ok());
+}
+
+TEST_CASE("the NemoChonk parser splits reasoning from content") {
+    {
+        const auto m = nparse("[THINK]r[/THINK]c");
+        CHECK(m.reasoning == "r");
+        CHECK(m.content == "c");
+        CHECK(m.tool_calls.empty());
+    }
+    {
+        const auto m = nparse("r[/THINK]c", true);
+        CHECK(m.reasoning == "r");
+        CHECK(m.content == "c");
+    }
+    {
+        const auto m = nparse("[THINK]r");
+        CHECK(m.reasoning == "r");
+        CHECK(m.content.empty());
+    }
+    {
+        const auto m = nparse("[THINK]a\nb[/THINK]c\nd");
+        CHECK(m.reasoning == "a\nb");
+        CHECK(m.content == "c\nd");
+    }
+    {
+        const auto m = nparse("hello world");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "hello world");
+    }
+    {
+        const auto m = nparse("[/THINK]This is the rest");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "This is the rest");
+    }
+    {
+        const auto m = nparse("Before\n[THINK]r[/THINK]\nAfter");
+        CHECK(m.reasoning == "r");
+        CHECK(m.content == "Before\n\nAfter");
+    }
+    {
+        const auto m = nparse("[THINK]   [/THINK]x");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content == "x");
+    }
+    {
+        const auto m = nparse("[THINK]r[THINK]r2[/THINK]c");
+        CHECK(m.reasoning == "rr2");
+        CHECK(m.content == "c");
+    }
+    {
+        const auto m = nparse("");
+        CHECK(m.reasoning.empty());
+        CHECK(m.content.empty());
+    }
+}
+
+TEST_CASE("the NemoChonk parser reads Mistral tool calls") {
+    auto calls = [](const am::ParsedMessage& m) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& c : m.tool_calls)
+            out.emplace_back(c.name, c.arguments_json);
+        return out;
+    };
+    SUBCASE("a single call") {
+        const auto m = nparse(R"([TOOL_CALLS]get_weather[ARGS]{"city": "Paris"})", false, nemo_parser_tools);
+        CHECK(m.content.empty());
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"get_weather", R"({"city": "Paris"})"}});
+    }
+    SUBCASE("without the [ARGS] separator") {
+        const auto m = nparse(R"([TOOL_CALLS]get_weather{"city": "Paris"})", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"get_weather", R"({"city": "Paris"})"}});
+    }
+    SUBCASE("parallel calls") {
+        const auto m =
+            nparse(R"([TOOL_CALLS]add[ARGS]{"a": 1}[TOOL_CALLS]add[ARGS]{"b": {"n": 2}})", false, nemo_parser_tools);
+        CHECK(calls(m) ==
+              std::vector<std::pair<std::string, std::string>>{{"add", R"({"a": 1})"}, {"add", R"({"b": {"n": 2}})"}});
+    }
+    SUBCASE("content before a call") {
+        const auto m = nparse(R"(Sure.[TOOL_CALLS]add[ARGS]{"a": 1, "b": 2})", false, nemo_parser_tools);
+        CHECK(m.content == "Sure.");
+        CHECK(calls(m).size() == 1);
+    }
+    SUBCASE("reasoning, then a call") {
+        const auto m = nparse(R"([THINK]plan[TOOL_CALLS]add[ARGS]{"a": 1})", false, nemo_parser_tools);
+        CHECK(m.reasoning == "plan");
+        CHECK(m.content.empty());
+        CHECK(calls(m).size() == 1);
+    }
+    SUBCASE("a call after reasoning and content") {
+        const auto m = nparse(R"([THINK]plan[/THINK]do it[TOOL_CALLS]add[ARGS]{"a": 1})", false, nemo_parser_tools);
+        CHECK(m.reasoning == "plan");
+        CHECK(m.content == "do it");
+        CHECK(calls(m).size() == 1);
+    }
+    SUBCASE("text after the arguments is dropped") {
+        const auto m = nparse(R"([TOOL_CALLS]add[ARGS]{"a": 1}Estimating the weather...)", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"add", R"({"a": 1})"}});
+    }
+    SUBCASE("no arguments") {
+        const auto m = nparse("[TOOL_CALLS]toolname", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"toolname", "{}"}});
+        const auto with_args_tag = nparse("[TOOL_CALLS]toolname[ARGS]  ", false, nemo_parser_tools);
+        CHECK(calls(with_args_tag) == std::vector<std::pair<std::string, std::string>>{{"toolname", "{}"}});
+    }
+    SUBCASE("an argument-less call followed by another call") {
+        const auto m = nparse(R"([TOOL_CALLS]ping[TOOL_CALLS]add[ARGS]{"a": 1})", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"ping", "{}"}, {"add", R"({"a": 1})"}});
+    }
+    SUBCASE("[ARGS] at the end of the text") {
+        const auto m = nparse("[TOOL_CALLS]fn[ARGS]", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"fn", "{}"}});
+        CHECK(am::parse_nemochonk_output("[TOOL_CALLS]fn[ARGS]", false, nemo_parser_tools, false).tool_calls.empty());
+        const auto empty = nparse("[TOOL_CALLS][ARGS]", false, nemo_parser_tools);
+        CHECK(empty.tool_calls.empty());
+        const auto whitespace = nparse("[TOOL_CALLS][ARGS]   ", false, nemo_parser_tools);
+        CHECK(whitespace.tool_calls.empty());
+        const auto between = nparse("[TOOL_CALLS][TOOL_CALLS]fn", false, nemo_parser_tools);
+        CHECK(calls(between) == std::vector<std::pair<std::string, std::string>>{{"fn", "{}"}});
+    }
+    SUBCASE("unparsable arguments are kept as text") {
+        const auto m = nparse("[TOOL_CALLS]add[ARGS]{not valid json", false, nemo_parser_tools);
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"add", "{not valid json"}});
+    }
+    SUBCASE("a malformed name before the marker") {
+        const auto m = nparse(R"(bash[TOOL_CALLS]{"command": "ls"})", false, nemo_parser_tools);
+        CHECK(m.content == "bash");
+        CHECK(calls(m) == std::vector<std::pair<std::string, std::string>>{{"", R"({"command": "ls"})"}});
+    }
+    SUBCASE("without tools, a call marker is content") {
+        const auto m = nparse(R"([TOOL_CALLS]add[ARGS]{"a": 1})");
+        CHECK(m.content == R"([TOOL_CALLS]add[ARGS]{"a": 1})");
+        CHECK(m.tool_calls.empty());
+    }
+    SUBCASE("a call ends open reasoning even without tools") {
+        const auto m = nparse(R"([THINK]plan[TOOL_CALLS]add[ARGS]{"a": 1})");
+        CHECK(m.reasoning == "plan");
+        CHECK(m.content == R"([TOOL_CALLS]add[ARGS]{"a": 1})");
+    }
+}
+
+TEST_CASE("NemoChonk parser streaming prefixes extend to the final message") {
+    const std::string full = "[THINK]Let me check both.[/THINK]\n\nI'll look it up.\n\n"
+                             R"([TOOL_CALLS]get_weather[ARGS]{"city": "Paris"})"
+                             R"([TOOL_CALLS]add[ARGS]{"a": 1, "b": {"n": 2}})"
+                             "trailing";
+    const am::ParsedMessage final_msg = am::parse_nemochonk_output(full, false, nemo_parser_tools, true);
+    REQUIRE(final_msg.tool_calls.size() == 2);
+    CHECK(final_msg.reasoning == "Let me check both.");
+    CHECK(final_msg.content == "I'll look it up.");
+    CHECK(final_msg.tool_calls[0].arguments_json == R"({"city": "Paris"})");
+    CHECK(final_msg.tool_calls[1].arguments_json == R"({"a": 1, "b": {"n": 2}})");
+
+    am::ParsedMessage prev;
+    for (size_t n = 0; n <= full.size(); ++n) {
+        CAPTURE(n);
+        const am::ParsedMessage m =
+            am::parse_nemochonk_output(std::string_view(full).substr(0, n), false, nemo_parser_tools, false);
+        CHECK(final_msg.reasoning.starts_with(m.reasoning));
+        CHECK(final_msg.content.starts_with(m.content));
+        CHECK(m.reasoning.starts_with(prev.reasoning));
+        CHECK(m.content.starts_with(prev.content));
+        REQUIRE(m.tool_calls.size() <= final_msg.tool_calls.size());
+        REQUIRE(m.tool_calls.size() >= prev.tool_calls.size());
+        for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == final_msg.tool_calls[i].name);
+            CHECK(final_msg.tool_calls[i].arguments_json.starts_with(m.tool_calls[i].arguments_json));
+            if (i < prev.tool_calls.size())
+                CHECK(m.tool_calls[i].arguments_json.starts_with(prev.tool_calls[i].arguments_json));
+        }
+        prev = m;
+    }
+
+    // A forming tag is held back while streaming.
+    CHECK(am::parse_nemochonk_output("[TH", false, NemoJson(), false).content.empty());
+    CHECK(am::parse_nemochonk_output("[THINK]hi[/TH", false, NemoJson(), false).reasoning == "hi");
+    CHECK(am::parse_nemochonk_output("[THINK]hi[/TH", false, NemoJson(), false).content.empty());
+    CHECK(am::parse_nemochonk_output("[TOOL_CALLS]add[ARGS]{\"a\":", false, nemo_parser_tools, false)
+              .tool_calls[0]
+              .arguments_json == R"({"a":)");
+    CHECK(am::parse_nemochonk_output("[TOOL_CALLS]add[ARGS]{\"a\":1", false, nemo_parser_tools, false)
+              .tool_calls[0]
+              .arguments_json == R"({"a":1)");
+    CHECK(am::parse_nemochonk_output("[TOOL_CALLS]add[ARGS]{\"a\":1}", false, nemo_parser_tools, false)
+              .tool_calls[0]
+              .arguments_json == R"({"a":1})");
+}
+
+TEST_CASE("only the NemoChonk parser's tags are output tags") {
+    for (const char* tag : {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"})
+        CHECK(am::is_nemochonk_output_tag(tag));
+    for (const char* other : {"[INST]", "[/INST]", "[IMG]", "</s>", "<think>"})
+        CHECK_FALSE(am::is_nemochonk_output_tag(other));
 }

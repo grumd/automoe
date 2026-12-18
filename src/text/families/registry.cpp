@@ -3,9 +3,14 @@
 #include "text/families/gemma/gemma_output.h"
 #include "text/families/gemma/gemma_pre_tokenizer.h"
 #include "text/families/gemma/gemma_vocab.h"
+#include "text/families/nemochonk/nemochonk_output.h"
+#include "text/families/nemochonk/nemochonk_pre_tokenizer.h"
+#include "text/families/nemochonk/nemochonk_request.h"
+#include "text/families/nemochonk/nemochonk_vocab.h"
 #include "text/families/qwen/qwen_output.h"
 #include "text/families/qwen/qwen_pre_tokenizer.h"
 #include "text/families/qwen/qwen_vocab.h"
+#include "text/request_policy.h"
 
 #include <array>
 
@@ -16,7 +21,8 @@ namespace {
 // llama.cpp maps tokenizer.ggml.pre "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35.
 // Gemma 4 has no tokenizer.ggml.pre: its tokenizer.ggml.model "gemma4" names the family (llama.cpp's GEMMA4 pre
 // type), and a BOS is always added.
-const std::array<TextFamily, 2> kFamilies = {{
+// NemoChonk's Tekken v15 tokenizer uses pre "tekken-num3" (llama.cpp's TEKKEN_NUM3: ignore_merges, BOS forced).
+const std::array<TextFamily, 3> kFamilies = {{
     {.pre = {"qwen4", split_qwen35, true},
      .tokenizer_model = "gpt2",
      .bpe_kind = BpeKind::Bytes,
@@ -26,7 +32,8 @@ const std::array<TextFamily, 2> kFamilies = {{
      .model_turn = {},
      .eog_texts = kQwenEogTexts,
      .matches_arch = [](std::string_view arch) { return arch.starts_with("qwen"); },
-     .make_parser = make_qwen_output_parser},
+     .make_parser = make_qwen_output_parser,
+     .request_policy = apply_enable_thinking_request_policy},
     {.pre = {"", split_gemma4, false},
      .tokenizer_model = "gemma4",
      .bpe_kind = BpeKind::Spm,
@@ -36,7 +43,19 @@ const std::array<TextFamily, 2> kFamilies = {{
      .model_turn = "<|turn>model\n",
      .eog_texts = kGemma4EogTexts,
      .matches_arch = [](std::string_view arch) { return arch.starts_with("gemma4"); },
-     .make_parser = make_gemma_output_parser},
+     .make_parser = make_gemma_output_parser,
+     .request_policy = apply_enable_thinking_request_policy},
+    {.pre = {"tekken-num3", split_tekken_num3, true},
+     .tokenizer_model = "gpt2",
+     .bpe_kind = BpeKind::Bytes,
+     .newline_run_lookup = false,
+     .force_bos = true,
+     .closed_turn = {},
+     .model_turn = {},
+     .eog_texts = kNemochonkEogTexts,
+     .matches_arch = [](std::string_view arch) { return arch == "nemochonk"; },
+     .make_parser = make_nemochonk_output_parser,
+     .request_policy = apply_nemochonk_request_policy},
 }};
 
 } // namespace

@@ -65,10 +65,12 @@ automoe_module(engine
     engine/spec_stats.cpp engine/step_runner.cpp
   DEPS base gguf gpu kernels runtime model)
 automoe_module(text
-  SOURCES text/chat_template.cpp text/output_parser.cpp text/tokenizer.cpp
+  SOURCES text/chat_template.cpp text/output_parser.cpp text/request_policy.cpp text/tokenizer.cpp
     text/families/registry.cpp text/families/qwen/qwen_output.cpp text/families/qwen/qwen_pre_tokenizer.cpp
     text/families/gemma/gemma_output.cpp text/families/gemma/gemma_peg.cpp text/families/gemma/gemma_pre_tokenizer.cpp
     text/families/gemma/gemma_schema.cpp
+    text/families/nemochonk/nemochonk_output.cpp text/families/nemochonk/nemochonk_pre_tokenizer.cpp
+    text/families/nemochonk/nemochonk_request.cpp
     text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.
