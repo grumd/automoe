@@ -1,0 +1,128 @@
+#include "base/log.h"
+#include "base/time.h"
+#include "gpu/device.h"
+#include "gpu/stream.h"
+#include "kernels/arch/arch.h"
+#include "kernels/kernels.h"
+#include "model/nemochonk/nemochonk_internal.h"
+
+#include <format>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace am {
+
+namespace {
+
+double gib(uint64_t bytes) {
+    return double(bytes) / double(uint64_t(1) << 30);
+}
+
+Status check_nano_vision(const nemochonk::vision::Config& v, int text_embd) {
+    if (v.block_count != 30 || v.hidden != 2048 || v.ffn != 6144 || v.n_head != 16 || v.head_dim != 128 ||
+        v.patch != 14 || v.image_size != 1540 || v.max_image_size != 1540 || v.spatial_merge != 2 ||
+        v.projection_dim != text_embd)
+        return make_error(
+            "vision (nemochonk): unsupported Pixtral tower config (blocks {}, hidden {}, ffn {}, heads "
+            "{} x {}, patch {}, image {} / cap {}, merge {}, projection {}); Nano needs 30/2048/6144/16x128/"
+            "14/1540/1540/2/projection {}",
+            v.block_count, v.hidden, v.ffn, v.n_head, v.head_dim, v.patch, v.image_size, v.max_image_size,
+            v.spatial_merge, v.projection_dim, text_embd);
+    return {};
+}
+
+} // namespace
+
+Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_rank, int tp_size, bool load_mtp,
+                                  int page_tokens, KvType kv_type) {
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size)
+        return make_error("Nemochonk::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
+    if (tp_size != 1)
+        return make_error("Nemochonk::load: tensor parallelism (tp_size {}) is not supported yet", tp_size);
+
+    auto impl = std::make_unique<Impl>();
+    impl->device = device;
+    impl->tp_rank = tp_rank;
+    impl->tp_size = tp_size;
+    // Params and bindings are validated before any GPU work so invalid files fail early with the offending key/tensor.
+    AM_TRY(impl->config, NemochonkConfig::from_gguf(model));
+    const NemochonkConfig& c = impl->config;
+    if (c.has_mtp && !has_target_layout(model))
+        return make_error("{}: an MTP-only draft GGUF cannot be loaded as a target model", model.files().front());
+    if (model.has_mmproj()) {
+        AM_TRY(const nemochonk::vision::Config vc, nemochonk::vision::Config::from_mmproj(model));
+        AM_CHECK(check_nano_vision(vc, c.n_embd));
+    }
+    AM_TRY(std::vector<DenseWeight*> dense, bind_nemochonk_weights(model, c, impl->weights, load_mtp));
+
+    gpu::set_device(device);
+    AM_CHECK(kernels::arch_init());
+
+    std::vector<DenseArena::Item> items;
+    items.reserve(dense.size());
+    uint64_t tensor_bytes = 0;
+    for (const DenseWeight* w : dense) {
+        items.push_back(DenseArena::whole(*w));
+        tensor_bytes += items.back().bytes;
+    }
+    DenseArena arena = DenseArena::plan(items);
+    if (Status st = arena.allocate(device); !st)
+        return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(arena.total_bytes()), device,
+                          st.error().message);
+    const Stopwatch upload;
+    AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
+    for (size_t i = 0; i < dense.size(); ++i) {
+        arena.upload(i, dense[i]->tensor->data, stream.get());
+        dense[i]->data = arena.at(i);
+    }
+    stream.sync();
+    impl->arena.emplace(std::move(arena));
+    const double upload_ms = upload.elapsed_ms();
+
+    if (model.has_mmproj()) {
+        AM_TRY(nemochonk::vision::Model projector, nemochonk::vision::Model::load(model, device, tp_rank, tp_size));
+        impl->vision.emplace(std::move(projector));
+    }
+
+    const NemochonkWeights& w = impl->weights;
+    ModelSpec& sp = impl->spec;
+    sp.arch = model.arch();
+    sp.n_vocab = c.n_vocab;
+    sp.n_ctx_train = c.n_ctx_train;
+    sp.n_embd = c.n_embd;
+    sp.page_tokens = page_tokens;
+    // The MTP KV layer is reserved when the MTP block is loaded into this model; a standalone draft model
+    // will need to reserve it here too once that packaging is wired.
+    sp.kv = {c.kv_geometry(page_tokens, w.has_mtp, kv_type)};
+    sp.state = c.state_layout();
+    sp.max_select_blocks = c.index_top_k;
+    sp.moe_layers = w.moe;
+    sp.sampling_defaults = sampling_defaults_from_gguf(model);
+
+    if (tp_rank == 0) {
+        const char* mtp_str = w.has_mtp ? " + MTP" : (c.has_mtp ? " + MTP (not loaded)" : "");
+        log_info("model: nemochonk, {} layers ({} GDP, {} sparse MQA; {} dense FFN, {} MoE, {} GDP-only){}, {} x {} "
+                 "residual streams, vocab {}, context {}",
+                 c.n_layer, c.n_gdp_layers(), c.n_sparse_layers(), c.n_dense_ffn_layers(), c.n_moe_ffn_layers(),
+                 c.n_gdp_only_layers(), mtp_str, c.n_stream, c.n_embd, c.n_vocab, c.n_ctx_train);
+        log_info(
+            "model: {} routed experts (top {}, latent {}, width {}), scale {:.2f}, router bias space {}; sparse MQA "
+            "{} heads x {}, {} KV head, indexer {} x {} top {}, GDP {} heads x {} / value {}, conv {}",
+            c.n_expert, c.n_expert_used, c.moe_latent, c.expert_ffn, c.expert_scale,
+            c.router_bias_space == kernels::RouterBiasSpace::Score ? "score" : "logit", c.n_head, c.head_dim,
+            c.n_head_kv, c.index_n_head, c.index_head_dim, c.index_top_k, c.ssm_n_v_head, c.ssm_state,
+            c.gdp_value_dim(), c.ssm_conv_kernel);
+        if (impl->vision) {
+            const nemochonk::vision::Model& v = *impl->vision;
+            log_info("model: vision projector {}, {}, {} blocks, hidden {}, {}, {:.2f} GiB", v.path(),
+                     v.config().projector_type, v.config().block_count, v.config().hidden, v.type_summary(),
+                     gib(v.weight_bytes()));
+        }
+    }
+    log_info("model: {:.2f} GiB dense on GPU {}, {:.0f} ms ({:.1f} GB/s)", gib(tensor_bytes), device, upload_ms,
+             double(tensor_bytes) / (upload_ms * 1e6));
+    return Nemochonk(std::move(impl));
+}
+
+} // namespace am

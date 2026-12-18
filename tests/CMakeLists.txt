@@ -60,6 +60,7 @@ automoe_test(model_unit SOURCES model/model_unit_test.cpp model/ple_hash_test.cp
 automoe_test(dflash_unit SOURCES model/dflash_unit_test.cpp DEPS model_qwen4 LABELS unit)
 automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model_qwen4 LABELS unit)
 automoe_test(nemochonk_vision_unit SOURCES model/nemochonk_vision_unit_test.cpp DEPS model_nemochonk LABELS unit)
+automoe_test(nemochonk_unit SOURCES model/nemochonk_unit_test.cpp DEPS model_nemochonk LABELS unit)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu)
 automoe_test(vision_image_test SOURCES model/vision_image_test.cpp DEPS model LABELS unit)
 automoe_test(gemma4_unit SOURCES model/gemma4_unit_test.cpp DEPS model_gemma4 LABELS unit)

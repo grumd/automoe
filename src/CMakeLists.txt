@@ -51,6 +51,9 @@ automoe_module(model_gemma4 SOURCES
     model/gemma4/gemma4_layer.cpp model/gemma4/gemma4_loader.cpp model/gemma4/gemma4_weights.cpp
   DEPS base gguf gpu kernels runtime model)
 automoe_module(model_nemochonk SOURCES
+    model/nemochonk/nemochonk.cpp model/nemochonk/nemochonk_config.cpp
+    model/nemochonk/nemochonk_load.cpp model/nemochonk/nemochonk_loader.cpp
+    model/nemochonk/nemochonk_weights.cpp
     model/nemochonk/vision/vision.cpp model/nemochonk/vision/vision_config.cpp
     model/nemochonk/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
@@ -92,4 +95,4 @@ target_link_libraries(automoe_server PUBLIC Threads::Threads)
 add_executable(automoe app/cli.cpp app/main.cpp app/registry.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4 automoe_model_gemma4)
+target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk)
