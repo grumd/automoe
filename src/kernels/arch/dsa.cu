@@ -1,36 +1,37 @@
-// DSA kernels: fused K/V append with LayerNorm'ed per-token F16 indexer keys, weighted indexer scoring,
-// workspace-chunked exact top-k selection (deterministic lower-cell tie break, no-compression fast path), and
-// the sparse-MQA attention wrapper around the shared QSA gather core.
+// DSA kernels: fused K/V append with LayerNorm'ed per-token F16 indexer keys, tensor-core weighted indexer scoring
+// with fused streaming exact top-k selection (deterministic lower-cell tie break, no-compression fast path), and the
+// sparse-MQA attention wrapper around the shared QSA gather core. TP exchange helpers live in dsa_tp.cu.
 
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/arch/dsa.h"
+#include "kernels/arch/dsa_internal.cuh"
 #include "kernels/arch/qsa.h"
 #include "kernels/arch/qsa_internal.cuh"
 #include "kernels/quant/common.cuh"
+#include "kernels/quant/mma.cuh"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
 
 namespace am::kernels {
 
+using namespace dsa_detail;
 using namespace qsa_detail;
 
 namespace {
 
 constexpr int kDsaNormThreads = 128;
-constexpr int kDsaScoreWarps = 8;
-constexpr int kDsaScoreThreads = kDsaScoreWarps * WARP_SIZE;
-constexpr int kDsaSelectThreads = 256;
-constexpr int kDsaSelectWarps = kDsaSelectThreads / WARP_SIZE;
-constexpr size_t kDsaWorkspaceAlign = 256;
-constexpr size_t kDsaMaxWorkspaceBytes = size_t(128) << 20;
-
-size_t dsa_align_up(size_t n) {
-    return (n + kDsaWorkspaceAlign - 1) / kDsaWorkspaceAlign * kDsaWorkspaceAlign;
-}
+constexpr int kDsaTokensPerCta = 4;
+constexpr int kDsaTileCells = 64;
+constexpr int kDsaHistBits = 12;
+constexpr int kDsaHistBins = 1 << kDsaHistBits;
+// Candidate buffer slack above top_k, in candidates per token. Larger slack batches more candidates between
+// in-place threshold compactions while the model's top_k = 2048 still fits one CTA in the device's opt-in smem.
+constexpr int kDsaSlack = 448;
 
 // LayerNorm over idx_dim for one token, writing F16 directly into the raw paged side-row cache.
 __global__ void k_dsa_indexer_k_norm_write(const float* __restrict__ idx_k, const float* __restrict__ weight,
@@ -93,65 +94,6 @@ __global__ void k_dsa_indexer_k_norm_write(const float* __restrict__ idx_k, cons
     }
 }
 
-// One block per query token; each warp handles one context cell at a time and reduces the 4 head dots across lanes.
-__global__ void k_dsa_indexer_score(const float* __restrict__ idx_q, const float* __restrict__ weights,
-                                    const __half* __restrict__ raw_cache, int64_t raw_page_stride,
-                                    const int32_t* __restrict__ cells, const int32_t* __restrict__ seq_ids,
-                                    const int32_t* __restrict__ page_table, int64_t page_table_stride,
-                                    float* __restrict__ scores_out, int64_t n_tokens, int64_t max_cells,
-                                    int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, float weights_scale,
-                                    int64_t skip_if_le) {
-    const int64_t tok = int64_t(blockIdx.x);
-    if (tok >= n_tokens)
-        return;
-    const int32_t cell = cells[tok];
-    if (cell < 0)
-        return;
-    const int64_t n_visible = min_i64(int64_t(cell) + 1, max_cells);
-    if (n_visible <= skip_if_le)
-        return;
-
-    extern __shared__ float smem[];
-    float* sq = smem;
-    float* sw = sq + n_idx_heads * idx_dim;
-    const int n_heads = int(n_idx_heads);
-    for (int64_t i = int64_t(threadIdx.x); i < n_idx_heads * idx_dim; i += blockDim.x)
-        sq[i] = idx_q[tok * n_idx_heads * idx_dim + i];
-    for (int h = int(threadIdx.x); h < n_heads; h += blockDim.x)
-        sw[h] = weights[tok * n_idx_heads + h];
-    __syncthreads();
-
-    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
-    const int warp = int(threadIdx.x) / WARP_SIZE;
-    const int32_t seq = seq_ids != nullptr ? seq_ids[tok] : 0;
-    const int32_t* pt_row = page_table + int64_t(seq) * page_table_stride;
-    float* row = scores_out + tok * max_cells;
-
-    for (int64_t b = int64_t(warp); b < n_visible; b += kDsaScoreWarps) {
-        const int64_t pp = int64_t(pt_row[b / page_tokens]);
-        const __half* kp = raw_cache + pp * raw_page_stride + (b % page_tokens) * idx_dim;
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int64_t d = int64_t(lane); d < idx_dim; d += WARP_SIZE) {
-            const float kv = __half2float(kp[d]);
-            if (n_heads > 0)
-                acc[0] = fmaf(sq[0 * idx_dim + d], kv, acc[0]);
-            if (n_heads > 1)
-                acc[1] = fmaf(sq[1 * idx_dim + d], kv, acc[1]);
-            if (n_heads > 2)
-                acc[2] = fmaf(sq[2 * idx_dim + d], kv, acc[2]);
-            if (n_heads > 3)
-                acc[3] = fmaf(sq[3 * idx_dim + d], kv, acc[3]);
-        }
-        float score = 0.0f;
-        for (int h = 0; h < n_heads; ++h) {
-            const float dot = warp_reduce_sum<WARP_SIZE>(acc[h]);
-            score = fmaf(sw[h], fmaxf(dot, 0.0f), score);
-        }
-        if (lane == 0)
-            row[b] = score * weights_scale;
-    }
-}
-
 __global__ void k_dsa_fast_select(const int32_t* __restrict__ cells, int32_t* __restrict__ sel_pos_out,
                                   int32_t* __restrict__ sel_count_out, int64_t top_k) {
     const int64_t tok = int64_t(blockIdx.x);
@@ -164,168 +106,1035 @@ __global__ void k_dsa_fast_select(const int32_t* __restrict__ cells, int32_t* __
         sel_count_out[tok] = int32_t(count);
 }
 
-// Exact top-k over [0, n_visible) of one token's score row. Four 8-bit MSB radix passes find the threshold key;
-// compaction emits selected cells in ascending cell order with lower-cell tie breaking at the cutoff.
-__global__ void k_dsa_select(const float* __restrict__ scores, const int32_t* __restrict__ cells,
-                             int32_t* __restrict__ sel_pos_out, int32_t* __restrict__ sel_count_out, int64_t max_cells,
-                             int64_t top_k) {
-    const int64_t tok = int64_t(blockIdx.x);
-    const int tid = int(threadIdx.x);
-    const int lane = tid & (WARP_SIZE - 1);
-    const int warp = tid / WARP_SIZE;
-    const int32_t cell = cells[tok];
-    int32_t* out_row = sel_pos_out + tok * top_k;
-    if (cell < 0) {
-        for (int64_t i = int64_t(tid); i < top_k; i += kDsaSelectThreads)
-            out_row[i] = -1;
-        if (tid == 0)
-            sel_count_out[tok] = 0;
-        return;
+// IEEE-754 monotone key inverse (qsa_detail::float_to_monotone's inverse for finite values).
+__device__ __forceinline__ float dsa_key_to_score(uint32_t key) {
+    const uint32_t bits = (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float dsa_canon_zero(float v) {
+    return __float_as_uint(v) == 0x80000000u ? 0.0f : v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fused tensor-core scoring + streaming exact top-k helpers.
+
+struct DsaSelectState {
+    uint32_t hist[256];
+    uint32_t wsum[kDsaScoreWarps];
+    uint32_t woff[kDsaScoreWarps];
+    uint32_t win_bin;
+    uint32_t win_above;
+    uint32_t tile_total;
+    uint32_t count[kDsaTokensPerCta];
+    uint64_t sel_prefix[kDsaTokensPerCta];
+    uint64_t sel_keep[kDsaTokensPerCta];
+    uint32_t sel_rem[kDsaTokensPerCta];
+    uint32_t sel_above[kDsaTokensPerCta];
+    uint32_t sel_group[kDsaTokensPerCta];
+    uint32_t cnt_above[kDsaTokensPerCta];
+    uint8_t sel_done[kDsaTokensPerCta];
+    int32_t cell[kDsaTokensPerCta];
+    int32_t nv[kDsaTokensPerCta];
+    int32_t seq[kDsaTokensPerCta];
+    uint8_t mode[kDsaTokensPerCta]; // 0 inactive/empty range, 1 fast causal, 2 scored
+};
+
+// Loads the 4 token slots x 4 head query rows (M = 16) directly into f16 hi + lo tensor-core A fragments.
+// Each warp holds its own copy (8 warps duplicate the small Q read), so no Q shared-memory staging is needed.
+template <int KDim>
+__device__ __forceinline__ void dsa_load_q_direct(const float* idx_q, int64_t t0, int64_t n_tokens,
+                                                  int64_t n_heads, int64_t idx_dim, const int32_t* s_cell,
+                                                  int lane, mma::tile<16, 8, __half2> (&qh)[KDim / 16],
+                                                  mma::tile<16, 8, __half2> (&ql)[KDim / 16]) {
+    constexpr int kKtiles = KDim / 16;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int head = g & 3;
+    const int ts0 = g >> 2;
+    const int ts1 = ts0 + 2;
+    const int64_t t_lo = t0 + ts0;
+    const int64_t t_hi = t0 + ts1;
+    const bool valid0 = t_lo < n_tokens && s_cell[ts0] >= 0 && head < n_heads;
+    const bool valid1 = t_hi < n_tokens && s_cell[ts1] >= 0 && head < n_heads;
+    const float* q0 = valid0 ? idx_q + (t_lo * n_heads + head) * idx_dim : nullptr;
+    const float* q1 = valid1 ? idx_q + (t_hi * n_heads + head) * idx_dim : nullptr;
+    const auto load_pair = [&](const float* q, int p, float& a, float& b) {
+        if (q != nullptr && p < idx_dim) {
+            a = __ldg(q + p);
+            b = p + 1 < idx_dim ? __ldg(q + p + 1) : 0.0f;
+        } else {
+            a = 0.0f;
+            b = 0.0f;
+        }
+    };
+    const auto split_pair = [](float x, float y, __half2& hi, __half2& lo) {
+        hi = __floats2half2_rn(x, y);
+        const float2 hf = __half22float2(hi);
+        lo = __floats2half2_rn(x - hf.x, y - hf.y);
+    };
+#pragma unroll
+    for (int kk = 0; kk < kKtiles; ++kk) {
+        const int p0 = kk * 16 + 2 * tig;
+        const int p2 = p0 + 8;
+        float a0, b0, a1, b1, c0, d0, c1, d1;
+        load_pair(q0, p0, a0, b0);
+        load_pair(q1, p0, a1, b1);
+        load_pair(q0, p2, c0, d0);
+        load_pair(q1, p2, c1, d1);
+        split_pair(a0, b0, qh[kk].x[0], ql[kk].x[0]);
+        split_pair(a1, b1, qh[kk].x[1], ql[kk].x[1]);
+        split_pair(c0, d0, qh[kk].x[2], ql[kk].x[2]);
+        split_pair(c1, d1, qh[kk].x[3], ql[kk].x[3]);
     }
-    const int64_t n_visible = min_i64(int64_t(cell) + 1, max_cells);
-    if (n_visible <= top_k) {
-        for (int64_t i = int64_t(tid); i < top_k; i += kDsaSelectThreads)
-            out_row[i] = i < n_visible ? int32_t(i) : -1;
-        if (tid == 0)
-            sel_count_out[tok] = int32_t(n_visible);
-        return;
+}
+
+// Loads one B-fragment tile (8 key cells per warp, 64 cells per CTA) from the paged F16 key rows into per-lane
+// raw register words. For the vector path each lane fetches one coalesced 8-byte word per K-tile; the shuffle into
+// B-fragment lane order happens later in dsa_convert_raw_b, so a prefetched tile's global latency overlaps the
+// current tile's MMA work.
+template <int KDim>
+__device__ __forceinline__ void dsa_load_b_raw(const __half* raw_cache, int64_t raw_page_stride, int64_t idx_dim,
+                                                int vec, const int32_t* pt_row, int64_t page_tokens,
+                                                int64_t cell_begin, int64_t max_nv, int64_t base, int lane,
+                                                int warp, uint2 (&raw)[KDim / 16]) {
+    constexpr int kKtiles = KDim / 16;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    int64_t local = base + warp * 8 + g;
+    if (local > max_nv - 1)
+        local = max_nv - 1;
+    const int64_t b_abs = cell_begin + local;
+    const int64_t pp = int64_t(pt_row[b_abs / page_tokens]);
+    const __half* kp = raw_cache + pp * raw_page_stride + (b_abs % page_tokens) * idx_dim;
+    if (vec != 0) {
+#pragma unroll
+        for (int kk = 0; kk < kKtiles; ++kk)
+            raw[kk] = __ldg(reinterpret_cast<const uint2*>(kp + kk * 16) + tig);
+    } else {
+        const auto load_half = [&](int p) -> __half { return p < idx_dim ? kp[p] : __float2half_rn(0.0f); };
+#pragma unroll
+        for (int kk = 0; kk < kKtiles; ++kk) {
+            const int p0 = kk * 16 + 2 * tig;
+            const int p2 = p0 + 8;
+            const __half2 h0 = __halves2half2(load_half(p0), load_half(p0 + 1));
+            const __half2 h1 = __halves2half2(load_half(p2), load_half(p2 + 1));
+            raw[kk].x = *reinterpret_cast<const uint32_t*>(&h0);
+            raw[kk].y = *reinterpret_cast<const uint32_t*>(&h1);
+        }
     }
+}
 
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t warp_sums[kDsaSelectWarps];
-    __shared__ uint32_t warp_offs[kDsaSelectWarps];
-    __shared__ uint32_t win_bin;
-    __shared__ uint32_t win_above;
-    __shared__ uint32_t k_eff_s;
-    __shared__ uint32_t k_rem_s;
-    __shared__ uint32_t tile_tot_s;
+// Converts raw per-lane key words into the B-fragment layout (vector path redistributes the contiguous half2
+// pairs with four warp shuffles per K-tile; the scalar path already produced its fragment order).
+template <int KDim>
+__device__ __forceinline__ void dsa_convert_raw_b(const uint2 (&raw)[KDim / 16], int vec, int lane,
+                                                  mma::tile<8, 8, __half2> (&bk)[KDim / 16]) {
+    constexpr int kKtiles = KDim / 16;
+    const int tig = lane & 3;
+    const int group_base = lane & ~3;
+    const int src0 = group_base + (tig >> 1);
+    const int src1 = src0 + 2;
+    const bool odd = (tig & 1) != 0;
+#pragma unroll
+    for (int kk = 0; kk < kKtiles; ++kk) {
+        uint32_t w0 = raw[kk].x;
+        uint32_t w1 = raw[kk].y;
+        if (vec != 0) {
+            const uint32_t a0 = __shfl_sync(0xffffffffu, raw[kk].x, src0);
+            const uint32_t a1 = __shfl_sync(0xffffffffu, raw[kk].y, src0);
+            const uint32_t b0 = __shfl_sync(0xffffffffu, raw[kk].x, src1);
+            const uint32_t b1 = __shfl_sync(0xffffffffu, raw[kk].y, src1);
+            w0 = odd ? a1 : a0;
+            w1 = odd ? b1 : b0;
+        }
+        bk[kk].x[0] = *reinterpret_cast<const __half2*>(&w0);
+        bk[kk].x[1] = *reinterpret_cast<const __half2*>(&w1);
+    }
+}
 
-    const float* score_row = scores + tok * max_cells;
-    uint32_t prefix = 0u;
-    uint32_t keep = 0u;
-    uint32_t k_top = uint32_t(top_k);
-    uint32_t k_eff = k_top;
-    uint32_t k_rem = k_top;
+// Runs the f16 hi+lo MMA tiles over preloaded key B-fragments, fuses ReLU + per-head weights, and reduces the four
+// head slots with two XOR shuffles into s_scores[4][64].
+template <int KDim>
+__device__ __forceinline__ void dsa_mma_b_direct(const mma::tile<16, 8, __half2> (&qh)[KDim / 16],
+                                                  const mma::tile<16, 8, __half2> (&ql)[KDim / 16],
+                                                  const mma::tile<8, 8, __half2> (&bk)[KDim / 16], int lane, int warp,
+                                                  float w_lo, float w_hi, float scale, float* s_scores) {
+    constexpr int kKtiles = KDim / 16;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    mma::tile<16, 8, float> ah0;
+    mma::tile<16, 8, float> al0;
+    mma::tile<16, 8, float> ah1;
+    mma::tile<16, 8, float> al1;
+#pragma unroll
+    for (int kk = 0; kk < kKtiles; ++kk) {
+        if ((kk & 1) == 0) {
+            mma::mma(ah0, qh[kk], bk[kk]);
+            mma::mma(al0, ql[kk], bk[kk]);
+        } else {
+            mma::mma(ah1, qh[kk], bk[kk]);
+            mma::mma(al1, ql[kk], bk[kk]);
+        }
+    }
+    const float c0 = (ah0.x[0] + al0.x[0]) + (ah1.x[0] + al1.x[0]);
+    const float c1 = (ah0.x[1] + al0.x[1]) + (ah1.x[1] + al1.x[1]);
+    const float c2 = (ah0.x[2] + al0.x[2]) + (ah1.x[2] + al1.x[2]);
+    const float c3 = (ah0.x[3] + al0.x[3]) + (ah1.x[3] + al1.x[3]);
+    float v0 = fmaxf(c0, 0.0f) * w_lo;
+    float v1 = fmaxf(c1, 0.0f) * w_lo;
+    float v2 = fmaxf(c2, 0.0f) * w_hi;
+    float v3 = fmaxf(c3, 0.0f) * w_hi;
+#pragma unroll
+    for (int mask = 4; mask <= 8; mask <<= 1) {
+        v0 += __shfl_xor_sync(0xffffffffu, v0, mask);
+        v1 += __shfl_xor_sync(0xffffffffu, v1, mask);
+        v2 += __shfl_xor_sync(0xffffffffu, v2, mask);
+        v3 += __shfl_xor_sync(0xffffffffu, v3, mask);
+    }
+    if ((g & 3) == 0) {
+        const int c0i = warp * 8 + 2 * tig;
+        const int t0 = g >> 2;
+        const int t1 = t0 + 2;
+        s_scores[t0 * kDsaTileCells + c0i] = dsa_canon_zero(v0 * scale);
+        s_scores[t0 * kDsaTileCells + c0i + 1] = dsa_canon_zero(v1 * scale);
+        s_scores[t1 * kDsaTileCells + c0i] = dsa_canon_zero(v2 * scale);
+        s_scores[t1 * kDsaTileCells + c0i + 1] = dsa_canon_zero(v3 * scale);
+    }
+}
 
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        hist[tid] = 0u;
+template <int KDim>
+__device__ __forceinline__ void dsa_compute_tile_direct(
+    const __half* raw_cache, int64_t raw_page_stride, int64_t idx_dim, int vec, const int32_t* pt_row,
+    int64_t page_tokens, int64_t cell_begin, int64_t max_nv, int64_t base, int lane, int warp, float w_lo,
+    float w_hi, float scale, const mma::tile<16, 8, __half2> (&qh)[KDim / 16],
+    const mma::tile<16, 8, __half2> (&ql)[KDim / 16], float* s_scores) {
+    uint2 raw[KDim / 16];
+    mma::tile<8, 8, __half2> bk[KDim / 16];
+    dsa_load_b_raw<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens, cell_begin, max_nv, base,
+                         lane, warp, raw);
+    dsa_convert_raw_b<KDim>(raw, vec, lane, bk);
+    dsa_mma_b_direct<KDim>(qh, ql, bk, lane, warp, w_lo, w_hi, scale, s_scores);
+}
+
+__device__ __forceinline__ uint64_t dsa_make_key(float score, uint32_t cell, int cell_bits, uint64_t cell_mask) {
+    return (uint64_t(float_to_monotone(score)) << cell_bits) | ((~uint64_t(cell)) & cell_mask);
+}
+
+__device__ __forceinline__ uint32_t dsa_key_cell(uint64_t key, uint64_t cell_mask) {
+    return uint32_t((~key) & cell_mask);
+}
+
+__device__ __forceinline__ uint32_t dsa_key_score(uint64_t key, int cell_bits) {
+    return uint32_t(key >> cell_bits);
+}
+
+// Descending-bin histogram scan: finds the bin containing the k_rem-th largest count and the number of counts
+// strictly above it (st.win_bin / st.win_above). Requires blockDim = (32, 8).
+__device__ void dsa_hist_win_desc(const uint32_t* hist, int nbins, uint32_t k_rem, DsaSelectState& st) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int per = nbins >= kDsaSelectThreads ? nbins / kDsaSelectThreads : 1;
+    const int active_threads = nbins >= kDsaSelectThreads ? kDsaSelectThreads : nbins;
+    uint32_t local_sum = 0u;
+    if (tid < active_threads) {
+        const int base = tid * per;
+        for (int j = 0; j < per; ++j)
+            local_sum += hist[nbins - 1 - (base + j)];
+    }
+    const uint32_t w_inc = warp_inclusive_scan_u32(local_sum);
+    if (lane == WARP_SIZE - 1)
+        st.wsum[warp] = w_inc;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t run = 0u;
+        for (int w = 0; w < kDsaScoreWarps; ++w) {
+            st.woff[w] = run;
+            run += st.wsum[w];
+        }
+        st.win_bin = 0u;
+        st.win_above = 0u;
+    }
+    __syncthreads();
+    const uint32_t cum_hi = w_inc + st.woff[warp];
+    const uint32_t above_thread = cum_hi - local_sum;
+    if (tid < active_threads && above_thread < k_rem && cum_hi >= k_rem) {
+        uint32_t a = above_thread;
+        const int base = tid * per;
+        for (int j = 0; j < per; ++j) {
+            const int bin = nbins - 1 - (base + j);
+            const uint32_t c = hist[bin];
+            if (a + c >= k_rem) {
+                st.win_bin = uint32_t(bin);
+                st.win_above = a;
+                break;
+            }
+            a += c;
+        }
+    }
+    __syncthreads();
+}
+
+// Exact K-th largest threshold over `count` unique packed keys and in-place contraction to K.
+// Runs radix passes over [float_to_monotone(score) | ~cell] (32 + cell_bits bits), scanning only the varying bits;
+// `hist` is caller-provided scratch of at least 1 << hist_bits uint32_t entries.
+__device__ void dsa_compact_token(uint64_t* cand, int count, int K, int cell_bits, uint32_t* hist, int hist_bits,
+                                   DsaSelectState& st) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int total_bits = 32 + cell_bits;
+    const int n_pass = (total_bits + hist_bits - 1) / hist_bits;
+
+    uint64_t prefix = 0ull;
+    uint64_t keep = 0ull;
+    uint32_t k_rem = uint32_t(K);
+
+    for (int pass = 0; pass < n_pass; ++pass) {
+        const int remaining = total_bits - pass * hist_bits;
+        const int width = remaining >= hist_bits ? hist_bits : remaining;
+        const int shift = remaining - width;
+        const uint32_t digit_mask = (uint32_t(1) << width) - 1u;
+        const int nbins = 1 << width;
+        for (int i = tid; i < nbins; i += kDsaSelectThreads)
+            hist[i] = 0u;
         __syncthreads();
-        for (int64_t b = int64_t(tid); b < n_visible; b += kDsaSelectThreads) {
-            const uint32_t key = float_to_monotone(score_row[b]);
-            if (key != 0u && (key & keep) == prefix)
-                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        for (int i = tid; i < count; i += kDsaSelectThreads) {
+            const uint64_t v = cand[i];
+            if ((v & keep) == prefix)
+                atomicAdd(&hist[uint32_t((v >> shift) & digit_mask)], 1u);
         }
         __syncthreads();
+        dsa_hist_win_desc(hist, nbins, k_rem, st);
+        prefix |= (uint64_t(st.win_bin) << shift);
+        keep |= (uint64_t(digit_mask) << shift);
+        k_rem -= st.win_above;
+        __syncthreads();
+    }
+    const uint64_t thr = prefix;
 
-        const uint32_t c = hist[255 - tid];
-        const uint32_t w_inc = warp_inclusive_scan_u32(c);
+    // In-place contraction to the K candidates >= threshold (output index <= input index, tiles are safe).
+    uint32_t write_base = 0u;
+    for (int tile = 0; tile < count; tile += kDsaSelectThreads) {
+        const int i = tile + tid;
+        const uint64_t v = i < count ? cand[i] : 0ull;
+        const bool kp = i < count && v >= thr;
+        const uint32_t w_inc = warp_inclusive_scan_u32(kp ? 1u : 0u);
         if (lane == WARP_SIZE - 1)
-            warp_sums[warp] = w_inc;
+            st.wsum[warp] = w_inc;
         __syncthreads();
         if (tid == 0) {
             uint32_t run = 0u;
-            for (int w = 0; w < kDsaSelectWarps; ++w) {
-                warp_offs[w] = run;
-                run += warp_sums[w];
+            for (int w = 0; w < kDsaScoreWarps; ++w) {
+                st.woff[w] = run;
+                run += st.wsum[w];
             }
-            if (pass == 0) {
-                k_eff_s = min(k_top, run);
-                k_rem_s = k_eff_s;
-            }
-            win_bin = 0u;
-            win_above = 0u;
+            st.tile_total = run;
         }
         __syncthreads();
-        k_eff = k_eff_s;
-        k_rem = k_rem_s;
-        if (k_rem == 0u)
-            break;
-
-        const uint32_t cum_hi = w_inc + warp_offs[warp];
-        const uint32_t above = cum_hi - c;
-        if (above < k_rem && cum_hi >= k_rem) {
-            win_bin = uint32_t(255 - tid);
-            win_above = above;
+        if (kp) {
+            const uint32_t rank = write_base + st.woff[warp] + (w_inc - 1u);
+            cand[rank] = v;
         }
-        __syncthreads();
-        prefix |= (win_bin << shift);
-        keep |= (0xFFu << shift);
-        __syncthreads();
-        if (tid == 0) {
-            k_rem_s -= win_above;
-        }
+        write_base += st.tile_total;
         __syncthreads();
     }
-
-    k_eff = k_eff_s;
-    k_rem = k_rem_s;
-    if (k_eff > 0u) {
-        uint32_t above_base = 0u;
-        uint32_t equal_base = 0u;
-        for (int64_t tile = 0; tile < n_visible; tile += kDsaSelectThreads) {
-            const int64_t b = tile + int64_t(tid);
-            const uint32_t key = b < n_visible ? float_to_monotone(score_row[b]) : 0u;
-            const uint32_t is_gt = (key != 0u && key > prefix) ? 1u : 0u;
-            const uint32_t is_eq = (key != 0u && key == prefix) ? 1u : 0u;
-            const uint32_t packed = is_gt | (is_eq << 16);
-            const uint32_t w_inc = warp_inclusive_scan_u32(packed);
-            if (lane == WARP_SIZE - 1)
-                warp_sums[warp] = w_inc;
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t run = 0u;
-                for (int w = 0; w < kDsaSelectWarps; ++w) {
-                    warp_offs[w] = run;
-                    run += warp_sums[w];
-                }
-                tile_tot_s = run;
-            }
-            __syncthreads();
-            const uint32_t exc = (w_inc - packed) + warp_offs[warp];
-            const uint32_t gt_off = exc & 0xFFFFu;
-            const uint32_t eq_off = exc >> 16;
-            const uint32_t global_eq = equal_base + eq_off;
-            const bool take = (is_gt != 0u) || (is_eq != 0u && global_eq < k_rem);
-            if (take) {
-                const uint32_t rank = above_base + gt_off + min(global_eq, k_rem);
-                if (rank < k_eff)
-                    out_row[rank] = int32_t(b);
-            }
-            const uint32_t tile_tot = tile_tot_s;
-            above_base += tile_tot & 0xFFFFu;
-            equal_base += tile_tot >> 16;
-            __syncthreads();
-        }
-    }
-    for (int64_t i = int64_t(k_eff) + int64_t(tid); i < top_k; i += kDsaSelectThreads)
-        out_row[i] = -1;
-    if (tid == 0)
-        sel_count_out[tok] = int32_t(k_eff);
 }
 
-void launch_dsa_score(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
-                      int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
-                      const int32_t* page_table, int64_t page_table_stride, float* scores_out, int64_t n_tokens,
-                      int64_t max_cells, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
-                      int64_t skip_if_le, cudaStream_t stream) {
+// Stable LSD counting sort by cell (8-bit digits, descending-free ascending order). Values are either bare cell
+// indices (uint32_t) or (cell << 32 | score_key) pairs (uint64_t). The scatter runs on warp 0 in order so equal
+// digits keep their relative order; cells are unique so either form yields ascending cells.
+template <typename T>
+__device__ T* dsa_radix_sort_cells(T* src, T* dst, int count, int cell_bits, DsaSelectState& st) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int passes = (cell_bits + 7) / 8;
+    for (int pass = 0; pass < passes; ++pass) {
+        const int shift = pass * 8;
+        st.hist[tid] = 0u;
+        __syncthreads();
+        for (int i = tid; i < count; i += kDsaSelectThreads) {
+            uint32_t cell;
+            if constexpr (sizeof(T) == 4)
+                cell = uint32_t(src[i]);
+            else
+                cell = uint32_t(uint64_t(src[i]) >> 32);
+            atomicAdd(&st.hist[(cell >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        const uint32_t c = st.hist[tid];
+        const uint32_t w_inc = warp_inclusive_scan_u32(c);
+        if (lane == WARP_SIZE - 1)
+            st.wsum[warp] = w_inc;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+            for (int w = 0; w < kDsaScoreWarps; ++w) {
+                st.woff[w] = run;
+                run += st.wsum[w];
+            }
+        }
+        __syncthreads();
+        st.hist[tid] = (w_inc - c) + st.woff[warp];
+        __syncthreads();
+        if (warp == 0) {
+            for (int base = 0; base < count; base += WARP_SIZE) {
+                const int i = base + lane;
+                const bool valid = i < count;
+                T val{};
+                uint32_t digit = 256u;
+                if (valid) {
+                    val = src[i];
+                    uint32_t cell;
+                    if constexpr (sizeof(T) == 4)
+                        cell = uint32_t(val);
+                    else
+                        cell = uint32_t(uint64_t(val) >> 32);
+                    digit = (cell >> shift) & 255u;
+                }
+                const uint32_t group = __match_any_sync(0xffffffffu, digit);
+                const int leader = __ffs(group) - 1;
+                const uint32_t low_mask = lane == 0 ? 0u : ((1u << lane) - 1u);
+                const uint32_t rank = __popc(group & low_mask);
+                uint32_t old = 0u;
+                if (valid && lane == leader) {
+                    old = st.hist[digit];
+                    st.hist[digit] = old + uint32_t(__popc(group));
+                }
+                old = __shfl_sync(0xffffffffu, old, leader);
+                if (valid)
+                    dst[old + rank] = val;
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+        T* tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    return src;
+}
+
+// Emits per-token selections from the candidate buffers (deterministic ascending cell order).
+// Selected keys are split by the collection pass into `above` superior keys at a[0..above) and `group` keys at
+// a[cap-group..cap); only the top `rem` of the group need selection. Cells sort through a shared bitset when the
+// context fits (O(K + ctx/32) for the model), else the stable radix fallback.
+__device__ void dsa_output_sorted_cells(uint64_t* a, int above, uint64_t* group_ptr, int rem, int count,
+                                        int64_t max_cells, uint64_t cell_mask, int32_t* out_row, int64_t top_k,
+                                        uint32_t* big_hist, DsaSelectState& st) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const auto key_at = [&](int i) -> uint64_t {
+        return i < above ? a[i] : group_ptr[i - above];
+    };
+    if (max_cells <= 65536) {
+        uint32_t* bits = big_hist;
+        const int words = int((max_cells + 31) / 32);
+        for (int i = tid; i < words; i += kDsaSelectThreads)
+            bits[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < count; i += kDsaSelectThreads) {
+            const uint32_t cell = dsa_key_cell(key_at(i), cell_mask);
+            atomicOr(&bits[cell >> 5], 1u << (cell & 31));
+        }
+        __syncthreads();
+        const int per = (words + kDsaSelectThreads - 1) / kDsaSelectThreads;
+        const int w0 = tid * per;
+        const int w1 = min_i64(int64_t(w0 + per), words);
+        uint32_t local = 0u;
+        for (int w = w0; w < w1; ++w)
+            local += uint32_t(__popc(bits[w]));
+        const uint32_t w_inc = warp_inclusive_scan_u32(local);
+        if (lane == WARP_SIZE - 1)
+            st.wsum[warp] = w_inc;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t run = 0u;
+            for (int w = 0; w < kDsaScoreWarps; ++w) {
+                st.woff[w] = run;
+                run += st.wsum[w];
+            }
+        }
+        __syncthreads();
+        const uint32_t base = (w_inc - local) + st.woff[warp];
+        uint32_t pos = base;
+        for (int w = w0; w < w1; ++w) {
+            uint32_t v = bits[w];
+            while (v != 0u) {
+                const int bit = __ffs(v) - 1;
+                v &= v - 1u;
+                if (int64_t(pos) < top_k)
+                    out_row[pos] = int32_t(w * 32 + bit);
+                ++pos;
+            }
+        }
+        for (int64_t j = count + tid; j < top_k; j += kDsaSelectThreads)
+            out_row[j] = -1;
+    } else {
+        uint32_t* src = big_hist;
+        uint32_t* dst = big_hist + count;
+        for (int i = tid; i < count; i += kDsaSelectThreads)
+            src[i] = dsa_key_cell(key_at(i), cell_mask);
+        __syncthreads();
+        uint32_t* sorted = dsa_radix_sort_cells<uint32_t>(src, dst, count, 32, st);
+        for (int64_t j = tid; j < top_k; j += kDsaSelectThreads)
+            out_row[j] = j < count ? int32_t(sorted[j]) : -1;
+    }
+}
+
+__device__ void dsa_finalize_select(DsaSelectState& st, uint64_t* cand, int64_t cap, int64_t top_k,
+                                    int64_t max_cells, int64_t n_tokens, int64_t t0, int32_t* sel_pos_out,
+                                    float* sel_scores_out, int32_t* sel_count_out, int cell_bits, uint64_t cell_mask,
+                                    uint32_t* big_hist) {
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    for (int ts = 0; ts < kDsaTokensPerCta; ++ts) {
+        const int64_t t = t0 + ts;
+        if (t >= n_tokens)
+            continue;
+        int32_t* out_row = sel_pos_out + t * top_k;
+        float* out_scores = sel_scores_out != nullptr ? sel_scores_out + t * top_k : nullptr;
+        const int mode = int(st.mode[ts]);
+        if (mode == 0) {
+            for (int64_t j = tid; j < top_k; j += kDsaSelectThreads)
+                out_row[j] = -1;
+            if (tid == 0)
+                sel_count_out[t] = 0;
+        } else if (mode == 1) {
+            const int64_t nv = st.nv[ts];
+            for (int64_t j = tid; j < top_k; j += kDsaSelectThreads)
+                out_row[j] = j < nv ? int32_t(j) : -1;
+            if (tid == 0)
+                sel_count_out[t] = int32_t(nv);
+        } else {
+            uint64_t* a = cand + int64_t(ts) * cap;
+            const int above = int(st.sel_above[ts]);
+            const int group = int(st.sel_group[ts]);
+            const int rem = int(st.sel_rem[ts]);
+            uint64_t* group_ptr = a + (cap - int64_t(group));
+            if (group > rem)
+                dsa_compact_token(group_ptr, group, rem, cell_bits, st.hist, 8, st);
+            const int count = above + rem;
+            if (out_scores == nullptr) {
+                dsa_output_sorted_cells(a, above, group_ptr, rem, count, max_cells, cell_mask, out_row, top_k,
+                                        big_hist, st);
+                if (tid == 0)
+                    sel_count_out[t] = count;
+            } else {
+                uint64_t* src64 = reinterpret_cast<uint64_t*>(big_hist);
+                for (int i = tid; i < count; i += kDsaSelectThreads) {
+                    const uint64_t key = i < above ? a[i] : group_ptr[i - above];
+                    const uint32_t cell = dsa_key_cell(key, cell_mask);
+                    const uint32_t skey = dsa_key_score(key, cell_bits);
+                    src64[i] = (uint64_t(cell) << 32) | uint64_t(skey);
+                }
+                __syncthreads();
+                uint64_t* sorted = dsa_radix_sort_cells<uint64_t>(src64, a, count, cell_bits, st);
+                for (int64_t j = tid; j < top_k; j += kDsaSelectThreads) {
+                    if (j < count) {
+                        const uint64_t v = sorted[j];
+                        out_row[j] = int32_t(v >> 32);
+                        out_scores[j] = dsa_key_to_score(uint32_t(v));
+                    } else {
+                        out_row[j] = -1;
+                    }
+                }
+                if (tid == 0)
+                    sel_count_out[t] = count;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Standalone tensor-core score kernel: one CTA handles 4 token slots, writing complete visible score rows.
+template <int KDim>
+__global__ void __launch_bounds__(kDsaSelectThreads, 1) k_dsa_indexer_score_tc(
+    const float* __restrict__ idx_q, const float* __restrict__ weights, const __half* __restrict__ raw_cache,
+    int64_t raw_page_stride, const int32_t* __restrict__ cells, const int32_t* __restrict__ seq_ids,
+    const int32_t* __restrict__ page_table, int64_t page_table_stride, float* __restrict__ scores_out,
+    int64_t n_tokens, int64_t max_cells, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
+    float weights_scale, int vec) {
+#if __CUDA_ARCH__ < CC_AMPERE
+    (void)idx_q, (void)weights, (void)raw_cache, (void)raw_page_stride, (void)cells, (void)seq_ids, (void)page_table,
+        (void)page_table_stride, (void)scores_out, (void)n_tokens, (void)max_cells, (void)page_tokens,
+        (void)n_idx_heads, (void)idx_dim, (void)weights_scale, (void)vec;
+    NO_DEVICE_CODE;
+#else
+    constexpr int kKtiles = KDim / 16;
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int64_t t0 = int64_t(blockIdx.x) * kDsaTokensPerCta;
+
+    extern __shared__ __align__(16) std::byte dyn[];
+    float* s_scores = reinterpret_cast<float*>(dyn);
+
+    __shared__ int32_t s_cell[4];
+    __shared__ int32_t s_nv[4];
+    __shared__ int32_t s_seq[4];
+
+    if (tid < 4) {
+        const int64_t t = t0 + tid;
+        const int32_t cell = t < n_tokens ? __ldg(&cells[t]) : -1;
+        s_cell[tid] = cell;
+        s_nv[tid] = cell >= 0 ? int32_t(min_i64(int64_t(cell) + 1, max_cells)) : 0;
+        s_seq[tid] = t < n_tokens && seq_ids != nullptr ? __ldg(&seq_ids[t]) : 0;
+    }
+    __syncthreads();
+
+    int active_mask = 0;
+    int64_t max_nv = 0;
+    bool uniform = true;
+    int seq0 = -1;
+    for (int ts = 0; ts < 4; ++ts) {
+        if (s_nv[ts] > 0) {
+            active_mask |= 1 << ts;
+            max_nv = max_nv > s_nv[ts] ? max_nv : s_nv[ts];
+            if (seq0 < 0)
+                seq0 = s_seq[ts];
+            else if (seq0 != s_seq[ts])
+                uniform = false;
+        }
+    }
+    if (active_mask == 0)
+        return;
+
+    mma::tile<16, 8, __half2> qh[kKtiles];
+    mma::tile<16, 8, __half2> ql[kKtiles];
+    dsa_load_q_direct<KDim>(idx_q, t0, n_tokens, n_idx_heads, idx_dim, s_cell, lane, qh, ql);
+
+    const int g = lane >> 2;
+    const int head = g & 3;
+    const int ts_lo = g >> 2;
+    const int ts_hi = ts_lo + 2;
+    const int64_t t_lo = t0 + ts_lo;
+    const int64_t t_hi = t0 + ts_hi;
+    float w_lo = 0.0f;
+    float w_hi = 0.0f;
+    if (t_lo < n_tokens && s_cell[ts_lo] >= 0 && head < n_idx_heads)
+        w_lo = __ldg(&weights[t_lo * n_idx_heads + head]);
+    if (t_hi < n_tokens && s_cell[ts_hi] >= 0 && head < n_idx_heads)
+        w_hi = __ldg(&weights[t_hi * n_idx_heads + head]);
+
+    const int n_segments = uniform ? 1 : 4;
+    for (int si = 0; si < n_segments; ++si) {
+        int mask = active_mask;
+        int64_t smax = max_nv;
+        const int32_t* pt_row = page_table + int64_t(seq0) * page_table_stride;
+        if (!uniform) {
+            const int ts = si;
+            if (s_nv[ts] <= 0)
+                continue;
+            mask = 1 << ts;
+            smax = s_nv[ts];
+            pt_row = page_table + int64_t(s_seq[ts]) * page_table_stride;
+        }
+        for (int64_t base = 0; base < smax; base += kDsaTileCells) {
+            dsa_compute_tile_direct<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens, 0, smax,
+                                          base, lane, warp, w_lo, w_hi, weights_scale, qh, ql, s_scores);
+            __syncthreads();
+            const int ts = tid >> 6;
+            const int c = tid & 63;
+            const int64_t local = base + c;
+            if ((mask & (1 << ts)) != 0 && local < s_nv[ts]) {
+                const int64_t t = t0 + ts;
+                scores_out[t * max_cells + local] = s_scores[ts * kDsaTileCells + c];
+            }
+            __syncthreads();
+        }
+    }
+#endif
+}
+
+// Fused tensor-core scoring + streaming exact top-k selection kernel.
+// Two-stage streaming: radix histogram passes over packed keys find the exact K-th prefix using repeated scoring
+// passes (one pass for typical score spreads, more only when a winning bin exceeds the candidate capacity), then a
+// final scoring pass collects the selected prefix group into shared memory; one contraction + radix cell sort
+// emits the ascending top-k cells. No [T, ctx] score matrix is materialized in global workspace.
+template <int KDim>
+__global__ void __launch_bounds__(kDsaSelectThreads, 1) k_dsa_indexer_select_tc(
+    const float* __restrict__ idx_q, const float* __restrict__ weights, const __half* __restrict__ raw_cache,
+    int64_t raw_page_stride, const int32_t* __restrict__ cells, const int32_t* __restrict__ seq_ids,
+    const int32_t* __restrict__ page_table, int64_t page_table_stride, int32_t* __restrict__ sel_pos_out,
+    float* __restrict__ sel_scores_out, int32_t* __restrict__ sel_count_out, int64_t n_tokens, int64_t max_cells,
+    int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k_i, int64_t range_begin,
+    int64_t range_end, int64_t cap_i, float weights_scale, int full_range_no_scores, int vec) {
+#if __CUDA_ARCH__ < CC_AMPERE
+    (void)idx_q, (void)weights, (void)raw_cache, (void)raw_page_stride, (void)cells, (void)seq_ids, (void)page_table,
+        (void)page_table_stride, (void)sel_pos_out, (void)sel_scores_out, (void)sel_count_out, (void)n_tokens,
+        (void)max_cells, (void)page_tokens, (void)n_idx_heads, (void)idx_dim, (void)top_k_i, (void)range_begin,
+        (void)range_end, (void)cap_i, (void)weights_scale, (void)full_range_no_scores, (void)vec;
+    NO_DEVICE_CODE;
+#else
+    constexpr int kKtiles = KDim / 16;
+    const int K = int(top_k_i);
+    const int64_t cap = cap_i;
+    int cell_bits = 8;
+    const uint64_t cell_bound = max_cells > 0 ? uint64_t(max_cells) : 1ull;
+    while (cell_bits < 32 && (uint64_t(1) << cell_bits) < cell_bound)
+        cell_bits += 8;
+    const uint64_t cell_mask = cell_bits >= 32 ? 0xFFFFFFFFull : ((uint64_t(1) << cell_bits) - 1ull);
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP_SIZE + lane;
+    const int64_t t0 = int64_t(blockIdx.x) * kDsaTokensPerCta;
+
+    const size_t hist_bytes = size_t(kDsaTokensPerCta) * kDsaHistBins * sizeof(uint32_t);
+    const size_t cand_bytes = size_t(kDsaTokensPerCta) * cap * sizeof(uint64_t);
+    const size_t union_bytes = hist_bytes > cand_bytes ? hist_bytes : cand_bytes;
+    extern __shared__ __align__(16) std::byte dyn[];
+    uint32_t* hist_all = reinterpret_cast<uint32_t*>(dyn);
+    uint64_t* cand = reinterpret_cast<uint64_t*>(dyn);
+    float* s_scores = reinterpret_cast<float*>(dyn + union_bytes);
+    uint32_t* big_hist = reinterpret_cast<uint32_t*>(s_scores + kDsaTokensPerCta * kDsaTileCells);
+
+    __shared__ DsaSelectState st;
+    if (tid < 4) {
+        const int64_t t = t0 + tid;
+        const int32_t cell = t < n_tokens ? __ldg(&cells[t]) : -1;
+        const int32_t seq = t < n_tokens && seq_ids != nullptr ? __ldg(&seq_ids[t]) : 0;
+        st.cell[tid] = cell;
+        st.seq[tid] = seq;
+        int64_t loc_nv = 0;
+        if (cell >= 0) {
+            const int64_t full_vis = min_i64(int64_t(cell) + 1, max_cells);
+            const int64_t hi = min_i64(full_vis, range_end);
+            loc_nv = hi > range_begin ? hi - range_begin : 0;
+        }
+        st.nv[tid] = int32_t(loc_nv);
+        uint8_t mode = 0;
+        if (loc_nv > 0) {
+            if (full_range_no_scores != 0 && loc_nv <= top_k_i)
+                mode = 1;
+            else
+                mode = 2;
+        }
+        st.mode[tid] = mode;
+        st.count[tid] = 0u;
+        st.sel_prefix[tid] = 0ull;
+        st.sel_keep[tid] = 0ull;
+        st.sel_rem[tid] = mode == 2 ? uint32_t(loc_nv <= top_k_i ? loc_nv : top_k_i) : 0u;
+        st.sel_above[tid] = 0u;
+        st.sel_group[tid] = mode == 2 ? uint32_t(loc_nv <= top_k_i ? loc_nv : 0u) : 0u;
+        st.cnt_above[tid] = 0u;
+        st.sel_done[tid] = mode == 2 && loc_nv <= top_k_i ? uint8_t(1) : uint8_t(0);
+    }
+    __syncthreads();
+
+    int slow_mask = 0;
+    int64_t max_nv = 0;
+    bool uniform = true;
+    int seq0 = -1;
+    for (int ts = 0; ts < 4; ++ts) {
+        if (st.mode[ts] == 2) {
+            slow_mask |= 1 << ts;
+            max_nv = max_nv > st.nv[ts] ? max_nv : st.nv[ts];
+            if (seq0 < 0)
+                seq0 = st.seq[ts];
+            else if (seq0 != st.seq[ts])
+                uniform = false;
+        }
+    }
+    if (slow_mask != 0) {
+        mma::tile<16, 8, __half2> qh[kKtiles];
+        mma::tile<16, 8, __half2> ql[kKtiles];
+        dsa_load_q_direct<KDim>(idx_q, t0, n_tokens, n_idx_heads, idx_dim, st.cell, lane, qh, ql);
+        const int g = lane >> 2;
+        const int head = g & 3;
+        const int ts_lo = g >> 2;
+        const int ts_hi = ts_lo + 2;
+        const int64_t t_lo = t0 + ts_lo;
+        const int64_t t_hi = t0 + ts_hi;
+        float w_lo = 0.0f;
+        float w_hi = 0.0f;
+        if (t_lo < n_tokens && st.cell[ts_lo] >= 0 && head < n_idx_heads)
+            w_lo = __ldg(&weights[t_lo * n_idx_heads + head]);
+        if (t_hi < n_tokens && st.cell[ts_hi] >= 0 && head < n_idx_heads)
+            w_hi = __ldg(&weights[t_hi * n_idx_heads + head]);
+
+        const int total_bits = 32 + cell_bits;
+        int bits_done = 0;
+        while (bits_done < total_bits) {
+            bool any = false;
+            for (int ts = 0; ts < 4; ++ts)
+                if (st.mode[ts] == 2 && st.sel_done[ts] == 0)
+                    any = true;
+            if (!any)
+                break;
+            for (int ts = 0; ts < 4; ++ts) {
+                if (st.mode[ts] != 2 || st.sel_done[ts] != 0)
+                    continue;
+                uint32_t* ht = hist_all + ts * kDsaHistBins;
+                for (int b = tid; b < kDsaHistBins; b += kDsaSelectThreads)
+                    ht[b] = 0u;
+            }
+            __syncthreads();
+            const int remaining = total_bits - bits_done;
+            const int width = remaining >= kDsaHistBits ? kDsaHistBits : remaining;
+            const int shift = remaining - width;
+            const uint32_t dmask = (uint32_t(1) << width) - 1u;
+            const int nbins = 1 << width;
+
+            const int n_segments = uniform ? 1 : 4;
+            for (int si = 0; si < n_segments; ++si) {
+                int mask = slow_mask;
+                int64_t smax = max_nv;
+                const int32_t* pt_row = page_table + int64_t(seq0) * page_table_stride;
+                if (!uniform) {
+                    const int ts = si;
+                    if (st.mode[ts] != 2 || st.sel_done[ts] != 0)
+                        continue;
+                    mask = 1 << ts;
+                    smax = st.nv[ts];
+                    pt_row = page_table + int64_t(st.seq[ts]) * page_table_stride;
+                }
+                uint2 raw_tile[kKtiles];
+                mma::tile<8, 8, __half2> bk_cur[kKtiles];
+                dsa_load_b_raw<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens, range_begin,
+                                     smax, 0, lane, warp, raw_tile);
+                dsa_convert_raw_b<KDim>(raw_tile, vec, lane, bk_cur);
+                for (int64_t base = 0; base < smax; base += kDsaTileCells) {
+                    const bool has_next = base + kDsaTileCells < smax;
+                    if (has_next)
+                        dsa_load_b_raw<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens,
+                                             range_begin, smax, base + kDsaTileCells, lane, warp, raw_tile);
+                    dsa_mma_b_direct<KDim>(qh, ql, bk_cur, lane, warp, w_lo, w_hi, weights_scale, s_scores);
+                    __syncthreads();
+                    const int tslot = tid >> 6;
+                    const int c = tid & 63;
+                    const int64_t local = base + c;
+                    if ((mask & (1 << tslot)) != 0 && st.mode[tslot] == 2 && st.sel_done[tslot] == 0 &&
+                        local < st.nv[tslot]) {
+                        const float sc = s_scores[tslot * kDsaTileCells + c];
+                        const uint64_t key = dsa_make_key(sc, uint32_t(range_begin + local), cell_bits, cell_mask);
+                        if ((key & st.sel_keep[tslot]) == st.sel_prefix[tslot]) {
+                            const uint32_t digit = uint32_t((key >> shift) & dmask);
+                            atomicAdd(&hist_all[tslot * kDsaHistBins + digit], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    if (has_next)
+                        dsa_convert_raw_b<KDim>(raw_tile, vec, lane, bk_cur);
+                }
+            }
+            for (int ts = 0; ts < 4; ++ts) {
+                if (st.mode[ts] != 2 || st.sel_done[ts] != 0)
+                    continue;
+                const uint32_t* ht = hist_all + ts * kDsaHistBins;
+                const uint32_t rem = st.sel_rem[ts];
+                dsa_hist_win_desc(ht, nbins, rem, st);
+                if (tid == 0) {
+                    const uint64_t win = st.win_bin;
+                    const uint32_t above = st.win_above;
+                    const uint32_t group = ht[win];
+                    const uint64_t pref = st.sel_prefix[ts] | (win << shift);
+                    const uint64_t keep = st.sel_keep[ts] | (uint64_t(dmask) << shift);
+                    const uint32_t new_rem = rem - above;
+                    const uint32_t qualify = uint32_t(K) - new_rem + group;
+                    st.sel_prefix[ts] = pref;
+                    st.sel_keep[ts] = keep;
+                    st.sel_rem[ts] = new_rem;
+                    st.sel_above[ts] = uint32_t(K) - new_rem;
+                    st.sel_group[ts] = group;
+                    if (qualify <= uint32_t(cap))
+                        st.sel_done[ts] = 1;
+                }
+                __syncthreads();
+            }
+            bits_done += width;
+            if (bits_done >= total_bits) {
+                if (tid == 0) {
+                    for (int ts = 0; ts < 4; ++ts)
+                        if (st.mode[ts] == 2)
+                            st.sel_done[ts] = 1;
+                }
+                __syncthreads();
+                break;
+            }
+        }
+
+        // Final collection pass: all selected-prefix candidates fit in cap slots per token.
+        const int n_segments = uniform ? 1 : 4;
+        for (int si = 0; si < n_segments; ++si) {
+            int mask = slow_mask;
+            int64_t smax = max_nv;
+            const int32_t* pt_row = page_table + int64_t(seq0) * page_table_stride;
+            if (!uniform) {
+                const int ts = si;
+                if (st.mode[ts] != 2)
+                    continue;
+                mask = 1 << ts;
+                smax = st.nv[ts];
+                pt_row = page_table + int64_t(st.seq[ts]) * page_table_stride;
+            }
+            uint2 raw_tile[kKtiles];
+            mma::tile<8, 8, __half2> bk_cur[kKtiles];
+            dsa_load_b_raw<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens, range_begin, smax, 0,
+                                 lane, warp, raw_tile);
+            dsa_convert_raw_b<KDim>(raw_tile, vec, lane, bk_cur);
+            for (int64_t base = 0; base < smax; base += kDsaTileCells) {
+                const bool has_next = base + kDsaTileCells < smax;
+                if (has_next)
+                    dsa_load_b_raw<KDim>(raw_cache, raw_page_stride, idx_dim, vec, pt_row, page_tokens, range_begin,
+                                         smax, base + kDsaTileCells, lane, warp, raw_tile);
+                dsa_mma_b_direct<KDim>(qh, ql, bk_cur, lane, warp, w_lo, w_hi, weights_scale, s_scores);
+                __syncthreads();
+                const int tslot = tid >> 6;
+                const int c = tid & 63;
+                const int64_t local = base + c;
+                if ((mask & (1 << tslot)) != 0 && st.mode[tslot] == 2 && local < st.nv[tslot]) {
+                    const float sc = s_scores[tslot * kDsaTileCells + c];
+                    const uint64_t key = dsa_make_key(sc, uint32_t(range_begin + local), cell_bits, cell_mask);
+                    const uint64_t masked = key & st.sel_keep[tslot];
+                    if (masked > st.sel_prefix[tslot]) {
+                        const uint32_t pos = atomicAdd(&st.cnt_above[tslot], 1u);
+                        cand[int64_t(tslot) * cap + int64_t(pos)] = key;
+                    } else if (masked == st.sel_prefix[tslot]) {
+                        const uint32_t pos = atomicAdd(&st.count[tslot], 1u);
+                        const int64_t base = cap - int64_t(st.sel_group[tslot]);
+                        cand[int64_t(tslot) * cap + base + int64_t(pos)] = key;
+                    }
+                }
+                __syncthreads();
+                if (has_next)
+                    dsa_convert_raw_b<KDim>(raw_tile, vec, lane, bk_cur);
+            }
+        }
+    }
+    dsa_finalize_select(st, cand, cap, top_k_i, max_cells, n_tokens, t0, sel_pos_out, sel_scores_out,
+                        sel_count_out, cell_bits, cell_mask, big_hist);
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Launch helpers.
+
+int dsa_kdim(int64_t idx_dim) {
+    if (idx_dim <= 0 || idx_dim > 128)
+        fatal("dsa indexer: unsupported idx_dim {} (supported 1..128)", idx_dim);
+    if (idx_dim <= 16)
+        return 16;
+    if (idx_dim <= 32)
+        return 32;
+    if (idx_dim <= 64)
+        return 64;
+    return 128;
+}
+
+int64_t dsa_select_cap(int64_t top_k) {
+    return top_k + kDsaSlack;
+}
+
+size_t dsa_select_scratch_bytes(int64_t top_k) {
+    const size_t hist_bytes = size_t(kDsaHistBins) * sizeof(uint32_t);
+    const size_t sort_scratch = size_t(2) * size_t(top_k) * sizeof(uint32_t);
+    return dsa_align_up(std::max(hist_bytes, sort_scratch));
+}
+
+size_t dsa_select_smem_bytes(int64_t top_k) {
+    const size_t cap = size_t(dsa_select_cap(top_k));
+    const size_t hist_bytes = size_t(kDsaTokensPerCta) * size_t(kDsaHistBins) * sizeof(uint32_t);
+    const size_t cand_bytes = size_t(kDsaTokensPerCta) * cap * sizeof(uint64_t);
+    const size_t union_bytes = std::max(hist_bytes, cand_bytes);
+    return union_bytes + size_t(kDsaTokensPerCta * kDsaTileCells) * sizeof(float) +
+           dsa_select_scratch_bytes(top_k);
+}
+
+size_t dsa_score_smem_bytes() {
+    return size_t(kDsaTokensPerCta * kDsaTileCells) * sizeof(float);
+}
+
+template <int KDim>
+void launch_select_k(dim3 grid, size_t smem, cudaStream_t stream, const float* idx_q, const float* weights,
+                     const __half* raw_cache, int64_t raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                     const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                     float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_cells,
+                     int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, int64_t range_begin,
+                     int64_t range_end, int64_t cap, float scale, int full_range_no_scores, int vec) {
+    k_dsa_indexer_select_tc<KDim><<<grid, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(
+        idx_q, weights, raw_cache, raw_page_stride, cells, seq_ids, page_table, page_table_stride, sel_pos_out,
+        sel_scores_out, sel_count_out, n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, top_k, range_begin,
+        range_end, cap, scale, full_range_no_scores, vec);
+    gpu::check_last_error("dsa_indexer_select_tc");
+}
+
+void launch_score(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
+                  int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                  const int32_t* page_table, int64_t page_table_stride, float* scores_out, int64_t n_tokens,
+                  int64_t max_cells, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
+                  cudaStream_t stream) {
     const float weights_scale = 1.0f / std::sqrt(float(idx_dim * n_idx_heads));
-    const size_t smem_bytes = size_t(n_idx_heads * idx_dim + n_idx_heads) * sizeof(float);
-    k_dsa_indexer_score<<<unsigned(n_tokens), kDsaScoreThreads, smem_bytes, stream>>>(
-        idx_q, weights, reinterpret_cast<const __half*>(idx_raw_cache), idx_raw_page_stride, cells, seq_ids,
-        page_table, page_table_stride, scores_out, n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim,
-        weights_scale, skip_if_le);
-    gpu::check_last_error("dsa_indexer_score");
+    const int kdim = dsa_kdim(idx_dim);
+    const auto* raw_h = reinterpret_cast<const __half*>(idx_raw_cache);
+    const int vec = (idx_dim == kdim) && (idx_dim % 8 == 0) && (idx_raw_page_stride % 8 == 0) &&
+                    ((reinterpret_cast<uintptr_t>(raw_h) & 15) == 0);
+    const dim3 grid{unsigned((n_tokens + kDsaTokensPerCta - 1) / kDsaTokensPerCta), 1u, 1u};
+    const size_t smem = dsa_score_smem_bytes();
+    switch (kdim) {
+    case 16:
+        k_dsa_indexer_score_tc<16><<<grid, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(
+            idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
+            n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, weights_scale, vec);
+        break;
+    case 32:
+        k_dsa_indexer_score_tc<32><<<grid, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(
+            idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
+            n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, weights_scale, vec);
+        break;
+    case 64:
+        k_dsa_indexer_score_tc<64><<<grid, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(
+            idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
+            n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, weights_scale, vec);
+        break;
+    default:
+        k_dsa_indexer_score_tc<128><<<grid, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(
+            idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride, scores_out,
+            n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, weights_scale, vec);
+        break;
+    }
+    gpu::check_last_error("dsa_indexer_score_tc");
 }
 
 } // namespace
 
 Status dsa_init() {
+    // The max dynamic shared-memory attribute is per-device: set it on every arch_init() (one call per rank's
+    // device in a TP process), not once per process.
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    const size_t optin = info.smem_per_block_optin;
+    const auto check = [](cudaError_t err, const char* what) {
+        if (err != cudaSuccess)
+            fatal("dsa_init: {} ({})", what, cudaGetErrorString(err));
+    };
+    const size_t need = dsa_select_smem_bytes(2048);
+    const std::pair<const void*, const char*> kernels[] = {
+        {reinterpret_cast<const void*>(&k_dsa_indexer_select_tc<16>), "select<16>"},
+        {reinterpret_cast<const void*>(&k_dsa_indexer_select_tc<32>), "select<32>"},
+        {reinterpret_cast<const void*>(&k_dsa_indexer_select_tc<64>), "select<64>"},
+        {reinterpret_cast<const void*>(&k_dsa_indexer_select_tc<128>), "select<128>"},
+    };
+    for (const auto& [fn, name] : kernels) {
+        const gpu::KernelOccupancy occ = gpu::kernel_occupancy(fn, kDsaSelectThreads, 0);
+        const size_t avail = optin > occ.static_smem ? (optin - occ.static_smem) / 128 * 128 : 0;
+        if (need > avail)
+            fatal("dsa_init: {} needs {} B dynamic shared memory, device allows {} B (top_k too large)", name, need,
+                  avail);
+        check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(avail)), name);
+    }
+    if (Status s = dsa_tp_init(); !s.ok())
+        return s.error();
+    gpu::check_last_error("dsa_init");
     static std::once_flag logged;
-    std::call_once(logged, [] {
-        const gpu::KernelOccupancy occ =
-            gpu::kernel_occupancy(reinterpret_cast<const void*>(k_dsa_select), kDsaSelectThreads);
-        log_info("kernels: DSA indexer select {} threads, {} blocks/SM", kDsaSelectThreads, occ.blocks_per_sm);
+    std::call_once(logged, [need] {
+        const gpu::KernelOccupancy occ = gpu::kernel_occupancy(
+            reinterpret_cast<const void*>(&k_dsa_indexer_select_tc<128>), kDsaSelectThreads, need);
+        log_info("kernels: DSA indexer select {} tokens/CTA x {} threads, {} B shared at top-2048, {} blocks/SM",
+                 kDsaTokensPerCta, kDsaSelectThreads, need, occ.blocks_per_sm);
     });
     return {};
 }
@@ -367,52 +1176,79 @@ void dsa_indexer_score(const float* idx_q, const float* weights, const uint16_t*
     if (max_cells <= 0 || page_tokens <= 0 || n_idx_heads <= 0 || n_idx_heads > 4 || idx_dim <= 0)
         fatal("dsa_indexer_score: invalid geometry (max_cells={}, page_tokens={}, heads={}, dim={})", max_cells,
               page_tokens, n_idx_heads, idx_dim);
-    launch_dsa_score(idx_q, weights, idx_raw_cache, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride,
-                     scores_out, n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, 0, stream);
+    launch_score(idx_q, weights, idx_raw_cache, idx_raw_page_stride, cells, seq_ids, page_table, page_table_stride,
+                 scores_out, n_tokens, max_cells, page_tokens, n_idx_heads, idx_dim, stream);
 }
 
-size_t dsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_t top_k) {
-    if (n_tokens <= 0 || max_context <= 0 || top_k <= 0)
-        return 0;
-    if (max_context <= top_k)
-        return 0;
-    const size_t row_bytes = size_t(max_context) * sizeof(float);
-    if (row_bytes > kDsaMaxWorkspaceBytes / size_t(n_tokens))
-        return dsa_align_up(std::max(row_bytes, kDsaMaxWorkspaceBytes));
-    return dsa_align_up(size_t(n_tokens) * row_bytes);
+void dsa_indexer_select_range(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
+                              int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                              const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                              float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
+                              int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k,
+                              int64_t cell_begin, int64_t cell_end, cudaStream_t stream) {
+    if (n_tokens <= 0)
+        return;
+    if (max_context <= 0 || page_tokens <= 0 || n_idx_heads <= 0 || n_idx_heads > 4 || idx_dim <= 0 || top_k <= 0)
+        fatal("dsa_indexer_select: invalid geometry (max_context={}, page_tokens={}, heads={}, dim={}, top_k={})",
+              max_context, page_tokens, n_idx_heads, idx_dim, top_k);
+    const int64_t rbegin = std::clamp<int64_t>(cell_begin, 0, max_context);
+    const int64_t rend = std::max<int64_t>(rbegin, std::clamp<int64_t>(cell_end, 0, max_context));
+    const bool full_range = rbegin == 0 && rend >= max_context;
+    if (full_range && sel_scores_out == nullptr && max_context <= top_k) {
+        k_dsa_fast_select<<<unsigned(n_tokens), kDsaSelectThreads, 0, stream>>>(cells, sel_pos_out, sel_count_out,
+                                                                                top_k);
+        gpu::check_last_error("dsa_fast_select");
+        return;
+    }
+    const int kdim = dsa_kdim(idx_dim);
+    const int64_t cap = dsa_select_cap(top_k);
+    const size_t smem = dsa_select_smem_bytes(top_k);
+    const size_t optin = gpu::current_device_info().smem_per_block_optin;
+    if (smem + 2048 > optin)
+        fatal("dsa_indexer_select_range: top_k {} needs {} B shared memory, device allows {} B", top_k, smem, optin);
+    const auto* raw_h = reinterpret_cast<const __half*>(idx_raw_cache);
+    const int vec = (idx_dim == kdim) && (idx_dim % 8 == 0) && (idx_raw_page_stride % 8 == 0) &&
+                    ((reinterpret_cast<uintptr_t>(raw_h) & 15) == 0);
+    const float weights_scale = 1.0f / std::sqrt(float(idx_dim * n_idx_heads));
+    const dim3 grid{unsigned((n_tokens + kDsaTokensPerCta - 1) / kDsaTokensPerCta), 1u, 1u};
+    const int full_range_no_scores = full_range && sel_scores_out == nullptr ? 1 : 0;
+    const int64_t range_end = rend;
+    switch (kdim) {
+    case 16:
+        launch_select_k<16>(grid, smem, stream, idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids,
+                            page_table, page_table_stride, sel_pos_out, sel_scores_out, sel_count_out, n_tokens,
+                            max_context, page_tokens, n_idx_heads, idx_dim, top_k, rbegin, range_end, cap,
+                            weights_scale, full_range_no_scores, vec);
+        break;
+    case 32:
+        launch_select_k<32>(grid, smem, stream, idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids,
+                            page_table, page_table_stride, sel_pos_out, sel_scores_out, sel_count_out, n_tokens,
+                            max_context, page_tokens, n_idx_heads, idx_dim, top_k, rbegin, range_end, cap,
+                            weights_scale, full_range_no_scores, vec);
+        break;
+    case 64:
+        launch_select_k<64>(grid, smem, stream, idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids,
+                            page_table, page_table_stride, sel_pos_out, sel_scores_out, sel_count_out, n_tokens,
+                            max_context, page_tokens, n_idx_heads, idx_dim, top_k, rbegin, range_end, cap,
+                            weights_scale, full_range_no_scores, vec);
+        break;
+    default:
+        launch_select_k<128>(grid, smem, stream, idx_q, weights, raw_h, idx_raw_page_stride, cells, seq_ids,
+                             page_table, page_table_stride, sel_pos_out, sel_scores_out, sel_count_out, n_tokens,
+                             max_context, page_tokens, n_idx_heads, idx_dim, top_k, rbegin, range_end, cap,
+                             weights_scale, full_range_no_scores, vec);
+        break;
+    }
 }
 
 void dsa_indexer_select(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
                         int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
                         const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
                         int32_t* sel_count_out, int64_t n_tokens, int64_t max_context, int64_t page_tokens,
-                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, Workspace ws, cudaStream_t stream) {
-    if (n_tokens <= 0)
-        return;
-    if (max_context <= 0 || page_tokens <= 0 || n_idx_heads <= 0 || n_idx_heads > 4 || idx_dim <= 0 || top_k <= 0)
-        fatal("dsa_indexer_select: invalid geometry (max_context={}, page_tokens={}, heads={}, dim={}, top_k={})",
-              max_context, page_tokens, n_idx_heads, idx_dim, top_k);
-    if (max_context <= top_k) {
-        k_dsa_fast_select<<<unsigned(n_tokens), kDsaSelectThreads, 0, stream>>>(cells, sel_pos_out, sel_count_out,
-                                                                                top_k);
-        gpu::check_last_error("dsa_fast_select");
-        return;
-    }
-    const size_t row_bytes = size_t(max_context) * sizeof(float);
-    if (ws.data == nullptr || ws.bytes < row_bytes)
-        fatal("dsa_indexer_select: workspace ({} B) smaller than one score row ({} B)", ws.bytes, row_bytes);
-    const int64_t chunk_tokens = std::max<int64_t>(1, std::min<int64_t>(n_tokens, int64_t(ws.bytes / row_bytes)));
-    auto* scores_buf = static_cast<float*>(ws.data);
-    for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk_tokens) {
-        const int64_t ct = std::min<int64_t>(chunk_tokens, n_tokens - t0);
-        launch_dsa_score(idx_q + t0 * n_idx_heads * idx_dim, weights + t0 * n_idx_heads, idx_raw_cache,
-                         idx_raw_page_stride, cells + t0, seq_ids != nullptr ? seq_ids + t0 : nullptr, page_table,
-                         page_table_stride, scores_buf, ct, max_context, page_tokens, n_idx_heads, idx_dim, top_k,
-                         stream);
-        k_dsa_select<<<unsigned(ct), kDsaSelectThreads, 0, stream>>>(
-            scores_buf, cells + t0, sel_pos_out + t0 * top_k, sel_count_out + t0, max_context, top_k);
-        gpu::check_last_error("dsa_select");
-    }
+                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, cudaStream_t stream) {
+    dsa_indexer_select_range(idx_q, weights, idx_raw_cache, idx_raw_page_stride, cells, seq_ids, page_table,
+                             page_table_stride, sel_pos_out, nullptr, sel_count_out, n_tokens, max_context,
+                             page_tokens, n_idx_heads, idx_dim, top_k, 0, max_context, stream);
 }
 
 size_t dsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,

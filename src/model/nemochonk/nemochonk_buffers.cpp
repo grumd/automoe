@@ -39,12 +39,11 @@ size_t compute_step_ws(const NemochonkConfig& c, const NemochonkWeights& w, cons
 
     const bool has_sparse = c.n_sparse_layers() > 0 || w.has_mtp;
     if (has_sparse) {
-        size_t indexer = 0;
-        for (int64_t t = 1; t <= act_tokens; ++t) {
+        for (int64_t t = 1; t <= act_tokens; ++t)
             ws = std::max(ws, kernels::dsa_attend_workspace_bytes(t, c.n_head, c.n_head_kv, c.head_dim, c.index_top_k));
-            indexer = std::max(indexer, kernels::dsa_indexer_workspace_bytes(t, L.max_context, c.index_top_k));
-        }
-        ws = std::max(ws, indexer);
+        // Fused indexer selection keeps its top-k in shared memory; TP=2 decode's context-split merge uses a fixed
+        // exchange buffer independent of context length.
+        ws = std::max(ws, kernels::dsa_indexer_tp_merge_workspace_bytes(c.index_top_k));
     }
     return (ws + Carver::kAlign - 1) / Carver::kAlign * Carver::kAlign;
 }

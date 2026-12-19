@@ -245,6 +245,36 @@ TEST_CASE("NemoChonk TP=2 matches 1-GPU text forward and reduces per-rank dense/
         std::vector<float> ref_shard(ref_logits.begin() + rank1_offset, ref_logits.end());
         CHECK(rel_rms(got1, ref_shard) < 1e-3);
     }
+
+    // Short TP prefill whose whole context fits top_k takes the local causal fast path (no exchange) on both ranks.
+    {
+        const std::vector<int32_t> short_tokens(tokens.begin(), tokens.begin() + 3);
+        rig_ref.states->reset(slot_ref, *rig_ref.stream);
+        rig0.states->reset(slot0, *rig0.stream);
+        rig1.states->reset(slot1, *rig1.stream);
+        HeldPlan pr(short_tokens, slot_ref, 0, 0, page_ref, true);
+        const float* ref_dev = must(ref.forward(pr.plan, rtr, rig_ref.stream->get()));
+        const std::vector<float> ref_logits = read_f32(ref_dev, size_t(short_tokens.size() * vocab), *rig_ref.stream);
+
+        HeldPlan p0(short_tokens, slot0, 0, 0, page0, true);
+        HeldPlan p1(short_tokens, slot1, 0, 0, page1, true);
+        const am::StepShape s0 = must(q0.prepare(p0.plan, rt0));
+        const am::StepShape s1 = must(q1.prepare(p1.plan, rt1));
+        const float* l0 = must(q0.enqueue(s0, rt0, rig0.stream->get()));
+        const float* l1 = must(q1.enqueue(s1, rt1, rig1.stream->get()));
+        q0.fence_staging(rig0.stream->get());
+        q1.fence_staging(rig1.stream->get());
+        const std::vector<float> got0 = read_f32(l0, size_t(short_tokens.size() * vocab), *rig0.stream);
+        const std::vector<float> got1 = read_f32(l1, size_t(short_tokens.size() * local_vocab), *rig1.stream);
+        const double rms = rel_rms(got0, ref_logits);
+        MESSAGE("NemoChonk TP=2 short-prefill rel-RMS ", rms);
+        CHECK(rms < 1e-3);
+        std::vector<float> ref_shard(size_t(short_tokens.size() * local_vocab));
+        for (size_t t = 0; t < short_tokens.size(); ++t)
+            std::copy_n(ref_logits.data() + t * size_t(vocab) + size_t(rank1_offset), size_t(local_vocab),
+                        ref_shard.data() + t * size_t(local_vocab));
+        CHECK(rel_rms(got1, ref_shard) < 1e-3);
+    }
 }
 
 TEST_CASE("NemoChonk TP=2 span prefill matches 1-GPU span logits") {

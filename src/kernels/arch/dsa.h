@@ -5,9 +5,10 @@
 //   rows (no pooled side-row slab; block_tokens is the optional tier mirror granularity).
 // - dsa_indexer_score / dsa_indexer_select: 4-head x 128-dim weighted lightning indexer over per-token F16 keys
 //   with no RoPE/compression. Score = sum_h weights[t,h] * relu(dot(q[t,h], k[b])) / sqrt(idx_dim * n_heads).
-//   Selection keeps exact top_k tokens (ties broken by lower cell index), emits them in ascending cell order and
-//   has a full-causal fast path when the visible span is <= top_k. Workspace is chunked so a 1,048,576-cell row
-//   (4 MiB) stays bounded.
+//   Scoring uses F16 tensor-core tiles with an F16 hi/lo query split. Selection fuses scoring, ReLU + head-weight
+//   reduction and a streaming per-token top-k in shared memory (no full [T, ctx] score workspace). It keeps exact
+//   top_k tokens (ties broken by lower cell index), emits them in ascending cell order and has a full-causal fast
+//   path when the visible span is <= top_k.
 // - dsa_attend_sparse: thin wrapper over the shared QSA sparse-gather attention (supports DSA's head_dim 256,
 //   16 Q heads / 1 KV head, no RoPE); the attention math is identical once positions are selected.
 
@@ -40,7 +41,7 @@ void dsa_append_kv(const float* k, const float* v, const float* idx_k, const flo
 
 // Computes indexer scores [n_tokens, max_cells] fp32 for visible cells b < min(cells[t]+1, max_cells):
 //   scores[t,b] = (sum_h weights[t,h] * relu(dot(idx_q[t,h], idx_raw[b]))) / sqrt(idx_dim * n_heads).
-// - idx_q: [n_tokens, n_idx_heads, idx_dim]; weights: [n_tokens, n_idx_heads]; n_idx_heads in [1, 4].
+// - idx_q: [n_tokens, n_idx_heads, idx_dim]; weights: [n_tokens, n_idx_heads]; n_idx_heads in [1, 4]; idx_dim <= 128.
 // - idx_raw_cache holds F16 keys per cell with page stride idx_raw_page_stride (F16 elements).
 // Only the visible prefix is written; callers may read only b < n_visible.
 void dsa_indexer_score(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
@@ -49,19 +50,49 @@ void dsa_indexer_score(const float* idx_q, const float* weights, const uint16_t*
                        int64_t max_cells, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
                        cudaStream_t stream);
 
-// Workspace bytes needed by dsa_indexer_select (0 when max_context <= top_k, the no-workspace fast path).
-size_t dsa_indexer_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_t top_k);
-
 // Exact top-k per-token selection over per-token F16 indexer keys (no compression):
 // - sel_pos_out [n_tokens, top_k] int32 cells in ascending cell order, unused slots -1.
 // - sel_count_out [n_tokens] int32 valid selected count.
-// - If max_context <= top_k, emits 0..cell directly without scoring. Otherwise scores visible cells in
-//   workspace-bounded query chunks and selects the top min(visible, top_k) by score (ties lower cell first).
+// - If max_context <= top_k, emits 0..cell directly without scoring. Otherwise fuses tensor-core scoring with
+//   streaming per-token top-k selection, selecting the top min(visible, top_k) by score (ties lower cell first).
+// Fused streaming selection keeps its per-token top-k in shared memory and needs no global workspace.
 void dsa_indexer_select(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
                         int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
                         const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
                         int32_t* sel_count_out, int64_t n_tokens, int64_t max_context, int64_t page_tokens,
-                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, Workspace ws, cudaStream_t stream);
+                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, cudaStream_t stream);
+
+// Range-limited selection (used by TP decode's context split): selects the top min(local_visible, top_k) cells
+// whose absolute cell index lies in [cell_begin, min(cell_end, max_context)) and b < cells[t] + 1, emitting
+// absolute cells in ascending order. If sel_scores_out is non-null, writes the matching selected score into
+// sel_scores_out[t, slot]. Unused slots of sel_pos_out are -1; sel_scores_out unused slots are untouched.
+void dsa_indexer_select_range(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
+                              int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                              const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                              float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
+                              int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k,
+                              int64_t cell_begin, int64_t cell_end, cudaStream_t stream);
+
+// Workspace bytes of the TP=2 indexer exchanges:
+// - dsa_indexer_tp_merge_workspace_bytes: fixed exchange/merge buffer for T == 1 context-split decode.
+// - TP prefill token sharding exchanges compact indices in place in sel_pos (no extra workspace).
+size_t dsa_indexer_tp_merge_workspace_bytes(int64_t top_k);
+
+// TP token-sharded prefill: encodes each rank's owned token rows' int32 top-k cells as +1-offset floats and
+// zeroes the rows owned by the other rank (in place over [n_tokens, top_k] int32; caller then all-reduces the
+// float view so peer rows become the other rank's indices). Counts are rebuilt by dsa_indexer_tp_decode_inplace.
+void dsa_indexer_tp_encode_inplace(int32_t* sel_pos, int64_t n_tokens, int64_t top_k, int64_t split_tokens,
+                                   int rank, cudaStream_t stream);
+void dsa_indexer_tp_decode_inplace(int32_t* sel_pos, int32_t* sel_count, int64_t n_tokens, int64_t top_k,
+                                   cudaStream_t stream);
+
+// TP T == 1 context-split decode exchange on `ws` (size dsa_indexer_tp_merge_workspace_bytes(top_k), float view):
+// layout is [idx0, idx1, score0, score1] each top_k floats. `dsa_indexer_select_range` writes this rank's local
+// scores into score_rank; pack encodes its sel_pos indices and zeroes the peer's index/score regions; after
+// all_reduce_f32 on 4 * top_k floats the merge picks the global top_k from both local lists into sel_pos/sel_count.
+void dsa_indexer_tp_pack(float* ws, const int32_t* sel_pos, int64_t top_k, int rank, cudaStream_t stream);
+void dsa_indexer_tp_merge(const float* ws, int64_t top_k, int32_t* sel_pos_out, int32_t* sel_count_out,
+                          cudaStream_t stream);
 
 // Workspace bytes needed by dsa_attend_sparse on the current device (0 when single-pass split=1 is chosen).
 size_t dsa_attend_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_kv_heads, int64_t head_dim,
