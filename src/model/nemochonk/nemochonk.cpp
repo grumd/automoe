@@ -1,7 +1,10 @@
+#include "base/log.h"
 #include "gguf/quant.h"
 #include "gpu/device.h"
 #include "kernels/kernels.h"
+#include "kernels/arch/wide_residual.h"
 #include "kernels/norm.h"
+#include "kernels/router.h"
 #include "model/nemochonk/nemochonk_internal.h"
 
 #include <algorithm>
@@ -36,8 +39,9 @@ Status Nemochonk::Impl::check_runtime(const ModelRuntime& rt, int64_t T) const {
     const bool need_moe = !weights.moe.empty();
     if (need_moe && rt.moe == nullptr)
         return make_error("Nemochonk::forward: ModelRuntime needs the MoE executor");
-    if (need_moe && T > rt.moe->max_tokens())
-        return make_error("Nemochonk::forward: n_tokens ({}) exceeds MoeExecutor::max_tokens ({})", T,
+    const int64_t moe_call_tokens = span_subchunk_size(T);
+    if (need_moe && moe_call_tokens > rt.moe->max_tokens())
+        return make_error("Nemochonk::forward: n_tokens ({}) exceeds MoeExecutor::max_tokens ({})", moe_call_tokens,
                           rt.moe->max_tokens());
     return {};
 }
@@ -57,6 +61,12 @@ Result<StepShape> Nemochonk::Impl::stage(const StepPlan& plan, const ModelRuntim
     const int64_t n_seq_tokens = int64_t(plan.seqs[0].n_tokens);
     if (n_seq_tokens <= 0)
         return make_error("Nemochonk::forward: seq 0 has non-positive n_tokens ({})", n_seq_tokens);
+    if (T >= kSpanMinTokens) {
+        if (n_seqs != 1 || n_seq_tokens != T)
+            return make_error("Nemochonk::forward: span prefill of {} tokens needs one sequence", T);
+        if (plan.all_logits)
+            return make_error("Nemochonk::forward: span prefill does not support all_logits");
+    }
     for (int64_t t = 0; t < T; ++t)
         if (plan.tokens[size_t(t)] < 0 || plan.tokens[size_t(t)] >= c.n_vocab)
             return make_error("Nemochonk::forward: token[{}] = {} out of vocab range [0, {})", t,
@@ -337,6 +347,53 @@ Result<StepShape> Nemochonk::prepare(const StepPlan& plan, const ModelRuntime& r
     return impl_->stage(plan, &rt, /*need_logits=*/true);
 }
 
+namespace {
+
+struct SpanPart {
+    int64_t t0 = 0;
+    int64_t n = 0;
+};
+
+// Splits `T` into the fewest near-equal parts of at most kSpanSubchunkTokens so a tail token never runs a tiny
+// activation sub-chunk of its own.
+std::vector<SpanPart> span_parts(int64_t T) {
+    const int64_t n_parts = std::max<int64_t>(1, (T + kSpanSubchunkTokens - 1) / kSpanSubchunkTokens);
+    const int64_t base = T / n_parts;
+    const int64_t rem = T % n_parts;
+    std::vector<SpanPart> parts;
+    parts.reserve(size_t(n_parts));
+    int64_t t0 = 0;
+    for (int64_t p = 0; p < n_parts; ++p) {
+        const int64_t n = base + (p < rem ? 1 : 0);
+        parts.push_back({.t0 = t0, .n = n});
+        t0 += n;
+    }
+    return parts;
+}
+
+StepMeta part_meta(const StepMeta& full, const SpanPart& part) {
+    StepMeta m = full;
+    m.T = part.n;
+    m.n_seq_tokens = part.n;
+    m.d_tokens = full.d_tokens + part.t0;
+    m.d_cells = full.d_cells + part.t0;
+    m.d_seq_ids = full.d_seq_ids + part.t0;
+    m.max_context = full.max_context - (full.T - (part.t0 + part.n));
+    if (full.snapshot_slot >= 0) {
+        const int64_t at = full.snapshot_tokens;
+        if (at > part.t0 && at <= part.t0 + part.n) {
+            m.snapshot_slot = full.snapshot_slot;
+            m.snapshot_tokens = at - part.t0;
+        } else {
+            m.snapshot_slot = -1;
+            m.snapshot_tokens = -1;
+        }
+    }
+    return m;
+}
+
+} // namespace
+
 Result<const float*> Nemochonk::enqueue(const StepShape& shape, const ModelRuntime& rt, cudaStream_t stream,
                                         const char* dump_dir) {
     Impl& m = *impl_;
@@ -346,6 +403,11 @@ Result<const float*> Nemochonk::enqueue(const StepShape& shape, const ModelRunti
     gpu::set_device(m.device);
     const StepBuffers& b = *sbuf;
     const StepMeta meta = m.upload_meta(b, shape, stream);
+    if (T >= kSpanMinTokens) {
+        if (dump_dir != nullptr)
+            return make_error("Nemochonk::enqueue: activation dumps are not supported for span prefill");
+        return m.enqueue_span(shape, b, meta, rt, stream);
+    }
     AM_TRY(std::optional<ActivationDumper> dumper, open_dumper(dump_dir, b, meta, m.scratch.max_pages));
     ActivationDumper* dump = dumper ? &*dumper : nullptr;
 
@@ -371,6 +433,185 @@ Result<const float*> Nemochonk::enqueue(const StepShape& shape, const ModelRunti
     return m.run_head(b, meta, &rt, stream, dump);
 }
 
+Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const StepBuffers& b, const StepMeta& full,
+                                                   const ModelRuntime& rt, cudaStream_t stream) {
+    const NemochonkConfig& c = config;
+    const int64_t T = full.T;
+    (void)shape;
+    const std::vector<SpanPart> parts = span_parts(T);
+    const int64_t E = c.n_embd;
+    const int64_t S = c.n_stream;
+    const int64_t top_k = c.n_expert_used;
+    const int64_t latent = c.moe_latent;
+    const DenseWeight& emb = weights.global.token_embd;
+    const uint64_t emb_rb = row_bytes(*quant_info(emb.tensor->type), E);
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+
+    struct ActiveSpanGuard {
+        MoeExecutor* moe = nullptr;
+        cudaStream_t stream = nullptr;
+        ~ActiveSpanGuard() {
+            if (moe != nullptr)
+                moe->end_active_span_prefill(stream);
+        }
+    } span_guard;
+    bool span_stream_active = false;
+    if (rt.moe != nullptr) {
+        span_stream_active = rt.moe->begin_active_span_prefill(T, stream);
+        if (span_stream_active) {
+            span_guard.moe = rt.moe;
+            span_guard.stream = stream;
+        }
+    }
+
+    // Embeddings and wide-residual stream init, one activation sub-chunk at a time into the full-span residual.
+    for (const SpanPart& part : parts) {
+        kernels::get_rows(emb.tensor->type, emb.data, emb_rb, E, full.d_tokens + part.t0, part.n, b.x, stream);
+        for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
+            const int64_t lo = std::max(copy.dst_row, part.t0);
+            const int64_t hi = std::min(copy.dst_row + copy.n_rows, part.t0 + part.n);
+            if (lo >= hi)
+                continue;
+            if (lo < 0 || hi > T || copy.src_row + (lo - copy.dst_row) < 0)
+                return make_error("Nemochonk::forward: image copy rows [{}, {}) -> [{}, {}) outside the step",
+                                  copy.src_row, copy.src_row + copy.n_rows, copy.dst_row, copy.dst_row + copy.n_rows);
+            gpu::copy_async(b.x + (lo - part.t0) * E,
+                            copy.embeddings + (copy.src_row + (lo - copy.dst_row)) * E,
+                            size_t(hi - lo) * size_t(E) * sizeof(float), stream);
+        }
+        kernels::wide_residual_init(b.x, b.residual + part.t0 * S * E, E, S, part.n, stream);
+    }
+
+    std::vector<int32_t> route_counts;
+    std::vector<uint8_t> cpu_experts;
+    if (rt.moe != nullptr && span_stream_active) {
+        route_counts.resize(size_t(c.n_expert));
+        cpu_experts.resize(size_t(c.n_expert));
+    }
+
+    int gdp_idx = 0;
+    int sparse_idx = 0;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const NemochonkLayerConfig& lc = c.layers[size_t(il)];
+        const bool is_moe = lc.ffn == NemochonkFfnKind::Moe;
+        if (!is_moe) {
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                const SpanPart& part = parts[pi];
+                StepBuffers bs = b;
+                bs.residual = b.residual + part.t0 * S * E;
+                const StepMeta ms = part_meta(full, part);
+                AM_CHECK(run_layer(bs, il, gdp_idx, sparse_idx, sparse_idx == 0 && pi == 0, rt, ms, stream, nullptr));
+            }
+        } else {
+            const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
+            // Phase A: route and project the whole span from the pre-attention residual before any layer output
+            // overwrites it. This gives the exact union of experts for the layer and the latent routed input.
+            for (const SpanPart& part : parts) {
+                kernels::wide_residual_read_norm(b.residual + part.t0 * S * E, lw.hc_moe_read.f32(),
+                                                 lw.moe.pre_exp_norm.f32(), c.rms_eps, b.shortcut, E, S, part.n,
+                                                 stream);
+                kernels::matmul(lw.moe.router.view(), b.shortcut, b.router_logits, part.n, ws, stream);
+                kernels::router_sigmoid_topk(
+                    b.router_logits, lw.moe.probs_bias.f32(), b.span_topk_ids + part.t0 * top_k,
+                    b.span_topk_weights + part.t0 * top_k, part.n, c.n_expert, c.n_expert_used, 0,
+                    c.router_bias_space, c.expert_scale, stream);
+                kernels::matmul(lw.moe.latent_down.view(), b.shortcut, b.span_latent + part.t0 * latent, part.n, ws,
+                                stream);
+            }
+            if (rt.moe != nullptr && span_stream_active && tp_size > 1) {
+                // Host-reading routes per layer would block enqueue behind the other rank's all-reduces. Fetch each
+                // layer's full missing expert set instead (still once per span); CPU offload stays single-GPU.
+                std::fill(route_counts.begin(), route_counts.end(), 1);
+                std::fill(cpu_experts.begin(), cpu_experts.end(), uint8_t(0));
+                rt.moe->launch_active_span_layer(il, route_counts.data(), c.n_expert, cpu_experts.data(), stream);
+            } else if (rt.moe != nullptr && span_stream_active) {
+                if (!scratch.span_route_host || scratch.span_route_tokens < T)
+                    return make_error("Nemochonk::forward: span prefill routing host staging is too small");
+                auto* host_ids = static_cast<int32_t*>(scratch.span_route_host->host());
+                auto* host_weights = reinterpret_cast<float*>(host_ids + scratch.span_route_tokens * top_k);
+                const size_t route_id_bytes = size_t(T * top_k) * sizeof(int32_t);
+                const size_t route_weight_bytes = size_t(T * top_k) * sizeof(float);
+                // Hybrid CPU+GPU hiding helps short, copy-bound spans; longer spans are compute-bound and keep the
+                // CPU pool out of the critical path (avoiding its span-sized host scratch).
+                const bool allow_cpu = parts.size() <= 2;
+                gpu::copy_async(host_ids, b.span_topk_ids, route_id_bytes, stream);
+                if (allow_cpu)
+                    gpu::copy_async(host_weights, b.span_topk_weights, route_weight_bytes, stream);
+                gpu::sync_stream(stream);
+                std::fill(route_counts.begin(), route_counts.end(), 0);
+                for (int64_t r = 0; r < T * top_k; ++r) {
+                    const int32_t e = host_ids[r];
+                    if (e >= 0 && e < c.n_expert)
+                        ++route_counts[size_t(e)];
+                }
+                std::fill(cpu_experts.begin(), cpu_experts.end(), uint8_t(0));
+                bool cpu_mailbox_ready = false;
+                if (allow_cpu) {
+                    (void)rt.moe->select_active_span_layer(il, route_counts.data(), c.n_expert, cpu_experts.data());
+                    const bool any_cpu = std::any_of(cpu_experts.begin(), cpu_experts.end(),
+                                                     [](uint8_t v) { return v != 0; });
+                    if (any_cpu) {
+                        if (Status st = rt.moe->ensure_span_cpu_mailbox(il, int(T), stream); st) {
+                            // Start the expert fetch before the latent D2H copy so PCIe H2D overlaps that copy.
+                            rt.moe->launch_active_span_layer(il, route_counts.data(), c.n_expert, cpu_experts.data(),
+                                                             stream);
+                            cpu_mailbox_ready = true;
+                        } else {
+                            log_error("Nemochonk::forward: span CPU layer {} fallback to GPU: {}", il,
+                                      st.error().message);
+                            std::fill(cpu_experts.begin(), cpu_experts.end(), uint8_t(0));
+                        }
+                    }
+                }
+                if (!cpu_mailbox_ready) {
+                    rt.moe->launch_active_span_layer(il, route_counts.data(), c.n_expert, cpu_experts.data(), stream);
+                } else {
+                    if (!rt.moe->prepare_span_cpu_layer(il, int(T), b.span_latent, host_ids, host_weights,
+                                                       cpu_experts.data(), stream))
+                        return make_error("Nemochonk::forward: span CPU layer {} failed after mailbox reservation",
+                                          il);
+                    gpu::copy_async(b.span_topk_ids, host_ids, route_id_bytes, stream);
+                }
+            }
+            // Phase B: mixers for every sub-chunk (sequential recurrent state and KV).
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                const SpanPart& part = parts[pi];
+                StepBuffers bs = b;
+                bs.residual = b.residual + part.t0 * S * E;
+                const StepMeta ms = part_meta(full, part);
+                AM_CHECK(run_layer_span_mixer(bs, il, gdp_idx, sparse_idx, sparse_idx == 0 && pi == 0, rt, ms,
+                                              stream));
+            }
+            // Phase C1: FFN norm and shared expert for every sub-chunk, overlapped with the expert fetch.
+            for (const SpanPart& part : parts) {
+                StepBuffers bs = b;
+                bs.residual = b.residual + part.t0 * S * E;
+                const StepMeta ms = part_meta(full, part);
+                AM_CHECK(run_layer_span_shared(bs, il, ms, part.t0, rt, stream));
+            }
+            // Phase C2: routed MoE and the residual write once the layer's experts are staged.
+            for (const SpanPart& part : parts) {
+                StepBuffers bs = b;
+                bs.residual = b.residual + part.t0 * S * E;
+                const StepMeta ms = part_meta(full, part);
+                AM_CHECK(run_layer_span_moe(bs, il, ms, part.t0, b.span_latent + part.t0 * latent,
+                                            b.span_topk_ids + part.t0 * top_k,
+                                            b.span_topk_weights + part.t0 * top_k, rt, stream));
+            }
+        }
+        if (lc.mixer == NemochonkMixerKind::Gdp)
+            ++gdp_idx;
+        else
+            ++sparse_idx;
+    }
+    if (span_guard.moe != nullptr) {
+        span_guard.moe->end_active_span_prefill(stream);
+        span_guard.moe = nullptr;
+    }
+    last_residual_dev = b.residual;
+    return run_head_span(b, full, &rt, stream);
+}
+
 void Nemochonk::fence_staging(cudaStream_t stream) {
     StepScratch& s = impl_->scratch;
     if (!s.host_staging_done)
@@ -388,11 +629,17 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
         return make_error("Nemochonk::mtp_forward: h_dev is null");
     const NemochonkConfig& c = m.config;
     AM_TRY(const StepShape shape, m.stage(plan, &rt, need_logits));
+    const int64_t T = int64_t(shape.n_seqs) * shape.n_seq_tokens;
+    if (T > kSpanSubchunkTokens)
+        return make_error("Nemochonk::mtp_forward: {} tokens exceeds the activation sub-chunk {}", T,
+                          kSpanSubchunkTokens);
+    if (rt.moe != nullptr && T > rt.moe->max_tokens())
+        return make_error("Nemochonk::mtp_forward: {} tokens exceeds MoeExecutor::max_tokens ({})", T,
+                          rt.moe->max_tokens());
     AM_TRY(const StepBuffers* sbuf, m.select_buffers(shape, need_logits));
     gpu::set_device(m.device);
     const StepBuffers& b = *sbuf;
     const StepMeta meta = m.upload_meta(b, shape, stream);
-    const int64_t T = meta.T;
     const int64_t E = c.n_embd;
     const kernels::Workspace ws{b.ws, b.ws_bytes};
     const NemochonkMtpWeights& mtp = m.weights.mtp;

@@ -36,7 +36,8 @@ size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
 
 size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const {
     const size_t mc = r0().model->prefill_chunks_for(chunk_tokens, split);
-    const size_t ec = has_moe() ? r0().moe->prefill_chunks_for(chunk_tokens, streamed) : 0;
+    const int moe_tokens = r0().model->prefill_moe_tokens(chunk_tokens);
+    const size_t ec = has_moe() ? r0().moe->prefill_chunks_for(moe_tokens, streamed) : 0;
     if (mc == SIZE_MAX || ec == SIZE_MAX)
         return SIZE_MAX;
     return mc + ec;
@@ -73,7 +74,11 @@ bool Engine::Impl::want_prefill_split(int chunk_tokens) const {
 Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding,
                                                                bool allow_split, bool allow_probe) {
     const int64_t remaining = end - start;
-    const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    const ModelSpec& mspec = r0().model->spec();
+    const bool span_model = mspec.prefill_span_tokens > 0 && mspec.prefill_subchunk_tokens > 0;
+    int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    if (mspec.prefill_span_tokens > 0)
+        cap = std::min(cap, mspec.prefill_span_tokens);
     int want = int(std::min<int64_t>(remaining, std::max(1, cap)));
     // Two equal halves need an even chunk. Trim one token only when this chunk would actually split, so the A/B arms
     // see the same boundary; the leftover token runs as the next (tiny) chunk in both.
@@ -89,9 +94,12 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
         (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk_sz;
     const size_t cur_cache_chunks = has_moe() ? r0().moe->mapped_cache_bytes() / chunk_sz : 0;
     const bool pinned_offload = has_moe() && r0().store && r0().store->is_pinned();
+    // A model with span prefill keeps intra-layer activations sized to its sub-chunk, so a >16k span does not double
+    // workspace the way a single chunk's activations would; it may borrow the normal prefill availability.
     const size_t avail_above_16k =
-        pinned_offload ? std::min(avail, cur_pf_chunks + r0().chunk_pool->free_chunks() + cur_cache_chunks / 2)
-                       : avail;
+        (pinned_offload && !span_model)
+            ? std::min(avail, cur_pf_chunks + r0().chunk_pool->free_chunks() + cur_cache_chunks / 2)
+            : avail;
     const auto make_choice = [&](int t, bool streamed) -> PrefillChoice {
         const bool split = allow_split && want_prefill_split(t);
         // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
@@ -141,7 +149,10 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
 // Durable-before-ephemeral guarantees the chosen chunk fits the post-growth ChunkPool in a single pass.
 Result<Engine::Impl::PrefillStepPlan> Engine::Impl::prepare_prefill_step(Sequence& s, bool others_decoding) {
     const int64_t start = s.n_done;
-    const int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    const ModelSpec& mspec = r0().model->spec();
+    int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
+    if (mspec.prefill_span_tokens > 0)
+        cap = std::min(cap, mspec.prefill_span_tokens);
     const int64_t end_cap = std::min<int64_t>(s.n_prompt, start + std::max(1, cap));
 
     if (!grow_pages(s, end_cap))
@@ -200,10 +211,11 @@ Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed, 
             AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
         }
     }
+    const int moe_tokens = r0().model->prefill_moe_tokens(chunk_tokens);
     for (Rank& rk : ranks) {
         AM_CHECK(rk.model->resize_prefill(chunk_tokens, split));
         if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(chunk_tokens, streamed));
+            AM_CHECK(rk.moe->resize_prefill(moe_tokens, streamed));
     }
     cur_prefill_tokens = chunk_tokens;
     cur_prefill_streamed = streamed;

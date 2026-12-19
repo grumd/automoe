@@ -19,14 +19,32 @@ namespace nemochonk_detail {
 constexpr int64_t kKvTierCachedStepMaxTokens = 16;
 // Prefills longer than this stage one full layer's active pages into the contiguous KV slab.
 constexpr int64_t kKvTierStageMinTokens = 128;
+// Layer-major span prefill: steps at or above kSpanMinTokens use the span path (so an exact 4096-token prompt does
+// not bypass it); intra-layer activations are sized for at most kSpanSubchunkTokens, while the wide residuals span
+// the whole step. 4128 keeps a 16k span in four balanced sub-chunks.
+constexpr int64_t kSpanMinTokens = 4096;
+constexpr int64_t kSpanSubchunkTokens = 4128;
+
+// Balanced sub-chunk size for `tokens`: the fewest parts of at most kSpanSubchunkTokens, split evenly so no tail
+// token runs a tiny activation sub-chunk of its own.
+inline int64_t span_subchunk_size(int64_t tokens) {
+    if (tokens <= kSpanSubchunkTokens)
+        return tokens;
+    const int64_t n_parts = (tokens + kSpanSubchunkTokens - 1) / kSpanSubchunkTokens;
+    return (tokens + n_parts - 1) / n_parts;
+}
 
 // Pointers into one set of step buffers, carved by layout_step_buffers().
 struct StepBuffers {
-    float* residual = nullptr; // [T, n_stream, n_embd] trunk wide-residual streams
-    float* xn = nullptr;       // [T, n_embd]: attention normed input, then FFN normed input
-    float* x = nullptr;        // [T, n_embd]: token embeddings, then final readout scratch
-    float* shortcut = nullptr; // [T, n_embd]: MoE routed shortcut input, then shared-expert output
-    float* blk_out = nullptr;  // [T, n_embd]: mixer update, then FFN routed update
+    float* residual = nullptr; // [T, n_stream, n_embd] trunk wide-residual streams (full span)
+    float* xn = nullptr;       // [T, n_embd]: attention normed input, then FFN normed input (sub-chunk)
+    float* x = nullptr;        // [T, n_embd]: token embeddings, then final readout scratch (sub-chunk)
+    float* shortcut = nullptr; // [T, n_embd]: MoE routed shortcut input, then shared-expert output (sub-chunk)
+    float* blk_out = nullptr;  // [T, n_embd]: mixer update, then FFN routed update (sub-chunk)
+    float* head_h = nullptr;   // full-span final normed readout / shared-expert output [T, n_embd] (span mode)
+    float* span_latent = nullptr; // [T, moe_latent] full-span routed latent input (span mode)
+    int32_t* span_topk_ids = nullptr; // [T, n_expert_used] full-span routed expert ids (span mode)
+    float* span_topk_weights = nullptr; // [T, n_expert_used] full-span routing weights (span mode)
 
     // Shared scratch region: attention, FFN and MTP staging never overlap within a layer.
     std::byte* scratch = nullptr;
@@ -86,6 +104,8 @@ struct StepScratch {
     std::optional<gpu::DeviceBuffer> device;
     std::optional<gpu::VirtualBuffer> prefill_device;
     std::optional<gpu::PinnedBuffer> host;
+    std::optional<gpu::PinnedBuffer> span_route_host; // pinned host staging for span routing ids/weights
+    int64_t span_route_tokens = 0;                    // token capacity of span_route_host
     StepBuffers b;
     StepBuffers prefill_b;
 
@@ -163,10 +183,25 @@ struct Nemochonk::Impl {
                                            cudaStream_t stream) const;
     Status embed(const nemochonk_detail::StepBuffers& b, const nemochonk_detail::StepMeta& meta, cudaStream_t stream,
                  ActivationDumper* dumper) const;
+    Result<const float*> enqueue_span(const StepShape& shape, const nemochonk_detail::StepBuffers& b,
+                                      const nemochonk_detail::StepMeta& meta, const ModelRuntime& rt,
+                                      cudaStream_t stream);
+    const float* run_head_span(const nemochonk_detail::StepBuffers& b, const nemochonk_detail::StepMeta& meta,
+                               const ModelRuntime* rt, cudaStream_t stream);
     Status run_layer(const nemochonk_detail::StepBuffers& b, int il, int gdp_idx, int sparse_idx, bool reset_tier_cache,
                      const ModelRuntime& rt, const nemochonk_detail::StepMeta& meta, cudaStream_t stream,
                      ActivationDumper* dumper, int32_t* router_ids_out = nullptr,
                      float* router_weights_out = nullptr) const;
+    Status run_layer_span_mixer(const nemochonk_detail::StepBuffers& b, int il, int gdp_idx, int sparse_idx,
+                                bool reset_tier_cache, const ModelRuntime& rt,
+                                const nemochonk_detail::StepMeta& meta, cudaStream_t stream) const;
+    Status run_layer_span_shared(const nemochonk_detail::StepBuffers& b, int il,
+                                 const nemochonk_detail::StepMeta& meta, int64_t token_offset,
+                                 const ModelRuntime& rt, cudaStream_t stream) const;
+    Status run_layer_span_moe(const nemochonk_detail::StepBuffers& b, int il,
+                              const nemochonk_detail::StepMeta& meta, int64_t token_offset,
+                              const float* latent_in, const int32_t* topk_ids, const float* topk_weights,
+                              const ModelRuntime& rt, cudaStream_t stream) const;
     Status run_gdp(const NemochonkGdpWeights& gw, const nemochonk_detail::StepBuffers& b, const ModelRuntime& rt,
                    const nemochonk_detail::StepMeta& meta, int gdp_idx, int il, cudaStream_t stream,
                    ActivationDumper* dumper) const;

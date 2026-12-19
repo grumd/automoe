@@ -343,6 +343,11 @@ Status MoeExecutor::resize_prefill(int max_tokens, bool need_stream_buf) {
         impl_->copy_stream->sync();
     impl_->stream_active = false;
     impl_->stream_snapshot_valid = false;
+    impl_->active_span_stream = false;
+    impl_->active_span_layer = -1;
+    impl_->active_ready_waited = false;
+    impl_->active_cpu_layer = -1;
+    impl_->active_cpu_dispatched = false;
     std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
     impl_->stream_prefetched_layer = -1;
     impl_->buf_done_recorded = {false, false};
@@ -426,6 +431,11 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
     impl_->stream_snapshot_valid = false;
+    impl_->active_span_stream = false;
+    impl_->active_span_layer = -1;
+    impl_->active_ready_waited = false;
+    impl_->active_cpu_layer = -1;
+    impl_->active_cpu_dispatched = false;
     std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
 
     // 1. Shrink pools first (hot-first compaction, fenced before unmap) so freed chunks are available to any grow.

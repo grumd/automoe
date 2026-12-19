@@ -80,6 +80,7 @@ struct HeldPlan {
 
 struct DeviceRig {
     std::optional<am::ExpertStore> store;
+    std::optional<am::gpu::ChunkPool> pool;
     std::optional<am::MoeExecutor> moe;
     std::optional<am::KvPool> kv;
     std::optional<am::StateSlots> states;
@@ -87,19 +88,27 @@ struct DeviceRig {
 };
 
 DeviceRig make_rig(am::Nemochonk& model, int device, int tp_rank, int tp_size, int max_tokens, int max_seqs,
-                   bool with_mtp) {
+                   bool with_mtp, bool stream_prefill = false, int64_t max_context = 256) {
     DeviceRig r;
     const am::CpuInfo cpu = am::detect_cpu();
     const uint64_t ram = am::test::default_ram_budget();
     r.store.emplace(must(am::ExpertStore::load(model.moe_layers(), cpu, ram, tp_rank, tp_size)));
-    r.moe.emplace(must(am::MoeExecutor::create(*r.store, device, max_tokens,
-                                               am::MoeExecutor::cache_floor_bytes(*r.store))));
-    r.kv.emplace(must(am::KvPool::create(device, model.config().kv_geometry(64, with_mtp, am::KvType::F16), 16)));
+    const size_t cache = am::MoeExecutor::cache_floor_bytes(*r.store);
+    if (stream_prefill) {
+        r.pool.emplace(must(am::gpu::ChunkPool::create(device, size_t(128) << 20)));
+        r.moe.emplace(must(am::MoeExecutor::create(*r.store, *r.pool, /*max_decode_tokens=*/8, cache, cache,
+                                                   max_tokens)));
+        must(r.moe->resize_prefill(std::min(max_tokens, 4096), /*need_stream_buf=*/true));
+    } else {
+        r.moe.emplace(must(am::MoeExecutor::create(*r.store, device, max_tokens, cache)));
+    }
+    const int pages = std::max(16, int((max_context + 63) / 64));
+    r.kv.emplace(must(am::KvPool::create(device, model.config().kv_geometry(64, with_mtp, am::KvType::F16), pages)));
     r.states.emplace(must(am::StateSlots::create(device, model.config().state_layout(), max_seqs * 2)));
     r.stream.emplace(must(am::gpu::Stream::create(device)));
     must(model.reserve({.max_tokens = max_tokens,
                         .max_seqs = max_seqs,
-                        .max_context = 256,
+                        .max_context = max_context,
                         .max_logit_rows = max_tokens,
                         .page_tokens = 64}));
     return r;
@@ -236,6 +245,90 @@ TEST_CASE("NemoChonk TP=2 matches 1-GPU text forward and reduces per-rank dense/
         std::vector<float> ref_shard(ref_logits.begin() + rank1_offset, ref_logits.end());
         CHECK(rel_rms(got1, ref_shard) < 1e-3);
     }
+}
+
+TEST_CASE("NemoChonk TP=2 span prefill matches 1-GPU span logits") {
+    if (!have_two_p2p_gpus())
+        return;
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    am::gpu::set_device(1);
+    must(am::kernels::init());
+
+    am::test::TempDir dir;
+    const std::string path =
+        am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
+                                               /*index_top_k=*/4);
+    const am::GgufModel gguf = must(am::GgufModel::open(std::vector<std::string>{path}));
+    constexpr int64_t kT = 4130;
+    constexpr int64_t kContext = 8192;
+    am::Nemochonk ref = must(am::Nemochonk::load(gguf, 0, 0, 1, /*load_mtp=*/false));
+    const am::NemochonkConfig rc = ref.config();
+    DeviceRig rig_ref = make_rig(ref, 0, 0, 1, int(kT), 2, false, /*stream_prefill=*/true, kContext);
+    const std::array<int, 2> devs = {0, 1};
+    am::TpComm comm = must(am::TpComm::create(devs));
+    am::Nemochonk q0 = must(am::Nemochonk::load(gguf, 0, 0, 2, /*load_mtp=*/false));
+    am::Nemochonk q1 = must(am::Nemochonk::load(gguf, 1, 1, 2, /*load_mtp=*/false));
+    DeviceRig rig0 = make_rig(q0, 0, 0, 2, int(kT), 2, false, /*stream_prefill=*/true, kContext);
+    DeviceRig rig1 = make_rig(q1, 1, 1, 2, int(kT), 2, false, /*stream_prefill=*/true, kContext);
+    comm.set_rank0_logits(q0.logits_ptr());
+    const am::ModelRuntime rtr = rt_of(rig_ref);
+    const am::ModelRuntime rt0 = rt_of(rig0, &comm);
+    const am::ModelRuntime rt1 = rt_of(rig1, &comm);
+
+    std::vector<int32_t> tokens(static_cast<size_t>(kT), 0);
+    for (int64_t i = 0; i < kT; ++i)
+        tokens[size_t(i)] = int32_t((i * 7 + 3) % rc.n_vocab);
+    const int n_pages = int((kT + 63) / 64);
+    auto alloc_pages = [&](DeviceRig& rig) {
+        std::vector<int32_t> pages(static_cast<size_t>(n_pages), 0);
+        for (int i = 0; i < n_pages; ++i)
+            pages[size_t(i)] = rig.kv->allocate();
+        return pages;
+    };
+    std::vector<int32_t> pages_ref = alloc_pages(rig_ref);
+    std::vector<int32_t> pages0 = alloc_pages(rig0);
+    std::vector<int32_t> pages1 = alloc_pages(rig1);
+    const int slot_ref = rig_ref.states->allocate();
+    const int slot0 = rig0.states->allocate();
+    const int slot1 = rig1.states->allocate();
+    rig_ref.states->reset(slot_ref, *rig_ref.stream);
+    rig0.states->reset(slot0, *rig0.stream);
+    rig1.states->reset(slot1, *rig1.stream);
+    std::array<std::span<const int32_t>, 1> table_ref{std::span<const int32_t>(pages_ref)};
+    std::array<std::span<const int32_t>, 1> table0{std::span<const int32_t>(pages0)};
+    std::array<std::span<const int32_t>, 1> table1{std::span<const int32_t>(pages1)};
+    am::StepPlan pr;
+    pr.tokens = tokens;
+    pr.seqs = {{.state_slot = slot_ref,
+                .first_token = 0,
+                .n_tokens = int(kT),
+                .start_pos = 0,
+                .start_tok = 0,
+                .kv_pages = am::KvPageTables(table_ref.data(), 1)}};
+    const float* ref_dev = must(ref.forward(pr, rtr, rig_ref.stream->get()));
+    const std::vector<float> ref_logits = read_f32(ref_dev, size_t(rc.n_vocab), *rig_ref.stream);
+
+    am::StepPlan p0 = pr;
+    p0.seqs[0].state_slot = slot0;
+    p0.seqs[0].kv_pages = am::KvPageTables(table0.data(), 1);
+    am::StepPlan p1 = pr;
+    p1.seqs[0].state_slot = slot1;
+    p1.seqs[0].kv_pages = am::KvPageTables(table1.data(), 1);
+    const am::StepShape s0 = must(q0.prepare(p0, rt0));
+    const am::StepShape s1 = must(q1.prepare(p1, rt1));
+    const float* l0 = must(q0.enqueue(s0, rt0, rig0.stream->get()));
+    const float* l1 = must(q1.enqueue(s1, rt1, rig1.stream->get()));
+    q0.fence_staging(rig0.stream->get());
+    q1.fence_staging(rig1.stream->get());
+    const std::vector<float> got0 = read_f32(l0, size_t(rc.n_vocab), *rig0.stream);
+    const int local_vocab = int(q0.weights().global.output.n_out);
+    const std::vector<float> got1 = read_f32(l1, size_t(local_vocab), *rig1.stream);
+    const double rms = rel_rms(got0, ref_logits);
+    MESSAGE("NemoChonk TP=2 span rel-RMS ", rms);
+    CHECK(rms < 1e-3);
+    std::vector<float> ref_shard(ref_logits.begin() + local_vocab, ref_logits.end());
+    CHECK(rel_rms(got1, ref_shard) < 1e-3);
 }
 
 TEST_CASE("NemoChonk TP=2 matches 1-GPU inline MTP forward") {

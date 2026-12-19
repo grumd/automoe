@@ -11,12 +11,16 @@ namespace nemochonk_detail {
 
 size_t compute_step_ws(const NemochonkConfig& c, const NemochonkWeights& w, const StepLimits& L) {
     size_t ws = Carver::kAlign;
+    // Span prefill runs layer activations in sub-chunks, so workspace scales with the sub-chunk, not the span.
+    // Activation buffers keep at least one full sub-chunk so a non-span step up to the sub-chunk size also fits.
+    const int64_t act_tokens = std::min<int64_t>(L.max_tokens, kSpanSubchunkTokens);
+    const int64_t lm_tokens = std::max<int64_t>(act_tokens, std::min<int64_t>(L.max_logit_rows, kSpanSubchunkTokens));
     const auto consider = [&](const DenseWeight& dw, int64_t n_tok) {
         if (dw.tensor == nullptr)
             return;
         ws = std::max(ws, kernels::matmul_workspace_bytes(dw.tensor->type, dw.view().n_in, n_tok));
     };
-    consider(w.global.output, std::max<int64_t>(L.max_tokens, L.max_logit_rows));
+    consider(w.global.output, lm_tokens);
     const auto consider_layer = [&](const NemochonkLayerWeights& lw) {
         for (const DenseWeight* dw :
              {&lw.gdp.q,          &lw.gdp.k,       &lw.gdp.v,           &lw.gdp.out,        &lw.gdp.gate,
@@ -24,19 +28,19 @@ size_t compute_step_ws(const NemochonkConfig& c, const NemochonkWeights& w, cons
               &lw.mqa.out,        &lw.mqa.index_q, &lw.mqa.index_k,     &lw.mqa.index_proj, &lw.dense_ffn.up,
               &lw.dense_ffn.down, &lw.moe.router,  &lw.moe.latent_down, &lw.moe.latent_up,  &lw.moe.shared_up,
               &lw.moe.shared_down})
-            consider(*dw, L.max_tokens);
+            consider(*dw, act_tokens);
     };
     for (const NemochonkLayerWeights& lw : w.layers)
         consider_layer(lw);
     if (w.has_mtp) {
-        consider(w.mtp.eh_proj, L.max_tokens);
+        consider(w.mtp.eh_proj, act_tokens);
         consider_layer(w.mtp.layer);
     }
 
     const bool has_sparse = c.n_sparse_layers() > 0 || w.has_mtp;
     if (has_sparse) {
         size_t indexer = 0;
-        for (int64_t t = 1; t <= L.max_tokens; ++t) {
+        for (int64_t t = 1; t <= act_tokens; ++t) {
             ws = std::max(ws, kernels::dsa_attend_workspace_bytes(t, c.n_head, c.n_head_kv, c.head_dim, c.index_top_k));
             indexer = std::max(indexer, kernels::dsa_indexer_workspace_bytes(t, L.max_context, c.index_top_k));
         }
@@ -71,7 +75,8 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
         }
         return r;
     };
-    const size_t T = size_t(L.max_tokens);
+    const size_t T_span = size_t(L.max_tokens);
+    const size_t T = std::min<size_t>(T_span, size_t(kSpanSubchunkTokens));
     const size_t E = size_t(c.n_embd);
     const size_t S = size_t(c.n_stream);
     const size_t conv_dim = size_t(c.gdp_conv_dim());
@@ -82,7 +87,12 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
     const size_t latent = size_t(std::max(0, c.moe_latent));
 
     Carver cv(dev);
-    b.residual = cv.take<float>(mul(mul(T, S), E));
+    b.residual = cv.take<float>(mul(mul(T_span, S), E));
+    const bool span = T_span >= size_t(kSpanMinTokens);
+    b.head_h = span ? cv.take<float>(mul(T_span, E)) : nullptr;
+    b.span_latent = (span && c.moe_latent > 0) ? cv.take<float>(mul(T_span, latent)) : nullptr;
+    b.span_topk_ids = span ? cv.take<int32_t>(mul(T_span, size_t(c.n_expert_used))) : nullptr;
+    b.span_topk_weights = span ? cv.take<float>(mul(T_span, size_t(c.n_expert_used))) : nullptr;
     b.xn = cv.take<float>(mul(T, E));
     b.x = cv.take<float>(mul(T, E));
     b.shortcut = cv.take<float>(mul(T, E));
@@ -143,6 +153,10 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
         layout_ffn(b.scratch);
         b.mtp_eh = reinterpret_cast<float*>(b.scratch);
     } else {
+        b.head_h = nullptr;
+        b.span_latent = nullptr;
+        b.span_topk_ids = nullptr;
+        b.span_topk_weights = nullptr;
         b.gdp_qkv = b.gdp_conv = b.gdp_tmp = b.gdp_alpha = b.gdp_beta_logit = b.gdp_g = b.gdp_beta = b.gdp_rec =
             nullptr;
         b.mqa_q = b.mqa_k = b.mqa_v = b.mqa_attn = nullptr;
@@ -242,6 +256,10 @@ size_t Nemochonk::prefill_chunks_for(const StepLimits& limits, size_t chunk_byte
     return bytes == 0 ? 0 : (bytes - 1) / chunk_bytes + 1;
 }
 
+int Nemochonk::prefill_moe_tokens(int tokens) const {
+    return tokens <= 0 ? tokens : int(span_subchunk_size(tokens));
+}
+
 size_t Nemochonk::prefill_chunks_for(int max_tokens, bool split) const {
     const StepScratch& s = impl_->scratch;
     if (max_tokens < 0 || split)
@@ -262,7 +280,11 @@ size_t Nemochonk::mapped_prefill_bytes() const {
 
 int64_t Nemochonk::prefill_step_capacity() const {
     const StepScratch& s = impl_->scratch;
-    return std::max<int64_t>(s.limits.max_tokens, s.prefill_mapped_tokens);
+    // One forward call (e.g. the MTP post-prefill pass) must match the balanced activation sub-chunk size used
+    // to size MoeExecutor scratch, on both the fixed reserve and the currently mapped span prefill buffers.
+    const int64_t fixed_usable = span_subchunk_size(s.limits.max_tokens);
+    const int64_t mapped_usable = span_subchunk_size(s.prefill_mapped_tokens);
+    return std::max<int64_t>(fixed_usable, mapped_usable);
 }
 
 bool Nemochonk::pipeline_capable(int64_t n_tokens, int64_t min_tokens) const {
@@ -293,7 +315,10 @@ void clear_reservation(StepScratch& s) {
     s.prefill_b = {};
     s.device.reset();
     s.host.reset();
+    s.span_route_host.reset();
+    s.span_route_tokens = 0;
 }
+
 
 } // namespace
 
@@ -321,6 +346,9 @@ Status Nemochonk::reserve(const StepLimits& limits) {
     clear_reservation(s);
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(sizes.second));
+    const size_t route_host_bytes = size_t(limits.max_tokens) * size_t(std::max(1, m.config.n_expert_used)) *
+                                    (sizeof(int32_t) + sizeof(float));
+    AM_TRY(gpu::PinnedBuffer route_host, gpu::PinnedBuffer::create(route_host_bytes));
     AM_CHECK(layout_step_buffers(m.config, limits, max_pages, ws, static_cast<std::byte*>(dev.data()),
                                  static_cast<std::byte*>(host.host()), b, false, m.tp_rank, m.tp_size,
                                  m.local_vocab));
@@ -330,6 +358,8 @@ Status Nemochonk::reserve(const StepLimits& limits) {
     }
     s.device.emplace(std::move(dev));
     s.host.emplace(std::move(host));
+    s.span_route_host.emplace(std::move(route_host));
+    s.span_route_tokens = limits.max_tokens;
     s.b = b;
     s.max_pages = max_pages;
     s.limits = limits;
@@ -374,6 +404,10 @@ Status Nemochonk::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     clear_reservation(s);
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, dec_sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(host_bytes));
+    const int64_t route_tokens = std::max(max_prefill_limits.max_tokens, decode_limits.max_tokens);
+    const size_t route_host_bytes = size_t(route_tokens) * size_t(std::max(1, m.config.n_expert_used)) *
+                                    (sizeof(int32_t) + sizeof(float));
+    AM_TRY(gpu::PinnedBuffer route_host, gpu::PinnedBuffer::create(route_host_bytes));
     AM_CHECK(layout_step_buffers(m.config, decode_limits, max_pages, dec_ws, static_cast<std::byte*>(dev.data()),
                                  static_cast<std::byte*>(host.host()), dec_b, false, m.tp_rank, m.tp_size,
                                  m.local_vocab));
@@ -387,6 +421,8 @@ Status Nemochonk::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     }
     s.device.emplace(std::move(dev));
     s.host.emplace(std::move(host));
+    s.span_route_host.emplace(std::move(route_host));
+    s.span_route_tokens = route_tokens;
     s.b = dec_b;
     s.max_pages = max_pages;
     s.limits = decode_limits;

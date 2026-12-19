@@ -788,6 +788,226 @@ TEST_CASE("MoeExecutor streamed prefill matches oracle bit-for-bit, mixes hit-D2
     must(exec.resize_prefill(0, /*need_stream_buf=*/false));
 }
 
+TEST_CASE("MoeExecutor active union span reuses the staged layer across sub-chunk calls") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int64_t kSpan = 64, kSub = 32;
+    Banks banks(9);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 6200);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 6300);
+    banks.fused_from(2, banks.descs[0]);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kSub));
+    DeviceInputs in = device_inputs(kSpan, top_k, n_embd);
+    DeviceInputs small = device_inputs(1, top_k, n_embd);
+
+    // Warm one expert per layer so the staged layers mix cache hits and H2D misses.
+    for (int l : {0, 1, 2}) {
+        upload_inputs(small, {0, 1, 2, 3}, 1, top_k, n_embd, 6400 + uint64_t(l), stream);
+        CHECK(same_bits(run(exec, l, small, 1, true, n_embd, stream), oracle(store.host_banks(l), small, 1, true, stream)));
+    }
+    const MoeCacheStats stats_before = exec.stats(stream.get());
+
+    // Scratch is mapped for one activation sub-chunk; a span of two sub-chunks is routed once per layer.
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
+    exec.set_stream_cutoff(32);
+    CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
+    std::mt19937 rng(6100);
+    for (int l : {0, 1, 2}) {
+        CAPTURE(l);
+        const std::vector<int32_t> ids = routes(kSpan, top_k, n_expert, rng);
+        upload_inputs(in, ids, kSpan, top_k, n_embd, 6500 + uint64_t(l), stream);
+        stream.sync();
+        std::vector<int32_t> route_counts(size_t(n_expert), 0);
+        for (int32_t e : ids)
+            if (e >= 0 && e < n_expert)
+                ++route_counts[size_t(e)];
+        std::vector<uint8_t> cpu_experts(size_t(n_expert), 0);
+        CHECK(exec.select_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data()) == 0);
+        exec.launch_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data(), stream.get());
+        for (int64_t off = 0; off < kSpan; off += kSub) {
+            exec.run(l, as<float>(in.x.data()) + off * n_embd, as<int32_t>(in.ids.data()) + off * top_k,
+                     as<float>(in.w.data()) + off * top_k, kSub, as<float>(in.out.data()) + off * n_embd,
+                     stream.get(), nullptr, nullptr, 0, nullptr, off);
+        }
+        const auto got = download(in.out, size_t(kSpan * n_embd), stream);
+        CHECK(same_bits(got, oracle(store.host_banks(l), in, kSpan, false, stream)));
+    }
+    exec.end_active_span_prefill(stream.get());
+    stream.sync();
+    const MoeCacheStats stats_after = exec.stats(stream.get());
+    for (int l : {0, 1, 2}) {
+        CHECK(stats_after.layers[size_t(l)].calls == stats_before.layers[size_t(l)].calls);
+        CHECK(stats_after.layers[size_t(l)].active == stats_before.layers[size_t(l)].active);
+        CHECK(stats_after.layers[size_t(l)].misses == stats_before.layers[size_t(l)].misses);
+    }
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+    CHECK(exec.mapped_prefill_bytes() == 0);
+}
+
+TEST_CASE("MoeExecutor active span fences stream buffer reuse between consecutive layers") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int64_t kSpan = 64, kSub = 32;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 7200);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 7300);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kSub));
+    DeviceInputs in0 = device_inputs(kSpan, top_k, n_embd);
+    DeviceInputs in1 = device_inputs(kSpan, top_k, n_embd);
+
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
+    exec.set_stream_cutoff(32);
+    CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
+    std::mt19937 rng(7000);
+    const std::vector<int32_t> ids0 = routes(kSpan, top_k, n_expert, rng);
+    const std::vector<int32_t> ids1 = routes(kSpan, top_k, n_expert, rng);
+    std::vector<int32_t> counts0(size_t(n_expert), 0), counts1(size_t(n_expert), 0);
+    for (int32_t e : ids0)
+        if (e >= 0 && e < n_expert)
+            ++counts0[size_t(e)];
+    for (int32_t e : ids1)
+        if (e >= 0 && e < n_expert)
+            ++counts1[size_t(e)];
+    std::vector<uint8_t> cpu0(size_t(n_expert), 0), cpu1(size_t(n_expert), 0);
+
+    // Queue both layers' inputs and runs with no host sync between the layers: the executor must fence copy_stream
+    // behind layer 0's run() before fetching layer 1 into the same buffer.
+    upload_inputs(in0, ids0, kSpan, top_k, n_embd, 7100, stream);
+    upload_inputs(in1, ids1, kSpan, top_k, n_embd, 7200, stream);
+    CHECK(exec.select_active_span_layer(0, counts0.data(), n_expert, cpu0.data()) == 0);
+    exec.launch_active_span_layer(0, counts0.data(), n_expert, cpu0.data(), stream.get());
+    for (int64_t off = 0; off < kSpan; off += kSub)
+        exec.run(0, as<float>(in0.x.data()) + off * n_embd, as<int32_t>(in0.ids.data()) + off * top_k,
+                 as<float>(in0.w.data()) + off * top_k, kSub, as<float>(in0.out.data()) + off * n_embd, stream.get(),
+                 nullptr, nullptr, 0, nullptr, off);
+    CHECK(exec.select_active_span_layer(1, counts1.data(), n_expert, cpu1.data()) == 0);
+    exec.launch_active_span_layer(1, counts1.data(), n_expert, cpu1.data(), stream.get());
+    for (int64_t off = 0; off < kSpan; off += kSub)
+        exec.run(1, as<float>(in1.x.data()) + off * n_embd, as<int32_t>(in1.ids.data()) + off * top_k,
+                 as<float>(in1.w.data()) + off * top_k, kSub, as<float>(in1.out.data()) + off * n_embd, stream.get(),
+                 nullptr, nullptr, 0, nullptr, off);
+    exec.end_active_span_prefill(stream.get());
+
+    const auto got0 = download(in0.out, size_t(kSpan * n_embd), stream);
+    const auto got1 = download(in1.out, size_t(kSpan * n_embd), stream);
+    CHECK(same_bits(got0, oracle(store.host_banks(0), in0, kSpan, false, stream)));
+    CHECK(same_bits(got1, oracle(store.host_banks(1), in1, kSpan, false, stream)));
+}
+
+TEST_CASE("MoeExecutor active span hybrid CPU offload matches the host reference") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int64_t kSpan = 64, kSub = 32;
+    Banks banks(3);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 6700);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kSub));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, floor, floor, kSub));
+    must(exec.attach_cpu_pool(&cpu_pool));
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
+    exec.set_stream_cutoff(32);
+    exec.begin_decode_step(1, /*use_cpu=*/false);
+    exec.set_span_cpu_cost(50.0, 5.0, 100000.0); // choose every active expert for the CPU
+    CHECK_FALSE(exec.ensure_span_cpu_mailbox(0, int(kSpan), stream.get()).ok());
+    CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
+    CHECK_FALSE(exec.ensure_span_cpu_mailbox(1, int(kSpan), stream.get()).ok());
+
+    DeviceInputs in = device_inputs(kSpan, top_k, n_embd);
+    std::mt19937 rng(6800);
+    const std::vector<int32_t> ids = routes(kSpan, top_k, n_expert, rng);
+    upload_inputs(in, ids, kSpan, top_k, n_embd, 6900, stream);
+    stream.sync();
+    const std::vector<float> x_host = download(in.x, size_t(kSpan * n_embd), stream);
+    const std::vector<float> w_host = download(in.w, size_t(kSpan * top_k), stream);
+    std::vector<int32_t> ids_host = ids;
+    std::vector<int32_t> route_counts(size_t(n_expert), 0);
+    for (int32_t e : ids)
+        if (e >= 0 && e < n_expert)
+            ++route_counts[size_t(e)];
+    std::vector<uint8_t> cpu_experts(size_t(n_expert), 0);
+    CHECK(exec.select_active_span_layer(0, route_counts.data(), n_expert, cpu_experts.data()) == n_expert);
+    CHECK(exec.ensure_span_cpu_mailbox(0, int(kSpan), stream.get()).ok());
+    exec.launch_active_span_layer(0, route_counts.data(), n_expert, cpu_experts.data(), stream.get());
+    CHECK(exec.prepare_span_cpu_layer(0, int(kSpan), as<float>(in.x.data()), ids_host.data(), w_host.data(),
+                                      cpu_experts.data(), stream.get()));
+    gpu::copy_async(in.ids.data(), ids_host.data(), ids_host.size() * sizeof(int32_t), stream);
+    for (int64_t off = 0; off < kSpan; off += kSub) {
+        exec.run(0, as<float>(in.x.data()) + off * n_embd, as<int32_t>(in.ids.data()) + off * top_k,
+                 as<float>(in.w.data()) + off * top_k, kSub, as<float>(in.out.data()) + off * n_embd, stream.get(),
+                 nullptr, nullptr, 0, nullptr, off);
+    }
+    exec.end_active_span_prefill(stream.get());
+    exec.end_decode_step();
+    const auto got = download(in.out, size_t(kSpan * n_embd), stream);
+    const auto ref = host_reference(store.host_banks(0), x_host, ids, w_host, kSpan);
+    CHECK(rel_rms_of(got, ref) <= 1e-4);
+}
+
+TEST_CASE("MoeExecutor repeated routed prefill calls in one step do not reuse a consumed CPU mailbox") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int64_t kSub = 32;
+    Banks banks(3);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 7600);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kSub));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, floor, floor, kSub));
+    must(exec.attach_cpu_pool(&cpu_pool));
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/false));
+    exec.begin_decode_step(7, /*use_cpu=*/true);
+    exec.set_routed_fetch_share(0.0f, stream.get());
+
+    DeviceInputs in0 = device_inputs(kSub, top_k, n_embd);
+    DeviceInputs in1 = device_inputs(kSub, top_k, n_embd);
+    std::mt19937 rng(7500);
+    const std::vector<int32_t> ids0 = routes(kSub, top_k, n_expert, rng);
+    const std::vector<int32_t> ids1 = routes(kSub, top_k, n_expert, rng);
+    upload_inputs(in0, ids0, kSub, top_k, n_embd, 7510, stream);
+    upload_inputs(in1, ids1, kSub, top_k, n_embd, 7520, stream);
+    const auto x0_host = download(in0.x, size_t(kSub * n_embd), stream);
+    const auto w0_host = download(in0.w, size_t(kSub * top_k), stream);
+
+    // Two routed calls of the same layer in one step share (step_seq, layer). The first may use the routed CPU
+    // mailbox; the second must not merge the first call's stale cpu_out into different activations.
+    exec.run(0, as<float>(in0.x.data()), as<int32_t>(in0.ids.data()), as<float>(in0.w.data()), kSub,
+             as<float>(in0.out.data()), stream.get(), nullptr, nullptr, 0, nullptr);
+    exec.run(0, as<float>(in1.x.data()), as<int32_t>(in1.ids.data()), as<float>(in1.w.data()), kSub,
+             as<float>(in1.out.data()), stream.get(), nullptr, nullptr, 0, nullptr);
+    exec.end_decode_step();
+
+    const auto got0 = download(in0.out, size_t(kSub * n_embd), stream);
+    const auto got1 = download(in1.out, size_t(kSub * n_embd), stream);
+    const auto ref0 = host_reference(store.host_banks(0), x0_host, ids0, w0_host, kSub);
+    CHECK(rel_rms_of(got0, ref0) <= 1e-4);
+    CHECK(same_bits(got1, oracle(store.host_banks(0), in1, kSub, false, stream)));
+}
+
 // Expert rows of 704 values (not a multiple of 256) in the down projection: MMQ reads them 256 values at a time, so
 // past each expert's last row it reads kernels::matmul_tail_bytes() that must decode to finite values (kernels.h). The
 // cache, routed and streamed paths must match the zero-copy kernels on the host banks, which end in the store's zero

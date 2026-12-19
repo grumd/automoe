@@ -62,6 +62,7 @@ public:
     size_t step_bytes(const StepLimits& limits) const override;
     size_t prefill_chunks_for(int max_tokens, bool split = false) const override;
     size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const override;
+    int prefill_moe_tokens(int tokens) const override;
     size_t mapped_prefill_bytes() const override;
     size_t fixed_step_bytes() const override;
 

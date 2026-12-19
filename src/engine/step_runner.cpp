@@ -247,11 +247,16 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
     const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
+    // Multiple activation sub-chunks of one layer share a step sequence but consume the routed CPU mailbox once per
+    // layer; keep routed prefill CPU offload to steps whose MoE calls are whole-step.
+    const bool routed_single_call =
+        r0().model->prefill_moe_tokens(int(step.tokens.size())) == int(step.tokens.size());
     bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
-                              !cur_prefill_streamed && !cur_prefill_split;
+                              !cur_prefill_streamed && !cur_prefill_split && routed_single_call;
     std::optional<float> chunk_routed_share;
     if (!decode && has_moe() && has_cpu_pools() && tune_routed && host_profile && dump == nullptr &&
-        !cur_prefill_streamed && !cur_prefill_split && r0().store && r0().store->bytes() > 0) {
+        !cur_prefill_streamed && !cur_prefill_split && routed_single_call && r0().store &&
+        r0().store->bytes() > 0) {
         const double res = double(r0().moe->cache_bytes()) / double(r0().store->bytes());
         chunk_routed_share = derive_routed_share(*host_profile, res, int(step.tokens.size()), n_expert, n_expert_used,
                                                  int(r0().model->spec().n_embd));
@@ -260,6 +265,12 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     if (has_moe()) {
         for (Rank& rk : ranks)
             rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);
+        if (!decode && cur_prefill_streamed) {
+            // Streamed span prefills share the routed_use_cpu gate; do not inherit a prior routed chunk's temporary
+            // GPU-only selection from derive_routed_share().
+            for (Rank& rk : ranks)
+                rk.moe->set_routed_use_cpu(routed_use_cpu);
+        }
         if (use_cpu && chosen_share != applied_decode_share) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);

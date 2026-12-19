@@ -189,6 +189,32 @@ public:
     void begin_prefill(int64_t n_tokens, cudaStream_t stream);
     void end_prefill(cudaStream_t stream);
 
+    // Active union span prefill: the model computes routing for the whole span layer by layer and passes the per-expert
+    // route counts. At begin, the expert-cache residency snapshot is taken; select_active_span_layer picks the
+    // CPU-offloaded experts from the active misses (using the host cost model), and launch_active_span_layer fetches
+    // only the remaining active missing experts into the stream buffer and marks the buffer ready for that layer's
+    // run() calls. ensure_span_cpu_mailbox validates the CPU dispatcher and allocates the prefill mailbox before the
+    // fetch is launched; prepare_span_cpu_layer then copies the full-span latent input into the mailbox, dispatches the
+    // CPU pool for the CPU routes and blanks them in topk_ids_host so the GPU skips them.
+    void set_span_cpu_cost(double cpu_us_per_expert, double cpu_us_per_route, double fetch_us_per_expert);
+    // Returns true when the active-union streamed span path is engaged; false leaves the executor on its normal
+    // per-call path (no route staging or host sync is needed).
+    bool begin_active_span_prefill(int64_t span_tokens, cudaStream_t stream);
+    // Selects the CPU experts for one layer from its active missing experts (fills cpu_experts_out and returns the
+    // number selected).
+    int select_active_span_layer(int layer, const int32_t* route_counts, int n_expert, uint8_t* cpu_experts_out);
+    // Validates the CPU dispatcher and ensures the pinned prefill mailbox can hold `n_tokens`; call before
+    // launch_active_span_layer so a failed CPU setup can fall back to fetching every active expert.
+    Status ensure_span_cpu_mailbox(int layer, int n_tokens, cudaStream_t stream);
+    // Launches the copy-stream fetch of this layer's active non-CPU missing experts and records its ready event.
+    // Fences the copy stream behind `stream` so a previous layer's run() kernels finish reading buffer 0 first.
+    void launch_active_span_layer(int layer, const int32_t* route_counts, int n_expert, const uint8_t* cpu_experts,
+                                  cudaStream_t stream);
+    // Copies the latent input and dispatches the CPU pool; returns false if no valid CPU layer/mailbox/routes.
+    bool prepare_span_cpu_layer(int layer, int n_tokens, const float* latent_in, int32_t* topk_ids_host,
+                                const float* topk_weights_host, const uint8_t* cpu_experts, cudaStream_t stream);
+    void end_active_span_prefill(cudaStream_t stream);
+
     // Optional forward-pass brackets for overlapping hybrid decode background cache promotion across layers.
     // CUDA-graph capturable: begin_decode_forward enables cross-layer overlap and end_decode_forward joins
     // the background fetch stream back onto `stream` before graph capture ends.
@@ -198,7 +224,7 @@ public:
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,
              const float* shared_gate_logits = nullptr, int64_t shared_gate_stride = 0,
-             kernels::Q8_1Activations* xq = nullptr);
+             kernels::Q8_1Activations* xq = nullptr, int64_t cpu_token_offset = 0);
 
     // Copies the counters back after the work queued on `stream`, and syncs it. Not for the hot path.
     MoeCacheStats stats(cudaStream_t stream) const;

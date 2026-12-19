@@ -33,13 +33,14 @@ struct Rig {
     std::optional<am::GgufModel> gguf;
     std::optional<am::Nemochonk> model;
     std::optional<am::ExpertStore> store;
+    std::optional<am::gpu::ChunkPool> pool;
     std::optional<am::MoeExecutor> moe;
     std::optional<am::KvPool> kv;
     std::optional<am::StateSlots> states;
 
     static std::unique_ptr<Rig> create(const std::string& path, bool load_mtp = false,
                                        am::KvType kv_type = am::KvType::F16, int max_tokens = 16, int max_seqs = 4,
-                                       int64_t max_context = 256) {
+                                       int64_t max_context = 256, bool stream_prefill = false) {
         auto r = std::make_unique<Rig>();
         am::gpu::set_device(0);
         must(am::kernels::init());
@@ -49,11 +50,20 @@ struct Rig {
         if (!m.moe_layers().empty()) {
             r->store.emplace(
                 must(am::ExpertStore::load(m.moe_layers(), am::detect_cpu(), am::test::default_ram_budget())));
-            r->moe.emplace(
-                must(am::MoeExecutor::create(*r->store, 0, max_tokens, am::MoeExecutor::cache_floor_bytes(*r->store))));
+            const size_t cache = am::MoeExecutor::cache_floor_bytes(*r->store);
+            if (stream_prefill) {
+                r->pool.emplace(must(am::gpu::ChunkPool::create(0, size_t(128) << 20)));
+                r->moe.emplace(must(am::MoeExecutor::create(*r->store, *r->pool, /*max_decode_tokens=*/8, cache, cache,
+                                                             /*max_prefill_tokens=*/max_tokens)));
+                const int sub = std::min(max_tokens, 4096);
+                must(r->moe->resize_prefill(sub, /*need_stream_buf=*/true));
+            } else {
+                r->moe.emplace(must(am::MoeExecutor::create(*r->store, 0, max_tokens, cache)));
+            }
         }
         const am::KvGeometry geom = m.config().kv_geometry(64, m.has_mtp(), kv_type);
-        r->kv.emplace(must(am::KvPool::create(0, geom, 16)));
+        const int pages = std::max(16, int((max_context + 63) / 64));
+        r->kv.emplace(must(am::KvPool::create(0, geom, pages)));
         r->states.emplace(must(am::StateSlots::create(0, m.config().state_layout(), max_seqs * 2)));
         must(m.reserve({.max_tokens = max_tokens,
                         .max_seqs = max_seqs,
@@ -203,6 +213,262 @@ TEST_CASE("NemoChonk tiny forward runs every block kind and agrees between prefi
     CHECK(dump.has("result_norm"));
     CHECK(dump.has("result_output"));
     CHECK(dump.read_f32("result_output").size() == size_t(T * vocab));
+}
+
+TEST_CASE("NemoChonk span prefill matches chunk-major prefill and snapshots inside a sub-chunk") {
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_nemochonk(dir);
+    auto rig = Rig::create(path, /*load_mtp=*/false, am::KvType::F16, /*max_tokens=*/4130, /*max_seqs=*/4,
+                           /*max_context=*/32768, /*stream_prefill=*/true);
+    am::Nemochonk& m = *rig->model;
+    const int vocab = m.config().n_vocab;
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    constexpr int kT = 4130;
+    constexpr int kSnap = 3000;
+    std::vector<int32_t> tokens(static_cast<size_t>(kT), 0);
+    for (int i = 0; i < kT; ++i)
+        tokens[size_t(i)] = int32_t((i * 7 + 3) % 32);
+    const int n_pages = (kT + 63) / 64;
+    auto alloc_pages = [&] {
+        std::vector<int32_t> pages(static_cast<size_t>(n_pages), 0);
+        for (int i = 0; i < n_pages; ++i)
+            pages[size_t(i)] = rig->kv->allocate();
+        return pages;
+    };
+    auto forward_chunk = [&](int slot, int64_t start, int n, std::vector<int32_t>& pages, bool all_logits,
+                             int snap_slot, int64_t snap_tok) {
+        std::array<std::span<const int32_t>, 1> table{std::span<const int32_t>(pages)};
+        am::StepPlan p;
+        p.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
+        p.all_logits = all_logits;
+        p.seqs = {{.state_slot = slot,
+                   .first_token = 0,
+                   .n_tokens = n,
+                   .start_pos = start,
+                   .start_tok = start,
+                   .kv_pages = am::KvPageTables(table.data(), 1),
+                   .snapshot_slot = snap_slot,
+                   .snapshot_tok = snap_tok}};
+        return must(m.forward(p, rig->rt(), stream.get()));
+    };
+
+    const int ref = rig->states->allocate();
+    const int span = rig->states->allocate();
+    rig->states->reset(ref, stream);
+    rig->states->reset(span, stream);
+    std::vector<int32_t> pages_ref = alloc_pages();
+    std::vector<int32_t> pages_span = alloc_pages();
+
+    // Reference: chunk-major prefill of the same sequence in two sub-cap chunks.
+    constexpr int kC1 = 2050;
+    (void)forward_chunk(ref, 0, kC1, pages_ref, false, -1, -1);
+    const float* d_ref = forward_chunk(ref, kC1, kT - kC1, pages_ref, false, -1, -1);
+    const std::vector<float> ref_logits = read_f32(d_ref, size_t(vocab), stream);
+
+    const float* d_span = forward_chunk(span, 0, kT, pages_span, false, -1, -1);
+    const std::vector<float> span_logits = read_f32(d_span, size_t(vocab), stream);
+    CHECK(rel_rms_between(span_logits, ref_logits) < 1e-4);
+
+    // Snapshot at cell kSnap inside the second activation sub-chunk, restore, and decode that cell's token.
+    const int chunk_slot = rig->states->allocate();
+    const int snap_slot = rig->states->allocate();
+    const int restore = rig->states->allocate();
+    rig->states->reset(chunk_slot, stream);
+    rig->states->reset(snap_slot, stream);
+    rig->states->reset(restore, stream);
+    std::vector<int32_t> pages_chunk = alloc_pages();
+    (void)forward_chunk(chunk_slot, 0, kT, pages_chunk, false, snap_slot, kSnap);
+    rig->states->copy(restore, snap_slot, stream);
+
+    // Reference state after exactly kSnap tokens, then decode token kSnap on both.
+    const int ref_snap = rig->states->allocate();
+    rig->states->reset(ref_snap, stream);
+    std::vector<int32_t> pages_snap_ref = alloc_pages();
+    (void)forward_chunk(ref_snap, 0, kSnap, pages_snap_ref, false, -1, -1);
+    const float* d_ref_tok = forward_chunk(ref_snap, kSnap, 1, pages_snap_ref, false, -1, -1);
+    const std::vector<float> ref_tok = read_f32(d_ref_tok, size_t(vocab), stream);
+    const float* d_rest = forward_chunk(restore, kSnap, 1, pages_chunk, false, -1, -1);
+    const std::vector<float> rest_tok = read_f32(d_rest, size_t(vocab), stream);
+    CHECK(rel_rms_between(rest_tok, ref_tok) < 1e-4);
+}
+
+TEST_CASE("NemoChonk span prefill triggers at 4096 tokens and keeps the full MTP readout") {
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/true);
+    auto ref = Rig::create(path, /*load_mtp=*/true, am::KvType::F16, /*max_tokens=*/4130, /*max_seqs=*/4,
+                           /*max_context=*/32768, /*stream_prefill=*/true);
+    auto span = Rig::create(path, /*load_mtp=*/true, am::KvType::F16, /*max_tokens=*/4130, /*max_seqs=*/4,
+                            /*max_context=*/32768, /*stream_prefill=*/true);
+    am::Nemochonk& mr = *ref->model;
+    am::Nemochonk& ms = *span->model;
+    REQUIRE(mr.has_mtp());
+    REQUIRE(ms.has_mtp());
+    CHECK(ms.prefill_step_capacity() == 2065);
+
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const int64_t E = ms.config().n_embd;
+    const int vocab = ms.config().n_vocab;
+    constexpr int64_t kT = 4096; // exactly the span-path minimum: one activation sub-chunk
+    std::vector<int32_t> tokens(static_cast<size_t>(kT), 0);
+    for (int64_t i = 0; i < kT; ++i)
+        tokens[size_t(i)] = int32_t((i * 11 + 5) % 32);
+    const int n_pages = int((kT + 1 + 63) / 64);
+    auto alloc_pages = [&](Rig& rig) {
+        std::vector<int32_t> pages(static_cast<size_t>(n_pages), 0);
+        for (int i = 0; i < n_pages; ++i)
+            pages[size_t(i)] = rig.kv->allocate();
+        return pages;
+    };
+    auto forward_chunk = [&](Rig& rig, int slot, int64_t start, int64_t n, std::vector<int32_t>& pages) {
+        std::array<std::span<const int32_t>, 1> table{std::span<const int32_t>(pages)};
+        am::StepPlan p;
+        p.tokens = std::span(tokens).subspan(size_t(start), size_t(n));
+        p.seqs = {{.state_slot = slot,
+                   .first_token = 0,
+                   .n_tokens = int(n),
+                   .start_pos = start,
+                   .start_tok = start,
+                   .kv_pages = am::KvPageTables(table.data(), 1)}};
+        return must(rig.model->forward(p, rig.rt(), stream.get()));
+    };
+
+    const int ref_slot = ref->states->allocate();
+    const int span_slot = span->states->allocate();
+    ref->states->reset(ref_slot, stream);
+    span->states->reset(span_slot, stream);
+    std::vector<int32_t> pages_ref = alloc_pages(*ref);
+    std::vector<int32_t> pages_span = alloc_pages(*span);
+
+    // Normal chunk-major path as the reference; both chunks stay below the span minimum.
+    constexpr int64_t kC1 = 2050;
+    (void)forward_chunk(*ref, ref_slot, 0, kC1, pages_ref);
+    std::vector<float> h_ref(static_cast<size_t>(kT * E));
+    {
+        const auto head = read_f32(mr.h_nextn_ptr(), size_t(kC1 * E), stream);
+        std::copy(head.begin(), head.end(), h_ref.begin());
+    }
+    const float* d_ref = forward_chunk(*ref, ref_slot, kC1, kT - kC1, pages_ref);
+    const std::vector<float> ref_logits = read_f32(d_ref, size_t(vocab), stream);
+    {
+        const auto tail = read_f32(mr.h_nextn_ptr(), size_t((kT - kC1) * E), stream);
+        std::copy(tail.begin(), tail.end(), h_ref.begin() + size_t(kC1 * E));
+    }
+
+    const float* d_span = forward_chunk(*span, span_slot, 0, kT, pages_span);
+    const std::vector<float> span_logits = read_f32(d_span, size_t(vocab), stream);
+    const std::vector<float> h_span = read_f32(ms.h_nextn_ptr(), size_t(kT * E), stream);
+    CHECK(rel_rms_between(span_logits, ref_logits) < 1e-4);
+    CHECK(rel_rms_between(h_span, h_ref) < 1e-4);
+
+    // MTP post-prefill consumes the span's last hidden row and matches the chunk-major reference.
+    const std::vector<int32_t> next{7};
+    std::array<std::span<const int32_t>, 1> ref_table{std::span<const int32_t>(pages_ref)};
+    std::array<std::span<const int32_t>, 1> span_table{std::span<const int32_t>(pages_span)};
+    am::StepPlan mp_ref;
+    mp_ref.tokens = next;
+    mp_ref.seqs = {{.state_slot = ref_slot,
+                    .first_token = 0,
+                    .n_tokens = 1,
+                    .start_pos = kT,
+                    .start_tok = kT,
+                    .kv_pages = am::KvPageTables(ref_table.data(), 1)}};
+    am::StepPlan mp_span;
+    mp_span.tokens = next;
+    mp_span.seqs = {{.state_slot = span_slot,
+                     .first_token = 0,
+                     .n_tokens = 1,
+                     .start_pos = kT,
+                     .start_tok = kT,
+                     .kv_pages = am::KvPageTables(span_table.data(), 1)}};
+    auto h_ref_last = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    am::gpu::copy_async(h_ref_last.data(), h_ref.data() + size_t((kT - 1) * E), size_t(E) * sizeof(float), stream);
+    const float* d_mtp_ref = must(mr.mtp_forward(mp_ref, static_cast<const float*>(h_ref_last.data()), ref->rt(),
+                                                  stream.get(), true, nullptr));
+    const std::vector<float> mtp_ref = read_f32(d_mtp_ref, size_t(vocab), stream);
+    const float* d_mtp_span = must(ms.mtp_forward(mp_span, ms.h_nextn_ptr() + size_t((kT - 1) * E), span->rt(),
+                                                   stream.get(), true, nullptr));
+    const std::vector<float> mtp_span = read_f32(d_mtp_span, size_t(vocab), stream);
+    CHECK(rel_rms_between(mtp_span, mtp_ref) < 1e-4);
+}
+
+TEST_CASE("NemoChonk span MTP post-prefill slices passes at prefill_step_capacity") {
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/true);
+    auto rig = Rig::create(path, /*load_mtp=*/true, am::KvType::F16, /*max_tokens=*/4130, /*max_seqs=*/4,
+                           /*max_context=*/32768, /*stream_prefill=*/true);
+    am::Nemochonk& m = *rig->model;
+    REQUIRE(m.has_mtp());
+    constexpr int64_t kT = 4130;
+    const int64_t cap = m.prefill_step_capacity();
+    MESSAGE("prefill_step_capacity ", cap);
+    CHECK(cap == 2065); // balanced 4130-token span splits into two 2065-token sub-chunks
+    CHECK(m.prefill_moe_tokens(int(kT)) == cap);
+
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const int64_t E = m.config().n_embd;
+    const int vocab = m.config().n_vocab;
+    std::vector<int32_t> tokens(static_cast<size_t>(kT), 0);
+    for (int64_t i = 0; i < kT; ++i)
+        tokens[size_t(i)] = int32_t((i * 13 + 7) % 32);
+    const int n_pages = int((kT + 63) / 64);
+    std::vector<int32_t> pages(static_cast<size_t>(n_pages), 0);
+    for (int i = 0; i < n_pages; ++i)
+        pages[size_t(i)] = rig->kv->allocate();
+    const int slot = rig->states->allocate();
+    rig->states->reset(slot, stream);
+    std::array<std::span<const int32_t>, 1> table{std::span<const int32_t>(pages)};
+
+    am::StepPlan target;
+    target.tokens = tokens;
+    target.seqs = {{.state_slot = slot,
+                    .first_token = 0,
+                    .n_tokens = int(kT),
+                    .start_pos = 0,
+                    .start_tok = 0,
+                    .kv_pages = am::KvPageTables(table.data(), 1)}};
+    const float* d_logits = must(m.forward(target, rig->rt(), stream.get()));
+    (void)read_f32(d_logits, size_t(vocab), stream);
+    REQUIRE(m.h_nextn_ptr() != nullptr);
+
+    // mtp_forward does not split internally: reject more tokens than one activation sub-chunk even when the span
+    // check would compute a balanced sub-chunk size below the MoE executor limit.
+    am::StepPlan too_long;
+    too_long.tokens = std::span(tokens).subspan(0, 4129);
+    too_long.seqs = {{.state_slot = slot,
+                      .first_token = 0,
+                      .n_tokens = 4129,
+                      .start_pos = 0,
+                      .start_tok = 0,
+                      .kv_pages = am::KvPageTables(table.data(), 1)}};
+    CHECK_FALSE(m.mtp_forward(too_long, m.h_nextn_ptr(), rig->rt(), stream.get(), false, nullptr).ok());
+
+    // Mimic MtpDraft::after_prefill: first token with the zero hidden row, then one post-prefill slice of exactly
+    // prefill_step_capacity() tokens.
+    auto zero_h = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    const std::vector<float> zeros(size_t(E), 0.0f);
+    am::gpu::copy_async(zero_h.data(), zeros.data(), zeros.size() * sizeof(float), stream);
+    am::StepPlan p1;
+    p1.tokens = std::span(tokens).first(1);
+    p1.seqs = {{.state_slot = slot,
+                .first_token = 0,
+                .n_tokens = 1,
+                .start_pos = 0,
+                .start_tok = 0,
+                .kv_pages = am::KvPageTables(table.data(), 1)}};
+    must(m.mtp_forward(p1, static_cast<const float*>(zero_h.data()), rig->rt(), stream.get(), false, nullptr));
+
+    am::StepPlan p2;
+    p2.tokens = std::span(tokens).subspan(1, size_t(cap));
+    p2.seqs = {{.state_slot = slot,
+                .first_token = 0,
+                .n_tokens = int(cap),
+                .start_pos = 1,
+                .start_tok = 1,
+                .kv_pages = am::KvPageTables(table.data(), 1)}};
+    const float* d_mtp = must(m.mtp_forward(p2, m.h_nextn_ptr(), rig->rt(), stream.get(), true, nullptr));
+    const std::vector<float> mtp_logits = read_f32(d_mtp, size_t(vocab), stream);
+    for (float v : mtp_logits)
+        CHECK(std::isfinite(v));
 }
 
 TEST_CASE("NemoChonk concurrent sequences keep independent GDP state and KV") {

@@ -223,6 +223,18 @@ struct MoeExecutor::Impl {
     int stream_prefetched_buf = 0;
     std::array<bool, 2> buf_done_recorded = {false, false};
 
+    // Active union span streaming state and host cost model for CPU offload selection.
+    bool active_span_stream = false;
+    int active_span_layer = -1;
+    bool active_ready_waited = false;
+    int active_cpu_layer = -1;
+    bool active_cpu_dispatched = false;
+    double span_cpu_us_per_expert = 0.0;
+    double span_cpu_us_per_route = 0.0;
+    double span_fetch_us_per_expert = 0.0;
+    std::vector<std::pair<double, int>> span_cpu_candidates;
+    std::vector<uint8_t> span_fetch_mask;
+
     // Hybrid CPU offload state (optional, attached via attach_cpu_pool).
     CpuMoePool* cpu_pool = nullptr;
     std::optional<gpu::PinnedBuffer> cpu_io_buf;
@@ -231,6 +243,7 @@ struct MoeExecutor::Impl {
     kernels::ExpertCpuMailbox* prefill_mailbox = nullptr;
     int prefill_cpu_tokens = 0;
     std::vector<std::optional<gpu::Doorbell>> done_dbs;
+    std::vector<uint64_t> routed_cpu_layer_seq; // per layer: step_seq that last consumed the routed CPU mailbox
     uint32_t* fetch_share_q16 = nullptr;
     uint32_t* routed_fetch_share_q16 = nullptr;
     bool decode_use_cpu = false;
@@ -270,11 +283,20 @@ struct MoeExecutor::Impl {
 
     void snapshot_slot_of(cudaStream_t stream);
     void build_layer_ptrs(int layer_idx, int buf_idx);
-    void launch_stream_load(int layer_idx, int buf_idx);
+    void launch_stream_load(int layer_idx, int buf_idx, const uint8_t* fetch_mask = nullptr);
 
     void run_streamed(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
                       float* out, cudaStream_t stream, const float* shared_out, const float* shared_gate_logits,
                       int64_t shared_gate_stride, kernels::Q8_1Activations* xq, const moe_detail::CallScratch& sc);
+    void run_staged_compute(int layer, int buf_idx, const float* x, const int32_t* topk_ids, const float* topk_weights,
+                            int64_t n_tokens, float* out, cudaStream_t stream, const float* shared_out,
+                            const float* shared_gate_logits, int64_t shared_gate_stride,
+                            kernels::Q8_1Activations* xq, const moe_detail::CallScratch& sc,
+                            int64_t cpu_token_offset = 0, bool span_cpu = false);
+    void run_active_span_layer(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights,
+                               int64_t n_tokens, float* out, cudaStream_t stream, const float* shared_out,
+                               const float* shared_gate_logits, int64_t shared_gate_stride,
+                               kernels::Q8_1Activations* xq, const moe_detail::CallScratch& sc, int64_t cpu_token_offset);
 
     static Result<std::unique_ptr<Impl>> create(ExpertStore& store, std::optional<gpu::ChunkPool> owned_pool,
                                                 gpu::ChunkPool* chunk_pool, int max_decode_tokens,

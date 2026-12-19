@@ -128,11 +128,14 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     size_t max_routed_bytes = 0;
     size_t max_routes = 0;
     size_t ws_bytes = 0;
+    bool needs_second_gu_half = false;
     for (size_t pi = 0; pi < plans.size(); ++pi) {
         const PoolPlan& plan = plans[pi];
         const int n_slots = max_slots[pi];
         for (int l : plan.layers) {
             const ExpertStore::LayerBanks& b = store.host_banks(l);
+            if (!b.ungated)
+                needs_second_gu_half = true;
             const size_t n_rows = checked_mul(size_t(eff_tokens), size_t(b.top_k), "the route count");
             const size_t n_ff = size_t(b.down.n_in);
             max_half_gu_bytes = std::max(max_half_gu_bytes, checked_mul(n_rows, n_ff * sizeof(float), "gate_buf"));
@@ -154,11 +157,13 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     CallScratchLayout lay;
     Carver carve;
     // gate_buf and up_buf are contiguous (fused gate_up writes [n_rows, 2 * n_ff] starting at gate_buf) and die before
-    // down projection writes routed_buf, so routed_buf aliases the same region.
+    // down projection writes routed_buf, so routed_buf aliases the same region. An all-ungated model only needs one
+    // half (up feeds the activation directly).
     const size_t half_gu_aligned = ceil_div(max_half_gu_bytes, kAlignBytes) * kAlignBytes;
-    const size_t gu_or_routed = std::max(checked_mul(size_t(2), half_gu_aligned, "gate_up"), max_routed_bytes);
+    const size_t gu_halves = needs_second_gu_half ? size_t(2) : size_t(1);
+    const size_t gu_or_routed = std::max(checked_mul(gu_halves, half_gu_aligned, "gate_up"), max_routed_bytes);
     lay.gate = carve.take(gu_or_routed);
-    lay.up = lay.gate + half_gu_aligned;
+    lay.up = needs_second_gu_half ? lay.gate + half_gu_aligned : lay.gate;
     lay.routed = lay.gate;
     lay.act = carve.take(max_half_gu_bytes);
     lay.ids = carve.take(max_routes * sizeof(int32_t));

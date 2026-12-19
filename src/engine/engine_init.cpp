@@ -274,9 +274,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         min_pf_tok > m.verify_max_w
             ? m.r0().model->prefill_chunks_for(m.prefill_limits(min_pf_tok, est_max_context), unit)
             : 0;
+    const auto moe_prefill_tokens = [&](int tokens) { return m.r0().model->prefill_moe_tokens(tokens); };
     const size_t min_pf_moe_chunks =
-        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, m.verify_max_w, min_pf_tok, max_cache_req,
-                                                  /*need_stream_buf=*/false, unit)
+        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, m.verify_max_w, moe_prefill_tokens(min_pf_tok),
+                                                  max_cache_req, /*need_stream_buf=*/false, unit)
                 : 0;
     const size_t min_prefill_chunks = (min_pf_model_chunks == SIZE_MAX || min_pf_moe_chunks == SIZE_MAX)
                                           ? 0
@@ -571,7 +572,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             const size_t mc =
                 t > decode_max_tok ? m.r0().model->prefill_chunks_for(m.prefill_limits(t, est_max_context), unit) : 0;
             const size_t ec =
-                has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, t, min_cache_floor, st, unit)
+                has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, moe_prefill_tokens(t),
+                                                          min_cache_floor, st, unit)
                         : 0;
             return (mc == SIZE_MAX || ec == SIZE_MAX) ? SIZE_MAX : mc + ec;
         };
@@ -654,7 +656,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             ? m.r0().model->prefill_chunks_for(m.prefill_limits(bound_chunk, est_max_context), unit, can_split)
             : 0;
     const size_t max_pf_moe_chunks =
-        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, m.prefill_max_tokens, max_cache_req,
+        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, decode_max_tok, moe_prefill_tokens(m.prefill_max_tokens),
+                                                  max_cache_req,
                                                   !vram_resident_experts &&
                                                       m.prefill_max_tokens > MoeExecutor::kDefaultStreamCutoff,
                                                   unit)
@@ -917,6 +920,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         if (auto prof = probe_host(*m.r0().store, *m.cpu_pools[0], m.device, cpu, o.probe_min_h2d_s)) {
             const HostProfile& hp = prof.value();
             m.host_profile.emplace(hp);
+            for (Rank& rk : m.ranks)
+                if (rk.moe)
+                    rk.moe->set_span_cpu_cost(hp.cpu_us, hp.cpu_token_us, hp.fetch_us);
             tp_params = derive_initial_params(hp, init_residency, m.n_expert, m.n_expert_used);
             log_info("host profile: PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, {:.1f} GB/s "
                      "({:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",

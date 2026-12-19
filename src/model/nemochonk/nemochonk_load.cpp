@@ -383,6 +383,8 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
     sp.kv = {c.kv_geometry(page_tokens, w.has_mtp, kv_type)};
     sp.state = c.state_layout();
     sp.max_select_blocks = c.index_top_k;
+    sp.prefill_span_tokens = 32768;
+    sp.prefill_subchunk_tokens = int(nemochonk_detail::kSpanSubchunkTokens);
     sp.moe_layers = w.moe;
     sp.sampling_defaults = sampling_defaults_from_gguf(model);
 

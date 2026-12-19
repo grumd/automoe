@@ -139,6 +139,7 @@ void MoeExecutor::set_decode_use_cpu(bool use_cpu) {
 void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
     impl_->decode_step_seq = step_seq;
     impl_->step_cpu_active = use_cpu && impl_->cpu_pool != nullptr;
+    impl_->routed_cpu_layer_seq.assign(impl_->layers.size(), 0);
     if (impl_->mailbox != nullptr)
         impl_->mailbox->step_seq = step_seq;
     if (impl_->prefill_mailbox != nullptr)
@@ -175,7 +176,7 @@ void MoeExecutor::end_decode_forward(cudaStream_t stream) {
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
                       float* out, cudaStream_t stream, const float* shared_out, const float* shared_gate_logits,
-                      int64_t shared_gate_stride, kernels::Q8_1Activations* xq) {
+                      int64_t shared_gate_stride, kernels::Q8_1Activations* xq, int64_t cpu_token_offset) {
     if (n_tokens == 0)
         return;
     const int limit = max_tokens();
@@ -209,6 +210,12 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
 
     // Path 3: Streamed double-buffered prefill (N+1 prefetch on copy_stream with miss-only H2D DMA).
     // Never mutates the decode expert cache tables.
+    // Active union span: the model's per-span routing prepass selected the experts fetched for this layer.
+    if (impl_->active_span_stream && impl_->active_span_layer == layer) {
+        impl_->run_active_span_layer(layer, x, topk_ids, topk_weights, n_tokens, out, stream, shared_out,
+                                     shared_gate_logits, shared_gate_stride, xq, sc, cpu_token_offset);
+        return;
+    }
     if (!impl_->force_routed && impl_->stream_buf_mapped &&
         (impl_->force_streamed || n_tokens > impl_->stream_cutoff)) {
         impl_->run_streamed(layer, x, topk_ids, topk_weights, n_tokens, out, stream, shared_out, shared_gate_logits,
@@ -227,9 +234,15 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const bool decode_cpu =
         !demote && impl_->decode_use_cpu && has_db && n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr;
     // Routed CPU offload requires an active begin_decode_step(..., true) bracket so CpuMoePool and its watchdog are
-    // armed, and a single pass per layer (not the two-half prefill pipeline or >4096 sub-batched routed calls).
+    // armed, and one call per (step_seq, layer): callers that run multiple sub-chunks of the same layer in one step
+    // leave the mailbox already consumed for later sub-chunks, so those run GPU-only instead of reusing stale cpu_out.
+    if (impl_->routed_cpu_layer_seq.size() < impl_->layers.size())
+        impl_->routed_cpu_layer_seq.resize(impl_->layers.size(), 0);
+    const bool routed_cpu_seen =
+        layer >= 0 && size_t(layer) < impl_->routed_cpu_layer_seq.size() &&
+        impl_->routed_cpu_layer_seq[size_t(layer)] == impl_->decode_step_seq;
     const bool routed_cpu = demote && impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial &&
-                            has_db && n_tokens <= kMaxMoeCallTokens;
+                            has_db && n_tokens <= kMaxMoeCallTokens && !routed_cpu_seen;
     const bool use_cpu = decode_cpu || routed_cpu;
     kernels::ExpertCpuMailbox* active_mb = nullptr;
     if (decode_cpu) {
@@ -239,6 +252,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
             fatal("MoeExecutor::run: failed to allocate prefill CPU mailbox: {}", st.error().message);
         impl_->prefill_mailbox->step_seq = impl_->decode_step_seq;
         active_mb = impl_->prefill_mailbox;
+        if (layer >= 0)
+            impl_->routed_cpu_layer_seq[size_t(layer)] = impl_->decode_step_seq;
     }
     const auto& [gate, up, gate_up, down] = pool.slots;
     const int32_t* ids = sc.slot_ids;

@@ -151,6 +151,11 @@ struct ModelSpec {
     KvLayout kv; // the KV page tables
     StateLayout state;
     int max_select_blocks = 0; // max sparse-selected context blocks per query (0 = none): sizes the KV tier cache
+    // Optional layer-major span prefill: a prefill step may cover up to prefill_span_tokens tokens (the engine
+    // still caps it by its prefill chunk/shape limits), which the model executes in sub-chunks of at most
+    // prefill_subchunk_tokens so only inter-layer state is materialized across the whole span. 0 = no span.
+    int prefill_span_tokens = 0;
+    int prefill_subchunk_tokens = 0;
     std::vector<MoeLayerDesc> moe_layers; // empty for dense models
     SamplingDefaults sampling_defaults;
 };
@@ -177,6 +182,9 @@ public:
     virtual size_t step_bytes(const StepLimits& limits) const = 0;
     virtual size_t prefill_chunks_for(int max_tokens, bool split = false) const = 0;
     virtual size_t prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, bool split = false) const = 0;
+    // Largest token count one MoE call sees during a prefill step of `tokens` tokens: `tokens` unless the model
+    // splits a span prefill into activation sub-chunks. Used to size the MoE executor's scratch.
+    virtual int prefill_moe_tokens(int tokens) const { return tokens; }
     virtual size_t mapped_prefill_bytes() const = 0;
     virtual size_t fixed_step_bytes() const = 0;
     // Fixed (non-elastic) VRAM the step buffers add beyond step_bytes(decode limits) to serve prefill chunks of

@@ -313,6 +313,65 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
     return {};
 }
 
+Status Nemochonk::Impl::run_layer_span_mixer(const StepBuffers& b, int il, int gdp_idx, int sparse_idx,
+                                             bool reset_tier_cache, const ModelRuntime& rt, const StepMeta& meta,
+                                             cudaStream_t stream) const {
+    const NemochonkConfig& c = config;
+    const NemochonkLayerConfig& lc = c.layers[size_t(il)];
+    const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
+    const int64_t T = meta.T;
+    const int64_t E = c.n_embd;
+    kernels::wide_residual_read_norm(b.residual, lw.hc_attn_read.f32(), lw.attn_norm.f32(), c.rms_eps, b.xn, E,
+                                     c.n_stream, T, stream);
+    if (lc.mixer == NemochonkMixerKind::Gdp)
+        AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, nullptr));
+    else
+        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, il, reset_tier_cache, stream, nullptr));
+    kernels::wide_residual_write(b.residual, b.blk_out, nullptr, lw.hc_attn_write.f32(), hc_retention(il, true), E,
+                                 c.n_stream, T, stream);
+    return {};
+}
+
+Status Nemochonk::Impl::run_layer_span_shared(const StepBuffers& b, int il, const StepMeta& meta,
+                                              int64_t token_offset, const ModelRuntime& rt, cudaStream_t stream) const {
+    const NemochonkConfig& c = config;
+    const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
+    const int64_t T = meta.T;
+    const int64_t E = c.n_embd;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    if (b.head_h == nullptr)
+        return make_error("Nemochonk::forward: span prefill needs the span wide buffer");
+    kernels::wide_residual_read_norm(b.residual, lw.hc_ffn_read.f32(), lw.ffn_norm.f32(), c.rms_eps, b.xn, E,
+                                     c.n_stream, T, stream);
+    kernels::matmul(lw.moe.shared_up.view(), b.xn, b.ffn_tmp, T, ws, stream);
+    kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.expert_ffn, stream);
+    float* shared_out = b.head_h + token_offset * E;
+    kernels::matmul(lw.moe.shared_down.view(), b.ffn_tmp, shared_out, T, ws, stream);
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, shared_out, T * E, stream));
+    return {};
+}
+
+Status Nemochonk::Impl::run_layer_span_moe(const StepBuffers& b, int il, const StepMeta& meta, int64_t token_offset,
+                                           const float* latent_in, const int32_t* topk_ids, const float* topk_weights,
+                                           const ModelRuntime& rt, cudaStream_t stream) const {
+    const NemochonkConfig& c = config;
+    const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
+    const int64_t T = meta.T;
+    const int64_t E = c.n_embd;
+    const int64_t latent = c.moe_latent;
+    const kernels::Workspace ws{b.ws, b.ws_bytes};
+    if (rt.moe == nullptr)
+        return make_error("Nemochonk::forward: MoE layer {} needs an MoeExecutor", il);
+    rt.moe->run(il, latent_in, topk_ids, topk_weights, T, b.moe_latent_out, stream, nullptr, nullptr, 0, nullptr,
+                token_offset);
+    AM_CHECK(reduce_full(rt, tp_rank, tp_size, b.moe_latent_out, T * latent, stream));
+    kernels::rms_norm(b.moe_latent_out, lw.moe.routed_norm.f32(), b.moe_latent_out, T, latent, 1, c.rms_eps, stream);
+    kernels::matmul(lw.moe.latent_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
+    kernels::wide_residual_write(b.residual, b.head_h + token_offset * E, b.blk_out, lw.hc_ffn_write.f32(),
+                                 hc_retention(il, false), E, c.n_stream, T, stream);
+    return {};
+}
+
 const float* Nemochonk::Impl::lm_head(const StepBuffers& b, const float* lm_in, int64_t n_out,
                                      const ModelRuntime* rt, cudaStream_t stream) const {
     const DenseWeight& out = weights.global.output;
@@ -324,6 +383,35 @@ const float* Nemochonk::Impl::lm_head(const StepBuffers& b, const float* lm_in, 
     kernels::matmul(out.view(), lm_in, b.local_logits, n_out, ws, stream);
     rt->tp->gather_logits_f32(tp_rank, b.local_logits, n_out, local_vocab, vocab_offset, config.n_vocab, stream);
     return tp_rank == 0 ? b.logits : b.local_logits;
+}
+
+const float* Nemochonk::Impl::run_head_span(const StepBuffers& b, const StepMeta& meta, const ModelRuntime* rt,
+                                            cudaStream_t stream) {
+    const NemochonkConfig& c = config;
+    const NemochonkWeights& w = weights;
+    const int64_t E = c.n_embd;
+    const int64_t T = meta.T;
+    if (w.has_mtp && b.head_h != nullptr) {
+        const int64_t n_parts = std::max<int64_t>(1, (T + kSpanSubchunkTokens - 1) / kSpanSubchunkTokens);
+        const int64_t base = T / n_parts;
+        const int64_t rem = T % n_parts;
+        int64_t t0 = 0;
+        for (int64_t p = 0; p < n_parts; ++p) {
+            const int64_t n = base + (p < rem ? 1 : 0);
+            kernels::wide_residual_read_norm(b.residual + t0 * c.n_stream * E, w.global.hc_head_read.f32(),
+                                             w.global.output_norm.f32(), c.rms_eps, b.head_h + t0 * E, E, c.n_stream, n,
+                                             stream);
+            t0 += n;
+        }
+        const float* lm_in = b.head_h + (T - 1) * E;
+        last_h_nextn_dev = b.head_h;
+        return lm_head(b, lm_in, 1, rt, stream);
+    }
+    // Without MTP only the last token's logits are consumed; avoid materializing a span-wide readout.
+    kernels::wide_residual_read_norm(b.residual + (T - 1) * c.n_stream * E, w.global.hc_head_read.f32(),
+                                     w.global.output_norm.f32(), c.rms_eps, b.x, E, c.n_stream, 1, stream);
+    last_h_nextn_dev = b.x;
+    return lm_head(b, b.x, 1, rt, stream);
 }
 
 const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& meta, const ModelRuntime* rt,
