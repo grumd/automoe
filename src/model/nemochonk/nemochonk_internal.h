@@ -197,7 +197,7 @@ struct Nemochonk::Impl {
                                 const nemochonk_detail::StepMeta& meta, cudaStream_t stream) const;
     Status run_layer_span_shared(const nemochonk_detail::StepBuffers& b, int il,
                                  const nemochonk_detail::StepMeta& meta, int64_t token_offset,
-                                 const ModelRuntime& rt, cudaStream_t stream) const;
+                                 cudaStream_t stream) const;
     Status run_layer_span_moe(const nemochonk_detail::StepBuffers& b, int il,
                               const nemochonk_detail::StepMeta& meta, int64_t token_offset,
                               const float* latent_in, const int32_t* topk_ids, const float* topk_weights,
@@ -206,8 +206,8 @@ struct Nemochonk::Impl {
                    const nemochonk_detail::StepMeta& meta, int gdp_idx, int il, cudaStream_t stream,
                    ActivationDumper* dumper) const;
     Status run_mqa(const NemochonkSparseMqaWeights& qw, const nemochonk_detail::StepBuffers& b, const ModelRuntime& rt,
-                   const nemochonk_detail::StepMeta& meta, int sparse_idx, int il, bool reset_tier_cache,
-                   cudaStream_t stream, ActivationDumper* dumper) const;
+                   const nemochonk_detail::StepMeta& meta, int sparse_idx, bool reset_tier_cache,
+                   cudaStream_t stream) const;
     Status run_moe(const NemochonkMoeWeights& mw, int layer, const nemochonk_detail::StepBuffers& b, int64_t T,
                    const float* ffn_input, const float* routed_input, const ModelRuntime& rt, cudaStream_t stream,
                    ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) const;

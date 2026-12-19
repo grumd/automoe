@@ -6,6 +6,7 @@
 #include "gpu/device.h"
 #include "kernels/norm.cuh"
 #include "kernels/norm.h"
+#include "kernels/p2p_ll.cuh"
 #include "kernels/quant/quantize.cuh"
 
 #include <cstdint>
@@ -346,7 +347,75 @@ void launch_rms_norm_pair(const float* x0, const float* x1, const float* gamma, 
     gpu::check_last_error("rms_norm_pair");
 }
 
+template <int block_size, int vpt, bool do_vec, bool do_gamma>
+__global__ void __launch_bounds__(block_size) k_rms_norm_allreduce_ll(
+    float* __restrict__ x, const float* __restrict__ gamma, int ncols, float eps, uint64_t* seq_dev,
+    const uint2* my_lines, uint2* peer_lines, int64_t slot_lines) {
+    constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
+    __shared__ float smem[smem_n];
+    const P2pLlCall c = p2p_ll_begin(seq_dev, slot_lines);
+    for (int col = threadIdx.x; col < ncols; col += block_size)
+        p2p_ll_store(peer_lines, c.off + col, __float_as_uint(x[col]), c.flag);
+    for (int col = threadIdx.x; col < ncols; col += block_size)
+        x[col] = x[col] + p2p_ll_wait_value(my_lines, c.off + col, c.flag);
+    p2p_ll_end(seq_dev, c.seq);
+    if constexpr (do_vec)
+        rms_norm_row_vec<block_size, vpt, do_gamma, false>(x, x, ncols, eps, gamma, nullptr, 1.0f, smem);
+    else
+        rms_norm_row_scalar<block_size, do_gamma, false>(x, x, ncols, eps, gamma, nullptr, 1.0f, smem);
+}
+
+template <bool do_gamma>
+void launch_rms_norm_allreduce_ll(float* x, const float* gamma, int ncols, float eps, uint64_t* seq_dev,
+                                  const uint2* my_lines, uint2* peer_lines, int64_t slot_lines, cudaStream_t stream) {
+    bool vec = (ncols % 4 == 0) && is_aligned16(x);
+    if constexpr (do_gamma)
+        vec = vec && is_aligned16(gamma);
+#define AM_LAUNCH_LL_NORM(BS, VPT, VEC)                                                                                \
+    k_rms_norm_allreduce_ll<BS, VPT, VEC, do_gamma><<<1, BS, 0, stream>>>(x, gamma, ncols, eps, seq_dev, my_lines,     \
+                                                                          peer_lines, slot_lines)
+    const int n4 = ncols / 4;
+    if (vec) {
+        if (n4 <= 32)
+            AM_LAUNCH_LL_NORM(32, 1, true);
+        else if (n4 <= 128)
+            AM_LAUNCH_LL_NORM(128, 1, true);
+        else if (n4 <= 256)
+            AM_LAUNCH_LL_NORM(256, 1, true);
+        else if (n4 <= 512)
+            AM_LAUNCH_LL_NORM(512, 1, true);
+        else if (n4 <= 1024)
+            AM_LAUNCH_LL_NORM(1024, 1, true);
+        else if (n4 <= 4096)
+            AM_LAUNCH_LL_NORM(1024, 4, true);
+        else
+            AM_LAUNCH_LL_NORM(1024, 1, false);
+    } else if (ncols < 1024) {
+        AM_LAUNCH_LL_NORM(256, 1, false);
+    } else {
+        AM_LAUNCH_LL_NORM(1024, 1, false);
+    }
+#undef AM_LAUNCH_LL_NORM
+    gpu::check_last_error("rms_norm_allreduce_f32_ll");
+}
+
 } // namespace
+
+void rms_norm_allreduce_f32_ll(float* x, const float* gamma, int64_t row_size, float eps, uint64_t* seq_dev,
+                               const void* my_lines, void* peer_lines, int64_t slot_lines, cudaStream_t stream) {
+    if (row_size <= 0)
+        return;
+    if (row_size > slot_lines)
+        fatal("rms_norm_allreduce_f32_ll: {} elements exceed the {}-element LL slot", row_size, slot_lines);
+    if (x == nullptr || seq_dev == nullptr || my_lines == nullptr || peer_lines == nullptr)
+        fatal("rms_norm_allreduce_f32_ll: missing buffer");
+    const auto* my = static_cast<const uint2*>(my_lines);
+    auto* peer = static_cast<uint2*>(peer_lines);
+    if (gamma != nullptr)
+        launch_rms_norm_allreduce_ll<true>(x, gamma, int(row_size), eps, seq_dev, my, peer, slot_lines, stream);
+    else
+        launch_rms_norm_allreduce_ll<false>(x, nullptr, int(row_size), eps, seq_dev, my, peer, slot_lines, stream);
+}
 
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
               float eps, const RmsNormEpilogue& epilogue, cudaStream_t stream, const Q8_1Out& q8_1) {

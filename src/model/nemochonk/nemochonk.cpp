@@ -587,7 +587,7 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                 StepBuffers bs = b;
                 bs.residual = b.residual + part.t0 * S * E;
                 const StepMeta ms = part_meta(full, part);
-                AM_CHECK(run_layer_span_shared(bs, il, ms, part.t0, rt, stream));
+                AM_CHECK(run_layer_span_shared(bs, il, ms, part.t0, stream));
             }
             // Phase C2: routed MoE and the residual write once the layer's experts are staged.
             for (const SpanPart& part : parts) {
@@ -661,7 +661,12 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
     // Single-residual-stream SparseMQA + MoE block.
     kernels::rms_norm(b.x, lw.attn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream);
     AM_CHECK(
-        m.run_mqa(lw.mqa, b, rt, meta, c.n_sparse_layers(), c.n_layer, /*reset_tier_cache=*/true, stream, nullptr));
+        m.run_mqa(lw.mqa, b, rt, meta, c.n_sparse_layers(), /*reset_tier_cache=*/true, stream));
+    if (m.tp_size > 1) {
+        if (rt.tp == nullptr)
+            return make_error("Nemochonk::mtp_forward: TP={} needs ModelRuntime::tp", m.tp_size);
+        rt.tp->all_reduce_f32(m.tp_rank, b.blk_out, T * E, stream);
+    }
     const bool has_shortcut = lw.moe.pre_exp_norm.tensor != nullptr;
     if (has_shortcut)
         kernels::rms_norm(b.x, lw.moe.pre_exp_norm.f32(), b.shortcut, T, E, 1, c.rms_eps, stream);
@@ -669,6 +674,11 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
     kernels::rms_norm(b.x, lw.ffn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream);
     const float* routed_input = has_shortcut ? b.shortcut : b.xn;
     AM_CHECK(m.run_moe(lw.moe, c.n_layer, b, T, b.xn, routed_input, rt, stream, nullptr, nullptr, nullptr));
+    if (m.tp_size > 1) {
+        if (rt.tp == nullptr)
+            return make_error("Nemochonk::mtp_forward: TP={} needs ModelRuntime::tp", m.tp_size);
+        rt.tp->all_reduce_f32(m.tp_rank, b.shortcut, T * E, stream);
+    }
     // residual + (routed + shared)
     kernels::add_inplace(b.blk_out, b.shortcut, T * E, stream);
     kernels::add_inplace(b.x, b.blk_out, T * E, stream);

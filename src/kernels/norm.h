@@ -53,4 +53,10 @@ void rms_norm_pair(const float* x0, const float* x1, const float* gamma, float* 
                    int64_t row_size, int64_t gamma_rows, float eps, const RmsNormEpilogue& epilogue,
                    cudaStream_t stream);
 
+// One-row in-place RMS norm fused with the two-rank FP32 LL all-reduce of `x` (x first becomes the reduced sum,
+// then is replaced by norm(sum) * gamma). Uses the TpComm LL inbox slot (`seq_dev`/`my_lines`/`peer_lines`);
+// requires row_size <= slot_lines and bit-identical to all_reduce_f32(x) followed by rms_norm(x, gamma, x, 1, ...).
+void rms_norm_allreduce_f32_ll(float* x, const float* gamma, int64_t row_size, float eps, uint64_t* seq_dev,
+                               const void* my_lines, void* peer_lines, int64_t slot_lines, cudaStream_t stream);
+
 } // namespace am::kernels

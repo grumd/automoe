@@ -4,7 +4,7 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "kernels/activations.h"
+#include "kernels/norm.h"
 #include "kernels/p2p.h"
 
 #include <algorithm>
@@ -159,10 +159,39 @@ void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t st
         auto* peer_stage = static_cast<float*>(peer.stage->data()) + int64_t(slot) * fp32_slot_elems;
         gpu::copy_peer_async(peer_stage, impl_->devices[size_t(1 - rank)], x + off, impl_->devices[size_t(rank)],
                              size_t(chunk) * sizeof(float), stream);
-        kernels::p2p_stage_barrier(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
-                                   static_cast<uint2*>(peer.stage_flag->data()), stream);
-        kernels::add_inplace(x + off, my_stage, chunk, stream);
+        kernels::p2p_stage_wait_add_f32(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
+                                        static_cast<uint2*>(peer.stage_flag->data()), x + off, my_stage, chunk,
+                                        stream);
     }
+}
+
+void TpComm::all_reduce_f32_rms_norm(int rank, float* x, const float* gamma, int64_t n_rows, int64_t row_size,
+                                     int64_t gamma_rows, float eps, cudaStream_t stream) const {
+    if (n_rows <= 0)
+        return;
+    if (row_size <= 0 || gamma_rows <= 0)
+        fatal("TpComm::all_reduce_f32_rms_norm: invalid shape {} x {} (gamma rows {})", n_rows, row_size, gamma_rows);
+    const int64_t n_elems = n_rows * row_size;
+    if (n_rows == 1 && n_elems <= kLlSlotLines) {
+        const auto& me = impl_->bufs[size_t(rank)];
+        const auto& peer = impl_->bufs[size_t(1 - rank)];
+        kernels::rms_norm_allreduce_f32_ll(x, gamma, row_size, eps, static_cast<uint64_t*>(me.ll_seq->data()),
+                                           me.ll_inbox->data(), peer.ll_inbox->data(), kLlSlotLines, stream);
+        return;
+    }
+    all_reduce_f32(rank, x, n_elems, stream);
+    kernels::rms_norm(x, gamma, x, n_rows, row_size, gamma_rows, eps, stream);
+}
+
+TpComm::LlSlot TpComm::ll_slot(int rank) const {
+    if (rank < 0 || rank > 1)
+        fatal("TpComm::ll_slot: rank {} is outside 0..1", rank);
+    const auto& me = impl_->bufs[size_t(rank)];
+    const auto& peer = impl_->bufs[size_t(1 - rank)];
+    return {.seq_dev = static_cast<uint64_t*>(me.ll_seq->data()),
+            .my_lines = me.ll_inbox->data(),
+            .peer_lines = peer.ll_inbox->data(),
+            .slot_lines = kLlSlotLines};
 }
 
 void TpComm::set_rank0_logits(float* ptr) {

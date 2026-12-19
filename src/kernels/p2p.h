@@ -20,6 +20,12 @@ void p2p_narrow_f32_to_f16(float* x, uint16_t* dst, int64_t n_elems, cudaStream_
 void p2p_add_f16_inplace(float* x, const uint16_t* peer_f16, int64_t n_elems, cudaStream_t stream);
 void p2p_stage_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream);
 
+// Fused staged-path wait + add: signals the peer flag, waits for the peer's signal (same protocol as
+// p2p_stage_barrier), then adds the local stage slot into x in FP32 (bit-identical to p2p_stage_barrier followed by
+// add_inplace). Multi-block with a capped persistent grid.
+void p2p_stage_wait_add_f32(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, float* x,
+                            const float* stage, int64_t n_elems, cudaStream_t stream);
+
 // Copies [n_rows, row_elems] from `src` (row stride `src_stride`) to `dst` (row stride `dst_stride`).
 // Works for both local device-to-device and P2P writes.
 void p2p_copy_rows_f32(float* dst, int64_t dst_stride, const float* src, int64_t src_stride, int64_t n_rows,

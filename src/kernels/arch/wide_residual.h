@@ -44,4 +44,13 @@ void wide_residual_write(float* residual, const float* update, const float* extr
                          const float* retention, int64_t n_embd, int64_t n_streams, int64_t n_tokens,
                          cudaStream_t stream);
 
+// Fused two-rank FP32 LL all-reduce of update[n_tokens, n_embd] followed by wide_residual_write (which also
+// overwrites update with the reduced sum, matching all_reduce_f32 + wide_residual_write). Requires
+// n_tokens * n_embd <= slot_lines and the P2P inbox slot of this rank (`seq_dev`/`my_lines`/`peer_lines` from
+// TpComm::ll_slot); bit-identical to the two separate kernels.
+void wide_residual_write_allreduce_ll(float* residual, float* update, const float* extra_update,
+                                      const float* write_scale, const float* retention, int64_t n_embd,
+                                      int64_t n_streams, int64_t n_tokens, uint64_t* seq_dev, const void* my_lines,
+                                      void* peer_lines, int64_t slot_lines, cudaStream_t stream);
+
 } // namespace am::kernels

@@ -46,6 +46,21 @@ public:
     // the P2P stage buffer. The final sum is always materialized in `x`.
     void all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const;
 
+    // In-place FP32 sum followed by RMS norm over each row. For one-row decode-sized tensors this uses the fused
+    // LL kernel (one launch, exact FP32); otherwise it is equivalent to all_reduce_f32 + rms_norm.
+    void all_reduce_f32_rms_norm(int rank, float* x, const float* gamma, int64_t n_rows, int64_t row_size,
+                                 int64_t gamma_rows, float eps, cudaStream_t stream) const;
+
+    // Raw device pointers of this rank's 1-CTA LL all-reduce inbox slot (for fused kernels that use the same
+    // protocol without a separate pass).
+    struct LlSlot {
+        uint64_t* seq_dev = nullptr;
+        const void* my_lines = nullptr;
+        void* peer_lines = nullptr;
+        int64_t slot_lines = 0;
+    };
+    LlSlot ll_slot(int rank) const;
+
     // Registers rank 0's full logits destination buffer [n_out, n_vocab] (fixed DeviceBuffer address) so rank 1 can
     // write its vocab slice directly into it inside a captured graph.
     void set_rank0_logits(float* ptr);

@@ -5,6 +5,7 @@
 
 #include "gpu/device.h"
 #include "kernels/p2p.h"
+#include "kernels/p2p_ll.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -26,29 +27,14 @@ __device__ __forceinline__ uint32_t seq_to_flag(uint64_t seq) {
 __global__ void __launch_bounds__(kLlThreads) k_p2p_allreduce_f32_ll(float* __restrict__ x, int64_t n_elems,
                                                                      uint64_t* seq_dev, const uint2* my_lines,
                                                                      uint2* peer_lines, int64_t slot_lines) {
-    const uint64_t seq = *seq_dev + 1;
-    const uint32_t flag = seq_to_flag(seq);
-    const int64_t off = static_cast<int64_t>(seq & 1u) * slot_lines;
-
+    const P2pLlCall c = p2p_ll_begin(seq_dev, slot_lines);
+    for (int64_t i = threadIdx.x; i < n_elems; i += kLlThreads)
+        p2p_ll_store(peer_lines, c.off + i, __float_as_uint(x[i]), c.flag);
     for (int64_t i = threadIdx.x; i < n_elems; i += kLlThreads) {
-        const uint32_t bits = __float_as_uint(x[i]);
-        asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(peer_lines + off + i), "r"(bits), "r"(flag)
-                     : "memory");
-    }
-    for (int64_t i = threadIdx.x; i < n_elems; i += kLlThreads) {
-        uint32_t d, f;
-        do {
-            asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
-                         : "=r"(d), "=r"(f)
-                         : "l"(my_lines + off + i)
-                         : "memory");
-        } while (f != flag);
         // a + b == b + a in IEEE-754 fp32, so both ranks store bit-identical sums.
-        x[i] = x[i] + __uint_as_float(d);
+        x[i] = x[i] + p2p_ll_wait_value(my_lines, c.off + i, c.flag);
     }
-    __syncthreads();
-    if (threadIdx.x == 0)
-        *seq_dev = seq;
+    p2p_ll_end(seq_dev, c.seq);
 }
 
 __global__ void k_p2p_narrow_f32_to_f16_vec(float* __restrict__ x, __half* __restrict__ dst, int64_t n_elems) {
@@ -123,6 +109,27 @@ __global__ void k_p2p_barrier(uint32_t flag, int slot, const uint2* my_flag, uin
         asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(f) : "l"(&(my_flag + slot)->y) : "memory");
     } while (f != flag);
     __threadfence_system();
+}
+
+__global__ void k_p2p_wait_add_f32(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag,
+                                   float* __restrict__ x, const float* __restrict__ stage, int64_t n_elems) {
+    if (threadIdx.x == 0) {
+        // Every block signals the same flag value after its stream-ordered copy; idempotent, and no block waits on
+        // another block's scheduling (avoids any block-0 scheduling dependency across the two ranks).
+        __threadfence_system();
+        const uint32_t zero = 0u;
+        asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(peer_flag + slot), "r"(zero), "r"(flag)
+                     : "memory");
+        uint32_t f;
+        do {
+            asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(f) : "l"(&(my_flag + slot)->y) : "memory");
+        } while (f != flag);
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n_elems;
+         i += int64_t(blockDim.x) * gridDim.x)
+        x[i] += stage[i];
 }
 
 __global__ void k_p2p_copy_rows_f32(float* __restrict__ dst, int64_t dst_stride, const float* __restrict__ src,
@@ -217,6 +224,17 @@ void p2p_add_f16_inplace(float* x, const uint16_t* peer_f16, int64_t n_elems, cu
 void p2p_stage_barrier(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream) {
     k_p2p_barrier<<<1, 1, 0, stream>>>(flag, slot, my_flag, peer_flag);
     gpu::check_last_error("p2p_stage_barrier");
+}
+
+void p2p_stage_wait_add_f32(uint32_t flag, int slot, const uint2* my_flag, uint2* peer_flag, float* x,
+                            const float* stage, int64_t n_elems, cudaStream_t stream) {
+    if (n_elems <= 0)
+        return;
+    constexpr int kThreads = 512;
+    const int64_t blocks = std::min<int64_t>(1024, (n_elems + kThreads - 1) / kThreads);
+    k_p2p_wait_add_f32<<<unsigned(std::max<int64_t>(1, blocks)), kThreads, 0, stream>>>(flag, slot, my_flag, peer_flag,
+                                                                                        x, stage, n_elems);
+    gpu::check_last_error("p2p_stage_wait_add_f32");
 }
 
 void p2p_copy_rows_f32(float* dst, int64_t dst_stride, const float* src, int64_t src_stride, int64_t n_rows,
