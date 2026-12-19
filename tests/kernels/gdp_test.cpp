@@ -528,6 +528,127 @@ TEST_CASE("gdp verify stash and prefill snapshot are bit-identical to prefix-onl
     }
 }
 
+TEST_CASE("gdp_prefill_recurrent staged prefill is bit-identical to gdp_recurrent and prefix snapshots") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const GdpDims d{4, 4, 128, 64, 3};
+    constexpr int64_t T = 64;
+    const int64_t q_width = d.n_k_heads * d.key_dim;
+    const int64_t k_width = d.n_k_heads * d.num_householder * d.key_dim;
+    const int64_t v_width = d.n_v_heads * d.num_householder * d.value_dim;
+    const int64_t conv_dim = q_width + k_width + v_width;
+    const int64_t state_elems = d.n_v_heads * d.value_dim * d.key_dim;
+    auto q = random_range(size_t(T * q_width), 9941, -1.0f, 1.0f);
+    auto k = random_range(size_t(T * k_width), 9942, -1.0f, 1.0f);
+    auto v = random_range(size_t(T * v_width), 9943, -0.5f, 0.5f);
+    auto g = random_range(size_t(T * d.n_v_heads), 9944, -1.5f, -0.05f);
+    auto beta = random_range(size_t(T * d.n_v_heads * d.num_householder), 9945, 0.1f, 0.9f);
+    auto s0 = random_range(size_t(state_elems), 9946, -0.1f, 0.1f);
+    std::vector<float> packed(size_t(T * conv_dim), 0.0f);
+    for (int64_t t = 0; t < T; ++t) {
+        float* row = packed.data() + t * conv_dim;
+        std::memcpy(row, q.data() + t * q_width, size_t(q_width) * sizeof(float));
+        std::memcpy(row + q_width, k.data() + t * k_width, size_t(k_width) * sizeof(float));
+        std::memcpy(row + q_width + k_width, v.data() + t * v_width, size_t(v_width) * sizeof(float));
+    }
+    const std::vector<int32_t> slot_ids{0};
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k, stream);
+    auto d_v = upload(v, stream);
+    auto d_packed = upload(packed, stream);
+    auto d_g = upload(g, stream);
+    auto d_beta = upload(beta, stream);
+    auto d_slots = upload(slot_ids, stream);
+    auto d_state_r = upload(s0, stream);
+    auto d_state_p = upload(s0, stream);
+    auto d_out_r = must(gpu::DeviceBuffer::create(0, size_t(T * d.n_v_heads * d.value_dim) * sizeof(float)));
+    auto d_out_p = must(gpu::DeviceBuffer::create(0, size_t(T * d.n_v_heads * d.value_dim) * sizeof(float)));
+    kernels::gdp_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                           as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_r.data()), state_elems,
+                           as<int32_t>(d_slots.data()), as<float>(d_out_r.data()), nullptr, 0, 0, 1, T, d.n_v_heads,
+                           d.n_k_heads, d.key_dim, d.value_dim, d.num_householder, stream.get());
+    kernels::gdp_prefill_recurrent(as<float>(d_packed.data()), conv_dim, as<float>(d_packed.data()) + q_width,
+                                   conv_dim, as<float>(d_packed.data()) + q_width + k_width, conv_dim,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_p.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_p.data()), -1, nullptr,
+                                   0, 1, T, d.n_v_heads, d.n_k_heads, d.key_dim, d.value_dim, d.num_householder,
+                                   stream.get());
+    const size_t out_n = size_t(T * d.n_v_heads * d.value_dim);
+    CHECK(download<float>(d_out_p, out_n, stream) == download<float>(d_out_r, out_n, stream));
+    CHECK(download<float>(d_state_p, size_t(state_elems), stream) ==
+          download<float>(d_state_r, size_t(state_elems), stream));
+
+    // Snapshot at 23 tokens equals a staged prefix-only run at T=23 bitwise.
+    constexpr int64_t kSnap = 23;
+    auto d_state_s = upload(s0, stream);
+    auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(state_elems) * sizeof(float)));
+    auto d_state_prefix = upload(s0, stream);
+    auto d_out_s = must(gpu::DeviceBuffer::create(0, out_n * sizeof(float)));
+    auto d_out_prefix = must(gpu::DeviceBuffer::create(0, out_n * sizeof(float)));
+    kernels::gdp_prefill_recurrent(as<float>(d_packed.data()), conv_dim, as<float>(d_packed.data()) + q_width,
+                                   conv_dim, as<float>(d_packed.data()) + q_width + k_width, conv_dim,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_s.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_s.data()), kSnap,
+                                   as<float>(d_snap.data()), state_elems, 1, T, d.n_v_heads, d.n_k_heads, d.key_dim,
+                                   d.value_dim, d.num_householder, stream.get());
+    kernels::gdp_prefill_recurrent(as<float>(d_packed.data()), conv_dim, as<float>(d_packed.data()) + q_width,
+                                   conv_dim, as<float>(d_packed.data()) + q_width + k_width, conv_dim,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_prefix.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_prefix.data()), -1,
+                                   nullptr, 0, 1, kSnap, d.n_v_heads, d.n_k_heads, d.key_dim, d.value_dim,
+                                   d.num_householder, stream.get());
+    CHECK(download<float>(d_snap, size_t(state_elems), stream) ==
+          download<float>(d_state_prefix, size_t(state_elems), stream));
+}
+
+TEST_CASE("gdp_prefill_recurrent staged prefill handles multiple sequences and partial value tiles") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const GdpDims d{2, 2, 64, 24, 3}; // value_dim 24 is not a multiple of the 16-column staged block
+    constexpr int64_t n_seqs = 2;
+    constexpr int64_t T = 64;
+    const int64_t q_width = d.n_k_heads * d.key_dim;
+    const int64_t k_width = d.n_k_heads * d.num_householder * d.key_dim;
+    const int64_t v_width = d.n_v_heads * d.num_householder * d.value_dim;
+    const int64_t state_elems = d.n_v_heads * d.value_dim * d.key_dim;
+    const int64_t tokens = n_seqs * T;
+    auto q = random_range(size_t(tokens * q_width), 9951, -1.0f, 1.0f);
+    auto k = random_range(size_t(tokens * k_width), 9952, -1.0f, 1.0f);
+    auto v = random_range(size_t(tokens * v_width), 9953, -0.5f, 0.5f);
+    auto g = random_range(size_t(tokens * d.n_v_heads), 9954, -1.5f, -0.05f);
+    auto beta = random_range(size_t(tokens * d.n_v_heads * d.num_householder), 9955, 0.1f, 0.9f);
+    auto state0 = random_range(size_t(n_seqs * state_elems), 9956, -0.1f, 0.1f);
+    const std::vector<int32_t> slot_ids{1, 0};
+    auto d_q = upload(q, stream);
+    auto d_k = upload(k, stream);
+    auto d_v = upload(v, stream);
+    auto d_g = upload(g, stream);
+    auto d_beta = upload(beta, stream);
+    auto d_slots = upload(slot_ids, stream);
+    auto d_state_r = upload(state0, stream);
+    auto d_state_p = upload(state0, stream);
+    const size_t out_n = size_t(tokens * d.n_v_heads * d.value_dim);
+    auto d_out_r = must(gpu::DeviceBuffer::create(0, out_n * sizeof(float)));
+    auto d_out_p = must(gpu::DeviceBuffer::create(0, out_n * sizeof(float)));
+    kernels::gdp_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                           as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_r.data()), state_elems,
+                           as<int32_t>(d_slots.data()), as<float>(d_out_r.data()), nullptr, 0, 0, n_seqs, T,
+                           d.n_v_heads, d.n_k_heads, d.key_dim, d.value_dim, d.num_householder, stream.get());
+    kernels::gdp_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_p.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_p.data()), -1, nullptr,
+                                   0, n_seqs, T, d.n_v_heads, d.n_k_heads, d.key_dim, d.value_dim, d.num_householder,
+                                   stream.get());
+    CHECK(download<float>(d_out_p, out_n, stream) == download<float>(d_out_r, out_n, stream));
+    CHECK(download<float>(d_state_p, state0.size(), stream) == download<float>(d_state_r, state0.size(), stream));
+}
+
 TEST_CASE("gdp_recurrent reads packed [Q|K|V] conv rows through token strides bit-identically") {
     gpu::set_device(0);
     must(kernels::init());

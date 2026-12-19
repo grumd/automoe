@@ -1286,6 +1286,19 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUD
         }
     }
 
+    // The CPU spin-pool service timing is visible through MoeCacheStats (measured inside compute_layer).
+    {
+        const auto stats = exec.stats(stream.get());
+        CHECK(stats.cpu_calls > 0);
+        CHECK(stats.cpu_routes > 0);
+        CHECK(stats.cpu_service_ns > 0);
+        const auto timing = cpu_pool.timing();
+        CHECK(timing.calls == stats.cpu_calls);
+        CHECK(timing.routes == stats.cpu_routes);
+        CHECK(timing.us_per_route() > 0.0);
+        CHECK(timing.us_per_call() > 0.0);
+    }
+
     // Graph capture and replay of both plain and split arms without re-capture.
     constexpr int64_t kG = 2;
     exec.set_decode_fetch_share(0.25f, stream.get());
@@ -1545,6 +1558,10 @@ TEST_CASE("tuner: probe_host measures H2D and CPU bandwidth on the host") {
     CHECK(hp.cpu_workers >= 1);
     CHECK(hp.physical_cores >= 1);
     CHECK(hp.mean_expert_bytes > 0);
+    // Probe-layer service must not leak into runtime CPU timing stats.
+    CHECK(cpu_pool.timing().calls == 0);
+    CHECK(cpu_pool.timing().routes == 0);
+    CHECK(cpu_pool.timing().service_ns == 0);
 }
 
 TEST_CASE("MoeExecutor: VRAM-resident ExpertStore::describe uses 0 pinned RAM and matches pinned load bit-exact") {

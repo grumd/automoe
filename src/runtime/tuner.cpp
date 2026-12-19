@@ -149,19 +149,30 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     for (int w_rep = 0; w_rep < 2; ++w_rep)
         (void)run_cpu_rep(1);
 
-    auto measure_cpu_us = [&](int tokens) {
+    auto measure_cpu_us = [&](int tokens, double& service_us) {
         std::vector<double> samples;
+        std::vector<double> service_samples;
         samples.reserve(5);
-        for (int rep = 0; rep < 5; ++rep)
+        service_samples.reserve(5);
+        for (int rep = 0; rep < 5; ++rep) {
+            const CpuMoeTiming sv_t0 = cpu_pool.timing();
             samples.push_back(run_cpu_rep(tokens));
+            const CpuMoeTiming sv_t1 = cpu_pool.timing();
+            service_samples.push_back(double(sv_t1.service_ns - sv_t0.service_ns) * 1e-3 / double(top_k));
+        }
+        service_us = median_of(std::move(service_samples));
         return median_of(std::move(samples));
     };
 
-    const double one_us = measure_cpu_us(1);
-    const double many_us = measure_cpu_us(many);
+    double one_service_us = 0.0;
+    double many_service_us = 0.0;
+    const double one_us = measure_cpu_us(1, one_service_us);
+    const double many_us = measure_cpu_us(many, many_service_us);
+    (void)many_service_us;
     const size_t layer_exp_bytes = (b.gate.data ? b.gate.matrix_bytes : 0) + (b.up.data ? b.up.matrix_bytes : 0) +
                                    (b.gate_up.data ? b.gate_up.matrix_bytes : 0) + b.down.matrix_bytes;
     prof.cpu_us = one_us;
+    prof.cpu_service_us = one_service_us;
     prof.cpu_token_us = std::max((many_us - one_us) / double(many - 1), 1e-3);
     prof.cpu_gb_s = one_us > 0.0 ? (double(layer_exp_bytes) / (one_us * 1e3)) : 0.0;
 
@@ -188,6 +199,8 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     }
     prof.concurrent_h2d_gb_s = conc_h2d_us > 0.0 ? (double(prof.mean_expert_bytes) / (conc_h2d_us * 1e3)) : 0.0;
     prof.concurrent_cpu_gb_s = conc_cpu_us > 0.0 ? (double(layer_exp_bytes) / (conc_cpu_us * 1e3)) : 0.0;
+    // Probe traffic is not inference traffic: leave MoeCacheStats CPU timing counters at zero.
+    cpu_pool.reset_timing();
     return prof;
 }
 

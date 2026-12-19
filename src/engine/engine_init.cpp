@@ -925,9 +925,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                     rk.moe->set_span_cpu_cost(hp.cpu_us, hp.cpu_token_us, hp.fetch_us);
             tp_params = derive_initial_params(hp, init_residency, m.n_expert, m.n_expert_used);
             log_info("host profile: PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, {:.1f} GB/s "
-                     "({:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",
+                     "({:.0f} us/exp, spin {:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",
                      hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa), hp.cpu_workers,
-                     hp.cpu_gb_s, hp.cpu_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s, hp.concurrent_cpu_gb_s);
+                     hp.cpu_gb_s, hp.cpu_us, hp.cpu_service_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s,
+                     hp.concurrent_cpu_gb_s);
         } else {
             log_warn("autotune: host probe skipped ({})", prof.error().message);
         }

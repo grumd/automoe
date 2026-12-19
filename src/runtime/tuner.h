@@ -23,7 +23,8 @@ struct HostProfile {
     double h2d_gb_s = 0.0;
     double fetch_us = 0.0; // mean-size expert H2D time
     double cpu_gb_s = 0.0;
-    double cpu_us = 0.0;       // 1 token, 1 expert on CPU
+    double cpu_us = 0.0;         // 1 token, 1 expert on CPU
+    double cpu_service_us = 0.0; // spin-pool compute_layer time for that expert (excludes dispatch/sync)
     double cpu_token_us = 0.0; // marginal us per additional token of that expert
     double concurrent_h2d_gb_s = 0.0;
     double concurrent_cpu_gb_s = 0.0;

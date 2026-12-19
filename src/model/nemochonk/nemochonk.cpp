@@ -573,7 +573,8 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                     gpu::copy_async(b.span_topk_ids, host_ids, route_id_bytes, stream);
                 }
             }
-            // Phase B: mixers for every sub-chunk (sequential recurrent state and KV).
+            // Phase B+C1: mixers and shared experts per sub-chunk (overlapped with the expert fetch). The mixer's
+            // residual write and the shared FFN's read norm are fused within the mixer call.
             for (size_t pi = 0; pi < parts.size(); ++pi) {
                 const SpanPart& part = parts[pi];
                 StepBuffers bs = b;
@@ -581,12 +582,6 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                 const StepMeta ms = part_meta(full, part);
                 AM_CHECK(run_layer_span_mixer(bs, il, gdp_idx, sparse_idx, sparse_idx == 0 && pi == 0, rt, ms,
                                               stream));
-            }
-            // Phase C1: FFN norm and shared expert for every sub-chunk, overlapped with the expert fetch.
-            for (const SpanPart& part : parts) {
-                StepBuffers bs = b;
-                bs.residual = b.residual + part.t0 * S * E;
-                const StepMeta ms = part_meta(full, part);
                 AM_CHECK(run_layer_span_shared(bs, il, ms, part.t0, stream));
             }
             // Phase C2: routed MoE and the residual write once the layer's experts are staged.

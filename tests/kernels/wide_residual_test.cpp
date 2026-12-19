@@ -226,3 +226,67 @@ TEST_CASE("wide residual write applies retention and write discounts, including 
         check_metrics(compare(got, ref), "write");
     }
 }
+
+TEST_CASE("wide residual write_read_norm is bit-identical to separate write and read_norm") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    struct Case {
+        int64_t n_embd;
+        int64_t n_streams;
+        int64_t T;
+        bool extra;
+        bool gamma;
+    };
+    const Case cases[] = {{3072, 3, 3, false, true},
+                          {13, 3, 5, true, true},
+                          {256, 5, 2, false, false},
+                          {1024, 4, 1, true, true},
+                          {2048, 2, 4, false, true}};
+    for (const Case& c : cases) {
+        CAPTURE(c.n_embd);
+        CAPTURE(c.n_streams);
+        CAPTURE(c.T);
+        CAPTURE(c.extra);
+        CAPTURE(c.gamma);
+        const auto residual = random_floats(size_t(c.T * c.n_streams * c.n_embd), uint64_t(c.n_embd + 61));
+        const auto update = random_floats(size_t(c.T * c.n_embd), uint64_t(c.n_embd + 67));
+        const auto extra_up = random_floats(size_t(c.T * c.n_embd), uint64_t(c.n_embd + 71));
+        const auto write_scale = random_floats(size_t(c.n_streams), uint64_t(c.n_embd + 73));
+        const auto retention = random_floats(size_t(c.n_streams), uint64_t(c.n_embd + 79));
+        const auto read_scale = random_floats(size_t(c.n_streams), uint64_t(c.n_embd + 83));
+        const auto gamma = random_floats(size_t(c.n_embd), uint64_t(c.n_embd + 89));
+        const float eps = 1e-5f;
+
+        auto d_res_a = upload(residual, stream);
+        auto d_res_b = upload(residual, stream);
+        auto d_upd = upload(update, stream);
+        auto d_extra = upload(extra_up, stream);
+        auto d_ws = upload(write_scale, stream);
+        auto d_ret = upload(retention, stream);
+        auto d_rs = upload(read_scale, stream);
+        auto d_gamma = upload(gamma, stream);
+        auto d_out_a = must(gpu::DeviceBuffer::create(0, size_t(c.T * c.n_embd) * sizeof(float)));
+        auto d_out_b = must(gpu::DeviceBuffer::create(0, size_t(c.T * c.n_embd) * sizeof(float)));
+        const float* gamma_ptr = c.gamma ? as<float>(d_gamma.data()) : nullptr;
+        const float* extra_ptr = c.extra ? as<float>(d_extra.data()) : nullptr;
+
+        kernels::wide_residual_write(as<float>(d_res_a.data()), as<float>(d_upd.data()), extra_ptr,
+                                     as<float>(d_ws.data()), as<float>(d_ret.data()), c.n_embd, c.n_streams, c.T,
+                                     stream.get());
+        kernels::wide_residual_read_norm(as<float>(d_res_a.data()), as<float>(d_rs.data()), gamma_ptr, eps,
+                                         as<float>(d_out_a.data()), c.n_embd, c.n_streams, c.T, stream.get());
+        kernels::wide_residual_write_read_norm(as<float>(d_res_b.data()), as<float>(d_upd.data()), extra_ptr,
+                                               as<float>(d_ws.data()), as<float>(d_ret.data()),
+                                               as<float>(d_rs.data()), gamma_ptr, eps,
+                                               as<float>(d_out_b.data()), c.n_embd, c.n_streams, c.T, stream.get());
+        const auto got_res_a = download<float>(d_res_a, residual.size(), stream);
+        const auto got_res_b = download<float>(d_res_b, residual.size(), stream);
+        const auto got_out_a = download<float>(d_out_a, size_t(c.T * c.n_embd), stream);
+        const auto got_out_b = download<float>(d_out_b, size_t(c.T * c.n_embd), stream);
+        CHECK(got_res_a == got_res_b);
+        CHECK(got_out_a == got_out_b);
+    }
+}

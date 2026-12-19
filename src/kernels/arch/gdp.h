@@ -59,7 +59,10 @@ void gdp_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t
                    int64_t n_k_heads, int64_t key_dim, int64_t value_dim, int64_t num_householder,
                    cudaStream_t stream);
 
-// Prefill for n_seqs equal-length sequences of any n_seq_tokens >= 1; bit-compatible with gdp_recurrent.
+// Prefill for n_seqs equal-length sequences of any n_seq_tokens >= 1; bit-identical to gdp_recurrent.
+// For num_householder == 3 and n_seq_tokens >= 8 it uses the double-buffered token-staged kernel (cp.async q/k/v
+// prefetch plus batch q/k normalization) with the recurrence's exact arithmetic and reduction order; other shapes
+// run the token-serial kernel.
 // Optional snapshot: when snapshot_pos is in (0, n_seq_tokens] and snapshot_state_out != nullptr, writes the state
 // after token (snapshot_pos - 1) for each sequence to snapshot_state_out + seq * snapshot_slot_stride.
 void gdp_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t k_tok_stride,

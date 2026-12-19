@@ -12,6 +12,20 @@
 
 namespace am {
 
+// Lightweight cumulative CPU-side timing of the spin-pool's layer service (measured around compute_layer, so it is
+// visible without GPU tracing); used to tune the hybrid decode DMA-vs-CPU miss split.
+struct CpuMoeTiming {
+    uint64_t calls = 0;
+    uint64_t routes = 0;     // active (non-negative) CPU routes computed
+    uint64_t service_ns = 0; // wall time inside compute_layer
+    double us_per_call() const {
+        return calls > 0 ? double(service_ns) * 1e-3 / double(calls) : 0.0;
+    }
+    double us_per_route() const {
+        return routes > 0 ? double(service_ns) * 1e-3 / double(routes) : 0.0;
+    }
+};
+
 // Pinned physical-core CPU worker pool for hybrid MoE execution (ARCHITECTURE.md sections 2, 5, 9).
 // Workers spin during an active step and for a 50 ms hot window after, then sleep on std::atomic::wait until
 // wake_for_step(). A background watchdog rings all bound doorbells and aborts if a GPU step stalls > 10 s.
@@ -50,6 +64,9 @@ public:
     // writes fp32 weighted sum into `out` [n_tokens, n_embd].
     void run_layer_sync(int layer, const float* x, const int32_t* cpu_ids, const float* cpu_weights, int n_tokens,
                         float* out);
+    // Cumulative spin-pool compute timing (mailbox-driven decode/routed calls and run_layer_sync calls).
+    CpuMoeTiming timing() const;
+    void reset_timing();
 
 private:
     struct Impl;

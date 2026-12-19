@@ -407,3 +407,134 @@ TEST_CASE("TpComm: fused LL all-reduce + RMS norm and wide-residual write match 
         CHECK(got_u1 == ref_u1);
     }
 }
+
+TEST_CASE("TpComm: fused LL all-reduce + wide-residual write + read norm match separate kernels") {
+    if (!have_two_p2p_gpus())
+        return;
+    const std::array<int, 2> devs = {0, 1};
+    am::TpComm comm = am::TpComm::create(devs).value();
+    auto s0 = am::gpu::Stream::create(0).value();
+    auto s1 = am::gpu::Stream::create(1).value();
+    cudaStream_t st[2] = {s0.get(), s1.get()};
+
+    struct Shape {
+        int64_t T, E, S;
+    };
+    for (const Shape sh : std::array<Shape, 3>{{{2, 256, 3}, {2, 129, 3}, {2, 256, 5}}})
+    for (const bool with_gamma : {false, true})
+    for (const bool with_extra : {false, true}) {
+        CAPTURE(sh.E);
+        CAPTURE(sh.S);
+        CAPTURE(with_gamma);
+        CAPTURE(with_extra);
+        const int64_t kT = sh.T, kE = sh.E, kS = sh.S;
+        const size_t n_upd = size_t(kT * kE), n_res = n_upd * size_t(kS);
+        std::vector<float> u0(n_upd), u1(n_upd), res0(n_res), res1(n_res), extra(n_upd), rs(kS), ws(kS), ret(kS),
+            gamma(kE);
+        for (size_t i = 0; i < n_upd; ++i) {
+            u0[i] = float(int(i % 31) - 15) * 0.0625f;
+            u1[i] = float(int(i % 23) - 11) * 0.125f;
+            extra[i] = float(int(i % 17) - 8) * 0.25f;
+        }
+        for (size_t i = 0; i < n_res; ++i)
+            res0[i] = res1[i] = float(int(i % 41) - 20) * 0.015625f;
+        for (int64_t s = 0; s < kS; ++s) {
+            ws[size_t(s)] = 1.0f + 0.25f * float(s);
+            ret[size_t(s)] = 0.75f + 0.0625f * float(s);
+            rs[size_t(s)] = 0.5f + 0.125f * float(s);
+        }
+        for (int64_t i = 0; i < kE; ++i)
+            gamma[size_t(i)] = 0.75f + float(i % 13) * 0.03125f;
+        auto mk = [&](int dev) { return am::gpu::DeviceBuffer::create(dev, n_upd * sizeof(float)).value(); };
+        auto mk_res = [&](int dev) { return am::gpu::DeviceBuffer::create(dev, n_res * sizeof(float)).value(); };
+        auto u0b = mk(0), u1b = mk(1), e0b = mk(0), e1b = mk(1), r0b = mk_res(0), r1b = mk_res(1);
+        auto out0 = mk(0), out1 = mk(1);
+        auto ubuf = [&](int dev, int64_t n) {
+            return am::gpu::DeviceBuffer::create(dev, size_t(n) * sizeof(float)).value();
+        };
+        auto ws0 = ubuf(0, kS), ws1 = ubuf(1, kS), ret0 = ubuf(0, kS), ret1 = ubuf(1, kS), rs0 = ubuf(0, kS),
+             rs1 = ubuf(1, kS), g0 = ubuf(0, kE), g1 = ubuf(1, kE);
+        auto upload = [&] {
+            am::gpu::copy_async(u0b.data(), u0.data(), n_upd * sizeof(float), s0);
+            am::gpu::copy_async(u1b.data(), u1.data(), n_upd * sizeof(float), s1);
+            am::gpu::copy_async(e0b.data(), extra.data(), n_upd * sizeof(float), s0);
+            am::gpu::copy_async(e1b.data(), extra.data(), n_upd * sizeof(float), s1);
+            am::gpu::copy_async(r0b.data(), res0.data(), n_res * sizeof(float), s0);
+            am::gpu::copy_async(r1b.data(), res1.data(), n_res * sizeof(float), s1);
+            am::gpu::copy_async(ws0.data(), ws.data(), kS * sizeof(float), s0);
+            am::gpu::copy_async(ws1.data(), ws.data(), kS * sizeof(float), s1);
+            am::gpu::copy_async(ret0.data(), ret.data(), kS * sizeof(float), s0);
+            am::gpu::copy_async(ret1.data(), ret.data(), kS * sizeof(float), s1);
+            am::gpu::copy_async(rs0.data(), rs.data(), kS * sizeof(float), s0);
+            am::gpu::copy_async(rs1.data(), rs.data(), kS * sizeof(float), s1);
+            am::gpu::copy_async(g0.data(), gamma.data(), kE * sizeof(float), s0);
+            am::gpu::copy_async(g1.data(), gamma.data(), kE * sizeof(float), s1);
+            s0.sync();
+            s1.sync();
+        };
+        upload();
+        // Reference: separate all_reduce + write + read_norm.
+        am::gpu::set_device(0);
+        comm.all_reduce_f32(0, static_cast<float*>(u0b.data()), kT * kE, st[0]);
+        am::kernels::wide_residual_write(static_cast<float*>(r0b.data()), static_cast<const float*>(u0b.data()),
+                                         with_extra ? static_cast<const float*>(e0b.data()) : nullptr,
+                                         static_cast<const float*>(ws0.data()),
+                                         static_cast<const float*>(ret0.data()), kE, kS, kT, st[0]);
+        am::kernels::wide_residual_read_norm(static_cast<const float*>(r0b.data()),
+                                             static_cast<const float*>(rs0.data()),
+                                             with_gamma ? static_cast<const float*>(g0.data()) : nullptr, 1e-5f,
+                                             static_cast<float*>(out0.data()), kE, kS, kT, st[0]);
+        am::gpu::set_device(1);
+        comm.all_reduce_f32(1, static_cast<float*>(u1b.data()), kT * kE, st[1]);
+        am::kernels::wide_residual_write(static_cast<float*>(r1b.data()), static_cast<const float*>(u1b.data()),
+                                         with_extra ? static_cast<const float*>(e1b.data()) : nullptr,
+                                         static_cast<const float*>(ws1.data()),
+                                         static_cast<const float*>(ret1.data()), kE, kS, kT, st[1]);
+        am::kernels::wide_residual_read_norm(static_cast<const float*>(r1b.data()),
+                                             static_cast<const float*>(rs1.data()),
+                                             with_gamma ? static_cast<const float*>(g1.data()) : nullptr, 1e-5f,
+                                             static_cast<float*>(out1.data()), kE, kS, kT, st[1]);
+        std::vector<float> ref_r0(n_res), ref_r1(n_res), ref_u0(n_upd), ref_u1(n_upd), ref_o0(n_upd),
+            ref_o1(n_upd);
+        am::gpu::copy_async(ref_r0.data(), r0b.data(), n_res * sizeof(float), s0);
+        am::gpu::copy_async(ref_r1.data(), r1b.data(), n_res * sizeof(float), s1);
+        am::gpu::copy_async(ref_u0.data(), u0b.data(), n_upd * sizeof(float), s0);
+        am::gpu::copy_async(ref_u1.data(), u1b.data(), n_upd * sizeof(float), s1);
+        am::gpu::copy_async(ref_o0.data(), out0.data(), n_upd * sizeof(float), s0);
+        am::gpu::copy_async(ref_o1.data(), out1.data(), n_upd * sizeof(float), s1);
+
+        upload();
+        const auto slot0 = comm.ll_slot(0);
+        const auto slot1 = comm.ll_slot(1);
+        am::gpu::set_device(0);
+        am::kernels::wide_residual_write_allreduce_ll_read_norm(
+            static_cast<float*>(r0b.data()), static_cast<float*>(u0b.data()),
+            with_extra ? static_cast<const float*>(e0b.data()) : nullptr, static_cast<const float*>(ws0.data()),
+            static_cast<const float*>(ret0.data()), static_cast<const float*>(rs0.data()),
+            with_gamma ? static_cast<const float*>(g0.data()) : nullptr, 1e-5f, static_cast<float*>(out0.data()), kE,
+            kS, kT, slot0.seq_dev, slot0.my_lines, slot0.peer_lines, slot0.slot_lines, st[0]);
+        am::gpu::set_device(1);
+        am::kernels::wide_residual_write_allreduce_ll_read_norm(
+            static_cast<float*>(r1b.data()), static_cast<float*>(u1b.data()),
+            with_extra ? static_cast<const float*>(e1b.data()) : nullptr, static_cast<const float*>(ws1.data()),
+            static_cast<const float*>(ret1.data()), static_cast<const float*>(rs1.data()),
+            with_gamma ? static_cast<const float*>(g1.data()) : nullptr, 1e-5f, static_cast<float*>(out1.data()), kE,
+            kS, kT, slot1.seq_dev, slot1.my_lines, slot1.peer_lines, slot1.slot_lines, st[1]);
+        std::vector<float> got_r0(n_res), got_r1(n_res), got_u0(n_upd), got_u1(n_upd), got_o0(n_upd),
+            got_o1(n_upd);
+        am::gpu::copy_async(got_r0.data(), r0b.data(), n_res * sizeof(float), s0);
+        am::gpu::copy_async(got_r1.data(), r1b.data(), n_res * sizeof(float), s1);
+        am::gpu::copy_async(got_u0.data(), u0b.data(), n_upd * sizeof(float), s0);
+        am::gpu::copy_async(got_u1.data(), u1b.data(), n_upd * sizeof(float), s1);
+        am::gpu::copy_async(got_o0.data(), out0.data(), n_upd * sizeof(float), s0);
+        am::gpu::copy_async(got_o1.data(), out1.data(), n_upd * sizeof(float), s1);
+        s0.sync();
+        s1.sync();
+        CHECK(got_r0 == ref_r0);
+        CHECK(got_r1 == ref_r1);
+        CHECK(got_u0 == ref_u0);
+        CHECK(got_u1 == ref_u1);
+        CHECK(got_o0 == ref_o0);
+        CHECK(got_o1 == ref_o1);
+    }
+}

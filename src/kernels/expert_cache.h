@@ -92,6 +92,11 @@ constexpr int kMaxExpertMatrices = 3;
 // Copies each expert on the fetch list into its slot, all n_matrices (<= kMaxExpertMatrices) matrices, with 16-byte
 // loads: src, dst and bytes must be 16-byte multiples (checked). The grid of n_blocks is fixed at launch, and the
 // blocks loop over however many fetches the classify call wrote.
+//
+// The fetch list is device-resident and decode steps are captured in CUDA graphs, so host-enqueued cudaMemcpyAsync
+// DMA copies (which need host-known per-expert indices) cannot replace this kernel without a host sync or graph
+// re-capture. Measured in isolation the kernel already matches cudaMemcpyAsync on the PCIe H2D link; it stays the
+// graph-capturable implementation.
 void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const ExpertFetchList& fetch, int n_blocks,
                         cudaStream_t stream);
 

@@ -83,6 +83,11 @@ struct CpuMoePool::Impl {
     int64_t max_ff = 0;
     std::vector<int> core_ids;
 
+    // Cumulative spin-pool service timing (atomic so stats may be read from the engine thread while a step runs).
+    std::atomic<uint64_t> timing_calls{0};
+    std::atomic<uint64_t> timing_routes{0};
+    std::atomic<uint64_t> timing_service_ns{0};
+
     // Bound mailboxes and per-layer done doorbells (protected by bind_mu when changing, read lock-free when active).
     std::mutex bind_mu;
     std::atomic<kernels::ExpertCpuMailbox*> mailbox{nullptr};
@@ -295,8 +300,8 @@ struct CpuMoePool::Impl {
         }
     }
 
-    void compute_layer(int layer, const float* x, const int32_t* cpu_ids, const float* cpu_weights, int n_tokens,
-                       float* out) {
+    int compute_layer(int layer, const float* x, const int32_t* cpu_ids, const float* cpu_weights, int n_tokens,
+                      float* out) {
         ensure_scratch_tokens(n_tokens);
         const ExpertStore::LayerBanks& b = store->host_banks(layer);
         const int top_k = b.top_k;
@@ -315,7 +320,7 @@ struct CpuMoePool::Impl {
         }
         if (active_routes == 0) {
             std::memset(out, 0, size_t(n_tokens) * size_t(H) * sizeof(float));
-            return;
+            return 0;
         }
 
         groups.clear();
@@ -352,6 +357,7 @@ struct CpuMoePool::Impl {
 
         run_phase(layer, n_tokens, 1, out);
         run_phase(layer, n_tokens, 2, out);
+        return active_routes;
     }
 
     void coordinator_loop() {
@@ -371,7 +377,12 @@ struct CpuMoePool::Impl {
             const int layer = int(req & 0xFFFFu);
             const int nt = mb->n_tokens;
             hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
-            compute_layer(layer, mb->x_pinned, mb->cpu_ids, mb->cpu_weights, nt, mb->cpu_out);
+            const int64_t service_t0 = now_ns();
+            const int active_routes = compute_layer(layer, mb->x_pinned, mb->cpu_ids, mb->cpu_weights, nt, mb->cpu_out);
+            const int64_t service_ns = now_ns() - service_t0;
+            timing_calls.fetch_add(1, std::memory_order_relaxed);
+            timing_routes.fetch_add(uint64_t(active_routes), std::memory_order_relaxed);
+            timing_service_ns.fetch_add(uint64_t(service_ns), std::memory_order_relaxed);
             hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
             done_dbs[size_t(layer)]->cpu_ring(step_seq);
             return true;
@@ -388,8 +399,13 @@ struct CpuMoePool::Impl {
             if (sync_pending.load(std::memory_order_acquire)) {
                 if (sync_req.layer >= 0) {
                     hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
-                    compute_layer(sync_req.layer, sync_req.x, sync_req.cpu_ids, sync_req.cpu_weights, sync_req.n_tokens,
-                                  sync_req.out);
+                    const int64_t service_t0 = now_ns();
+                    const int active_routes = compute_layer(sync_req.layer, sync_req.x, sync_req.cpu_ids,
+                                                            sync_req.cpu_weights, sync_req.n_tokens, sync_req.out);
+                    const int64_t service_ns = now_ns() - service_t0;
+                    timing_calls.fetch_add(1, std::memory_order_relaxed);
+                    timing_routes.fetch_add(uint64_t(active_routes), std::memory_order_relaxed);
+                    timing_service_ns.fetch_add(uint64_t(service_ns), std::memory_order_relaxed);
                 } else if (sync_req.layer == -1) {
                     last_req = 0; // reset on decode mailbox rebind
                 } else if (sync_req.layer == -2) {
@@ -654,6 +670,20 @@ void CpuMoePool::run_layer_sync(int layer, const float* x, const int32_t* cpu_id
     impl_->sync_pending.store(true, std::memory_order_release);
     impl_->wake_all();
     impl_->sync_done_gen.wait(before, std::memory_order_acquire);
+}
+
+CpuMoeTiming CpuMoePool::timing() const {
+    CpuMoeTiming t;
+    t.calls = impl_->timing_calls.load(std::memory_order_relaxed);
+    t.routes = impl_->timing_routes.load(std::memory_order_relaxed);
+    t.service_ns = impl_->timing_service_ns.load(std::memory_order_relaxed);
+    return t;
+}
+
+void CpuMoePool::reset_timing() {
+    impl_->timing_calls.store(0, std::memory_order_relaxed);
+    impl_->timing_routes.store(0, std::memory_order_relaxed);
+    impl_->timing_service_ns.store(0, std::memory_order_relaxed);
 }
 
 } // namespace am

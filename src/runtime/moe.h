@@ -96,6 +96,10 @@ struct MoeCacheStats {
     };
     std::vector<Pool> pools;
     std::vector<Layer> layers; // indexed by model layer
+    // Cumulative spin-pool service timing of the attached CPU pool (zeros without one).
+    uint64_t cpu_calls = 0;
+    uint64_t cpu_routes = 0;
+    uint64_t cpu_service_ns = 0;
 };
 
 // Computes one MoE layer's routed experts, wherever they live:

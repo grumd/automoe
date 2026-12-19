@@ -57,6 +57,36 @@ Status reduce_full_wide_write(const ModelRuntime& rt, int tp_rank, int tp_size, 
     return {};
 }
 
+// Same reduction as reduce_full_wide_write, fused with the following wide-residual read norm into `out`.
+Status reduce_full_wide_write_read_norm(const ModelRuntime& rt, int tp_rank, int tp_size, float* update,
+                                        const float* extra_update, float* residual, const float* write_scale,
+                                        const float* retention, const float* read_scale, const float* gamma,
+                                        float eps, float* out, int64_t n_embd, int64_t n_streams, int64_t n_tokens,
+                                        cudaStream_t stream) {
+    if (n_tokens <= 0)
+        return {};
+    if (tp_size <= 1) {
+        kernels::wide_residual_write_read_norm(residual, update, extra_update, write_scale, retention, read_scale,
+                                               gamma, eps, out, n_embd, n_streams, n_tokens, stream);
+        return {};
+    }
+    if (rt.tp == nullptr)
+        return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
+    const int64_t n_elems = n_tokens * n_embd;
+    if (n_elems <= TpComm::kLlSlotLines) {
+        const TpComm::LlSlot slot = rt.tp->ll_slot(tp_rank);
+        kernels::wide_residual_write_allreduce_ll_read_norm(residual, update, extra_update, write_scale, retention,
+                                                            read_scale, gamma, eps, out, n_embd, n_streams, n_tokens,
+                                                            slot.seq_dev, slot.my_lines, slot.peer_lines,
+                                                            slot.slot_lines, stream);
+        return {};
+    }
+    rt.tp->all_reduce_f32(tp_rank, update, n_elems, stream);
+    kernels::wide_residual_write_read_norm(residual, update, extra_update, write_scale, retention, read_scale, gamma,
+                                           eps, out, n_embd, n_streams, n_tokens, stream);
+    return {};
+}
+
 // Reduces the routed latent partials and applies the RMS norm; one-row decode folds both into the LL kernel.
 Status reduce_full_rms_norm(const ModelRuntime& rt, int tp_rank, int tp_size, float* x, const float* gamma,
                             int64_t n_rows, int64_t row_size, int64_t gamma_rows, float eps, cudaStream_t stream) {
@@ -372,14 +402,20 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
         AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, dumper));
     else
         AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, reset_tier_cache, stream));
-    AM_CHECK(reduce_full_wide_write(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual, lw.hc_attn_write.f32(),
-                                    hc_retention(il, true), E, c.n_stream, T, stream));
+    if (lc.ffn != NemochonkFfnKind::None) {
+        // The mixer write is immediately followed by the FFN read of the same residual: fuse both into one launch.
+        AM_CHECK(reduce_full_wide_write_read_norm(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
+                                                  lw.hc_attn_write.f32(), hc_retention(il, true),
+                                                  lw.hc_ffn_read.f32(), lw.ffn_norm.f32(), c.rms_eps, b.xn, E,
+                                                  c.n_stream, T, stream));
+    } else {
+        AM_CHECK(reduce_full_wide_write(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
+                                        lw.hc_attn_write.f32(), hc_retention(il, true), E, c.n_stream, T, stream));
+    }
     // Dump the reduced mixer output (the fused reduce updates blk_out in place on both the LL and staged paths).
     dump(lc.mixer == NemochonkMixerKind::Gdp ? "gdp_out" : "attn_output", b.blk_out, {E, T, 1, 1});
 
     if (lc.ffn != NemochonkFfnKind::None) {
-        kernels::wide_residual_read_norm(b.residual, lw.hc_ffn_read.f32(), lw.ffn_norm.f32(), c.rms_eps, b.xn, E,
-                                         c.n_stream, T, stream);
         if (lc.ffn == NemochonkFfnKind::Dense) {
             kernels::matmul(lw.dense_ffn.up.view(), b.xn, b.ffn_tmp, T, ws, stream);
             kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.dense_ffn, stream);
@@ -411,8 +447,10 @@ Status Nemochonk::Impl::run_layer_span_mixer(const StepBuffers& b, int il, int g
         AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, nullptr));
     else
         AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, reset_tier_cache, stream));
-    AM_CHECK(reduce_full_wide_write(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual, lw.hc_attn_write.f32(),
-                                    hc_retention(il, true), E, c.n_stream, T, stream));
+    // Span MoE layers always have a shared FFN phase next: fuse the mixer write with its FFN norm read into b.xn.
+    AM_CHECK(reduce_full_wide_write_read_norm(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
+                                              lw.hc_attn_write.f32(), hc_retention(il, true), lw.hc_ffn_read.f32(),
+                                              lw.ffn_norm.f32(), c.rms_eps, b.xn, E, c.n_stream, T, stream));
     return {};
 }
 
@@ -425,8 +463,7 @@ Status Nemochonk::Impl::run_layer_span_shared(const StepBuffers& b, int il, cons
     const kernels::Workspace ws{b.ws, b.ws_bytes};
     if (b.head_h == nullptr)
         return make_error("Nemochonk::forward: span prefill needs the span wide buffer");
-    kernels::wide_residual_read_norm(b.residual, lw.hc_ffn_read.f32(), lw.ffn_norm.f32(), c.rms_eps, b.xn, E,
-                                     c.n_stream, T, stream);
+    // b.xn already holds the normed residual produced by run_layer_span_mixer's fused write+read.
     kernels::matmul(lw.moe.shared_up.view(), b.xn, b.ffn_tmp, T, ws, stream);
     kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.expert_ffn, stream);
     float* shared_out = b.head_h + token_offset * E;

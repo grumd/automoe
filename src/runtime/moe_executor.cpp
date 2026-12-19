@@ -348,6 +348,12 @@ MoeCacheStats MoeExecutor::stats(cudaStream_t stream) const {
         s.pools.push_back({p.layout, p.n_slots, p.n_layers * p.n_expert});
     for (size_t l = 0; l < impl_->layers.size(); ++l)
         s.layers.push_back({impl_->layers[l].pool, counters[l * 3], counters[l * 3 + 1], counters[l * 3 + 2]});
+    if (impl_->cpu_pool != nullptr) {
+        const CpuMoeTiming t = impl_->cpu_pool->timing();
+        s.cpu_calls = t.calls;
+        s.cpu_routes = t.routes;
+        s.cpu_service_ns = t.service_ns;
+    }
     return s;
 }
 
