@@ -250,11 +250,11 @@ struct GateShape {
     int64_t n_in, n_out;
 };
 constexpr GateShape kGateShapes[] = {
-    {QuantType::Q8_0, 256, 8192},    {QuantType::Q8_0, 8192, 260},  {QuantType::Q8_0, 2048, 6144},
-    {QuantType::Q8_0, 2048, 2048},   {QuantType::Q8_0, 2048, 32},   {QuantType::Q8_0, 2048, 4096},
-    {QuantType::Q8_0, 2048, 256},    {QuantType::Q8_0, 256, 2048},  {QuantType::Q6_K, 2048, 124160},
-    {QuantType::Q5_K, 8192, 260},    {QuantType::Q5_K, 256, 8192},  {QuantType::Q5_K, 2048, 4096},
-    {QuantType::Q5_K, 4096, 2048},   {QuantType::Q4_K, 2048, 512},
+    {QuantType::Q8_0, 256, 8192},  {QuantType::Q8_0, 8192, 260}, {QuantType::Q8_0, 2048, 6144},
+    {QuantType::Q8_0, 2048, 2048}, {QuantType::Q8_0, 2048, 32},  {QuantType::Q8_0, 2048, 4096},
+    {QuantType::Q8_0, 2048, 256},  {QuantType::Q8_0, 256, 2048}, {QuantType::Q6_K, 2048, 124160},
+    {QuantType::Q5_K, 8192, 260},  {QuantType::Q5_K, 256, 8192}, {QuantType::Q5_K, 2048, 4096},
+    {QuantType::Q5_K, 4096, 2048}, {QuantType::Q4_K, 2048, 512},
 };
 
 TEST_CASE("matmul matches ggml on the dense decode shapes") {
@@ -475,8 +475,8 @@ struct TailCase {
     Shape shape;
 };
 constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}}, {QuantType::Q8_0, {2112, 2816}},
-                                   {QuantType::Q4_0, {704, 1024}},  {QuantType::Q4_K, {2816, 2112}},
-                                   {QuantType::Q5_1, {704, 2816}},  {QuantType::Q5_1, {2816, 704}}};
+                                   {QuantType::Q4_0, {704, 1024}}, {QuantType::Q4_K, {2816, 2112}},
+                                   {QuantType::Q5_1, {704, 2816}}, {QuantType::Q5_1, {2816, 704}}};
 constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}},
                                    {QuantType::Q4_K, {2816, 512}},
                                    {QuantType::Q5_1, {704, 2816}},
@@ -840,6 +840,52 @@ TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
                 dev.stream.sync();
                 CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
             }
+        }
+    }
+}
+
+// Large-token and model-shaped MXFP4 tiles: multiple 128-row token tiles per matrix and output tiles across the
+// full row range, which the smaller cases above do not all reach. Compared against ggml's CUDA mul_mat/mul_mat_id.
+TEST_CASE("MXFP4 matmul and matmul_ids match ggml on large model shapes") {
+    Device& dev = device();
+    uint64_t seed = 12000;
+    std::mt19937 rng(23);
+    for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}}) {
+        const std::vector<uint8_t> q = oracle::random_quantized(GGML_TYPE_MXFP4, n_out, n_in, seed++);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), dev.stream);
+        const kernels::WeightView view{wd.data(), QuantType::MXFP4, n_in, n_out, q.size() / size_t(n_out)};
+        for (const int64_t n_tokens : {int64_t(200), int64_t(512)}) {
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+            const oracle::Input in[] = {{GGML_TYPE_MXFP4, {n_in, n_out, 1, 1}, q.data()},
+                                        {GGML_TYPE_F32, {n_in, n_tokens, 1, 1}, x.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); });
+            const Err e = compare(test::run_matmul(view, x, n_tokens, dev.stream), want);
+            INFO("dense ", n_in, "->", n_out, " tokens ", n_tokens, " rel ", e.rel_rms);
+            CHECK(e.rel_rms <= 1.5e-2);
+        }
+    }
+    constexpr int64_t kMat = 8;
+    constexpr int kRoutes = 4;
+    for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}, {768, 128}}) {
+        const std::vector<uint8_t> q = oracle::random_quantized(GGML_TYPE_MXFP4, kMat * n_out, n_in, seed++);
+        const size_t matrix_bytes = q.size() / size_t(kMat);
+        gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
+        kernels::BankView view{vram.data(), QuantType::MXFP4, n_in, n_out, matrix_bytes / size_t(n_out), matrix_bytes,
+                               kMat};
+        for (const int64_t n_tokens : {int64_t(64), int64_t(300), int64_t(600)}) {
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+            const std::vector<int32_t> ids = test::random_ids(n_tokens, kMat, kRoutes, rng);
+            const oracle::Input in[] = {{GGML_TYPE_MXFP4, {n_in, n_out, kMat, 1}, q.data()},
+                                        {GGML_TYPE_F32, {n_in, 1, n_tokens, 1}, x.data()},
+                                        {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
+            const std::vector<float> want =
+                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); });
+            const Err e = compare(test::run_matmul_ids(view, x, ids, n_tokens, kRoutes, dev.stream), want);
+            INFO("routed ", n_in, "->", n_out, " tokens ", n_tokens, " rel ", e.rel_rms, " max ", e.max_abs);
+            CHECK(e.rel_rms <= 1.5e-2);
         }
     }
 }
