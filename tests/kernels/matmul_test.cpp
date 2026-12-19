@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cuda_fp16.h>
 #include <doctest.h>
+#include <memory>
 #include <tuple>
 #include <utility>
 
@@ -566,6 +567,194 @@ TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
         check(FloatMatrix(type, n_in, n_out, seed++, stream), n_tokens);
 }
 
+TEST_CASE("matmul_multi fuses same-input float projections and falls back cleanly") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 1024;
+    constexpr int64_t n_outs[] = {1, 4, 7, 13, 29, 48};
+    constexpr int kMatrices = 6;
+    uint64_t seed = 700;
+    const auto rel_rms_fp64 = [&](const std::vector<float>& got, const std::vector<float>& w,
+                                  const std::vector<float>& x, int64_t n_out, int64_t n_tokens) {
+        double num = 0.0, den = 0.0;
+        for (int64_t t = 0; t < n_tokens; ++t)
+            for (int64_t o = 0; o < n_out; ++o) {
+                double ref = 0.0;
+                for (int64_t i = 0; i < n_in; ++i)
+                    ref += double(w[size_t(o * n_in + i)]) * double(x[size_t(t * n_in + i)]);
+                const double d = double(got[size_t(t * n_out + o)]) - ref;
+                num += d * d;
+                den += ref * ref;
+            }
+        return std::sqrt(num / std::max(den, 1e-30));
+    };
+
+    for (const QuantType type : {QuantType::F32, QuantType::BF16, QuantType::F16}) {
+        std::vector<std::unique_ptr<FloatMatrix>> mats;
+        std::vector<kernels::WeightView> views(kMatrices);
+        for (int m = 0; m < kMatrices; ++m) {
+            mats.push_back(std::make_unique<FloatMatrix>(type, n_in, n_outs[m], seed++, stream));
+            views[size_t(m)] = mats.back()->view;
+        }
+        for (const int64_t n_tokens : {1, 2, 3, 4, 5, 8}) {
+            const double bound = type == QuantType::F32 ? 5e-6 : (n_tokens == 1 ? 5e-6 : 5e-3);
+            INFO(quant_info(type)->name, ", tokens ", n_tokens);
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+            size_t total = 0;
+            for (int m = 0; m < kMatrices; ++m)
+                total += size_t(n_tokens * n_outs[m]);
+            std::vector<size_t> off(kMatrices);
+            size_t at = 0;
+            for (int m = 0; m < kMatrices; ++m) {
+                off[size_t(m)] = at;
+                at += size_t(n_tokens * n_outs[m]);
+            }
+            const size_t ws_bytes = kernels::matmul_multi_workspace_bytes(views.data(), kMatrices, n_tokens);
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), total, 0, ws_bytes);
+            gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+            float* y = as<float>(b.y.data());
+            float* ys[kMatrices];
+            for (int m = 0; m < kMatrices; ++m)
+                ys[m] = y + off[size_t(m)];
+            kernels::matmul_multi(views.data(), ys, kMatrices, as<float>(b.x.data()), n_tokens,
+                                  {b.ws.data(), b.ws.bytes()}, stream.get());
+            std::vector<float> got(total);
+            gpu::copy_async(got.data(), y, total * sizeof(float), stream);
+            stream.sync();
+            for (int m = 0; m < kMatrices; ++m) {
+                const std::vector<float> one(got.begin() + std::ptrdiff_t(off[size_t(m)]),
+                                             got.begin() + std::ptrdiff_t(off[size_t(m)] + size_t(n_tokens * n_outs[m])));
+                INFO("matrix ", m, " n_out ", n_outs[m]);
+                CHECK(rel_rms_fp64(one, mats[size_t(m)]->values, x, n_outs[m], n_tokens) <= bound);
+            }
+        }
+    }
+
+    // Mixed types sharing x: the same-type eligible matrices fuse, others run through their own matmul.
+    {
+        std::vector<std::unique_ptr<FloatMatrix>> mats;
+        std::vector<kernels::WeightView> views(5);
+        const QuantType types[5] = {QuantType::BF16, QuantType::BF16, QuantType::BF16, QuantType::BF16,
+                                    QuantType::F32};
+        for (int m = 0; m < 5; ++m) {
+            mats.push_back(std::make_unique<FloatMatrix>(types[m], n_in, n_outs[m], seed++, stream));
+            views[size_t(m)] = mats.back()->view;
+        }
+        const int64_t n_tokens = 1;
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+        size_t total = 0;
+        std::vector<size_t> off(5);
+        for (int m = 0; m < 5; ++m) {
+            off[size_t(m)] = total;
+            total += size_t(n_tokens * n_outs[m]);
+        }
+        test::MatmulBuffers b =
+            test::matmul_buffers(x.size(), total, 0, kernels::matmul_multi_workspace_bytes(views.data(), 5, n_tokens));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        float* y = as<float>(b.y.data());
+        float* ys[5];
+        for (int m = 0; m < 5; ++m)
+            ys[m] = y + off[size_t(m)];
+        kernels::matmul_multi(views.data(), ys, 5, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                              stream.get());
+        std::vector<float> got(total);
+        gpu::copy_async(got.data(), y, total * sizeof(float), stream);
+        stream.sync();
+        for (int m = 0; m < 5; ++m) {
+            const std::vector<float> one(got.begin() + std::ptrdiff_t(off[size_t(m)]),
+                                         got.begin() + std::ptrdiff_t(off[size_t(m)] + size_t(n_outs[m])));
+            CHECK(rel_rms_fp64(one, mats[size_t(m)]->values, x, n_outs[m], n_tokens) <= 5e-6);
+        }
+    }
+
+    // Prefill: a same-type BF16/F16 group shares one rounded copy of x for its GEMMs and must match the individual
+    // matmul calls bit-for-bit; F32 falls back to the individual SIMT GEMM calls unchanged.
+    for (const QuantType type : {QuantType::F32, QuantType::BF16, QuantType::F16}) {
+        constexpr int64_t n_tokens = 64;
+        FloatMatrix w0(type, n_in, 33, seed++, stream);
+        FloatMatrix w1(type, n_in, 48, seed++, stream);
+        const kernels::WeightView views[2] = {w0.view, w1.view};
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+        const size_t y0 = size_t(n_tokens * 33), y1 = size_t(n_tokens * 48);
+        test::MatmulBuffers b =
+            test::matmul_buffers(x.size(), y0 + y1, 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        float* ys[2] = {as<float>(b.y.data()), as<float>(b.y.data()) + y0};
+        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()}, stream.get());
+        std::vector<float> got(y0 + y1);
+        gpu::copy_async(got.data(), b.y.data(), got.size() * sizeof(float), stream);
+        stream.sync();
+        const std::vector<float> want0 = test::run_matmul(views[0], x, n_tokens, stream);
+        const std::vector<float> want1 = test::run_matmul(views[1], x, n_tokens, stream);
+        CHECK(std::equal(want0.begin(), want0.end(), got.begin()));
+        CHECK(std::equal(want1.begin(), want1.end(), got.begin() + std::ptrdiff_t(y0)));
+    }
+
+    // Quantized weights fall back to the individual matmul calls, bit-identically.
+    {
+        constexpr int64_t n_out = 32;
+        const std::vector<uint8_t> q = random_q8_0(2 * n_out, n_in, 77);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+        const uint64_t row_bytes = q.size() / size_t(2 * n_out);
+        const kernels::WeightView views[2] = {
+            {wd.data(), QuantType::Q8_0, n_in, n_out, row_bytes},
+            {static_cast<const uint8_t*>(wd.data()) + row_bytes * uint64_t(n_out), QuantType::Q8_0, n_in, n_out,
+             row_bytes},
+        };
+        for (const int64_t n_tokens : {int64_t(1), int64_t(4)}) {
+            const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+            test::MatmulBuffers b = test::matmul_buffers(
+                x.size(), size_t(2 * n_tokens * n_out), 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
+            gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+            float* y = as<float>(b.y.data());
+            float* ys[2] = {y, y + size_t(n_tokens * n_out)};
+            kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                                  stream.get());
+            std::vector<float> got(size_t(2 * n_tokens * n_out));
+            gpu::copy_async(got.data(), y, got.size() * sizeof(float), stream);
+            stream.sync();
+            for (int m = 0; m < 2; ++m) {
+                const std::vector<float> want = test::run_matmul(views[m], x, n_tokens, stream);
+                const std::vector<float> one(got.begin() + std::ptrdiff_t(size_t(m * n_tokens * n_out)),
+                                             got.begin() + std::ptrdiff_t(size_t((m + 1) * n_tokens * n_out)));
+                CHECK(one == want);
+            }
+        }
+    }
+
+    // The fused launch has fixed geometry, so it captures and replays in a graph.
+    {
+        constexpr int64_t n_tokens = 2;
+        FloatMatrix w0(QuantType::BF16, n_in, 29, seed++, stream);
+        FloatMatrix w1(QuantType::BF16, n_in, 48, seed++, stream);
+        const kernels::WeightView views[2] = {w0.view, w1.view};
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+        const size_t total = size_t(n_tokens * (29 + 48));
+        test::MatmulBuffers b = test::matmul_buffers(
+            x.size(), total, 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        float* y = as<float>(b.y.data());
+        float* ys[2] = {y, y + size_t(n_tokens * 29)};
+        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                              stream.get());
+        std::vector<float> eager(total);
+        gpu::copy_async(eager.data(), y, total * sizeof(float), stream);
+        stream.sync();
+        gpu::memset_async(b.y.data(), 0, b.y.bytes(), stream);
+        gpu::Graph::begin_capture(stream);
+        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                              stream.get());
+        gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+        graph.launch(stream, 1);
+        std::vector<float> got(total);
+        gpu::copy_async(got.data(), y, total * sizeof(float), stream);
+        stream.sync();
+        CHECK(got == eager);
+    }
+}
+
 TEST_CASE("float matmul and get_rows give the same result when captured in a graph") {
     gpu::set_device(0);
     must(kernels::init());
@@ -577,11 +766,12 @@ TEST_CASE("float matmul and get_rows give the same result when captured in a gra
             INFO(quant_info(type)->name, ", tokens ", n_tokens);
             const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
             const std::vector<float> eager = test::run_matmul(w.view, x, n_tokens, stream);
-            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0, 0);
+            test::MatmulBuffers b = test::matmul_buffers(
+                x.size(), size_t(n_tokens * n_out), 0, kernels::matmul_workspace_bytes(type, n_in, n_tokens));
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             gpu::Graph::begin_capture(stream);
-            kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens, {b.ws.data(), 0},
-                            stream.get());
+            kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens,
+                            {b.ws.data(), b.ws.bytes()}, stream.get());
             gpu::Graph graph = must(gpu::Graph::end_capture(stream));
             graph.launch(stream, 1);
             std::vector<float> got(eager.size());

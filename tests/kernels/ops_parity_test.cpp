@@ -993,8 +993,14 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
                                      row_bytes(*quant_info(t_w_key->type), t_w_key->ne[0])};
     const kernels::WeightView wv_val{d_w_val.data(), t_w_val->type, t_w_val->ne[0], t_w_val->ne[1],
                                      row_bytes(*quant_info(t_w_val->type), t_w_val->ne[0])};
-    kernels::matmul(wv_key, as<float>(d_embd.data()), as<float>(d_key.data()), T, {}, stream.get());
-    kernels::matmul(wv_val, as<float>(d_embd.data()), as<float>(d_val.data()), T, {}, stream.get());
+    const size_t key_ws_bytes = kernels::matmul_workspace_bytes(wv_key.type, wv_key.n_in, T);
+    const size_t val_ws_bytes = kernels::matmul_workspace_bytes(wv_val.type, wv_val.n_in, T);
+    auto d_ws_key = must(gpu::DeviceBuffer::create(0, std::max<size_t>(key_ws_bytes, 1)));
+    auto d_ws_val = must(gpu::DeviceBuffer::create(0, std::max<size_t>(val_ws_bytes, 1)));
+    kernels::matmul(wv_key, as<float>(d_embd.data()), as<float>(d_key.data()), T,
+                    {d_ws_key.data(), d_ws_key.bytes()}, stream.get());
+    kernels::matmul(wv_val, as<float>(d_embd.data()), as<float>(d_val.data()), T,
+                    {d_ws_val.data(), d_ws_val.bytes()}, stream.get());
 
     kernels::rms_norm(as<float>(d_key.data()), as<float>(d_norm_key.data()), as<float>(d_key.data()), T * hc, n_embd,
                       hc, kRmsEps, stream.get());

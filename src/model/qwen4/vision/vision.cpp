@@ -76,7 +76,8 @@ int64_t max_pixels_of(const Config& c) {
     return int64_t(kMaxImageTokens) * side * side;
 }
 
-// The largest matmul workspace the tower's quantized weights need (zero when every weight is F16/BF16).
+// The largest matmul workspace needed by the tower's weights (quantized paths, or the rounded-x copy of BF16/F16
+// tensor-core GEMM).
 size_t mm_workspace(const Config& c, const Weights& w) {
     size_t bytes = 0;
     const int64_t n_patch = max_tokens_of(c);

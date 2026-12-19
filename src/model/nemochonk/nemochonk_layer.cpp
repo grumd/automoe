@@ -78,21 +78,30 @@ Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers
             dumper->write_f32(std::format("{}-{}", name, il), ptr, ne, stream);
     };
 
-    // Pack [Q | K(householder-major) | V(householder-major)] per token through one projection scratch buffer.
-    kernels::matmul(gw.q.view(), b.xn, b.gdp_tmp, T, ws, stream);
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv, size_t(conv_dim) * sizeof(float), b.gdp_tmp, size_t(q_width) * sizeof(float),
+    // Project q, k, v, gate, alpha and beta from xn in one fused decode launch (individual matmuls otherwise).
+    // q, k and v land in three contiguous slices of the conv scratch, then pack through one gdp_qkv copy each;
+    // gate stays in gdp_tmp until the gated recurrence reads it.
+    float* const gdp_qkv_ys[6] = {
+        b.gdp_conv,
+        b.gdp_conv + T * q_width,
+        b.gdp_conv + T * (q_width + k_width),
+        b.gdp_tmp,
+        b.gdp_alpha,
+        b.gdp_beta_logit,
+    };
+    const kernels::WeightView gdp_proj[6] = {
+        gw.q.view(), gw.k.view(), gw.v.view(), gw.gate.view(), gw.alpha.view(), gw.beta.view(),
+    };
+    kernels::matmul_multi(gdp_proj, gdp_qkv_ys, 6, b.xn, T, ws, stream);
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv, size_t(conv_dim) * sizeof(float), b.gdp_conv, size_t(q_width) * sizeof(float),
                                 size_t(q_width) * sizeof(float), size_t(T), stream));
-    kernels::matmul(gw.k.view(), b.xn, b.gdp_tmp, T, ws, stream);
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width, size_t(conv_dim) * sizeof(float), b.gdp_tmp,
-                                size_t(k_width) * sizeof(float), size_t(k_width) * sizeof(float), size_t(T), stream));
-    kernels::matmul(gw.v.view(), b.xn, b.gdp_tmp, T, ws, stream);
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width + k_width, size_t(conv_dim) * sizeof(float), b.gdp_tmp,
-                                size_t(v_width) * sizeof(float), size_t(v_width) * sizeof(float), size_t(T), stream));
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width, size_t(conv_dim) * sizeof(float),
+                                b.gdp_conv + T * q_width, size_t(k_width) * sizeof(float),
+                                size_t(k_width) * sizeof(float), size_t(T), stream));
+    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width + k_width, size_t(conv_dim) * sizeof(float),
+                                b.gdp_conv + T * (q_width + k_width), size_t(v_width) * sizeof(float),
+                                size_t(v_width) * sizeof(float), size_t(T), stream));
     dump("gdp_qkv", b.gdp_qkv, {conv_dim, T, 1, 1});
-    // The projection scratch is free after packing; the gate projection reuses it.
-    kernels::matmul(gw.gate.view(), b.xn, b.gdp_tmp, T, ws, stream);
-    kernels::matmul(gw.alpha.view(), b.xn, b.gdp_alpha, T, ws, stream);
-    kernels::matmul(gw.beta.view(), b.xn, b.gdp_beta_logit, T, ws, stream);
     kernels::gdp_gates(b.gdp_alpha, b.gdp_beta_logit, gw.a.f32(), gw.dt_bias.f32(), b.gdp_g, b.gdp_beta, T,
                        c.ssm_n_v_head, c.gdp_householder, c.gdp_decay_clamp, c.gdp_decay_min, stream);
 
@@ -157,14 +166,15 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
     const int32_t* seq_ids_arg = meta.n_seqs > 1 ? meta.d_seq_ids : nullptr;
     const int64_t n_sel_max = c.index_top_k;
 
-    kernels::matmul(qw.q.view(), b.xn, b.mqa_q, T, ws, stream);
-    kernels::matmul(qw.k.view(), b.xn, b.mqa_k, T, ws, stream);
-    kernels::matmul(qw.v.view(), b.xn, b.mqa_v, T, ws, stream);
+    // The four xn projections fuse into one decode matvec; the LayerNorm'ed index query follows separately.
+    const kernels::WeightView mqa_proj[5] = {
+        qw.q.view(), qw.k.view(), qw.v.view(), qw.index_k.view(), qw.index_proj.view(),
+    };
+    float* const mqa_dst[5] = {b.mqa_q, b.mqa_k, b.mqa_v, b.idx_k_raw, b.idx_weights};
+    kernels::matmul_multi(mqa_proj, mqa_dst, 5, b.xn, T, ws, stream);
     kernels::layer_norm(b.xn, qw.index_q_norm.f32(), qw.index_q_norm_bias.f32(), b.idx_q_in, T, c.n_embd,
                         c.index_norm_eps, stream);
     kernels::matmul(qw.index_q.view(), b.idx_q_in, b.idx_q, T, ws, stream);
-    kernels::matmul(qw.index_k.view(), b.xn, b.idx_k_raw, T, ws, stream);
-    kernels::matmul(qw.index_proj.view(), b.xn, b.idx_weights, T, ws, stream);
 
     const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
     const bool tier_stage_prefill =

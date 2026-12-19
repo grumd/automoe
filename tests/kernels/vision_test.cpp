@@ -525,12 +525,15 @@ TEST_CASE("F16 float matmul takes every dispatch path and the 4304-wide K tail")
         const kernels::WeightView view{d_w.data(), QuantType::F16, s.n_in, s.n_out, size_t(s.n_in) * 2};
         const std::vector<float> x = random_floats(size_t(64 * s.n_in), 32);
         auto d_x = upload(x, stream);
+        auto d_ws = must(gpu::DeviceBuffer::create(
+            0, std::max<size_t>(1, kernels::matmul_workspace_bytes(QuantType::F16, s.n_in, 64))));
+        const kernels::Workspace ws{d_ws.data(), d_ws.bytes()};
 
         // Token 0 through every path: mmvf (1..8), mmf or mmvf (9..16), mmvf/gemm (17..32) and the GEMM (64).
         std::vector<float> first;
         for (const int64_t n_tokens : {int64_t(1), int64_t(7), int64_t(16), int64_t(17), int64_t(32), int64_t(64)}) {
             auto d_y = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * s.n_out) * sizeof(float)));
-            kernels::matmul(view, as<float>(d_x.data()), as<float>(d_y.data()), n_tokens, {}, stream.get());
+            kernels::matmul(view, as<float>(d_x.data()), as<float>(d_y.data()), n_tokens, ws, stream.get());
             const std::vector<float> y = download<float>(d_y, size_t(n_tokens * s.n_out), stream);
             if (first.empty())
                 first.assign(y.begin(), y.begin() + std::ptrdiff_t(s.n_out));

@@ -318,7 +318,7 @@ void check_float_call(const WeightView& w, const float* x, const Workspace& ws) 
         fatal("matmul: the workspace must be 256-byte aligned");
 }
 
-void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, cudaStream_t stream) {
+void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, Workspace ws, cudaStream_t stream) {
     const int64_t stride_row = int64_t(w.row_bytes / (w.type == QuantType::F32 ? 4 : 2));
     const FloatPath path = float_path(w, n_tokens);
     switch (path) {
@@ -341,7 +341,8 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         mul_mat_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::gemm:
-        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row, float_tensor_cores(w.type, device_cc())},
+        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
+              float_tensor_cores(w.type, device_cc()), ws.data, ws.bytes},
              stream);
         return;
     }
@@ -409,7 +410,11 @@ uint64_t matmul_tail_bytes(QuantType type, int64_t n_in) {
 
 // Every path that a call with up to n_tokens tokens may take, each at its largest token count.
 size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
-    if (is_float(type) || type == QuantType::MXFP4)
+    if (is_float(type)) {
+        // The float GEMM rounds x to the weight type once per call on the tensor-core path.
+        return gemm_workspace_bytes(type, n_in, n_tokens);
+    }
+    if (type == QuantType::MXFP4)
         return 0;
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
@@ -475,7 +480,7 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     if (is_float(w.type)) {
         check_float_call(w, x, ws);
         if (n_tokens > 0)
-            float_matmul(w, x, y, n_tokens, stream);
+            float_matmul(w, x, y, n_tokens, ws, stream);
         return;
     }
     const QuantInfo& q = checked_info(w.type, w.n_in, "matmul");
@@ -624,6 +629,134 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
     if (!mmvq_pair_fits(a, b))
         fatal("matmul_pair: the two calls do not fit the paired kernel");
     mul_mat_vec_q_pair(a, b, stream);
+}
+
+namespace {
+
+// Whether a float matrix takes the small-batch matvec path for n_tokens, as float_matmul would dispatch it.
+bool float_mmvf_eligible(const WeightView& w, int64_t n_tokens) {
+    return n_tokens <= MMVF_ONE_ROW_MAX_BATCH_SIZE && is_float(w.type) &&
+           float_path(w, n_tokens) == FloatPath::mmvf;
+}
+
+// Whether a float matrix takes the tensor-core GEMM (the path that rounds x into workspace), as float_matmul would
+// dispatch it.
+bool float_gemm_eligible(const WeightView& w, int64_t n_tokens) {
+    return is_float(w.type) && float_tensor_cores(w.type, device_cc()) && float_path(w, n_tokens) == FloatPath::gemm;
+}
+
+// One fused launch over `idx` (same type and n_in, all on the mmvf path).
+void float_matmul_multi(const WeightView* w, float* const* dst, const int* idx, int count, const float* x,
+                        int64_t n_tokens, cudaStream_t stream) {
+    const void* xp[MMVF_MAX_MATRICES] = {};
+    int64_t nrows[MMVF_MAX_MATRICES] = {};
+    int64_t stride[MMVF_MAX_MATRICES] = {};
+    float* out[MMVF_MAX_MATRICES] = {};
+    for (int m = 0; m < count; ++m) {
+        const WeightView& wm = w[idx[m]];
+        const uint64_t elem = wm.type == QuantType::F32 ? 4 : 2;
+        xp[m] = wm.data;
+        nrows[m] = wm.n_out;
+        stride[m] = int64_t(wm.row_bytes / elem);
+        out[m] = dst[idx[m]];
+    }
+    MmvfMultiArgs a{};
+    a.type = w[idx[0]].type;
+    a.x = xp;
+    a.nrows_x = nrows;
+    a.stride_row_x = stride;
+    a.dst = out;
+    a.y = x;
+    a.ncols_x = w[idx[0]].n_in;
+    a.n_matrices = count;
+    a.ncols_dst = int(n_tokens);
+    a.stride_col_y = w[idx[0]].n_in;
+    mul_mat_vec_f_multi(a, stream);
+}
+
+} // namespace
+
+size_t matmul_multi_workspace_bytes(const WeightView* w, int n_matrices, int64_t n_tokens) {
+    if (n_matrices <= 0 || n_tokens <= 0)
+        return 0;
+    size_t bytes = 0;
+    for (int m = 0; m < n_matrices; ++m)
+        bytes = std::max(bytes, matmul_workspace_bytes(w[m].type, w[m].n_in, n_tokens));
+    return bytes;
+}
+
+void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const float* x, int64_t n_tokens,
+                  Workspace ws, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_matrices <= 0)
+        return;
+    if (n_matrices > kMatmulMultiMax)
+        fatal("matmul_multi: {} matrices (at most {})", n_matrices, kMatmulMultiMax);
+    for (int m = 1; m < n_matrices; ++m)
+        if (w[m].n_in != w[0].n_in)
+            fatal("matmul_multi: matrix {} has n_in {}, matrix 0 has {}", m, w[m].n_in, w[0].n_in);
+    bool done[kMatmulMultiMax] = {};
+    for (int i = 0; i < n_matrices; ++i) {
+        if (done[i])
+            continue;
+        if (float_mmvf_eligible(w[i], n_tokens)) {
+            int idx[kMatmulMultiMax];
+            int count = 0;
+            for (int j = i; j < n_matrices; ++j)
+                if (!done[j] && w[j].type == w[i].type && w[j].n_in == w[i].n_in &&
+                    float_mmvf_eligible(w[j], n_tokens)) {
+                    idx[count++] = j;
+                }
+            if (count >= 2) {
+                for (int k = 0; k < count; ++k) {
+                    check_float_call(w[idx[k]], x, ws);
+                    done[idx[k]] = true;
+                }
+                float_matmul_multi(w, y, idx, count, x, n_tokens, stream);
+                continue;
+            }
+        }
+        if (float_gemm_eligible(w[i], n_tokens)) {
+            int idx[kMatmulMultiMax];
+            int count = 0;
+            for (int j = i; j < n_matrices; ++j)
+                if (!done[j] && w[j].type == w[i].type && w[j].n_in == w[i].n_in &&
+                    float_gemm_eligible(w[j], n_tokens)) {
+                    idx[count++] = j;
+                }
+            if (count >= 2) {
+                const size_t need = gemm_workspace_bytes(w[i].type, w[i].n_in, n_tokens);
+                if (ws.data == nullptr || ws.bytes < need)
+                    fatal("matmul_multi: rounding x for {} rows x {} columns needs {} workspace bytes, got {}",
+                          n_tokens, w[i].n_in, need, ws.bytes);
+                for (int k = 0; k < count; ++k) {
+                    check_float_call(w[idx[k]], x, ws);
+                    done[idx[k]] = true;
+                }
+                gemm_round_x(w[i].type, x, w[i].n_in, n_tokens, ws.data, stream);
+                const uint64_t elem = w[i].type == QuantType::F32 ? 4 : 2;
+                for (int k = 0; k < count; ++k) {
+                    const WeightView& wm = w[idx[k]];
+                    GemmArgs ga{};
+                    ga.type = wm.type;
+                    ga.w = wm.data;
+                    ga.x = x;
+                    ga.y = y[idx[k]];
+                    ga.n_in = wm.n_in;
+                    ga.n_out = wm.n_out;
+                    ga.n_tokens = n_tokens;
+                    ga.stride_row_w = int64_t(wm.row_bytes / elem);
+                    ga.tensor_cores = true;
+                    ga.ws = ws.data;
+                    ga.ws_bytes = ws.bytes;
+                    ga.x_rounded = ws.data;
+                    gemm(ga, stream);
+                }
+                continue;
+            }
+        }
+        done[i] = true;
+        matmul(w[i], x, y[i], n_tokens, ws, stream);
+    }
 }
 
 size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,

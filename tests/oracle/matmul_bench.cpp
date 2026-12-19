@@ -179,11 +179,12 @@ TEST_CASE("float matmul speed vs ggml") {
                                         {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
             const double g = oracle::time_op(
                 in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
-            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * s.n_out), 0, 0);
+            test::MatmulBuffers b = test::matmul_buffers(
+                x.size(), size_t(n_tokens * s.n_out), 0, kernels::matmul_workspace_bytes(s.type, s.n_in, n_tokens));
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             const double o = time_ours(stream, [&] {
-                kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens, {b.ws.data(), 0},
-                                stream.get());
+                kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens,
+                                {b.ws.data(), b.ws.bytes()}, stream.get());
             });
             report("matmul", s.type, s.n_in, s.n_out, n_tokens, g, o);
         }
@@ -204,7 +205,8 @@ TEST_CASE("float matmul crossover") {
         const FloatWeights w(s, stream);
         for (int64_t n_tokens = 1; n_tokens <= MMVF_MAX_BATCH_SIZE + 8; ++n_tokens) {
             const std::vector<float> x = test::random_floats(size_t(n_tokens * s.n_in), 2);
-            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * s.n_out), 0, 0);
+            const size_t gemm_ws = kernels::gemm_workspace_bytes(s.type, s.n_in, n_tokens);
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * s.n_out), 0, gemm_ws);
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             const float* xd = as<float>(b.x.data());
             float* yd = as<float>(b.y.data());
@@ -234,7 +236,7 @@ TEST_CASE("float matmul crossover") {
                 });
             const double gm = us([&] {
                 kernels::gemm({s.type, w.view.data, xd, yd, s.n_in, s.n_out, n_tokens, s.n_in,
-                               s.type == QuantType::BF16 && ampere},
+                               s.type == QuantType::BF16 && ampere, b.ws.data(), b.ws.bytes()},
                               stream.get());
             });
             std::printf("%-5s %5lld->%-5lld %5lld %10.1f %10.1f %10.1f\n", quant_info(s.type)->name.data(),

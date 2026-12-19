@@ -10,8 +10,6 @@ size_t compute_max_matmul_ws(const Qwen4Config& c, const Qwen4Weights& w, int64_
         if (dw.tensor == nullptr)
             return;
         const QuantType t = dw.tensor->type;
-        if (t == QuantType::F32 || t == QuantType::BF16 || t == QuantType::F16)
-            return;
         ws = std::max(ws, kernels::matmul_workspace_bytes(t, dw.view().n_in, n_tok));
     };
     consider(w.global.output, T);

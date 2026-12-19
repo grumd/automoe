@@ -13,6 +13,7 @@ namespace am::kernels {
 
 #define MMVF_ONE_ROW_MAX_BATCH_SIZE 8 // ggml's MMVF_MAX_BATCH_SIZE: up to here a block per row, ggml's kernel
 #define MMVF_MAX_BATCH_SIZE 32        // most tokens per launch
+#define MMVF_MAX_MATRICES 6           // most matrices sharing one input vector in one fused launch
 
 // dst[t, o] = sum_i x[o, i] * y[t, i] for t < ncols_dst, with F32, F16 or BF16 weights and fp32 activations. Any row
 // count; ncols_x must be even. Up to MMVF_ONE_ROW_MAX_BATCH_SIZE tokens this is ggml's kernel. Past that, each block
@@ -46,5 +47,24 @@ void mul_mat_vec_f(const MmvfArgs& args, cudaStream_t stream);
 
 // The blocks a call with these sizes launches.
 int64_t mul_mat_vec_f_blocks(int64_t nrows_x, int ncols_dst);
+
+// The same float matvec for up to MMVF_MAX_MATRICES matrices of one type sharing the activation columns y (ncols_dst
+// <= MMVF_ONE_ROW_MAX_BATCH_SIZE). The matrix rows are concatenated into one output-row space; each block computes
+// several rows from any of the matrices, loading each y fragment once for all of them. The grid is fixed by the
+// shapes (no values), so it captures in CUDA graphs.
+struct MmvfMultiArgs {
+    QuantType type; // F32, F16 or BF16, the same for every matrix
+    const void* const* x;        // [n_matrices] device pointers to weight matrices
+    const int64_t* nrows_x;      // [n_matrices] output rows (n_out)
+    const int64_t* stride_row_x; // [n_matrices] in elements
+    float* const* dst;           // [n_matrices] dst[t, o] at t * nrows_x[m] + o
+    const float* y;              // [ncols_dst, ncols_x], stride_col_y floats between tokens
+    int64_t ncols_x;             // n_in (even)
+    int n_matrices;              // 1..MMVF_MAX_MATRICES
+    int ncols_dst;               // tokens, 1..MMVF_ONE_ROW_MAX_BATCH_SIZE
+    int64_t stride_col_y;        // in floats, between tokens
+};
+
+void mul_mat_vec_f_multi(const MmvfMultiArgs& args, cudaStream_t stream);
 
 } // namespace am::kernels

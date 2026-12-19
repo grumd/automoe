@@ -13,6 +13,7 @@
 #include "matmul_test_util.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -782,6 +783,79 @@ TEST_CASE("float matmul matches ggml mul_mat") {
                 summary.add("ggml-fp64", c.type, e_ggml);
                 CHECK(e_ours.rel_rms <= kF32Fp64MaxRelRms);
                 CHECK(e_ours.rel_rms < e_ggml.rel_rms);
+            }
+        }
+    }
+    summary.print();
+}
+
+// The fused decode matvec over matrices sharing x, against ggml's mul_mat on each matrix.
+TEST_CASE("float matmul_multi matches ggml mul_mat") {
+    Device& dev = device();
+    Summary summary;
+    uint64_t seed = 2500;
+    struct MultiShape {
+        int64_t n_in, n_out0, n_out1;
+    };
+    constexpr MultiShape kShapes[] = {{2048, 128, 512}, {2048, 33, 64}, {512, 33, 257}};
+    const auto to_f16_bits = [](const std::vector<float>& v) {
+        std::vector<uint16_t> r(v.size());
+        for (size_t i = 0; i < v.size(); ++i)
+            r[i] = std::bit_cast<uint16_t>(__float2half_rn(v[i]));
+        return r;
+    };
+    for (const QuantType type : {QuantType::F32, QuantType::BF16, QuantType::F16}) {
+        for (const MultiShape ms : kShapes) {
+            const int64_t n_outs[2] = {ms.n_out0, ms.n_out1};
+            std::vector<std::vector<float>> wf;
+            std::vector<std::vector<uint16_t>> w16;
+            std::vector<const void*> host;
+            std::vector<gpu::DeviceBuffer> buffers;
+            std::vector<kernels::WeightView> views(2);
+            for (int m = 0; m < 2; ++m) {
+                wf.push_back(test::random_floats(size_t(ms.n_in * n_outs[m]), seed++));
+                const size_t row_bytes = size_t(ms.n_in) * (type == QuantType::F32 ? 4 : 2);
+                buffers.push_back(must(gpu::DeviceBuffer::create(0, row_bytes * size_t(n_outs[m]))));
+                const void* src = nullptr;
+                if (type == QuantType::F32) {
+                    src = wf.back().data();
+                } else {
+                    w16.push_back(type == QuantType::BF16 ? test::to_bf16(wf.back()) : to_f16_bits(wf.back()));
+                    src = w16.back().data();
+                }
+                host.push_back(src);
+                gpu::copy_async(buffers.back().data(), src, buffers.back().bytes(), dev.stream);
+                views[size_t(m)] = {buffers.back().data(), type, ms.n_in, n_outs[m], row_bytes};
+            }
+            for (const int64_t n_tokens : {int64_t(1), int64_t(2), int64_t(4), int64_t(8), int64_t(64)}) {
+                INFO(std::string(name_of(type)), " ", ms.n_in, "->", n_outs[0], "+", n_outs[1], " tokens ", n_tokens);
+                const std::vector<float> x = test::random_floats(size_t(n_tokens * ms.n_in), seed++);
+                const size_t y0 = size_t(n_tokens * n_outs[0]), y1 = size_t(n_tokens * n_outs[1]);
+                test::MatmulBuffers b = test::matmul_buffers(
+                    x.size(), y0 + y1, 0, kernels::matmul_multi_workspace_bytes(views.data(), 2, n_tokens));
+                gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), dev.stream);
+                float* ys[2] = {test::as<float>(b.y.data()), test::as<float>(b.y.data()) + y0};
+                kernels::matmul_multi(views.data(), ys, 2, test::as<float>(b.x.data()), n_tokens,
+                                      {b.ws.data(), b.ws.bytes()}, dev.stream.get());
+                std::vector<float> got(y0 + y1);
+                gpu::copy_async(got.data(), b.y.data(), got.size() * sizeof(float), dev.stream);
+                dev.stream.sync();
+                for (int m = 0; m < 2; ++m) {
+                    const oracle::Input in[] = {{ggml_of(type), {ms.n_in, n_outs[m], 1, 1}, host[size_t(m)]},
+                                                {GGML_TYPE_F32, {ms.n_in, n_tokens, 1, 1}, x.data()}};
+                    const std::vector<float> want =
+                        oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); });
+                    const std::vector<float> one(got.begin() + std::ptrdiff_t(m == 0 ? 0 : y0),
+                                                 got.begin() + std::ptrdiff_t(m == 0 ? y0 : y0 + y1));
+                    const Err e = compare(one, want);
+                    summary.add("matmul_multi", type, e);
+                    // F16 against ggml's mul_mat: ggml's small-batch F16 path can round x to f16 (~5e-4 here)
+                    // where this kernel keeps x in fp32.
+                    const double bound = type == QuantType::F32
+                                             ? (n_tokens <= 3 ? 1e-5 : kF32Tf32MaxRelRms)
+                                             : (n_tokens == 1 && type == QuantType::BF16 ? 1e-4 : kBf16XMaxRelRms);
+                    CHECK(e.rel_rms <= bound);
+                }
             }
         }
     }

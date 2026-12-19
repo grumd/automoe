@@ -1,8 +1,8 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // file ggml/src/ggml-cuda/mmvf.cu. MIT license, Copyright (c) 2023-2026 The ggml authors.
-// Trimmed to NVIDIA, F32, F16 and BF16 weights with fp32 activations; routed (ids) columns for expert banks are
-// automoe's own. Changes: no fusion, no PDL, no FP8 weights, no BF16 activations; the multi-row variant (rows > 1,
-// past ggml's 8 tokens) is automoe's own.
+// Trimmed to NVIDIA, F32, F16 and BF16 weights with fp32 activations; routed (ids) columns for expert banks and the
+// multi-row (rows > 1, past ggml's 8 tokens) and fused multi-matrix matvec variants are automoe's own. Changes: no
+// fusion of norms/projections, no PDL, no FP8 weights, no BF16 activations.
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -176,6 +176,197 @@ __launch_bounds__(block_size, 1) __global__
                                     const int64_t stride_col_dst, const int nrows, const int ncols_total) {
     mul_mat_vec_f_body<T, ncols_dst, block_size, rows>(x, y, dst, ncols2, stride_row, stride_col_y2, stride_col_dst,
                                                        nrows, ncols_total);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fused multi-matrix matvec for decode. The fused matrices share the activation columns and the same type; their
+// output rows are concatenated, and each block handles kFusedRows consecutive rows (from any of the matrices),
+// loading each y fragment once for all of them. The reduction matches the multi-row kernel above.
+
+constexpr int kFusedRows = 4;
+
+int64_t mmvf_block_size(int64_t ncols);
+
+struct MmvfFusedDesc {
+    const void* x[MMVF_MAX_MATRICES];
+    float* dst[MMVF_MAX_MATRICES];
+    int64_t nrows[MMVF_MAX_MATRICES];
+    int64_t stride_row[MMVF_MAX_MATRICES]; // in elements
+    int64_t cum[MMVF_MAX_MATRICES + 1];
+    const float* y;
+    int64_t ncols_x;
+    int64_t stride_col_y; // in floats
+    int n_matrices;
+    int ncols_dst;
+    int64_t total_rows;
+};
+
+template <typename T, int ncols_dst, int block_size>
+__launch_bounds__(block_size, 1) __global__
+    void mul_mat_vec_f_fused_kernel(const MmvfFusedDesc d) {
+    constexpr int ROWS = kFusedRows;
+    constexpr int warp_size = WARP_SIZE;
+    const int tid = int(threadIdx.x);
+    const int ncols2 = int(d.ncols_x / 2);
+    const int64_t base = int64_t(blockIdx.x) * ROWS;
+
+    const T* xrow[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int64_t row_gid = base + r;
+        // Past the end, read the last row's data but do not write it.
+        const int64_t gid = row_gid < d.total_rows ? row_gid : d.total_rows - 1;
+        int m = 0;
+#pragma unroll
+        for (int k = 1; k < MMVF_MAX_MATRICES; ++k)
+            if (k < d.n_matrices && gid >= d.cum[k])
+                m = k;
+        const int64_t row = gid - d.cum[m];
+        xrow[r] = static_cast<const T*>(d.x[m]) + row * d.stride_row[m];
+    }
+
+    const float2* y2[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j)
+        y2[j] = reinterpret_cast<const float2*>(d.y + int64_t(j) * d.stride_col_y);
+
+    float sumf[ROWS][ncols_dst] = {};
+    for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        float2 tmpx[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            if constexpr (std::is_same_v<T, float>) {
+                tmpx[r] = __ldg(reinterpret_cast<const float2*>(xrow[r]) + col2);
+            } else {
+                const unsigned raw = __ldg(reinterpret_cast<const unsigned*>(xrow[r]) + col2);
+                const typename Packed2<T>::type b = *reinterpret_cast<const typename Packed2<T>::type*>(&raw);
+                tmpx[r] = make_float2(float(b.x), float(b.y));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float2 tmpy = __ldg(y2[j] + col2);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                sumf[r][j] += tmpx[r].x * tmpy.x;
+                sumf[r][j] += tmpx[r].y * tmpy.y;
+            }
+        }
+    }
+
+    extern __shared__ char data_mmv[];
+    float* buf_iw = reinterpret_cast<float*>(data_mmv);
+    constexpr int n_sums = ROWS * ncols_dst;
+    constexpr int n_pad = pow2_ceil(n_sums);
+    const int warp = tid / warp_size, lane = tid % warp_size;
+    const float (&sums)[n_sums] = reinterpret_cast<const float (&)[n_sums]>(sumf);
+    float v[n_pad];
+#pragma unroll
+    for (int k = 0; k < n_pad; ++k)
+        v[k] = k < n_sums ? sums[k] : 0.0f;
+    int first = 0;
+    warp_reduce_halving<n_pad, warp_size / 2>(v, lane, first);
+    constexpr int held = n_pad >= warp_size ? n_pad / warp_size : 1;
+    constexpr int copies = n_pad >= warp_size ? 1 : warp_size / n_pad;
+    if (lane % copies == 0) {
+#pragma unroll
+        for (int k = 0; k < held; ++k)
+            if (first + k < n_sums)
+                buf_iw[warp * n_sums + first + k] = v[k];
+    }
+    __syncthreads();
+    for (int k = tid; k < n_sums; k += block_size) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < block_size / warp_size; ++w)
+            s += buf_iw[w * n_sums + k];
+        const int r = k / ncols_dst, j = k % ncols_dst;
+        const int64_t row_gid = base + r;
+        if (row_gid < d.total_rows) {
+            int m = 0;
+#pragma unroll
+            for (int q = 1; q < MMVF_MAX_MATRICES; ++q)
+                if (q < d.n_matrices && row_gid >= d.cum[q])
+                    m = q;
+            const int64_t row = row_gid - d.cum[m];
+            d.dst[m][row + int64_t(j) * d.nrows[m]] = s;
+        }
+    }
+}
+
+template <typename T, int ncols_dst>
+void launch_fused_bs(const MmvfFusedDesc& d, int block_size_best, unsigned grid_x, int nbytes_shared,
+                     cudaStream_t stream) {
+    const dim3 block_nums(grid_x, 1, 1);
+    const dim3 block_dims(unsigned(block_size_best), 1, 1);
+    const auto go = [&]<int block_size>() {
+        mul_mat_vec_f_fused_kernel<T, ncols_dst, block_size>
+            <<<block_nums, block_dims, nbytes_shared, stream>>>(d);
+    };
+    switch (block_size_best) {
+    case 32:
+        go.template operator()<32>();
+        break;
+    case 64:
+        go.template operator()<64>();
+        break;
+    case 96:
+        go.template operator()<96>();
+        break;
+    case 128:
+        go.template operator()<128>();
+        break;
+    case 160:
+        go.template operator()<160>();
+        break;
+    case 192:
+        go.template operator()<192>();
+        break;
+    case 224:
+        go.template operator()<224>();
+        break;
+    case 256:
+        go.template operator()<256>();
+        break;
+    default:
+        fatal("mul_mat_vec_f_multi: bad block size {}", block_size_best);
+    }
+}
+
+template <typename T>
+void launch_fused(const MmvfFusedDesc& d, cudaStream_t stream) {
+    const int block_size_best = int(mmvf_block_size(d.ncols_x));
+    const int nbytes_shared =
+        int(std::max<int64_t>(WARP_SIZE, int64_t(block_size_best) / WARP_SIZE * kFusedRows * d.ncols_dst)) * 4;
+    const unsigned grid_x = unsigned((d.total_rows + kFusedRows - 1) / kFusedRows);
+    switch (d.ncols_dst) {
+    case 1:
+        launch_fused_bs<T, 1>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 2:
+        launch_fused_bs<T, 2>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 3:
+        launch_fused_bs<T, 3>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 4:
+        launch_fused_bs<T, 4>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 5:
+        launch_fused_bs<T, 5>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 6:
+        launch_fused_bs<T, 6>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 7:
+        launch_fused_bs<T, 7>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    case 8:
+        launch_fused_bs<T, 8>(d, block_size_best, grid_x, nbytes_shared, stream);
+        break;
+    default:
+        fatal("mul_mat_vec_f_multi: bad ncols_dst {}", d.ncols_dst);
+    }
 }
 
 // The block size with the fewest iterations over a row, smallest first (ggml's choice for NVIDIA).
@@ -384,6 +575,47 @@ void mul_mat_vec_f(const MmvfArgs& a, cudaStream_t stream) {
         fatal("mul_mat_vec_f: unsupported type");
     }
     gpu::check_last_error("mul_mat_vec_f");
+}
+
+void mul_mat_vec_f_multi(const MmvfMultiArgs& a, cudaStream_t stream) {
+    if (a.n_matrices < 1 || a.n_matrices > MMVF_MAX_MATRICES)
+        fatal("mul_mat_vec_f_multi: {} matrices (at most {})", a.n_matrices, MMVF_MAX_MATRICES);
+    if (a.ncols_dst < 1 || a.ncols_dst > MMVF_ONE_ROW_MAX_BATCH_SIZE)
+        fatal("mul_mat_vec_f_multi: {} tokens (supported 1..{})", a.ncols_dst, MMVF_ONE_ROW_MAX_BATCH_SIZE);
+    if (a.ncols_x <= 0 || a.ncols_x % 2 != 0)
+        fatal("mul_mat_vec_f_multi: n_in {} must be a positive even count", a.ncols_x);
+    MmvfFusedDesc d{};
+    d.y = a.y;
+    d.ncols_x = a.ncols_x;
+    d.stride_col_y = a.stride_col_y;
+    d.n_matrices = a.n_matrices;
+    d.ncols_dst = a.ncols_dst;
+    d.cum[0] = 0;
+    for (int m = 0; m < a.n_matrices; ++m) {
+        if (a.nrows_x[m] < 1)
+            fatal("mul_mat_vec_f_multi: matrix {} has {} rows", m, a.nrows_x[m]);
+        d.x[m] = a.x[m];
+        d.dst[m] = a.dst[m];
+        d.nrows[m] = a.nrows_x[m];
+        d.stride_row[m] = a.stride_row_x[m];
+        d.cum[m + 1] = d.cum[m] + a.nrows_x[m];
+    }
+    d.total_rows = d.cum[a.n_matrices];
+    const auto dispatch = [&]<typename T>() { launch_fused<T>(d, stream); };
+    switch (a.type) {
+    case QuantType::F32:
+        dispatch.template operator()<float>();
+        break;
+    case QuantType::F16:
+        dispatch.template operator()<__half>();
+        break;
+    case QuantType::BF16:
+        dispatch.template operator()<nv_bfloat16>();
+        break;
+    default:
+        fatal("mul_mat_vec_f_multi: unsupported type");
+    }
+    gpu::check_last_error("mul_mat_vec_f_multi");
 }
 
 } // namespace am::kernels

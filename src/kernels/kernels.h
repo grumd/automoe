@@ -79,7 +79,8 @@ uint64_t matmul_tail_bytes(QuantType type, int64_t n_in);
 //   row are 16-byte aligned (checked).
 // - x is 16-byte aligned (checked), and so is every row (n_in * 4 bytes).
 // - ws.data is 256-byte aligned (checked). Workspace sizes are for the current device and cover every call with
-//   up to n_tokens tokens. Float types (dense and banks) need none.
+//   up to n_tokens tokens. F32 dense weights and routed float banks need none; BF16/F16 dense matmuls past the
+//   small-batch paths use a rounded-to-T copy of x and size it with matmul_workspace_bytes.
 
 // The q8_1 copy of one activation buffer, shared by several of its q8_1 consumers. The model makes one per producer
 // (the contents of x must not change while it lives) and hands it to every consumer: the first one quantizes the
@@ -135,6 +136,16 @@ void matmul(const WeightView& w, Q8_1Activations& qx, float* y, int64_t n_tokens
 // size as one matmul.
 void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx, float* y0, float* y1,
                  int64_t n_tokens, Workspace ws, cudaStream_t stream);
+
+// Up to kMatmulMultiMax matmuls that share the same activations x (same n_in). Same-type subsets that all take the
+// small-batch float matvec path (n_tokens <= 8) run as one fused mul_mat_vec_f_multi launch reading x once, and
+// same-type BF16/F16 subsets on the tensor-core GEMM path share one rounded copy of x in ws for the whole call
+// (matrices needing rounding or another type run separately). Anything not fused runs the individual matmul calls in
+// order, reusing ws.
+constexpr int kMatmulMultiMax = 6;
+size_t matmul_multi_workspace_bytes(const WeightView* w, int n_matrices, int64_t n_tokens);
+void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const float* x, int64_t n_tokens, Workspace ws,
+                  cudaStream_t stream);
 
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
 // y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
