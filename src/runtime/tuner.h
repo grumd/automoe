@@ -140,8 +140,7 @@ private:
     int hi_ = 4096;
     std::deque<Point> routed_pts_;
     std::deque<Point> streamed_pts_;
-    bool warm_routed_ = false;
-    bool warm_any_ = false;
+    bool warm_ = false;
 };
 
 } // namespace am

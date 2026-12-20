@@ -198,14 +198,18 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         AM_TRY(auto f, gpu::Event::create(device, /*timing=*/false));
         impl->prefill_fence.emplace(std::move(f));
 
-        // Pinned host snapshot of slot_of + per-layer expert pointer tables for miss-only DMA streaming.
+        // Pinned host snapshot of slot_of/owner/usage + per-layer expert pointer tables for miss-only DMA streaming.
         Carver host_carve;
         std::vector<size_t> slot_of_offs(impl->pools.size());
+        std::vector<size_t> owner_offs(impl->pools.size());
+        std::vector<size_t> usage_offs(impl->pools.size());
         int max_e = 0;
         for (size_t pi = 0; pi < impl->pools.size(); ++pi) {
             const Pool& p = impl->pools[pi];
             max_e = std::max(max_e, p.n_expert);
             slot_of_offs[pi] = host_carve.take(size_t(p.n_layers) * size_t(p.n_expert) * sizeof(int32_t));
+            owner_offs[pi] = host_carve.take(size_t(p.max_slots) * sizeof(int32_t));
+            usage_offs[pi] = host_carve.take(size_t(p.max_slots) * sizeof(uint64_t));
         }
         impl->stream_max_expert = max_e;
         const size_t total_offs = checked_mul(impl->moe_layers.size() * size_t(4), size_t(max_e), "stream offsets");
@@ -213,8 +217,11 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         const size_t offs_off = host_carve.take(offs_bytes);
         AM_TRY(auto hbuf, gpu::PinnedBuffer::create(host_carve.total));
         auto* hbase = static_cast<std::byte*>(hbuf.host());
-        for (size_t pi = 0; pi < impl->pools.size(); ++pi)
+        for (size_t pi = 0; pi < impl->pools.size(); ++pi) {
             impl->pools[pi].stream_slot_of = reinterpret_cast<int32_t*>(hbase + slot_of_offs[pi]);
+            impl->pools[pi].stream_owner = reinterpret_cast<int32_t*>(hbase + owner_offs[pi]);
+            impl->pools[pi].stream_usage = reinterpret_cast<uint64_t*>(hbase + usage_offs[pi]);
+        }
         impl->stream_offsets_host = reinterpret_cast<int64_t*>(hbase + offs_off);
         impl->stream_host_buf.emplace(std::move(hbuf));
 
@@ -222,6 +229,7 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         impl->stream_offsets_dev = reinterpret_cast<int64_t*>(dbuf.data());
         impl->stream_offsets_dev_buf.emplace(std::move(dbuf));
         impl->stream_layer_buf.assign(impl->moe_layers.size(), -1);
+        impl->stream_layer_uploaded.assign(impl->moe_layers.size(), 0);
     }
 
     impl->max_cache_bytes = max_bytes_sum;
@@ -343,12 +351,14 @@ Status MoeExecutor::resize_prefill(int max_tokens, bool need_stream_buf) {
         impl_->copy_stream->sync();
     impl_->stream_active = false;
     impl_->stream_snapshot_valid = false;
+    impl_->stream_bracketed = false;
     impl_->active_span_stream = false;
     impl_->active_span_layer = -1;
     impl_->active_ready_waited = false;
     impl_->active_cpu_layer = -1;
     impl_->active_cpu_dispatched = false;
     std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
+    std::fill(impl_->stream_layer_uploaded.begin(), impl_->stream_layer_uploaded.end(), uint8_t(0));
     impl_->stream_prefetched_layer = -1;
     impl_->buf_done_recorded = {false, false};
 
@@ -431,12 +441,14 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
     impl_->stream_snapshot_valid = false;
+    impl_->stream_bracketed = false;
     impl_->active_span_stream = false;
     impl_->active_span_layer = -1;
     impl_->active_ready_waited = false;
     impl_->active_cpu_layer = -1;
     impl_->active_cpu_dispatched = false;
     std::fill(impl_->stream_layer_buf.begin(), impl_->stream_layer_buf.end(), -1);
+    std::fill(impl_->stream_layer_uploaded.begin(), impl_->stream_layer_uploaded.end(), uint8_t(0));
 
     // 1. Shrink pools first (hot-first compaction, fenced before unmap) so freed chunks are available to any grow.
     for (size_t pi = 0; pi < impl_->pools.size(); ++pi) {

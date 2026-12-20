@@ -17,10 +17,51 @@ void MoeExecutor::Impl::snapshot_slot_of(cudaStream_t stream) {
     for (Pool& pool : pools) {
         const size_t keys = size_t(pool.n_layers) * size_t(pool.n_expert);
         gpu::copy_async(pool.stream_slot_of, pool.tables.slot_of, keys * sizeof(int32_t), *copy_stream);
+        gpu::copy_async(pool.stream_owner, pool.tables.owner, size_t(pool.n_slots) * sizeof(int32_t), *copy_stream);
+        gpu::copy_async(pool.stream_usage, pool.tables.usage, size_t(pool.n_slots) * sizeof(uint64_t), *copy_stream);
     }
     copy_stream->sync();
+    for (Pool& pool : pools) {
+        pool.stream_free_slots.clear();
+        pool.stream_free_cursor = 0;
+        pool.stream_dirty = false;
+        for (int s = 0; s < pool.n_slots; ++s) {
+            if (pool.stream_owner[s] < 0)
+                pool.stream_free_slots.push_back(s);
+        }
+        pool.stream_layer_resident.assign(size_t(pool.n_layers), 0);
+        for (int pl = 0; pl < pool.n_layers; ++pl) {
+            const int32_t* ls = pool.stream_slot_of + size_t(pl) * size_t(pool.n_expert);
+            int cnt = 0;
+            for (int e = 0; e < pool.n_expert; ++e)
+                cnt += (ls[e] >= 0) ? 1 : 0;
+            pool.stream_layer_resident[size_t(pl)] = cnt;
+        }
+    }
     stream_snapshot_valid = true;
     std::fill(stream_layer_buf.begin(), stream_layer_buf.end(), -1);
+    std::fill(stream_layer_uploaded.begin(), stream_layer_uploaded.end(), uint8_t(0));
+}
+
+void MoeExecutor::Impl::commit_stream_cache(cudaStream_t stream) {
+    bool any_dirty = false;
+    for (const Pool& pool : pools)
+        any_dirty |= pool.stream_dirty;
+    if (!any_dirty)
+        return;
+    // Queue table publishes on copy_stream after all direct-to-slot expert DMAs so decode sees weights and tables
+    // together once `stream` waits on prefill_fence.
+    for (Pool& pool : pools) {
+        if (!pool.stream_dirty)
+            continue;
+        const size_t keys = size_t(pool.n_layers) * size_t(pool.n_expert);
+        gpu::copy_async(pool.tables.slot_of, pool.stream_slot_of, keys * sizeof(int32_t), *copy_stream);
+        gpu::copy_async(pool.tables.owner, pool.stream_owner, size_t(pool.n_slots) * sizeof(int32_t), *copy_stream);
+        gpu::copy_async(pool.tables.usage, pool.stream_usage, size_t(pool.n_slots) * sizeof(uint64_t), *copy_stream);
+        pool.stream_dirty = false;
+    }
+    prefill_fence->record(*copy_stream);
+    prefill_fence->make_wait(stream);
 }
 
 void MoeExecutor::Impl::build_layer_ptrs(int layer_idx, int buf_idx) {
@@ -49,22 +90,79 @@ void MoeExecutor::Impl::build_layer_ptrs(int layer_idx, int buf_idx) {
 
 void MoeExecutor::Impl::launch_stream_load(int layer_idx, int buf_idx, const uint8_t* fetch_mask) {
     const Layer& l = layers[size_t(layer_idx)];
-    const Pool& pool = pools[size_t(l.pool)];
+    Pool& pool = pools[size_t(l.pool)];
     const auto lm = matrices(store->host_banks(layer_idx));
     auto* buf_base = static_cast<std::byte*>(stream_vb->data()) + size_t(buf_idx) * stream_layer_bytes;
-    const int32_t* layer_slots = pool.stream_slot_of + size_t(l.pool_layer) * size_t(pool.n_expert);
+    int32_t* layer_slots = pool.stream_slot_of + size_t(l.pool_layer) * size_t(pool.n_expert);
+    const size_t ord = size_t(l.moe_ordinal);
+    const size_t layer_stride = size_t(4) * size_t(stream_max_expert);
 
-    if (stream_layer_buf[size_t(l.moe_ordinal)] != buf_idx) {
+    // Admit missed experts directly into free (owner < 0) expert_cache slots during bracketed streamed/span prefill,
+    // capped at each layer's fair share so residency stays balanced across layers and coalesces remaining DMA runs.
+    // Newly admitted slots are stamped kPrefillUsage (never evicting decode-warmed slots or touching stats counters).
+    stream_admitted.clear();
+    if (stream_bracketed && pool.stream_free_cursor < pool.stream_free_slots.size()) {
+        const int fair_cap = (pool.n_slots + pool.n_layers - 1) / pool.n_layers;
+        int& resident = pool.stream_layer_resident[size_t(l.pool_layer)];
+        int budget = std::max(0, fair_cap - resident);
+        const int32_t key_base = l.pool_layer * pool.n_expert;
+        for (int e = 0; e < pool.n_expert && budget > 0 && pool.stream_free_cursor < pool.stream_free_slots.size();
+             ++e) {
+            if (layer_slots[e] >= 0 || (fetch_mask != nullptr && fetch_mask[e] == 0))
+                continue;
+            const int32_t s = pool.stream_free_slots[pool.stream_free_cursor++];
+            layer_slots[e] = s;
+            pool.stream_owner[s] = key_base + e;
+            pool.stream_usage[s] = kernels::kPrefillUsage;
+            pool.stream_dirty = true;
+            ++resident;
+            --budget;
+            stream_admitted.emplace_back(e, s);
+        }
+    }
+
+    const bool buf_changed = stream_layer_buf[ord] != buf_idx;
+    if (buf_changed) {
         // Fallback when called outside sequential begin_prefill() order: sync before mutating host offset slice.
         copy_stream->sync();
         build_layer_ptrs(layer_idx, buf_idx);
-        const size_t layer_stride = size_t(4) * size_t(stream_max_expert);
-        gpu::copy_async(stream_offsets_dev + size_t(l.moe_ordinal) * layer_stride,
-                        stream_offsets_host + size_t(l.moe_ordinal) * layer_stride, layer_stride * sizeof(int64_t),
-                        *copy_stream);
+        stream_layer_uploaded[ord] = 0;
+    } else if (!stream_admitted.empty()) {
+        build_layer_ptrs(layer_idx, buf_idx);
+        stream_layer_uploaded[ord] = 0;
+    }
+    if (!stream_layer_uploaded[ord]) {
+        gpu::copy_async(stream_offsets_dev + ord * layer_stride, stream_offsets_host + ord * layer_stride,
+                        layer_stride * sizeof(int64_t), *copy_stream);
+        stream_layer_uploaded[ord] = 1;
     }
 
-    // Coalesce contiguous runs of missed experts into async H2D DMA copies; resident experts stay in pool.slots.
+    // Coalesce contiguous (expert, slot) runs admitted directly into pool.slots (exact matrix_bytes, preserving slot
+    // tails and neighbouring occupied slots).
+    if (!stream_admitted.empty()) {
+        for (size_t i = 0; i < lm.size(); ++i) {
+            if (lm[i]->data == nullptr)
+                continue;
+            const auto* host_base = static_cast<const std::byte*>(lm[i]->data);
+            auto* slot_base = static_cast<std::byte*>(pool.vbufs[i]->data());
+            const uint64_t mb = lm[i]->matrix_bytes;
+            size_t a0 = 0;
+            while (a0 < stream_admitted.size()) {
+                size_t a1 = a0 + 1;
+                while (a1 < stream_admitted.size() && stream_admitted[a1].first == stream_admitted[a1 - 1].first + 1 &&
+                       stream_admitted[a1].second == stream_admitted[a1 - 1].second + 1) {
+                    ++a1;
+                }
+                const int e0 = stream_admitted[a0].first;
+                const int s0 = stream_admitted[a0].second;
+                const size_t run_bytes = (a1 - a0) * size_t(mb);
+                gpu::copy_async(slot_base + size_t(s0) * mb, host_base + size_t(e0) * mb, run_bytes, *copy_stream);
+                a0 = a1;
+            }
+        }
+    }
+
+    // Coalesce contiguous runs of remaining missed experts into async H2D DMA copies to the streaming buffer.
     for (size_t i = 0; i < lm.size(); ++i) {
         if (lm[i]->data == nullptr)
             continue;
@@ -250,9 +348,7 @@ void MoeExecutor::begin_prefill(int64_t n_tokens, cudaStream_t stream) {
     impl_->snapshot_slot_of(stream);
     for (size_t k = 0; k < impl_->moe_layers.size(); ++k)
         impl_->build_layer_ptrs(impl_->moe_layers[k], int(k & 1));
-    const size_t total_offs = impl_->moe_layers.size() * size_t(4) * size_t(impl_->stream_max_expert);
-    gpu::copy_async(impl_->stream_offsets_dev, impl_->stream_offsets_host, total_offs * sizeof(int64_t),
-                    *impl_->copy_stream);
+    impl_->stream_bracketed = true;
     const int first = impl_->moe_layers.front();
     impl_->launch_stream_load(first, 0);
     impl_->buf_ready[0]->record(*impl_->copy_stream);
@@ -267,7 +363,9 @@ void MoeExecutor::end_prefill(cudaStream_t stream) {
         return;
     if (impl_->stream_prefetched_layer >= 0)
         impl_->buf_ready[size_t(impl_->stream_prefetched_buf)]->make_wait(stream);
+    impl_->commit_stream_cache(stream);
     impl_->stream_active = false;
+    impl_->stream_bracketed = false;
     impl_->stream_snapshot_valid = false;
     impl_->stream_prefetched_layer = -1;
     impl_->buf_done_recorded = {false, false};
@@ -289,9 +387,7 @@ bool MoeExecutor::begin_active_span_prefill(int64_t span_tokens, cudaStream_t st
     impl_->snapshot_slot_of(stream);
     for (size_t k = 0; k < impl_->moe_layers.size(); ++k)
         impl_->build_layer_ptrs(impl_->moe_layers[k], 0);
-    const size_t total_offs = impl_->moe_layers.size() * size_t(4) * size_t(impl_->stream_max_expert);
-    gpu::copy_async(impl_->stream_offsets_dev, impl_->stream_offsets_host, total_offs * sizeof(int64_t),
-                    *impl_->copy_stream);
+    impl_->stream_bracketed = true;
     impl_->active_span_stream = true;
     impl_->active_span_layer = -1;
     impl_->active_ready_waited = false;
@@ -484,7 +580,9 @@ void MoeExecutor::end_active_span_prefill(cudaStream_t stream) {
     // If a layer was launched but never consumed by run(), join its in-flight fetch to the caller's stream.
     if (impl_->active_span_layer >= 0 && !impl_->active_ready_waited && impl_->buf_ready[0])
         impl_->buf_ready[0]->make_wait(stream);
+    impl_->commit_stream_cache(stream);
     impl_->active_span_stream = false;
+    impl_->stream_bracketed = false;
     impl_->active_span_layer = -1;
     impl_->active_ready_waited = false;
     impl_->active_cpu_layer = -1;

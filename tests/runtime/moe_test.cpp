@@ -1618,3 +1618,62 @@ TEST_CASE("MoeExecutor: VRAM-resident ExpertStore::describe uses 0 pinned RAM an
     for (int layer : {0, 1, 2})
         CHECK(st.layers[size_t(layer)].misses == 0);
 }
+
+TEST_CASE("MoeExecutor active span prefill populates free expert_cache slots for decode and repeat prefill") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr int64_t kSpan = 64, kSub = 32;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 8100);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 8200);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kSub));
+    DeviceInputs in = device_inputs(kSpan, top_k, n_embd);
+    DeviceInputs dec = device_inputs(1, top_k, n_embd);
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
+    exec.set_stream_cutoff(32);
+
+    // First span prefill populates free cache slots evenly across both layers (8 experts each out of 16 slots).
+    std::vector<int32_t> all_ids(size_t(kSpan * top_k));
+    for (size_t r = 0; r < all_ids.size(); ++r)
+        all_ids[r] = int32_t(r % size_t(n_expert));
+    std::vector<int32_t> route_counts(size_t(n_expert), int32_t(kSpan * top_k / n_expert));
+    std::vector<uint8_t> cpu_experts(size_t(n_expert), 0);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
+        for (int l : {0, 1}) {
+            upload_inputs(in, all_ids, kSpan, top_k, n_embd, 8300 + uint64_t(pass * 10 + l), stream);
+            CHECK(exec.select_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data()) == 0);
+            exec.launch_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data(), stream.get());
+            for (int64_t off = 0; off < kSpan; off += kSub) {
+                exec.run(l, as<float>(in.x.data()) + off * n_embd, as<int32_t>(in.ids.data()) + off * top_k,
+                         as<float>(in.w.data()) + off * top_k, kSub, as<float>(in.out.data()) + off * n_embd,
+                         stream.get(), nullptr, nullptr, 0, nullptr, off);
+            }
+            const auto got = download(in.out, size_t(kSpan * n_embd), stream);
+            CHECK(same_bits(got, oracle(store.host_banks(l), in, kSpan, false, stream)));
+        }
+        exec.end_active_span_prefill(stream.get());
+    }
+    const MoeCacheStats stats_after_prefill = exec.stats(stream.get());
+    CHECK(misses(stats_after_prefill) == 0);
+
+    // Experts 0..7 were admitted evenly for both layers 0 and 1, so decoding experts {0,1,2,3} and {4,5,6,7} on both
+    // layers hits 100% with 0 misses and bit-exact outputs.
+    for (int l : {0, 1}) {
+        for (const std::vector<int32_t>& ids :
+             {std::vector<int32_t>{0, 1, 2, 3}, std::vector<int32_t>{4, 5, 6, 7}}) {
+            upload_inputs(dec, ids, 1, top_k, n_embd, 8400 + uint64_t(l * 10 + ids[0]), stream);
+            CHECK(same_bits(run(exec, l, dec, 1, true, n_embd, stream),
+                            oracle(store.host_banks(l), dec, 1, true, stream)));
+        }
+    }
+    CHECK(misses(exec.stats(stream.get())) == 0);
+}

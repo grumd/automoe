@@ -468,8 +468,8 @@ bool CutoffTuner::use_routed(int tokens) {
     if (tokens <= 0)
         return true;
     if (tokens <= cutoff_) {
-        // Never probe streamed on small chunks or before routed has warmed the expert cache once.
-        if (!warm_routed_ || double(tokens) <= double(cutoff_) / 2.0)
+        // Never probe streamed on small chunks or before the first warmup chunk has settled.
+        if (!warm_ || double(tokens) <= double(cutoff_) / 2.0)
             return true;
         // Probe streamed at most once in an unmeasured size band (no endless flip oscillation).
         if (!has_point_near(false, tokens))
@@ -489,15 +489,10 @@ bool CutoffTuner::observe_chunk(int tokens, bool routed, double ms) {
     if (tokens < lo_ / 2)
         return false;
     // Discard the very first chunk observation (whether routed or streamed) to absorb cold startup page faults /
-    // first-touch host RAM, and also discard the first routed observation to absorb cold-cache fill.
-    if (!warm_any_) {
-        warm_any_ = true;
-        if (routed)
-            warm_routed_ = true;
-        return false;
-    }
-    if (routed && !warm_routed_) {
-        warm_routed_ = true;
+    // first-touch host RAM; record subsequent probes (including routed probes after streamed warmup) on the first try
+    // so we never discard a probe and repeat the slower path.
+    if (!warm_) {
+        warm_ = true;
         return false;
     }
     auto& dq = routed ? routed_pts_ : streamed_pts_;

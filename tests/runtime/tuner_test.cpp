@@ -242,9 +242,7 @@ TEST_CASE("tuner: CutoffTuner does not oscillate on repeated same-size prompts a
     CHECK(!cold_stream.use_routed(8192));                    // still runs streamed to record a warm baseline
     cold_stream.observe_chunk(8192, false, 2400.0);
     CHECK(cold_stream.use_routed(8192));                     // probes routed once (within 2x of cutoff)
-    cold_stream.observe_chunk(8192, true, 3500.0);           // cold routed warmup -> discarded
-    CHECK(cold_stream.use_routed(8192));                     // warm routed probe
-    cold_stream.observe_chunk(8192, true, 3400.0);
+    cold_stream.observe_chunk(8192, true, 3400.0);           // routed probe recorded on the first try (not discarded)
     CHECK(!cold_stream.use_routed(8192));                    // warm streamed (2.4s) beats routed (3.4s) -> stays streamed
     CHECK(cold_stream.cutoff() < 8192);
 }

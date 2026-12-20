@@ -159,6 +159,12 @@ struct MoeExecutor::Impl {
         kernels::ExpertCacheTables tables;
         int32_t* n_slots_dev = nullptr;    // device storage for tables.n_slots
         int32_t* stream_slot_of = nullptr; // pinned host snapshot of tables.slot_of for DMA prefill streaming
+        int32_t* stream_owner = nullptr;   // pinned host snapshot of tables.owner for free-slot reuse
+        uint64_t* stream_usage = nullptr;  // pinned host snapshot of tables.usage to preserve decode hotness
+        std::vector<int32_t> stream_free_slots;
+        size_t stream_free_cursor = 0;
+        std::vector<int32_t> stream_layer_resident;
+        bool stream_dirty = false;
     };
     struct Layer {
         int pool = -1;
@@ -195,8 +201,11 @@ struct MoeExecutor::Impl {
     int64_t* stream_offsets_host = nullptr; // [moe_layers.size() * 4 * stream_max_expert] byte offsets from stage_base
     int64_t* stream_offsets_dev = nullptr;  // device copy of stream_offsets_host
     int stream_max_expert = 0;
-    std::vector<int> stream_layer_buf; // buf_idx (0/1) currently populated in stream_ptrs_dev per moe_ordinal, or -1
+    std::vector<int> stream_layer_buf; // buf_idx (0/1) currently populated in stream_offsets_host per moe_ordinal, or -1
+    std::vector<uint8_t> stream_layer_uploaded; // 1 once stream_offsets_dev slice is uploaded in current pass
+    std::vector<std::pair<int32_t, int32_t>> stream_admitted; // scratch (expert, slot) pairs admitted during load
     bool stream_snapshot_valid = false;
+    bool stream_bracketed = false; // true inside begin_prefill/end_prefill or begin_active_span_prefill/end_*
     std::optional<gpu::Stream> copy_stream;
     std::optional<gpu::Stream> fetch_stream; // background stream for hybrid decode async cache promotion
     std::optional<gpu::Event> classify_done;
@@ -282,6 +291,7 @@ struct MoeExecutor::Impl {
 
 
     void snapshot_slot_of(cudaStream_t stream);
+    void commit_stream_cache(cudaStream_t stream);
     void build_layer_ptrs(int layer_idx, int buf_idx);
     void launch_stream_load(int layer_idx, int buf_idx, const uint8_t* fetch_mask = nullptr);
 
