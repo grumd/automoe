@@ -396,4 +396,45 @@ void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const 
     gpu::check_last_error("expert_cache_fetch");
 }
 
+namespace {
+
+constexpr int kMaskWords = (kMaxMaskExperts + 63) / 64;
+constexpr int kMaskThreads = 256;
+
+struct ExpertBitMask {
+    uint64_t words[kMaskWords];
+};
+
+__global__ void __launch_bounds__(kMaskThreads)
+    k_mask_expert_ids(int32_t* __restrict__ ids, int64_t n_routes, ExpertBitMask mask, int n_expert) {
+    const int64_t r = int64_t(blockIdx.x) * kMaskThreads + threadIdx.x;
+    if (r >= n_routes)
+        return;
+    const int32_t e = ids[r];
+    if (uint32_t(e) < uint32_t(n_expert) && ((mask.words[e >> 6] >> (e & 63)) & 1ull) != 0)
+        ids[r] = -1;
+}
+
+} // namespace
+
+void mask_expert_ids(int32_t* ids, int64_t n_routes, const uint8_t* cpu_experts, int n_expert, cudaStream_t stream) {
+    if (n_routes <= 0)
+        return;
+    if (ids == nullptr || cpu_experts == nullptr || n_expert < 1 || n_expert > kMaxMaskExperts)
+        fatal("mask_expert_ids: invalid arguments (n_routes={}, n_expert={})", n_routes, n_expert);
+    ExpertBitMask mask{};
+    bool any = false;
+    for (int e = 0; e < n_expert; ++e) {
+        if (cpu_experts[e] != 0) {
+            mask.words[e >> 6] |= uint64_t(1) << (e & 63);
+            any = true;
+        }
+    }
+    if (!any)
+        return;
+    const int blocks = int((n_routes + kMaskThreads - 1) / kMaskThreads);
+    k_mask_expert_ids<<<blocks, kMaskThreads, 0, stream>>>(ids, n_routes, mask, n_expert);
+    gpu::check_last_error("mask_expert_ids");
+}
+
 } // namespace am::kernels

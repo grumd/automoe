@@ -100,4 +100,11 @@ constexpr int kMaxExpertMatrices = 3;
 void expert_cache_fetch(const ExpertMatrixCopy* matrices, int n_matrices, const ExpertFetchList& fetch, int n_blocks,
                         cudaStream_t stream);
 
+// Maximum experts supported by mask_expert_ids (passed as a bitmask kernel argument with zero H2D DMA).
+constexpr int kMaxMaskExperts = 1024;
+
+// Blanks ids[r] to -1 in place wherever 0 <= ids[r] < n_expert and cpu_experts[ids[r]] != 0.
+// Packs cpu_experts into a kernel argument so it launches on the compute stream without touching the H2D copy engine.
+void mask_expert_ids(int32_t* ids, int64_t n_routes, const uint8_t* cpu_experts, int n_expert, cudaStream_t stream);
+
 } // namespace am::kernels

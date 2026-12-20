@@ -555,3 +555,28 @@ TEST_CASE("expert_cache_classify: rank_by_frequency fetches most-routed misses w
     CHECK(usage[size_t(fslots[1])] == kernels::kPrefillUsage);
     CHECK(download(static_cast<const uint32_t*>(d_credit.data()), 1, stream)[0] == init_credit);
 }
+
+TEST_CASE("mask_expert_ids blanks selected experts in place without H2D copy") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int n_expert = 512;
+    constexpr size_t n_routes = 4099;
+    std::mt19937 rng(42);
+    std::vector<uint8_t> mask(size_t(n_expert), 0);
+    for (int e : {0, 1, 63, 64, 127, 255, 256, 511})
+        mask[size_t(e)] = 1;
+    std::vector<int32_t> ids(n_routes);
+    std::vector<int32_t> expected(n_routes);
+    std::uniform_int_distribution<int32_t> dist(-1, n_expert - 1);
+    for (size_t r = 0; r < n_routes; ++r) {
+        const int32_t e = dist(rng);
+        ids[r] = e;
+        expected[r] = (e >= 0 && mask[size_t(e)] != 0) ? -1 : e;
+    }
+    gpu::DeviceBuffer d_ids = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+    gpu::copy_async(d_ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    kernels::mask_expert_ids(static_cast<int32_t*>(d_ids.data()), int64_t(n_routes), mask.data(), n_expert,
+                             stream.get());
+    const std::vector<int32_t> got = download(static_cast<const int32_t*>(d_ids.data()), ids.size(), stream);
+    CHECK(got == expected);
+}

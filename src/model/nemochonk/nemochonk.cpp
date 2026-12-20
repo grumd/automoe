@@ -1,6 +1,7 @@
 #include "base/log.h"
 #include "gguf/quant.h"
 #include "gpu/device.h"
+#include "kernels/expert_cache.h"
 #include "kernels/kernels.h"
 #include "kernels/arch/wide_residual.h"
 #include "kernels/norm.h"
@@ -570,7 +571,8 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                                                        cpu_experts.data(), stream))
                         return make_error("Nemochonk::forward: span CPU layer {} failed after mailbox reservation",
                                           il);
-                    gpu::copy_async(b.span_topk_ids, host_ids, route_id_bytes, stream);
+                    // Blank CPU-assigned routes in place on GPU via kernel argument (no H2D copy behind expert DMA).
+                    kernels::mask_expert_ids(b.span_topk_ids, T * top_k, cpu_experts.data(), c.n_expert, stream);
                 }
             }
             // Phase B+C1: mixers and shared experts per sub-chunk (overlapped with the expert fetch). The mixer's
