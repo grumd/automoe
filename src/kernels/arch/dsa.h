@@ -50,17 +50,20 @@ void dsa_indexer_score(const float* idx_q, const float* weights, const uint16_t*
                        int64_t max_cells, int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim,
                        cudaStream_t stream);
 
+// Workspace bytes for multi-CTA split-KV decode indexer selection (0 for non-positive max_context).
+size_t dsa_indexer_select_workspace_bytes(int64_t max_context);
+
 // Exact top-k per-token selection over per-token F16 indexer keys (no compression):
 // - sel_pos_out [n_tokens, top_k] int32 cells in ascending cell order, unused slots -1.
 // - sel_count_out [n_tokens] int32 valid selected count.
-// - If max_context <= top_k, emits 0..cell directly without scoring. Otherwise fuses tensor-core scoring with
-//   streaming per-token top-k selection, selecting the top min(visible, top_k) by score (ties lower cell first).
-// Fused streaming selection keeps its per-token top-k in shared memory and needs no global workspace.
+// - If max_context <= top_k, emits 0..cell directly without scoring. For T == 1 with large contexts and a valid
+//   workspace (`dsa_indexer_select_workspace_bytes(max_context)`), splits KV scoring across SMs then selects from
+//   the L2 score buffer. Otherwise fuses tensor-core scoring with streaming per-token top-k in shared memory.
 void dsa_indexer_select(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
                         int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
                         const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
                         int32_t* sel_count_out, int64_t n_tokens, int64_t max_context, int64_t page_tokens,
-                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, cudaStream_t stream);
+                        int64_t n_idx_heads, int64_t idx_dim, int64_t top_k, Workspace ws, cudaStream_t stream);
 
 // Range-limited selection (used by TP decode's context split): selects the top min(local_visible, top_k) cells
 // whose absolute cell index lies in [cell_begin, min(cell_end, max_context)) and b < cells[t] + 1, emitting
@@ -71,7 +74,7 @@ void dsa_indexer_select_range(const float* idx_q, const float* weights, const ui
                               const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
                               float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
                               int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k,
-                              int64_t cell_begin, int64_t cell_end, cudaStream_t stream);
+                              int64_t cell_begin, int64_t cell_end, Workspace ws, cudaStream_t stream);
 
 // Workspace bytes of the TP=2 indexer exchanges:
 // - dsa_indexer_tp_merge_workspace_bytes: fixed exchange/merge buffer for T == 1 context-split decode.

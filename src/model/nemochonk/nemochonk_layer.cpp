@@ -256,7 +256,8 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
         // exchange (not even for T > 1 prefill/verify or batched decode).
         kernels::dsa_indexer_select(b.idx_q, b.idx_weights, raw_base, raw_stride, meta.d_cells, seq_ids_arg,
                                     meta.d_page_table, meta.page_table_stride, b.sel_pos, b.sel_cnt, T,
-                                    meta.max_context, page_tokens, c.index_n_head, c.index_head_dim, top_k, stream);
+                                    meta.max_context, page_tokens, c.index_n_head, c.index_head_dim, top_k, ws,
+                                    stream);
     } else if (T > 1) {
         // TP prefill/verify: each rank scores half the query tokens, then exchanges the compact top-k indices.
         if (rt.tp == nullptr)
@@ -273,7 +274,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
             b.idx_q + lo * c.index_n_head * c.index_head_dim, b.idx_weights + lo * c.index_n_head, raw_base,
             raw_stride, meta.d_cells + lo, seq_ids_arg != nullptr ? seq_ids_arg + lo : nullptr, meta.d_page_table,
             meta.page_table_stride, b.sel_pos + lo * top_k, nullptr, b.sel_cnt + lo, own, meta.max_context,
-            page_tokens, c.index_n_head, c.index_head_dim, top_k, 0, meta.max_context, stream);
+            page_tokens, c.index_n_head, c.index_head_dim, top_k, 0, meta.max_context, ws, stream);
         kernels::dsa_indexer_tp_encode_inplace(b.sel_pos, T, top_k, split, tp_rank, stream);
         rt.tp->all_reduce_f32(tp_rank, reinterpret_cast<float*>(b.sel_pos), T * top_k, stream);
         kernels::dsa_indexer_tp_decode_inplace(b.sel_pos, b.sel_cnt, T, top_k, stream);
@@ -281,10 +282,12 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
         // TP decode: split the KV context 50/50, then merge the two local top-k lists exactly.
         if (rt.tp == nullptr)
             return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
-        if (b.ws == nullptr || b.ws_bytes < kernels::dsa_indexer_tp_merge_workspace_bytes(top_k))
+        const size_t merge_bytes = kernels::dsa_indexer_tp_merge_workspace_bytes(top_k);
+        if (b.ws == nullptr || b.ws_bytes < merge_bytes)
             return make_error("Nemochonk::forward: TP indexer merge workspace ({} B) is too small for top_k {}",
                               b.ws_bytes, top_k);
         auto* merge_ws = static_cast<float*>(b.ws);
+        const kernels::Workspace select_ws{static_cast<std::byte*>(b.ws) + merge_bytes, b.ws_bytes - merge_bytes};
         const int64_t mid = meta.max_context / 2;
         const int64_t lo = tp_rank == 0 ? 0 : mid;
         const int64_t hi = tp_rank == 0 ? mid : meta.max_context;
@@ -292,7 +295,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
         kernels::dsa_indexer_select_range(b.idx_q, b.idx_weights, raw_base, raw_stride, meta.d_cells, seq_ids_arg,
                                           meta.d_page_table, meta.page_table_stride, b.sel_pos, local_scores,
                                           b.sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
-                                          c.index_head_dim, top_k, lo, hi, stream);
+                                          c.index_head_dim, top_k, lo, hi, select_ws, stream);
         kernels::dsa_indexer_tp_pack(merge_ws, b.sel_pos, top_k, tp_rank, stream);
         rt.tp->all_reduce_f32(tp_rank, merge_ws, 4 * top_k, stream);
         kernels::dsa_indexer_tp_merge(merge_ws, top_k, b.sel_pos, b.sel_cnt, stream);

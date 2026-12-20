@@ -202,7 +202,7 @@ TEST_CASE("dsa_indexer_select matches exact top-k over ggml_lightning_indexer sc
     kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), as<uint16_t>(d_raw.data()),
                                 page_tokens * idx_dim, as<int32_t>(d_cells.data()), nullptr,
                                 as<int32_t>(d_pt.data()), n_pages, as<int32_t>(d_sel.data()),
-                                as<int32_t>(d_cnt.data()), T, n_cells, page_tokens, n_heads, idx_dim, top_k,
+                                as<int32_t>(d_cnt.data()), T, n_cells, page_tokens, n_heads, idx_dim, top_k, {},
                                 stream.get());
     const auto sel = download<int32_t>(d_sel, size_t(T * top_k), stream);
     const auto cnt = download<int32_t>(d_cnt, size_t(T), stream);
