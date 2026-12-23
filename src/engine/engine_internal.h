@@ -101,11 +101,15 @@ inline int kv_tier_cache_blocks(int max_seqs, int max_select_blocks) {
 struct KvTierDecisionInput {
     KvRamOffload mode = KvRamOffload::Auto;
     bool tier_capable = false;        // KvPool::tier_capable(geometry): side rows select the blocks decode reads
-    bool auto_max_context = false;    // true when --max-context was not set explicitly
-    int64_t vram_after_dense = 0;     // per-rank VRAM left after dense weights and fixed startup buffers
-    uint64_t full_expert_bytes = 0;   // per-rank bytes to keep all experts (or capped cache) in VRAM; 0 for dense
-    uint64_t fixed_vram_reserve = 0;  // per-rank non-KV/non-expert overhead (states + workspace + graphs)
-    uint64_t full_kv_bytes = 0;       // per-rank full VRAM KV bytes for the advertised est_max_context
+    bool auto_max_context = false;      // true when --max-context was not set explicitly
+    bool per_token_tier_blocks = false; // true when block_tokens == 1 (raw-only KV; per-token PCIe scatter reads)
+    int64_t vram_after_dense = 0;       // per-rank VRAM left after dense weights and fixed startup buffers
+    uint64_t full_expert_bytes = 0;     // per-rank bytes to keep all experts (or capped cache) in VRAM; 0 for dense
+    uint64_t expert_floor_bytes = 0;    // per-rank minimum expert cache bytes reserved before elastic KV
+    uint64_t fixed_vram_reserve = 0;    // per-rank non-KV/non-expert overhead (states + workspace + graphs)
+    uint64_t min_prefill_vram = 0;      // per-rank minimal prefill workspace reserved before elastic KV
+    uint64_t full_kv_bytes = 0;         // per-rank full VRAM KV bytes for the advertised est_max_context
+    uint64_t working_kv_bytes = 0;      // per-rank full VRAM KV bytes for min(est_max_context, 262144) tokens
     uint64_t tier_kv_vram_bytes = 0;  // per-rank VRAM bytes with KV tier (side-row pages + fixed tier cache slab)
     uint64_t tier_host_ram_bytes = 0; // total pinned host RAM for KV across all ranks at est_max_context
     uint64_t min_kv_ram_to_beat_vram = 0; // in auto max_context, host KV RAM needed to exceed VRAM-only max_context
@@ -132,6 +136,17 @@ inline bool should_enable_kv_tier(const KvTierDecisionInput& in) {
     }
     if (fits_full_in_vram)
         return false;
+    // For raw-only sparse KV (block_tokens == 1), tiering pays per-token PCIe scatter reads on every decode step and
+    // reserves an eager VRAM block cache + graph pad. In auto mode with auto max_context, keep KV in VRAM when a
+    // 262K-token working set takes at most 25% of elastic VRAM (after dense, fixed reserve, expert floor, min prefill).
+    if (in.auto_max_context && in.per_token_tier_blocks && in.working_kv_bytes > 0 && in.vram_after_dense > 0) {
+        const uint64_t avail = uint64_t(in.vram_after_dense);
+        uint64_t reserved = 0;
+        const bool ok = !__builtin_add_overflow(in.fixed_vram_reserve, in.expert_floor_bytes, &reserved) &&
+                        !__builtin_add_overflow(reserved, in.min_prefill_vram, &reserved) && reserved < avail;
+        if (ok && in.working_kv_bytes <= (avail - reserved) / 4)
+            return false;
+    }
     if (in.avail_ram_bytes < in.auto_ram_headroom)
         return false;
     const uint64_t ram_for_kv = in.avail_ram_bytes - in.auto_ram_headroom;
@@ -686,6 +701,8 @@ struct Engine::Impl {
     enum class AdmitResult { Admitted, Deferred, Rejected };
 
     size_t cache_target_for_chunks(size_t budget_chunks) const;
+    std::optional<size_t> available_cache_chunks(size_t kv_chunks, size_t st_chunks) const;
+    void regrow_expert_cache(const char* what);
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
     size_t prefill_avail_chunks() const;
     bool prefill_pipeline_available() const;

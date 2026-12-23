@@ -749,6 +749,13 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
                 m.tp->set_rank0_logits(m.r0().model->logits_ptr());
             if (m.tp_b)
                 m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
+            // Release tp_logits_buf only after syncing streams and resetting tp pointers, and before returning
+            // prefill workspace / regrowing the expert cache so those chunks are reclaimed immediately.
+            const bool had_tp_logits = m.tp_logits_buf && m.tp_logits_buf->mapped_bytes() > 0;
+            if (had_tp_logits) {
+                if (Status st = m.tp_logits_buf->resize(0); !st)
+                    fatal("elastic: release TP logits buffer failed: {}", st.error().message);
+            }
             s.pages.release_own_from(m.kv_layout.size(), 0,
                                      [&](size_t t, int32_t page) { m.release_kv_page(t, page); });
             if (s.slot >= 0) {
@@ -757,8 +764,10 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
             }
             m.release_images(s);
             m.return_prefill_workspace();
-            if (m.tp_logits_buf && m.tp_logits_buf->mapped_bytes() > 0)
-                (void)m.tp_logits_buf->resize(0);
+            // return_prefill_workspace() early-returns when no prefill workspace was mapped; still return any chunks
+            // borrowed exclusively for tp_logits_buf (e.g. tiny prompts or early exits).
+            if (had_tp_logits)
+                m.regrow_expert_cache("return TP logits buffer");
             m.record_snapshot();
         }
     } cleanup{*this, s};

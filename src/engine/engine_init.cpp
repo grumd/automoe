@@ -284,6 +284,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                                           : min_pf_model_chunks + min_pf_moe_chunks;
     const uint64_t min_prefill_vram = uint64_t(min_prefill_chunks) * uint64_t(unit);
 
+    const bool per_token_tier_blocks = tier_capable && sp.kv[0].block_tokens == 1;
+    const int working_kv_pages = std::min(est_max_pages, 262144 / kPageTokens);
+    const uint64_t working_kv_bytes = uint64_t(working_kv_pages) * full_kv_page_bytes;
     const auto make_kv_tier_input = [&](uint64_t avail_ram, uint64_t expert_floor_vram) {
         uint64_t min_ram_to_beat_vram = 0;
         if (o.max_context == 0 && left_after_dense > 0) {
@@ -297,10 +300,14 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             .mode = o.kv_ram_offload,
             .tier_capable = tier_capable,
             .auto_max_context = (o.max_context == 0),
+            .per_token_tier_blocks = per_token_tier_blocks,
             .vram_after_dense = left_after_dense,
             .full_expert_bytes = full_expert_vram_bytes,
+            .expert_floor_bytes = expert_floor_vram,
             .fixed_vram_reserve = fixed_vram_reserve,
+            .min_prefill_vram = min_prefill_vram,
             .full_kv_bytes = full_kv_bytes,
+            .working_kv_bytes = working_kv_bytes,
             .tier_kv_vram_bytes = tier_kv_vram_bytes,
             .tier_host_ram_bytes = min_tier_ram,
             .min_kv_ram_to_beat_vram = min_ram_to_beat_vram,

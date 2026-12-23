@@ -347,3 +347,106 @@ TEST_CASE("Engine TP=2: pipelined prefill with KV RAM offload matches unpipeline
     t_pipe.join();
     t_nopipe.join();
 }
+
+TEST_CASE("Engine TP=2: prefill_logits borrows from pinned MoE cache and returns all chunks") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
+    am::test::TempDir dir;
+    // Larger expert count gives multiple borrowable chunks above cache_floor on TP=2.
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2, /*with_mtp=*/false,
+                                                               /*index_top_k=*/64, /*n_expert=*/16);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+
+    const am::EngineOptions probe_opts{.device = 0,
+                                       .devices = {0, 1},
+                                       .max_seqs = 1,
+                                       .max_context = 2048,
+                                       .max_chunk = 512,
+                                       .decode_graphs = false,
+                                       .autotune = false,
+                                       .probe_min_h2d_s = 0.0,
+                                       .probe_vram = false,
+                                       .prefix_cache = false,
+                                       .kv_ram_offload = am::KvRamOffload::Off};
+    // First probe with uncapped pool to measure the exact resting KV + state + full cache footprint.
+    uint64_t tight_pool_bytes = 0;
+    uint64_t cap_cache_bytes = 0;
+    uint64_t floor_bytes = 0;
+    {
+        am::EngineOptions pinned_probe = probe_opts;
+        pinned_probe.max_pool_bytes = uint64_t(128) << 20;
+        am::Engine probe = must(am::Engine::create(gguf, am::qwen4_loader(), pinned_probe));
+        const am::ElasticSnapshot snap = probe.elastic_snapshot();
+        floor_bytes = probe.memory_plan().cache_floor;
+        const uint64_t base_mapped = snap.mapped_kv_bytes + snap.mapped_state_bytes;
+        // Leave 0 free chunks at idle so tp_logits_buf (and prefill workspace) must borrow from the expert cache.
+        cap_cache_bytes = snap.cache_bytes;
+        tight_pool_bytes = base_mapped + snap.mapped_cache_bytes;
+        REQUIRE(snap.mapped_cache_bytes >= 4 * unit);
+        REQUIRE(cap_cache_bytes > floor_bytes + unit);
+    }
+
+    am::EngineOptions opts = probe_opts;
+    opts.cache_bytes = cap_cache_bytes;
+    opts.max_pool_bytes = tight_pool_bytes;
+    opts.kv_step_tokens = 64;
+    am::Engine eng = must(am::Engine::create(gguf, am::qwen4_loader(), opts));
+    const am::ElasticSnapshot init = eng.elastic_snapshot();
+    REQUIRE(init.free_chunks == 0);
+    REQUIRE(init.mapped_cache_bytes > 0);
+    REQUIRE(init.mapped_prefill_bytes == 0);
+
+    // 1. Multi-chunk prefill_logits covering all tokens: tp_logits_buf borrows from cache, prefill workspace maps
+    //    on top (so Cleanup hits return_prefill_workspace() while tp_logits_buf is mapped), and KV stays valid.
+    std::vector<int32_t> prompt(1024);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 7 + 3) % am::test::kForwardTinyVocab);
+    int64_t rows_seen = 0;
+    uint64_t min_cache_seen = init.mapped_cache_bytes;
+    const am::Request req{
+        .prompt = prompt, .sampling = {.temperature = 0.0f}, .max_tokens = 0, .images = {}, .image_spans = {},
+        .stop_tokens = {}};
+    must(eng.prefill_logits(req, /*first_logit_tok=*/0,
+                            [&](const float*, int n_rows, int64_t, cudaStream_t) -> am::Status {
+                                rows_seen += n_rows;
+                                min_cache_seen = std::min(min_cache_seen, eng.elastic_snapshot().mapped_cache_bytes);
+                                return {};
+                            }));
+    CHECK(rows_seen == int64_t(prompt.size()));
+    CHECK(min_cache_seen < init.mapped_cache_bytes);
+    const am::ElasticSnapshot after_long = eng.elastic_snapshot();
+    CHECK(after_long.mapped_prefill_bytes == 0);
+    CHECK(after_long.mapped_cache_bytes == init.mapped_cache_bytes);
+    CHECK(after_long.free_chunks == init.free_chunks);
+
+    // 2. Tiny 1-token prompt (<= max_decode_tokens, so mapped_prefill_bytes stays 0): tp_logits_buf still borrows
+    //    from the expert cache and Cleanup must still return those borrowed chunks on exit.
+    rows_seen = 0;
+    const am::Request tiny_req{
+        .prompt = {1}, .sampling = {.temperature = 0.0f}, .max_tokens = 0, .images = {}, .image_spans = {},
+        .stop_tokens = {}};
+    must(eng.prefill_logits(tiny_req, /*first_logit_tok=*/0,
+                            [&](const float*, int n_rows, int64_t, cudaStream_t) -> am::Status {
+                                rows_seen += n_rows;
+                                return {};
+                            }));
+    CHECK(rows_seen == 1);
+    const am::ElasticSnapshot after_tiny = eng.elastic_snapshot();
+    CHECK(after_tiny.mapped_prefill_bytes == 0);
+    CHECK(after_tiny.mapped_cache_bytes == init.mapped_cache_bytes);
+    CHECK(after_tiny.free_chunks == init.free_chunks);
+
+    // 3. Early callback error while tp_logits_buf and prefill workspace are mapped: Cleanup must still sync streams,
+    //    release tp_logits_buf before returning prefill workspace, and restore the full expert cache.
+    const am::Result<void> err = eng.prefill_logits(
+        req, /*first_logit_tok=*/0,
+        [&](const float*, int, int64_t, cudaStream_t) -> am::Status { return am::make_error("stop early"); });
+    CHECK(!err);
+    const am::ElasticSnapshot after_err = eng.elastic_snapshot();
+    CHECK(after_err.mapped_prefill_bytes == 0);
+    CHECK(after_err.mapped_cache_bytes == init.mapped_cache_bytes);
+    CHECK(after_err.free_chunks == init.free_chunks);
+}

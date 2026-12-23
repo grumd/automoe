@@ -138,6 +138,65 @@ TEST_CASE("should_enable_kv_tier: tight RAM in auto max_context enables only whe
     CHECK_FALSE(should_enable_kv_tier(low_ram));
 }
 
+TEST_CASE("should_enable_kv_tier: per-token raw-only sparse KV stays in VRAM in auto mode when 262K fits") {
+    // NemoChonk-like sparse KV: 8 layers x 1 KV head x 256 dim = 8 KiB/tok (block_tokens == 1, raw-only).
+    // 262K full VRAM KV = 2.0 GiB; 1M full VRAM KV = 8.0 GiB.
+    const KvGeometry kvg{
+        .groups = {{.n_layers = 8, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128, .side_pooled = false}},
+        .page_tokens = kPageTokens,
+        .block_tokens = 1,
+    };
+    const int pages_1m = 1048576 / kPageTokens;
+    const int pages_262k = 262144 / kPageTokens;
+    const uint64_t full_1m = uint64_t(pages_1m) * KvPool::page_stride_bytes(kvg);
+    const uint64_t working_262k = uint64_t(pages_262k) * KvPool::page_stride_bytes(kvg);
+    const uint64_t idx_1m = uint64_t(pages_1m) * KvPool::side_page_stride_bytes(kvg);
+    const uint64_t host_1m = uint64_t(pages_1m) * KvPool::kv_page_stride_bytes(kvg);
+    const uint64_t tier_slab = KvPool::tier_vram_bytes_for(kvg, pages_1m, kv_tier_cache_blocks(8, 2048));
+
+    KvTierDecisionInput in{
+        .mode = KvRamOffload::Auto,
+        .tier_capable = KvPool::tier_capable(kvg),
+        .auto_max_context = true,
+        .per_token_tier_blocks = (kvg.block_tokens == 1),
+        .vram_after_dense = int64_t(17 * kGiB),
+        .full_expert_bytes = uint64_t(34 * double(kGiB)),
+        .expert_floor_bytes = uint64_t(2.1 * double(kGiB)),
+        .fixed_vram_reserve = 1088 * kMiB,
+        .min_prefill_vram = 384 * kMiB,
+        .full_kv_bytes = full_1m,
+        .working_kv_bytes = working_262k,
+        .tier_kv_vram_bytes = idx_1m + tier_slab,
+        .tier_host_ram_bytes = host_1m,
+        .avail_ram_bytes = 64 * kGiB,
+        .auto_ram_headroom = 4 * kGiB,
+    };
+
+    // 2.0 GiB working KV <= 25% of ~13.5 GiB elastic VRAM -> keep KV in VRAM (avoid per-token PCIe scatter reads).
+    CHECK_FALSE(should_enable_kv_tier(in));
+
+    // Explicit --max-context 1M still enables KV tier.
+    auto explicit_1m = in;
+    explicit_1m.auto_max_context = false;
+    CHECK(should_enable_kv_tier(explicit_1m));
+
+    // Explicit --kv-ram-offload on always enables KV tier.
+    auto force_on = in;
+    force_on.mode = KvRamOffload::On;
+    CHECK(should_enable_kv_tier(force_on));
+
+    // block_tokens > 1 (e.g. Qwen4 QSA) is unaffected by the per-token rule.
+    auto qsa_like = in;
+    qsa_like.per_token_tier_blocks = false;
+    CHECK(should_enable_kv_tier(qsa_like));
+
+    // Tight elastic VRAM where 262K working KV exceeds 25% (e.g. 8 GiB elastic -> 25% = 2.0 GiB, 7 GiB -> 1.75 GiB)
+    // still enables KV tier.
+    auto tight_vram = in;
+    tight_vram.expert_floor_bytes = uint64_t(8.5 * double(kGiB));
+    CHECK(should_enable_kv_tier(tight_vram));
+}
+
 TEST_CASE("should_use_vram_resident_experts: full-fit saves RAM, tight-RAM falls back instead of crashing") {
     const int64_t vram_2gpu = int64_t(17 * kGiB);
     const uint64_t reserve = 1088 * kMiB;

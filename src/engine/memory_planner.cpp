@@ -34,6 +34,49 @@ size_t Engine::Impl::cache_target_for_chunks(size_t budget_chunks) const {
     return lo;
 }
 
+std::optional<size_t> Engine::Impl::available_cache_chunks(size_t kv_chunks, size_t st_chunks) const {
+    const size_t chunk = r0().chunk_pool->chunk_bytes();
+    const size_t total = r0().chunk_pool->total_chunks();
+    const size_t logits_chunks = tp_logits_buf ? tp_logits_buf->mapped_bytes() / chunk : 0;
+    const size_t pf_chunks =
+        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
+    if (kv_chunks > total)
+        return std::nullopt;
+    size_t rem = total - kv_chunks;
+    if (st_chunks > rem)
+        return std::nullopt;
+    rem -= st_chunks;
+    if (logits_chunks > rem)
+        return std::nullopt;
+    rem -= logits_chunks;
+    if (pf_chunks > rem)
+        return std::nullopt;
+    return rem - pf_chunks;
+}
+
+void Engine::Impl::regrow_expert_cache(const char* what) {
+    if (!has_moe())
+        return;
+    const size_t chunk = r0().chunk_pool->chunk_bytes();
+    const size_t kv_chunks = mapped_kv_bytes() / chunk;
+    const size_t st_chunks = has_state() ? r0().states->mapped_bytes() / chunk : 0;
+    const std::optional<size_t> avail = available_cache_chunks(kv_chunks, st_chunks);
+    if (!avail)
+        return;
+    const size_t cache_target = cache_target_for_chunks(*avail);
+    if (cache_target == 0)
+        return;
+    const size_t dst_chunks = r0().moe->chunks_needed_for(cache_target);
+    const size_t cur_cache_chunks = r0().moe->mapped_cache_bytes() / chunk;
+    if (dst_chunks == SIZE_MAX || dst_chunks <= cur_cache_chunks)
+        return;
+    for (Rank& rk : ranks) {
+        gpu::set_device(rk.device);
+        if (Status st = rk.moe->resize(cache_target, rk.stream->get()); !st)
+            fatal("elastic: {} cache grow failed: {}", what, st.error().message);
+    }
+}
+
 size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const {
     const size_t mc = r0().model->prefill_chunks_for(chunk_tokens, split);
     const int moe_tokens = r0().model->prefill_moe_tokens(chunk_tokens);
@@ -241,20 +284,7 @@ void Engine::Impl::return_prefill_workspace() {
     cur_prefill_streamed = false;
     cur_prefill_split = false;
 
-    if (has_moe()) {
-        const size_t chunk = r0().chunk_pool->chunk_bytes();
-        const size_t kv_chunks = mapped_kv_bytes() / chunk;
-        const size_t st_chunks = has_state() ? r0().states->mapped_bytes() / chunk : 0;
-        const size_t avail_cache_chunks = r0().chunk_pool->total_chunks() - kv_chunks - st_chunks;
-        const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
-        if (cache_target > 0) {
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                if (Status st = rk.moe->resize(cache_target, rk.stream->get()); !st)
-                    fatal("elastic: return prefill workspace cache grow failed: {}", st.error().message);
-            }
-        }
-    }
+    regrow_expert_cache("return prefill workspace");
     record_snapshot();
 }
 
@@ -341,18 +371,17 @@ bool Engine::Impl::ensure_elastic_capacity(const TablePages& needed_pages, int n
     return_prefill_workspace();
 
     const size_t chunk = r0().chunk_pool->chunk_bytes();
-    const size_t total = r0().chunk_pool->total_chunks();
     const size_t kv_chunks = kv_chunks_for(target, page_bytes, chunk);
     const size_t st_chunks = has_state() ? ceil_div(size_t(needed_slots) * r0().states->bytes_per_slot(), chunk) : 0;
-    if (kv_chunks + st_chunks > total)
+    const std::optional<size_t> avail_cache_chunks = available_cache_chunks(kv_chunks, st_chunks);
+    if (!avail_cache_chunks)
         return false;
 
-    const size_t avail_cache_chunks = total - kv_chunks - st_chunks;
     const size_t cur_cache_chunks = has_moe() ? r0().moe->mapped_cache_bytes() / chunk : 0;
     size_t cache_target = 0;
-    const bool need_shrink = has_moe() && cur_cache_chunks > avail_cache_chunks;
+    const bool need_shrink = has_moe() && cur_cache_chunks > *avail_cache_chunks;
     if (need_shrink) {
-        cache_target = cache_target_for_chunks(avail_cache_chunks);
+        cache_target = cache_target_for_chunks(*avail_cache_chunks);
         if (cache_target == 0)
             return false;
     }
@@ -844,20 +873,7 @@ void Engine::Impl::shrink_at_idle() {
         }
     }
 
-    if (has_moe()) {
-        const size_t chunk = r0().chunk_pool->chunk_bytes();
-        const size_t kv_chunks = mapped_kv_bytes() / chunk;
-        const size_t st_chunks = has_state() ? r0().states->mapped_bytes() / chunk : 0;
-        const size_t avail_cache_chunks = r0().chunk_pool->total_chunks() - kv_chunks - st_chunks;
-        const size_t cache_target = cache_target_for_chunks(avail_cache_chunks);
-        if (cache_target > 0) {
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                if (Status st = rk.moe->resize(cache_target, rk.stream->get()); !st)
-                    fatal("elastic: idle expert cache grow failed: {}", st.error().message);
-            }
-        }
-    }
+    regrow_expert_cache("idle expert");
     record_snapshot();
     int old_total = 0, new_total = 0;
     for (size_t t = 0; t < n_tables; ++t) {
