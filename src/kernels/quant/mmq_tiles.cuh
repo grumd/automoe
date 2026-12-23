@@ -1181,4 +1181,121 @@ static __device__ __forceinline__ void mmq_vec_dot_q6_K_q8_1_mma(const int* __re
     }
 }
 
+// ---- Q2_K (re-quantized to Q8_0 on tile load, upstream llama.cpp #35103)
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_q2_K(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                           const int kbx0, const int i_max, const int stride) {
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / WARP_SIZE;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + 2 * MMQ_TILE_NE_K);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR2_K);
+    constexpr int nrows = WARP_SIZE / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q2_K* bxi = mmq_x_row<block_q2_K>(x, kbx0, i, stride);
+        const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
+        const int sc_m = bxi->scales[kqsx];
+
+        const float2 dm = __half22float2(bxi->dm);
+        const float d_s = dm.x * (sc_m & 0x0F);
+        const float m_s = dm.y * (sc_m >> 4);
+        const float amax_s = fmaxf(fabsf(m_s), fabsf(3.0f * d_s - m_s));
+        const float amax_b = fmaxf(amax_s, ggml_cuda_shfl_xor(amax_s, 1, 16));
+
+        const uint32_t exp_bits = __float_as_uint(amax_b * (128.0f / 127.0f)) & 0x7F800000u;
+        const float d_q8 = amax_b != 0.0f ? __uint_as_float(exp_bits - (6u << 23)) : 0.0f;
+        const float id_256 = amax_b != 0.0f ? __uint_as_float((268u << 23) - exp_bits) : 0.0f;
+
+        if ((kqsx & 1) == 0) {
+            x_df[i * sram_stride + kqsx / 2] = d_q8;
+        }
+
+        const int q0 = __float2int_rn(-m_s * id_256) + 128;
+        const int dq = __float2int_rn(d_s * id_256);
+        const int q1 = q0 + dq;
+        const int q2 = q1 + dq;
+        const int q3 = q2 + dq;
+        const uint32_t lut01 = __byte_perm(q0, q1, 0x0051);
+        const uint32_t lut23 = __byte_perm(q2, q3, 0x0051);
+        const uint32_t lut = __byte_perm(lut01, lut23, 0x5410);
+
+#pragma unroll
+        for (int l = 0; l < QR2_K; ++l) {
+            const int k = (kqsx / 8) * 32 + l * 8 + kqsx % 8;
+            const int s = k / 4;
+            const uint32_t lut_l = ggml_cuda_shfl(lut, s, 16);
+            const int x_qs_k = (x_ql_0 >> (2 * l)) & 0x03030303;
+            const int sel = __byte_perm(x_qs_k | (x_qs_k >> 4), 0, 0x0020);
+            x_qs[i * sram_stride + k] = __byte_perm(lut_l, 0, sel);
+        }
+    }
+}
+
+// ---- Q3_K
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_q3_K(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                           const int kbx0, const int i_max, const int stride) {
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / WARP_SIZE;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + 2 * MMQ_TILE_NE_K);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR3_K);
+    constexpr int nrows = WARP_SIZE / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q3_K* bxi = mmq_x_row<block_q3_K>(x, kbx0, i, stride);
+        const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
+        const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K / 2)) >> (4 * (kqsx / (QI3_K / 2)));
+
+#pragma unroll
+        for (int l = 0; l < QR3_K; ++l) {
+            const int k = (kqsx / 8) * 32 + l * 8 + kqsx % 8;
+            const int x_ql_k = (x_ql_0 >> (2 * l)) & 0x03030303;
+            const int x_qh_k = ((x_qh_0 >> l) << 2) & 0x04040404;
+            x_qs[i * sram_stride + k] = __vsub4(x_ql_k | x_qh_k, 0x04040404);
+        }
+    }
+
+    constexpr int rows_per_warp = WARP_SIZE / 4;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / 4;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q3_K* bxi = mmq_x_row<block_q3_K>(x, kbx0, i, stride);
+        const int ksc = threadIdx.x % 4;
+        const int sc = unpack_scales_q3_K(bxi->scales, ksc);
+        const int8_t* sc8 = (const int8_t*)&sc;
+        const float d = bxi->d;
+
+#pragma unroll
+        for (int l = 0; l < int(sizeof(int)); ++l) {
+            x_df[i * sram_stride + sizeof(int) * ksc + l] = d * sc8[l];
+        }
+    }
+}
+
 } // namespace am::kernels

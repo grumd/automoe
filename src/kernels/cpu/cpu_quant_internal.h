@@ -1,7 +1,10 @@
 #pragma once
 
 #include "gguf/quant.h"
+#include "kernels/quant/quant_codebooks.cuh"
+#include "kernels/quant/quant_types.h"
 
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
@@ -11,14 +14,9 @@ using GemmFn = void (*)(const uint8_t* weights, uint64_t row_bytes, int64_t n_in
                         const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride);
 
 struct CpuQuantOps {
-    GemmFn q8_0 = nullptr;
-    GemmFn q4_k = nullptr;
-    GemmFn q5_k = nullptr;
-    GemmFn q6_k = nullptr;
-    GemmFn q4_0 = nullptr;
-    GemmFn q5_1 = nullptr;
-    GemmFn bf16 = nullptr; // a float type: the stored values are widened, with no block layout
-    GemmFn mxfp4 = nullptr;
+#define AM_CPU_OP_FIELD_(name) GemmFn name = nullptr;
+    AM_CPU_QUANT_TYPES(AM_CPU_OP_FIELD_)
+#undef AM_CPU_OP_FIELD_
 };
 
 const CpuQuantOps& ops_scalar();
@@ -64,11 +62,6 @@ inline float e8m0_to_fp32_half_scalar(uint8_t e) {
     return f;
 }
 
-// MXFP4 E2M1 values doubled (ggml's kvalues_mxfp4), multiplied by e8m0_to_fp32_half_scalar(e).
-inline constexpr int8_t kMxfp4Values[16] = {
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-};
-
 inline uint16_t load_u16(const uint8_t* p) {
     uint16_t v = 0;
     std::memcpy(&v, p, sizeof(v));
@@ -96,6 +89,100 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     } else {
         d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
         m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Unpacks Q3_K's 16 6-bit scales (biased by 32) into signed int8 values.
+inline void unpack_scales_q3_k(const uint8_t* scales, int8_t out[16]) {
+    const uint32_t a0 = load_u32(scales + 0);
+    const uint32_t a1 = load_u32(scales + 4);
+    const uint32_t tmp = load_u32(scales + 8);
+    constexpr uint32_t km1 = 0x03030303u;
+    constexpr uint32_t km2 = 0x0f0f0f0fu;
+    uint32_t words[4] = {
+        (a0 & km2) | (((tmp >> 0) & km1) << 4),
+        (a1 & km2) | (((tmp >> 2) & km1) << 4),
+        ((a0 >> 4) & km2) | (((tmp >> 4) & km1) << 4),
+        ((a1 >> 4) & km2) | (((tmp >> 6) & km1) << 4),
+    };
+    uint8_t raw[16];
+    std::memcpy(raw, words, 16);
+    for (int i = 0; i < 16; ++i)
+        out[i] = int8_t(int(raw[i]) - 32);
+}
+
+// Expands a 7-bit sign mask to 8 bits (bit 7 is the parity of bits 0..6).
+inline uint8_t unpack_ksigns_byte(uint8_t v7) {
+    v7 &= 0x7Fu;
+    return uint8_t(v7 | ((std::popcount(unsigned(v7)) & 1u) << 7));
+}
+
+inline void apply_signs_4(uint32_t grid4, uint8_t sign_bits, int8_t* dst) {
+    for (int i = 0; i < 4; ++i) {
+        const int v = int((grid4 >> (8 * i)) & 0xFFu);
+        dst[i] = int8_t((sign_bits & (1u << i)) ? -v : v);
+    }
+}
+
+inline void apply_signs_8(uint64_t grid8, uint8_t sign_bits, int8_t* dst) {
+    for (int i = 0; i < 8; ++i) {
+        const int v = int((grid8 >> (8 * i)) & 0xFFu);
+        dst[i] = int8_t((sign_bits & (1u << i)) ? -v : v);
+    }
+}
+
+// Decodes one 32-value IQ3_XXS sub-block into signed int8 quants (scaled by d * (2*ls + 1) / 4).
+inline void decode_iq3_xxs_subblock(const uint8_t* qs8, uint32_t aux32, int8_t out[32]) {
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t signs = unpack_ksigns_byte(uint8_t(aux32 >> (7 * l)));
+        apply_signs_4(iq3xxs_grid[qs8[2 * l + 0]], signs, out + 8 * l);
+        apply_signs_4(iq3xxs_grid[qs8[2 * l + 1]], uint8_t(signs >> 4), out + 8 * l + 4);
+    }
+}
+
+// Decodes one 32-value IQ3_S sub-block into signed int8 quants (scaled by d * (1 + 2*ls)).
+inline void decode_iq3_s_subblock(const uint8_t* qs8, uint8_t qh, const uint8_t* signs4, int8_t out[32]) {
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t g0 = iq3s_grid[qs8[2 * l + 0] | (((qh >> (2 * l + 0)) & 1u) << 8)];
+        const uint32_t g1 = iq3s_grid[qs8[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8)];
+        const uint8_t s = signs4[l];
+        apply_signs_4(g0, s, out + 8 * l);
+        apply_signs_4(g1, uint8_t(s >> 4), out + 8 * l + 4);
+    }
+}
+
+// Decodes one 32-value IQ2_XXS sub-block into signed int8 quants (scaled by d * (2*ls + 1) / 8).
+inline void decode_iq2_xxs_subblock(const uint8_t* qs4, uint32_t aux32, int8_t out[32]) {
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t signs = unpack_ksigns_byte(uint8_t(aux32 >> (7 * l)));
+        apply_signs_8(iq2xxs_grid[qs4[l]], signs, out + 8 * l);
+    }
+}
+
+// Decodes one 32-value IQ2_XS sub-block into signed int8 quants (two 16-value halves scaled by d * (2*ls + 1) / 8).
+inline void decode_iq2_xs_subblock(const uint16_t* qs4, int8_t out[32]) {
+    for (int l = 0; l < 4; ++l) {
+        const uint16_t q = qs4[l];
+        const uint8_t signs = unpack_ksigns_byte(uint8_t(q >> 9));
+        apply_signs_8(iq2xs_grid[q & 0x1FFu], signs, out + 8 * l);
+    }
+}
+
+// Decodes one 32-value IQ2_S sub-block into signed int8 quants (two 16-value halves scaled by d * (2*ls + 1) / 8).
+inline void decode_iq2_s_subblock(const uint8_t* qs4, uint8_t qh, const uint8_t* signs4, int8_t out[32]) {
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t idx = uint32_t(qs4[l]) | (((uint32_t(qh) >> (2 * l)) & 3u) << 8);
+        apply_signs_8(iq2s_grid[idx], signs4[l], out + 8 * l);
+    }
+}
+
+// Decodes 8 values (each in 0..2) from iq1s_grid_gpu[idx].
+inline void decode_iq1_group8(uint32_t idx, uint8_t out[8]) {
+    const uint32_t g = iq1s_grid_gpu[idx];
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t b = uint8_t((g >> (8 * i)) & 0xFFu);
+        out[i] = uint8_t(b & 0x0Fu);
+        out[i + 4] = uint8_t(b >> 4);
     }
 }
 

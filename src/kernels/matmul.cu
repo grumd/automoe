@@ -55,6 +55,8 @@ struct RoutedMmvqLimit {
     int max_tokens;
 };
 constexpr RoutedMmvqLimit routed_mmvq_limits[] = {
+    {QuantType::Q2_K, 7},
+    {QuantType::Q3_K, 5},
     {QuantType::IQ3_S, 6},
     {QuantType::IQ3_XXS, 7},
     {QuantType::IQ2_S, 7},

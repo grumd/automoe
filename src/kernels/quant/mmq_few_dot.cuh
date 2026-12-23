@@ -367,4 +367,55 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char* const (
     }
 }
 
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                            float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    int hm[2][2];
+    int sc[2][4]; // the 16 scales of a row as int8, minus 32
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const block_q3_K* bx = (const block_q3_K*)x[r];
+        hm[r][0] = ~get_int_b2(bx->hmask, t); // a set bit means that 4 is subtracted
+        hm[r][1] = ~get_int_b2(bx->hmask + 16, t);
+#pragma unroll
+        for (int ksc = 0; ksc < 4; ++ksc)
+            sc[r][ksc] = unpack_scales_q3_K(bx->scales, ksc);
+        d[r] = __half2float(bx->d);
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_q3_K* bx = (const block_q3_K*)x[r];
+            qs[r][0] = get_int_b2(bx->qs + 32 * n, t);
+            qs[r][1] = get_int_b2(bx->qs + 32 * n + 16, t);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4 * n + j;
+            int lo[2];
+            int hi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                lo[r] = __vsub4((qs[r][0] >> (2 * j)) & 0x03030303, ((hm[r][0] >> s) & 0x01010101) << 2);
+                hi[r] = __vsub4((qs[r][1] >> (2 * j)) & 0x03030303, ((hm[r][1] >> s) & 0x01010101) << 2);
+            }
+            const int sc_s[2] = {sc[0][s / 2] >> (16 * (s % 2)), sc[1][s / 2] >> (16 * (s % 2))};
+            mmq_few_mma_k16_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_s, yf, s, sum_d);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
 } // namespace am::kernels

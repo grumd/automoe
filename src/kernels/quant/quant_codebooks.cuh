@@ -1,21 +1,29 @@
 #pragma once
 
-// IQ lookup tables (codebooks) for IQ1/IQ2/IQ3/IQ4_NL dequantization on device.
-
-#include "kernels/quant/quant_blocks.cuh"
+// IQ and MXFP4 lookup tables (codebooks) shared by GPU (__device__) and CPU (host) kernels.
 
 #include <cstdint>
+
+#ifndef NGRID_IQ1S
+#define NGRID_IQ1S 2048
+#endif
+
+#ifdef __CUDACC__
+#define AM_CODEBOOK_TABLE static __device__ const
+#else
+#define AM_CODEBOOK_TABLE inline constexpr
+#endif
 
 namespace am::kernels {
 
 // MXFP4 E2M1 magnitudes doubled (0..12) and signed by the high nibble bit, as ggml's kvalues_mxfp4.
-static __device__ const int8_t kMxfp4Values[16] = {
+AM_CODEBOOK_TABLE int8_t kMxfp4Values[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 };
 
 // The IQ3 codebooks: 4 signed-byte values per entry (the odd values 2*L+1). iq3_xxs indexes the 256 entries
 // directly; iq3_s has 512 and takes the ninth index bit from qh. One table for mmvq, MMQ and the few-row MMQ.
-static __device__ const uint32_t iq3xxs_grid[256] = {
+AM_CODEBOOK_TABLE uint32_t iq3xxs_grid[256] = {
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414, 0x04041c0c,
     0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14, 0x040c140c, 0x040c142c,
     0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404, 0x04140414, 0x04140424, 0x04140c0c,
@@ -46,7 +54,7 @@ static __device__ const uint32_t iq3xxs_grid[256] = {
     0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c, 0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c,
     0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
-static __device__ const uint32_t iq3s_grid[512] = {
+AM_CODEBOOK_TABLE uint32_t iq3s_grid[512] = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305, 0x01010309,
     0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905, 0x0101090b, 0x0101090f,
     0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09, 0x01010f0f, 0x01030101, 0x01030103,
@@ -109,7 +117,7 @@ static __device__ const uint32_t iq3s_grid[512] = {
 // The IQ2 codebooks: eight unsigned bytes per entry (the 2-bit values 8, 25 and 43, so the stored quant is L).
 // iq2_xxs indexes 256 entries directly, iq2_xs 512 with the index in its low 9 bits, and iq2_s 1024 with two high bits
 // in qh. One table for mmvq and MMQ.
-static __device__ const uint64_t iq2xxs_grid[256] = {
+AM_CODEBOOK_TABLE uint64_t iq2xxs_grid[256] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08, 0x0808080808082b2b,
     0x0808080808190819, 0x0808080808191908, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b2b08,
     0x08080808082b2b2b, 0x0808080819080819, 0x0808080819081908, 0x0808080819190808, 0x0808080819192b08,
@@ -163,7 +171,7 @@ static __device__ const uint64_t iq2xxs_grid[256] = {
     0x2b2b08082b081919, 0x2b2b081908082b19, 0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808,
     0x2b2b2b1908081908,
 };
-static __device__ const uint64_t iq2xs_grid[512] = {
+AM_CODEBOOK_TABLE uint64_t iq2xs_grid[512] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08, 0x0808080808082b2b,
     0x0808080808190819, 0x0808080808191908, 0x080808080819192b, 0x0808080808192b19, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b1919, 0x08080808082b2b08, 0x0808080819080819, 0x0808080819081908,
@@ -268,7 +276,7 @@ static __device__ const uint64_t iq2xs_grid[512] = {
     0x2b2b2b1908081908, 0x2b2b2b192b081908, 0x2b2b2b192b08192b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b082b2b2b,
     0x2b2b2b2b2b190819, 0x2b2b2b2b2b2b2b2b,
 };
-static __device__ const uint64_t iq2s_grid[1024] = {
+AM_CODEBOOK_TABLE uint64_t iq2s_grid[1024] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08, 0x0808080808082b2b,
     0x0808080808190819, 0x0808080808191908, 0x080808080819192b, 0x0808080808192b19, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b1919, 0x08080808082b2b08, 0x0808080819080819, 0x0808080819081908,
@@ -480,7 +488,7 @@ static __device__ const uint64_t iq2s_grid[1024] = {
 // dot products (the stored value is the nibble + delta, delta -1 +/- 0.125), four values in the low nibbles and four
 // in the high nibbles of the four bytes. Both types take the three high index bits from qh. One table for mmvq and
 // MMQ.
-static __device__ const uint32_t iq1s_grid_gpu[NGRID_IQ1S] = {
+AM_CODEBOOK_TABLE uint32_t iq1s_grid_gpu[NGRID_IQ1S] = {
     0x00000000, 0x00000002, 0x00000101, 0x00000200, 0x00000202, 0x00010001, 0x00010101, 0x00020000, 0x00020002,
     0x00020200, 0x00020202, 0x01000101, 0x01010001, 0x01010100, 0x01010102, 0x01020101, 0x02000000, 0x02000002,
     0x02000200, 0x02000202, 0x02010101, 0x02020000, 0x02020002, 0x02020200, 0x02020202, 0x00000110, 0x00000111,
@@ -712,8 +720,10 @@ static __device__ const uint32_t iq1s_grid_gpu[NGRID_IQ1S] = {
 };
 
 
-static __device__ const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                                    1,    13,   25,  38,  53,  69,  89,  113};
+AM_CODEBOOK_TABLE int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                               1,    13,   25,  38,  53,  69,  89,  113};
+
+#undef AM_CODEBOOK_TABLE
 
 
 } // namespace am::kernels

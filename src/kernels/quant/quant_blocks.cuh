@@ -24,6 +24,10 @@ namespace am::kernels {
 #define QK8_1 32
 #define QR8_1 1
 #define QI8_1 (QK8_1 / (4 * QR8_1))
+#define QR2_K 4
+#define QI2_K (QK_K / (4 * QR2_K))
+#define QR3_K 4
+#define QI3_K (QK_K / (4 * QR3_K))
 #define QR4_K 2
 #define QI4_K (QK_K / (4 * QR4_K))
 #define QR5_K 2
@@ -206,6 +210,21 @@ struct block_q8_1 {
 };
 static_assert(sizeof(block_q8_1) == 2 * sizeof(half) + QK8_1);
 
+struct block_q2_K {
+    uint8_t scales[QK_K / 16]; // scales and mins, quantized with 4 bits
+    uint8_t qs[QK_K / 4];      // quants
+    half2 dm;                  // super-block scale for quantized scales and mins
+};
+static_assert(sizeof(block_q2_K) == 2 * sizeof(half) + QK_K / 16 + QK_K / 4);
+
+struct block_q3_K {
+    uint8_t hmask[QK_K / 8]; // quants - high bit
+    uint8_t qs[QK_K / 4];    // quants - low 2 bits
+    uint8_t scales[12];      // scales, quantized with 6 bits
+    half d;                  // super-block scale
+};
+static_assert(sizeof(block_q3_K) == sizeof(half) + QK_K / 4 + QK_K / 8 + 12);
+
 struct block_q4_K {
     half2 dm; // super-block scale for the quantized scales and mins
     uint8_t scales[K_SCALE_SIZE];
@@ -236,6 +255,8 @@ static_assert(sizeof(block_q8_1) == quant_block_bytes(QuantType::Q8_1));
 static_assert(sizeof(block_q4_0) == quant_block_bytes(QuantType::Q4_0));
 static_assert(sizeof(block_q5_0) == quant_block_bytes(QuantType::Q5_0));
 static_assert(sizeof(block_q5_1) == quant_block_bytes(QuantType::Q5_1));
+static_assert(sizeof(block_q2_K) == quant_block_bytes(QuantType::Q2_K));
+static_assert(sizeof(block_q3_K) == quant_block_bytes(QuantType::Q3_K));
 static_assert(sizeof(block_q4_K) == quant_block_bytes(QuantType::Q4_K));
 static_assert(sizeof(block_q5_K) == quant_block_bytes(QuantType::Q5_K));
 static_assert(sizeof(block_q6_K) == quant_block_bytes(QuantType::Q6_K));

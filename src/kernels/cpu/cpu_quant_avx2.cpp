@@ -452,18 +452,430 @@ void gemm_bf16_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, in
         weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
 }
 
+template <int NT>
+void accum_subblock16_i8_avx2(const int8_t* q16, __m256 vd, const float* const* x_ptrs, int t0, int64_t off,
+                              __m256 (&acc)[NT]) {
+    const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q16));
+    const __m256 w0 = _mm256_mul_ps(vd, i8x8_to_f32(q));
+    const __m256 w1 = _mm256_mul_ps(vd, i8x8_to_f32(_mm_srli_si128(q, 8)));
+    for (int k = 0; k < NT; ++k) {
+        const float* x = x_ptrs[t0 + k] + off;
+        acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[k]);
+        acc[k] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[k]);
+    }
+}
+
+template <int NT>
+void accum_subblock32_i8_avx2(const int8_t* q32, __m256 vd, const float* const* x_ptrs, int t0, int64_t off,
+                              __m256 (&acc)[NT]) {
+    accum_subblock16_i8_avx2<NT>(q32, vd, x_ptrs, t0, off, acc);
+    accum_subblock16_i8_avx2<NT>(q32 + 16, vd, x_ptrs, t0, off + 16, acc);
+}
+
+template <int NT>
+void accum_subblock16_u8_dm_avx2(__m128i q16, __m256 vd, __m256 vm, const float* const* x_ptrs, int t0, int64_t off,
+                                 __m256 (&acc)[NT]) {
+    const __m256 w0 = _mm256_fmsub_ps(u8x8_to_f32(q16), vd, vm);
+    const __m256 w1 = _mm256_fmsub_ps(u8x8_to_f32(_mm_srli_si128(q16, 8)), vd, vm);
+    for (int k = 0; k < NT; ++k) {
+        const float* x = x_ptrs[t0 + k] + off;
+        acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[k]);
+        acc[k] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_q2_k_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    const __m128i vmask3 = _mm_set1_epi8(3);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 84;
+            const uint8_t* scales = blk;
+            const uint8_t* qs = blk + 16;
+            const float d = fp16_to_fp32_f16c(load_u16(blk + 80));
+            const float dmin = fp16_to_fp32_f16c(load_u16(blk + 82));
+            const int64_t base = b * 256;
+            for (int n = 0; n < 2; ++n) {
+                const __m128i q_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 32 * n));
+                const __m128i q_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 32 * n + 16));
+                const uint8_t* sc = scales + 8 * n;
+                for (int j = 0; j < 4; ++j) {
+                    const int sh = 2 * j;
+                    const __m128i v0 = _mm_and_si128(_mm_srli_epi16(q_lo, sh), vmask3);
+                    const __m128i v1 = _mm_and_si128(_mm_srli_epi16(q_hi, sh), vmask3);
+                    const int64_t off = base + 128 * n + 32 * j;
+                    accum_subblock16_u8_dm_avx2<NT>(v0, _mm256_set1_ps(d * float(sc[2 * j] & 0x0Fu)),
+                                                    _mm256_set1_ps(dmin * float(sc[2 * j] >> 4)), x_ptrs, t0, off, acc);
+                    accum_subblock16_u8_dm_avx2<NT>(v1, _mm256_set1_ps(d * float(sc[2 * j + 1] & 0x0Fu)),
+                                                    _mm256_set1_ps(dmin * float(sc[2 * j + 1] >> 4)), x_ptrs, t0,
+                                                    off + 16, acc);
+                }
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_q3_k_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    const __m128i vmask3 = _mm_set1_epi8(3);
+    const __m128i vfour = _mm_set1_epi8(4);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 110;
+            const __m128i hm_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk));
+            const __m128i hm_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 16));
+            const uint8_t* qs = blk + 32;
+            int8_t sc[16];
+            unpack_scales_q3_k(blk + 96, sc);
+            const float d = fp16_to_fp32_f16c(load_u16(blk + 108));
+            const int64_t base = b * 256;
+            for (int n = 0; n < 2; ++n) {
+                const __m128i q_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 32 * n));
+                const __m128i q_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 32 * n + 16));
+                for (int j = 0; j < 4; ++j) {
+                    const int sh = 2 * j;
+                    const __m128i vm = _mm_set1_epi8(char(1u << (4 * n + j)));
+                    const __m128i sub0 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm_lo, vm), _mm_setzero_si128()),
+                                                       vfour);
+                    const __m128i sub1 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm_hi, vm), _mm_setzero_si128()),
+                                                       vfour);
+                    const __m128i v0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q_lo, sh), vmask3), sub0);
+                    const __m128i v1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q_hi, sh), vmask3), sub1);
+                    const __m256 vd0 = _mm256_set1_ps(d * float(sc[8 * n + 2 * j]));
+                    const __m256 vd1 = _mm256_set1_ps(d * float(sc[8 * n + 2 * j + 1]));
+                    const __m256 w0 = _mm256_mul_ps(vd0, i8x8_to_f32(v0));
+                    const __m256 w1 = _mm256_mul_ps(vd0, i8x8_to_f32(_mm_srli_si128(v0, 8)));
+                    const __m256 w2 = _mm256_mul_ps(vd1, i8x8_to_f32(v1));
+                    const __m256 w3 = _mm256_mul_ps(vd1, i8x8_to_f32(_mm_srli_si128(v1, 8)));
+                    const int64_t off = base + 128 * n + 32 * j;
+                    for (int k = 0; k < NT; ++k) {
+                        const float* x = x_ptrs[t0 + k] + off;
+                        acc[k] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[k]);
+                        acc[k] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[k]);
+                        acc[k] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x + 16), acc[k]);
+                        acc[k] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), acc[k]);
+                    }
+                }
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq4_xs_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                        const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    const __m128i vmask = _mm_set1_epi8(0x0F);
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 136;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const uint16_t scales_h = load_u16(blk + 2);
+            const uint8_t* scales_l = blk + 4;
+            const uint8_t* qs = blk + 8;
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls =
+                    int((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0Fu) | int(((scales_h >> (2 * ib)) & 3u) << 4);
+                const __m256 vscale = _mm256_set1_ps(d * float(ls - 32));
+                const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16 * ib));
+                const __m128i lo = _mm_and_si128(q, vmask);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), vmask);
+                accum_mxfp4_16_avx2<NT>(lo, vscale, lut, x_ptrs, t0, base + 32 * ib, acc);
+                accum_mxfp4_16_avx2<NT>(hi, vscale, lut, x_ptrs, t0, base + 32 * ib + 16, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq3_xxs_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                         const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 98;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux32 = load_u32(blk + 66 + 4 * ib);
+                int8_t q[32];
+                decode_iq3_xxs_subblock(blk + 2 + 8 * ib, aux32, q);
+                accum_subblock32_i8_avx2<NT>(q, _mm256_set1_ps(d * float(2u * (aux32 >> 28) + 1u) * 0.25f), x_ptrs, t0,
+                                             base + 32 * ib, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq3_s_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 110;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t ls = (blk[106 + ib / 2] >> (4 * (ib % 2))) & 0x0Fu;
+                int8_t q[32];
+                decode_iq3_s_subblock(blk + 2 + 8 * ib, blk[66 + ib], blk + 74 + 4 * ib, q);
+                accum_subblock32_i8_avx2<NT>(q, _mm256_set1_ps(d * float(1u + 2u * ls)), x_ptrs, t0, base + 32 * ib,
+                                             acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq2_xxs_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                         const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 66;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t* sb = blk + 2 + 8 * ib;
+                const uint32_t aux32 = load_u32(sb + 4);
+                int8_t q[32];
+                decode_iq2_xxs_subblock(sb, aux32, q);
+                accum_subblock32_i8_avx2<NT>(q, _mm256_set1_ps(d * float(2u * (aux32 >> 28) + 1u) * 0.125f), x_ptrs, t0,
+                                             base + 32 * ib, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq2_xs_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                        const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 74;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                uint16_t qs4[4];
+                for (int l = 0; l < 4; ++l)
+                    qs4[l] = load_u16(blk + 2 + 8 * ib + 2 * l);
+                int8_t q[32];
+                decode_iq2_xs_subblock(qs4, q);
+                const uint8_t sc = blk[66 + ib];
+                accum_subblock16_i8_avx2<NT>(q, _mm256_set1_ps(d * float(2u * (sc & 0x0Fu) + 1u) * 0.125f), x_ptrs, t0,
+                                             base + 32 * ib, acc);
+                accum_subblock16_i8_avx2<NT>(q + 16, _mm256_set1_ps(d * float(2u * (sc >> 4) + 1u) * 0.125f), x_ptrs,
+                                             t0, base + 32 * ib + 16, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq2_s_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 82;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                int8_t q[32];
+                decode_iq2_s_subblock(blk + 2 + 4 * ib, blk[66 + ib], blk + 34 + 4 * ib, q);
+                const uint8_t sc = blk[74 + ib];
+                accum_subblock16_i8_avx2<NT>(q, _mm256_set1_ps(d * float(2u * (sc & 0x0Fu) + 1u) * 0.125f), x_ptrs, t0,
+                                             base + 32 * ib, acc);
+                accum_subblock16_i8_avx2<NT>(q + 16, _mm256_set1_ps(d * float(2u * (sc >> 4) + 1u) * 0.125f), x_ptrs,
+                                             t0, base + 32 * ib + 16, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq1_s_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 50;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qh = load_u16(blk + 34 + 2 * ib);
+                const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
+                const float delta = (qh & 0x8000u) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
+                uint8_t q[32];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = uint32_t(blk[2 + 4 * ib + l]) | (((uint32_t(qh) >> (3 * l)) & 7u) << 8);
+                    decode_iq1_group8(idx, q + 8 * l);
+                }
+                const __m256 vd = _mm256_set1_ps(dl);
+                const __m256 vm = _mm256_set1_ps(-dl * delta);
+                const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+                accum_subblock32_u8_avx2<NT>(q32, vd, vm, x_ptrs, t0, base + 32 * ib, acc);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_iq1_m_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 256;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 56;
+            uint16_t sc[4];
+            for (int i = 0; i < 4; ++i)
+                sc[i] = load_u16(blk + 48 + 2 * i);
+            const uint16_t d_bits = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) |
+                                             (sc[3] & 0xF000u));
+            const float d = fp16_to_fp32_f16c(d_bits);
+            const int64_t base = b * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t tmp = sc[ib / 2] >> (6 * (ib % 2));
+                const float dl[2] = {
+                    d * float(2u * (tmp & 7u) + 1u),
+                    d * float(2u * ((tmp >> 3) & 7u) + 1u),
+                };
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t qhl = uint8_t(blk[32 + 2 * ib + l / 2] >> (4 * (l % 2)));
+                    const uint32_t idx = uint32_t(blk[4 * ib + l]) | ((uint32_t(qhl) & 7u) << 8);
+                    const float delta = (qhl & 8u) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
+                    const float d1q = dl[l / 2];
+                    uint8_t q[8];
+                    decode_iq1_group8(idx, q);
+                    const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q));
+                    const __m256 w = _mm256_fmadd_ps(u8x8_to_f32(q8), _mm256_set1_ps(d1q), _mm256_set1_ps(d1q * delta));
+                    const int64_t off = base + 32 * ib + 8 * l;
+                    for (int k = 0; k < NT; ++k)
+                        acc[k] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_ptrs[t0 + k] + off), acc[k]);
+                }
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+#define AM_DEF_AVX2_DISPATCH_(fn, tmpl)                                                                                \
+    void fn(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,              \
+            const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {                                \
+        dispatch_tiles<tmpl<1>, tmpl<2>, tmpl<3>, tmpl<4>>(weights, row_bytes, n_in, row_begin, row_end, x_ptrs,       \
+                                                           n_tokens, out, out_stride);                                 \
+    }
+AM_DEF_AVX2_DISPATCH_(gemm_q2_k_avx2, gemm_q2_k_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_q3_k_avx2, gemm_q3_k_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq4_xs_avx2, gemm_iq4_xs_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq3_xxs_avx2, gemm_iq3_xxs_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq3_s_avx2, gemm_iq3_s_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq2_xxs_avx2, gemm_iq2_xxs_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq2_xs_avx2, gemm_iq2_xs_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq2_s_avx2, gemm_iq2_s_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq1_s_avx2, gemm_iq1_s_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_iq1_m_avx2, gemm_iq1_m_avx2_t)
+#undef AM_DEF_AVX2_DISPATCH_
+
 } // namespace
 
 const CpuQuantOps& ops_avx2() {
     static constexpr CpuQuantOps kOps = {
-        .q8_0 = gemm_q8_0_avx2,
-        .q4_k = gemm_q4_k_avx2,
-        .q5_k = gemm_q5_k_avx2,
-        .q6_k = gemm_q6_k_avx2,
-        .q4_0 = gemm_q4_0_avx2,
-        .q5_1 = gemm_q5_1_avx2,
-        .bf16 = gemm_bf16_avx2,
-        .mxfp4 = gemm_mxfp4_avx2,
+        .Q8_0 = gemm_q8_0_avx2,
+        .Q2_K = gemm_q2_k_avx2,
+        .Q3_K = gemm_q3_k_avx2,
+        .Q4_K = gemm_q4_k_avx2,
+        .Q5_K = gemm_q5_k_avx2,
+        .Q6_K = gemm_q6_k_avx2,
+        .Q4_0 = gemm_q4_0_avx2,
+        .Q5_1 = gemm_q5_1_avx2,
+        .IQ4_XS = gemm_iq4_xs_avx2,
+        .IQ3_XXS = gemm_iq3_xxs_avx2,
+        .IQ3_S = gemm_iq3_s_avx2,
+        .IQ2_XXS = gemm_iq2_xxs_avx2,
+        .IQ2_XS = gemm_iq2_xs_avx2,
+        .IQ2_S = gemm_iq2_s_avx2,
+        .IQ1_S = gemm_iq1_s_avx2,
+        .IQ1_M = gemm_iq1_m_avx2,
+        .BF16 = gemm_bf16_avx2,
+        .MXFP4 = gemm_mxfp4_avx2,
     };
     return kOps;
 }

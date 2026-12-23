@@ -71,6 +71,11 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 }
 
 template <typename T>
+static __device__ __forceinline__ T ggml_cuda_shfl(T value, int src_lane, int width = WARP_SIZE) {
+    return __shfl_sync(0xffffffff, value, src_lane, width);
+}
+
+template <typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_xor(T value, int lane_mask, int width = WARP_SIZE) {
     return __shfl_xor_sync(0xffffffff, value, lane_mask, width);
 }

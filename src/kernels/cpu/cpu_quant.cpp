@@ -40,22 +40,11 @@ const cpu_detail::CpuQuantOps& ops_for_isa(CpuIsa isa) {
 
 cpu_detail::GemmFn pick_fn(const cpu_detail::CpuQuantOps& ops, QuantType type) {
     switch (type) {
-    case QuantType::Q8_0:
-        return ops.q8_0;
-    case QuantType::Q4_K:
-        return ops.q4_k;
-    case QuantType::Q5_K:
-        return ops.q5_k;
-    case QuantType::Q6_K:
-        return ops.q6_k;
-    case QuantType::Q4_0:
-        return ops.q4_0;
-    case QuantType::Q5_1:
-        return ops.q5_1;
-    case QuantType::BF16:
-        return ops.bf16;
-    case QuantType::MXFP4:
-        return ops.mxfp4;
+#define AM_CASE_(name)                                                                                                 \
+    case QuantType::name:                                                                                              \
+        return ops.name;
+        AM_CPU_QUANT_TYPES(AM_CASE_)
+#undef AM_CASE_
     default:
         return nullptr;
     }

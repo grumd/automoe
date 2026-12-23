@@ -70,15 +70,28 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
         uint8_t* row = buf.data() + size_t(r) * size_t(rb);
         for (int64_t b = 0; b < nb; ++b) {
             uint8_t* blk = row + size_t(b) * qi->block_bytes;
-            if (type == QuantType::Q8_0) {
+            if (type == QuantType::Q8_0 || type == QuantType::Q4_0 || type == QuantType::IQ4_XS ||
+                type == QuantType::IQ3_XXS || type == QuantType::IQ3_S || type == QuantType::IQ2_XXS ||
+                type == QuantType::IQ2_XS || type == QuantType::IQ2_S || type == QuantType::IQ1_S) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
-            } else if (type == QuantType::Q4_0) {
-                store_u16(blk, f32_to_f16(scale_dist(rng)));
+            } else if (type == QuantType::Q2_K) {
+                store_u16(blk + 80, f32_to_f16(scale_dist(rng)));
+                store_u16(blk + 82, f32_to_f16(scale_dist(rng)));
+            } else if (type == QuantType::Q3_K) {
+                store_u16(blk + 108, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q4_K || type == QuantType::Q5_K || type == QuantType::Q5_1) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
                 store_u16(blk + 2, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q6_K) {
                 store_u16(blk + 208, f32_to_f16(scale_dist(rng)));
+            } else if (type == QuantType::IQ1_M) {
+                const uint16_t d = f32_to_f16(scale_dist(rng));
+                for (int s = 0; s < 4; ++s) {
+                    uint16_t w = 0;
+                    std::memcpy(&w, blk + 48 + 2 * s, sizeof(w));
+                    w = uint16_t((w & 0x0FFFu) | (((d >> (4 * s)) & 0x0Fu) << 12));
+                    store_u16(blk + 48 + 2 * s, w);
+                }
             } else if (type == QuantType::MXFP4) {
                 blk[0] = uint8_t(120 + int(rng() % 9));
             }
