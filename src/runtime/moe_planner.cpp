@@ -16,6 +16,7 @@ std::vector<PoolPlan> plan_pools(const ExpertStore& store) {
         const ExpertStore::LayerBanks& b = store.host_banks(l);
         PoolPlan p;
         p.n_expert = int(b.down.n_matrices);
+        p.max_top_k = std::max(1, b.top_k);
         const auto m = matrices(b);
         for (size_t i = 0; i < m.size(); ++i) {
             p.shapes[i] = shape_of(*m[i]);
@@ -29,18 +30,30 @@ std::vector<PoolPlan> plan_pools(const ExpertStore& store) {
         if (it == pools.end())
             it = pools.insert(pools.end(), std::move(p));
         it->layers.push_back(l);
+        it->max_top_k = std::max(it->max_top_k, std::max(1, b.top_k));
     }
     return pools;
 }
 
-// floor(a * b / c) without forming a * b.
+// floor(a * b / c) using exact 128-bit intermediate arithmetic.
 size_t mul_div(size_t a, size_t b, size_t c) {
-    return checked_mul(a / c, b, "the pool split") + (a % c) * b / c;
+    if (c == 0)
+        fatal("MoeExecutor: pool split division by zero ({} x {} / 0)", a, b);
+    __extension__ using u128 = unsigned __int128;
+    const u128 q = (u128(a) * u128(b)) / u128(c);
+    if (q > std::numeric_limits<size_t>::max())
+        fatal("MoeExecutor: pool split overflows size_t ({} x {} / {})", a, b, c);
+    return size_t(q);
 }
 
-// The bytes a pool needs for one layer's experts, and the cache_bytes that gives it that much after the split.
+// Minimum slots per pool: covers any single small decode/verify call (W <= 8) without slicing while avoiding
+// pinning a full layer per quant pool on mixed-quant models.
+int pool_floor_slots(const PoolPlan& p) {
+    return std::min(p.n_expert, std::max(64, p.max_top_k * 8));
+}
+
 size_t pool_floor_bytes(const PoolPlan& p) {
-    return checked_mul(size_t(p.n_expert), p.slot_bytes, "the cache floor");
+    return checked_mul(size_t(pool_floor_slots(p)), p.slot_bytes, "the cache floor");
 }
 
 size_t cache_floor_from_plans(const std::vector<PoolPlan>& plans) {
@@ -63,8 +76,8 @@ std::string layer_ranges(const std::vector<int>& layers) {
     return s;
 }
 
-// Reserves each pool's 1-layer floor (n_expert slots), then splits any remaining budget proportionally
-// by each pool's remaining uncached layers, rounded down to whole slots and clamped to [n_expert, cap].
+// Reserves each pool's floor slots, then splits any remaining budget proportionally by each pool's remaining
+// uncached expert bytes ((cap - floor_slots) * slot_bytes), rounded down to whole slots and clamped to [floor, cap].
 Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, size_t cache_bytes,
                                           const std::vector<int>* max_slots_cap) {
     const size_t floor_total = cache_floor_from_plans(plans);
@@ -72,24 +85,36 @@ Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, si
         return make_error("MoeExecutor: an expert cache of {} B is below the floor ({} B across {} pools)", cache_bytes,
                           floor_total, plans.size());
     }
-    size_t rem_layers = 0;
-    for (const PoolPlan& p : plans)
-        rem_layers += p.layers.size() > 1 ? (p.layers.size() - 1) : 0;
-    const size_t extra_bytes = cache_bytes - floor_total;
+    const size_t n = plans.size();
+    std::vector<int> out(n, 0);
+    std::vector<size_t> caps(n, 0);
+    std::vector<size_t> uncached_bytes(n, 0);
+    size_t total_rem = 0;
 
-    std::vector<int> out;
-    out.reserve(plans.size());
-    for (size_t pi = 0; pi < plans.size(); ++pi) {
+    for (size_t pi = 0; pi < n; ++pi) {
         const PoolPlan& plan = plans[pi];
         const size_t experts = checked_mul(plan.layers.size(), size_t(plan.n_expert), "the pool's expert count");
         if (experts > size_t(std::numeric_limits<int32_t>::max()))
             return make_error("MoeExecutor: pool {} has {} experts, more than int32 keys hold", plan.layout, experts);
         const size_t cap = max_slots_cap ? std::min(size_t((*max_slots_cap)[pi]), experts) : experts;
-        const size_t pool_rem = plan.layers.size() > 1 ? (plan.layers.size() - 1) : 0;
-        const size_t extra_slots =
-            (rem_layers > 0 && pool_rem > 0) ? (mul_div(extra_bytes, pool_rem, rem_layers) / plan.slot_bytes) : 0;
-        const size_t slots = std::min(size_t(plan.n_expert) + extra_slots, cap);
-        out.push_back(int(slots));
+        const size_t floor_s = std::min(size_t(pool_floor_slots(plan)), cap);
+        out[pi] = int(floor_s);
+        caps[pi] = cap;
+        uncached_bytes[pi] = cap > floor_s ? checked_mul(cap - floor_s, size_t(plan.slot_bytes), "uncached bytes") : 0;
+        if (__builtin_add_overflow(total_rem, uncached_bytes[pi], &total_rem))
+            return make_error("MoeExecutor: total uncached expert bytes overflow size_t");
+    }
+
+    const size_t extra_bytes = cache_bytes - floor_total;
+    if (total_rem > 0 && extra_bytes > 0) {
+        for (size_t pi = 0; pi < n; ++pi) {
+            if (uncached_bytes[pi] == 0)
+                continue;
+            const size_t share_bytes =
+                extra_bytes >= total_rem ? uncached_bytes[pi] : mul_div(extra_bytes, uncached_bytes[pi], total_rem);
+            const size_t add = std::min(share_bytes / size_t(plans[pi].slot_bytes), caps[pi] - size_t(out[pi]));
+            out[pi] += int(add);
+        }
     }
     return out;
 }
@@ -131,7 +156,8 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     bool needs_second_gu_half = false;
     for (size_t pi = 0; pi < plans.size(); ++pi) {
         const PoolPlan& plan = plans[pi];
-        const int n_slots = max_slots[pi];
+        // Streamed prefill uses plan.n_expert matrices, while cached runs use max_slots[pi].
+        const int n_matrices = std::max(max_slots[pi], plan.n_expert);
         for (int l : plan.layers) {
             const ExpertStore::LayerBanks& b = store.host_banks(l);
             if (!b.ungated)
@@ -145,10 +171,11 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
             for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
                 if (v->matrix_bytes > 0)
                     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(
-                                                      v->type, v->n_in, n_slots, plan.n_expert, eff_tokens, b.top_k));
+                                                      v->type, v->n_in, n_matrices, plan.n_expert, eff_tokens, b.top_k));
             }
-            ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, n_slots,
-                                                                              plan.n_expert, int64_t(n_rows), 1));
+            ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, n_matrices,
+                                                                              plan.n_expert, eff_tokens, b.top_k,
+                                                                              true));
         }
     }
     if (max_routes > size_t(std::numeric_limits<int32_t>::max()))

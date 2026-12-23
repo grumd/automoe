@@ -1536,14 +1536,15 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
     CHECK(df2.finish.cached_tokens == ref2.finish.cached_tokens);
     CHECK(df2.finish.cached_tokens > 0);
 
-    // Sampled DFlash (rejection sampling over the selector's candidates) is reproducible; pinned from step 3.
+    // Sampled DFlash (rejection sampling over the selector's candidates) is reproducible; re-pinned after
+    // matmul_ids x_per_route moved W=6 MoE down projection from MMQ to MMVQ (fp32 summation order).
     const am::kernels::SamplingParams sampled{.temperature = 1.0f, .top_p = 0.95f, .seed = 7};
     const auto [sa1, sa2] = run_with(dflash_opt, sampled);
     const auto [sb1, sb2] = run_with(dflash_opt, sampled);
     CHECK(sa1.tokens == sb1.tokens);
     CHECK(sa2.tokens == sb2.tokens);
-    const std::vector<int32_t> pinned1 = {12, 9, 27, 2, 19, 0, 16, 11, 26, 22, 3,  19, 30, 0, 21, 8,
-                                          3,  8, 25, 6, 16, 3, 18, 9,  28, 1,  13, 9,  5,  5, 1,  17};
+    const std::vector<int32_t> pinned1 = {12, 9, 27, 2,  19, 0,  16, 11, 26, 22, 3,  19, 30, 0,  21, 8,
+                                          3,  8, 25, 6,  16, 3,  18, 9,  28, 16, 15, 13, 21, 2,  31, 26};
     const std::vector<int32_t> pinned2 = {21, 19, 0,  14, 26, 31, 4,  23, 8,  0,  0,  6,
                                           22, 31, 18, 11, 20, 15, 26, 11, 30, 11, 31, 30};
     INFO("sampled: ", token_list(sa1.tokens), " / ", token_list(sa2.tokens));

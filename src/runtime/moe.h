@@ -117,9 +117,9 @@ public:
     // layer streaming (when the streaming double buffer is mapped). CutoffTuner tunes this online.
     static constexpr int kDefaultStreamCutoff = 512;
 
-    // Fixed-size standalone executor (owns a private ChunkPool). Splits cache_bytes between the pools by layer count,
-    // rounded down to whole slots (at most one per expert). Fails when a pool gets fewer slots than its layers'
-    // n_expert (one call can route to every expert of a layer).
+    // Fixed-size standalone executor (owns a private ChunkPool). Reserves each pool's floor slots and splits extra
+    // bytes proportionally by remaining uncached expert bytes, rounded down to whole slots (at most one per expert).
+    // Fails when cache_bytes is below the sum of pool floors.
     static Result<MoeExecutor> create(ExpertStore& store, int device, int max_tokens, size_t cache_bytes);
     // Elastic executor backed by `pool`: reserves VA for `max_cache_bytes` and maps `initial_cache_bytes`. Fixed
     // decode scratch covers `max_decode_tokens` (so decode CUDA graphs never move); when `max_prefill_tokens > 0`,
@@ -224,6 +224,14 @@ public:
     // the background fetch stream back onto `stream` before graph capture ends.
     void begin_decode_forward(cudaStream_t stream);
     void end_decode_forward(cudaStream_t stream);
+
+    // Optional two-phase decode overlap: when can_prepare_decode() is true, prepare_decode() runs
+    // expert_cache_classify and forks miss fetches onto fetch_stream (and rings the CPU doorbell in hybrid mode)
+    // ahead of run(). The matching run() skips classify/fetch and joins before matmul (plain mode) or waits on
+    // the CPU doorbell before combine (hybrid mode). CUDA-graph capturable.
+    bool can_prepare_decode(int layer, int64_t n_tokens) const;
+    void prepare_decode(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights,
+                        int64_t n_tokens, cudaStream_t stream);
 
     void run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
              float* out, cudaStream_t stream, const float* shared_out = nullptr,

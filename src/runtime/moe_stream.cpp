@@ -250,7 +250,7 @@ void MoeExecutor::Impl::run_staged_compute(int layer, int buf_idx, const float* 
             gate_up_mm(up, ids_t, sc.up_buf);
             kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
         }
-        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids_t, nr, 1, sc.routed_buf, ws, stream);
+        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids_t, nt, top_k, sc.routed_buf, ws, stream, true);
         const float* cpu_out = nullptr;
         const int32_t* cpu_count = nullptr;
         if (span_cpu && prefill_mailbox != nullptr && size_t(layer) < done_dbs.size() && done_dbs[size_t(layer)]) {

@@ -228,7 +228,7 @@ std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& 
                                                                               v->n_matrices, T, top_k));
     }
     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, b.down.n_matrices,
-                                                                      b.down.n_matrices, n_rows, 1));
+                                                                      b.down.n_matrices, T, top_k, true));
     auto ws_buf = must(gpu::DeviceBuffer::create(0, ws_bytes));
     auto gate = must(gpu::DeviceBuffer::create(0, size_t(n_rows * 2 * n_ff) * sizeof(float)));
     auto up = must(gpu::DeviceBuffer::create(0, size_t(n_rows * n_ff) * sizeof(float)));
@@ -250,8 +250,8 @@ std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& 
         kernels::matmul_ids(b.up, b.up.n_matrices, x, ids, T, top_k, as<float>(up.data()), ws, s);
         kernels::glu(b.act, as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows, n_ff, s);
     }
-    kernels::matmul_ids(b.down, b.down.n_matrices, as<float>(act.data()), ids, n_rows, 1, as<float>(routed.data()), ws,
-                        s);
+    kernels::matmul_ids(b.down, b.down.n_matrices, as<float>(act.data()), ids, T, top_k, as<float>(routed.data()), ws,
+                        s, true);
     kernels::moe_combine(
         as<float>(routed.data()), as<const float>(in.w.data()), ids, shared ? as<const float>(in.sh.data()) : nullptr,
         shared ? as<const float>(in.gl.data()) : nullptr, kGateStride, as<float>(out.data()), T, top_k, n_embd, s);
@@ -319,6 +319,36 @@ double rel_rms_of(const std::vector<float>& got, const std::vector<float>& ref) 
         r2 += double(ref[i]) * double(ref[i]);
     }
     return r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+}
+
+// Reference matching MoeExecutor::run's token slicing when live pool slots are below n_expert.
+std::vector<float> sliced_oracle(const ExpertStore::LayerBanks& b, DeviceInputs& in, int64_t T, int64_t slice_cap,
+                                 bool shared, const gpu::Stream& stream) {
+    if (T <= slice_cap)
+        return oracle(b, in, T, shared, stream);
+    const int top_k = b.top_k;
+    const int64_t n_embd = b.down.n_out;
+    std::vector<float> out;
+    out.reserve(size_t(T * n_embd));
+    DeviceInputs slice_in = device_inputs(slice_cap, top_k, n_embd);
+    for (int64_t t0 = 0; t0 < T; t0 += slice_cap) {
+        const int64_t nt = std::min<int64_t>(slice_cap, T - t0);
+        gpu::copy_async(slice_in.x.data(), as<const float>(in.x.data()) + t0 * n_embd,
+                        size_t(nt * n_embd) * sizeof(float), stream);
+        gpu::copy_async(slice_in.ids.data(), as<const int32_t>(in.ids.data()) + t0 * top_k,
+                        size_t(nt * top_k) * sizeof(int32_t), stream);
+        gpu::copy_async(slice_in.w.data(), as<const float>(in.w.data()) + t0 * top_k,
+                        size_t(nt * top_k) * sizeof(float), stream);
+        if (shared) {
+            gpu::copy_async(slice_in.sh.data(), as<const float>(in.sh.data()) + t0 * n_embd,
+                            size_t(nt * n_embd) * sizeof(float), stream);
+            gpu::copy_async(slice_in.gl.data(), as<const float>(in.gl.data()) + t0 * kGateStride,
+                            size_t(nt * kGateStride) * sizeof(float), stream);
+        }
+        const auto part = oracle(b, slice_in, nt, shared, stream);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
 }
 
 std::vector<float> run(MoeExecutor& exec, int layer, DeviceInputs& in, int64_t T, bool shared, int64_t n_embd,
@@ -390,14 +420,18 @@ TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to
             exec.run(0, nullptr, nullptr, nullptr, 0, nullptr, stream.get()); // T = 0 is a no-op
             const MoeCacheStats s0 = exec.stats(stream.get());
             REQUIRE(s0.pools.size() == 3);
-            CHECK(s0.pools[0].slots >= n_expert);
+            const int floor_s = std::min(n_expert, std::max(64, top_k * 8));
+            CHECK(s0.pools[0].slots >= floor_s);
             CHECK(s0.pools[0].slots <= 2 * n_expert);
-            CHECK(s0.pools[1].slots == n_expert);
-            CHECK(s0.pools[2].slots >= n_expert);
+            CHECK(s0.pools[1].slots >= floor_s);
+            CHECK(s0.pools[1].slots <= n_expert);
+            CHECK(s0.pools[2].slots >= floor_s);
             CHECK(s0.pools[2].slots < 2 * n_expert);
             if (cache_bytes > floor) {
-                CHECK(s0.pools[0].slots > n_expert);
-                CHECK(s0.pools[2].slots > n_expert);
+                CHECK(s0.pools[0].slots > floor_s);
+                if (floor_s < n_expert)
+                    CHECK(s0.pools[1].slots > floor_s);
+                CHECK(s0.pools[2].slots > floor_s);
             }
 
             std::mt19937 rng(42);
@@ -415,12 +449,21 @@ TEST_CASE("MoeExecutor matches the zero-copy kernels bit for bit, from decode to
                         ids[1] = -1; // an inactive route
                         upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
                         const auto got = run(exec, layer, in, T, shared, n_embd, stream);
-                        CHECK(same_bits(got, oracle(store.host_banks(layer), in, T, shared, stream)));
+                        const int p_idx = s0.layers[size_t(layer)].pool;
+                        const int p_slots = s0.pools[size_t(p_idx)].slots;
+                        const int64_t slice_cap =
+                            p_slots < n_expert ? std::max<int64_t>(1, int64_t(p_slots) / top_k) : max_tokens;
+                        CHECK(same_bits(got, sliced_oracle(store.host_banks(layer), in, T, slice_cap, shared, stream)));
                     }
                 }
             }
             const MoeCacheStats s = exec.stats(stream.get());
-            CHECK(s.layers[0].calls == 2 * sizes.size());
+            uint64_t expected_calls = 0;
+            const int64_t p0_cap =
+                s.pools[0].slots < n_expert ? std::max<int64_t>(1, int64_t(s.pools[0].slots) / top_k) : max_tokens;
+            for (const int64_t T : sizes)
+                expected_calls += 2 * uint64_t((T + p0_cap - 1) / p0_cap);
+            CHECK(s.layers[0].calls == expected_calls);
             uint64_t pool2_misses = 0;
             for (const auto& l : s.layers)
                 pool2_misses += l.pool == 2 ? l.misses : 0;
@@ -1321,6 +1364,7 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUD
 
     for (int rep = 0; rep < 6; ++rep) {
         const bool split = (rep % 2) == 1;
+        std::fprintf(stderr, "DBG part3 rep=%d split=%d seq=%lu\n", rep, int(split), (unsigned long)(seq + 1));
         std::vector<int32_t> ids = routes(kG, top_k, n_expert, rng);
         upload_inputs(in, ids, kG, top_k, n_embd, ++seed, stream);
         exec.begin_decode_step(++seq, split);
@@ -1676,4 +1720,391 @@ TEST_CASE("MoeExecutor active span prefill populates free expert_cache slots for
         }
     }
     CHECK(misses(exec.stats(stream.get())) == 0);
+}
+
+TEST_CASE("MoeExecutor prepare_decode + run matches standard run bit-exact in plain, hybrid, and graphed modes") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const CpuInfo cpu = detect_cpu();
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 24, top_k = 4, max_decode = 4;
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 15100);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 15200);
+    ExpertStore store = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+
+    // Eligibility checks (including VRAM-resident store with no fetch_stream).
+    {
+        ExpertStore vram_only = must(ExpertStore::describe(banks.descs));
+        const size_t gran = must(gpu::list_devices())[0].vram_granularity;
+        const size_t full_chunks = MoeExecutor::cache_chunks_for(vram_only, size_t(1) << 44, gran);
+        gpu::ChunkPool pool_vram = must(gpu::ChunkPool::create(0, (full_chunks + 4) * gran));
+        MoeExecutor exec_vram =
+            must(MoeExecutor::create(vram_only, pool_vram, max_decode, size_t(1) << 44, size_t(1) << 44, 0, &cpu, true));
+        CHECK_FALSE(exec_vram.can_prepare_decode(0, 1));
+    }
+
+    REQUIRE(cpu.physical_core_cpus.size() >= 5);
+    const std::vector<int> lane_prep{cpu.physical_core_cpus[1], cpu.physical_core_cpus[2]};
+    const std::vector<int> lane_ref{cpu.physical_core_cpus[3], cpu.physical_core_cpus[4]};
+    CpuMoePool cpu_prep = must(CpuMoePool::create(store, cpu, 0, max_decode, lane_prep));
+    CpuMoePool cpu_ref = must(CpuMoePool::create(store, cpu, 0, max_decode, lane_ref));
+
+    gpu::ChunkPool pool_prep = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    gpu::ChunkPool pool_ref = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor prep = must(MoeExecutor::create(store, pool_prep, max_decode, floor, floor, 32));
+    MoeExecutor ref = must(MoeExecutor::create(store, pool_ref, max_decode, floor, floor, 32));
+
+    CHECK(prep.can_prepare_decode(0, 1));
+    CHECK(prep.can_prepare_decode(1, 3));
+    CHECK_FALSE(prep.can_prepare_decode(0, 0));
+    CHECK_FALSE(prep.can_prepare_decode(0, -1));
+    CHECK_FALSE(prep.can_prepare_decode(0, max_decode + 1));
+    CHECK_FALSE(prep.can_prepare_decode(2, 1));
+    CHECK_FALSE(prep.can_prepare_decode(-1, 1));
+
+    // demote threshold (n_expert=24, top_k=4 -> 6 tokens demotes) and streamed prefill eligibility checks.
+    {
+        gpu::ChunkPool pool_wide = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+        MoeExecutor wide = must(MoeExecutor::create(store, pool_wide, 8, floor, floor, 32));
+        CHECK(wide.can_prepare_decode(0, 5));
+        CHECK_FALSE(wide.can_prepare_decode(0, 6));
+        must(wide.resize_prefill(32, /*need_stream_buf=*/true));
+        wide.set_prefill_streamed(true);
+        CHECK_FALSE(wide.can_prepare_decode(0, 1));
+        wide.set_prefill_streamed(false);
+        wide.set_stream_cutoff(16);
+        wide.begin_prefill(32, stream.get());
+        CHECK_FALSE(wide.can_prepare_decode(0, 1));
+        wide.end_prefill(stream.get());
+        wide.set_stream_cutoff(MoeExecutor::kDefaultStreamCutoff);
+        CHECK(wide.can_prepare_decode(0, 1));
+    }
+
+    DeviceInputs in = device_inputs(max_decode, top_k, n_embd);
+    DeviceInputs in_ref = device_inputs(max_decode, top_k, n_embd);
+    std::mt19937 rng(15300);
+    uint64_t seed = 15400;
+
+    // 1. Plain GPU-only mode (T=1 and T=3, bracketed and unbracketed).
+    for (int step = 0; step < 10; ++step) {
+        const bool bracketed = (step % 2) == 0;
+        const int64_t T = (step % 3) == 0 ? 3 : 1;
+        if (bracketed) {
+            prep.begin_decode_forward(stream.get());
+            ref.begin_decode_forward(stream.get());
+        }
+        for (int layer : {0, 1}) {
+            CAPTURE(step);
+            CAPTURE(bracketed);
+            CAPTURE(T);
+            CAPTURE(layer);
+            const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            upload_inputs(in_ref, ids, T, top_k, n_embd, seed, stream);
+            prep.prepare_decode(layer, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()), T,
+                                stream.get());
+            // Simulate concurrent mixer/shared work on `stream` between prepare_decode and run.
+            gpu::memset_async(in.out.data(), 0, size_t(T * n_embd) * sizeof(float), stream);
+            const auto got = run(prep, layer, in, T, true, n_embd, stream);
+            const auto expected = run(ref, layer, in_ref, T, true, n_embd, stream);
+            CHECK(same_bits(got, expected));
+        }
+        if (bracketed) {
+            prep.end_decode_forward(stream.get());
+            ref.end_decode_forward(stream.get());
+        }
+    }
+    const MoeCacheStats sp = prep.stats(stream.get());
+    const MoeCacheStats sr = ref.stats(stream.get());
+    for (int l : {0, 1}) {
+        CHECK(sp.layers[size_t(l)].calls == sr.layers[size_t(l)].calls);
+        CHECK(sp.layers[size_t(l)].active == sr.layers[size_t(l)].active);
+        CHECK(sp.layers[size_t(l)].misses == sr.layers[size_t(l)].misses);
+    }
+
+    // 2. Hybrid CPU split mode (T=1 and T=3 across fetch shares).
+    must(prep.attach_cpu_pool(&cpu_prep));
+    must(ref.attach_cpu_pool(&cpu_ref));
+    prep.set_decode_use_cpu(true);
+    ref.set_decode_use_cpu(true);
+    uint64_t seq = 0;
+    for (float share : {0.0f, 0.25f, 1.0f}) {
+        prep.set_decode_fetch_share(share, stream.get());
+        ref.set_decode_fetch_share(share, stream.get());
+        stream.sync();
+        for (int64_t T : {int64_t(1), int64_t(3)}) {
+            CAPTURE(share);
+            CAPTURE(T);
+            ++seq;
+            prep.begin_decode_step(seq, /*use_cpu=*/true);
+            ref.begin_decode_step(seq, /*use_cpu=*/true);
+            prep.begin_decode_forward(stream.get());
+            ref.begin_decode_forward(stream.get());
+            for (int layer : {0, 1}) {
+                CAPTURE(layer);
+                const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+                upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+                upload_inputs(in_ref, ids, T, top_k, n_embd, seed, stream);
+                prep.prepare_decode(layer, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()),
+                                    T, stream.get());
+                gpu::memset_async(in.out.data(), 0, size_t(T * n_embd) * sizeof(float), stream);
+                const auto got = run(prep, layer, in, T, true, n_embd, stream);
+                const auto expected = run(ref, layer, in_ref, T, true, n_embd, stream);
+                CHECK(same_bits(got, expected));
+            }
+            prep.end_decode_forward(stream.get());
+            ref.end_decode_forward(stream.get());
+            stream.sync();
+            prep.end_decode_step();
+            ref.end_decode_step();
+        }
+    }
+
+    // 3. CUDA graph capture and replay for both plain GPU-only and hybrid CPU split (2 layers, T=3).
+    constexpr int64_t kG = 3;
+    prep.set_decode_fetch_share(0.25f, stream.get());
+    ref.set_decode_fetch_share(0.25f, stream.get());
+    stream.sync();
+
+    auto capture_two_layers = [&](bool use_cpu) {
+        prep.set_decode_use_cpu(use_cpu);
+        if (use_cpu)
+            prep.begin_decode_step(1, /*use_cpu=*/false);
+        gpu::Graph::begin_capture(stream);
+        prep.begin_decode_forward(stream.get());
+        for (int layer : {0, 1}) {
+            prep.prepare_decode(layer, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()), kG,
+                                stream.get());
+            gpu::memset_async(in.out.data(), 0, size_t(kG * n_embd) * sizeof(float), stream);
+            prep.run(layer, as<float>(in.x.data()), as<int32_t>(in.ids.data()), as<float>(in.w.data()), kG,
+                     as<float>(in.out.data()), stream.get(), as<float>(in.sh.data()), as<float>(in.gl.data()),
+                     kGateStride);
+        }
+        prep.end_decode_forward(stream.get());
+        return must(gpu::Graph::end_capture(stream));
+    };
+
+    gpu::Graph plain_g = capture_two_layers(false);
+    gpu::Graph split_g = capture_two_layers(true);
+
+    for (int rep = 0; rep < 6; ++rep) {
+        const bool split = (rep % 2) == 1;
+        CAPTURE(rep);
+        CAPTURE(split);
+        ref.set_decode_use_cpu(split);
+        const std::vector<int32_t> ids = routes(kG, top_k, n_expert, rng);
+        upload_inputs(in, ids, kG, top_k, n_embd, ++seed, stream);
+        upload_inputs(in_ref, ids, kG, top_k, n_embd, seed, stream);
+        ++seq;
+        if (split) {
+            prep.begin_decode_step(seq, /*use_cpu=*/true);
+            ref.begin_decode_step(seq, /*use_cpu=*/true);
+        }
+        (split ? split_g : plain_g).launch(stream, seq);
+        const auto got = download(in.out, size_t(kG * n_embd), stream);
+        ref.begin_decode_forward(stream.get());
+        (void)run(ref, 0, in_ref, kG, true, n_embd, stream);
+        const auto expected = run(ref, 1, in_ref, kG, true, n_embd, stream);
+        ref.end_decode_forward(stream.get());
+        if (split) {
+            stream.sync();
+            prep.end_decode_step();
+            ref.end_decode_step();
+        }
+        CHECK(same_bits(got, expected));
+    }
+    must(prep.attach_cpu_pool(nullptr));
+    must(ref.attach_cpu_pool(nullptr));
+}
+
+TEST_CASE("MoeExecutor sub-layer pool floor (n_slots=80 < 512): uniform split, slicing, CPU offload, resize") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const CpuInfo cpu = detect_cpu();
+
+    constexpr int64_t n_embd = 256, n_ff = 32;
+    constexpr int n_expert = 512, top_k = 10, max_decode = 4, max_prefill = 32;
+    constexpr int kFloorSlots = 80; // max(64, top_k * 8)
+
+    // 10 distinct (gate/up, down) quant pools with 1..4 layers each (20 layers total).
+    const std::array<std::pair<QuantType, QuantType>, 10> quants = {{
+        {QuantType::Q4_K, QuantType::Q4_0},
+        {QuantType::Q5_K, QuantType::Q4_0},
+        {QuantType::Q6_K, QuantType::Q4_0},
+        {QuantType::Q4_0, QuantType::Q4_0},
+        {QuantType::Q8_0, QuantType::Q4_0},
+        {QuantType::Q4_K, QuantType::Q8_0},
+        {QuantType::Q5_K, QuantType::Q8_0},
+        {QuantType::Q6_K, QuantType::Q8_0},
+        {QuantType::Q4_0, QuantType::Q8_0},
+        {QuantType::Q8_0, QuantType::Q8_0},
+    }};
+    const std::array<int, 10> pool_layers = {1, 1, 1, 1, 2, 2, 2, 3, 3, 4};
+
+    Banks banks(60);
+    int layer_id = 0;
+    std::vector<int> rep_layer;
+    rep_layer.reserve(10);
+    for (size_t pi = 0; pi < 10; ++pi) {
+        rep_layer.push_back(layer_id);
+        for (int k = 0; k < pool_layers[pi]; ++k) {
+            banks.separate(layer_id, n_expert, top_k, n_embd, n_ff, quants[pi].first, quants[pi].second,
+                           20000 + uint64_t(layer_id) * 10);
+            ++layer_id;
+        }
+    }
+
+    ExpertStore store = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    size_t expected_floor = 0;
+    for (size_t pi = 0; pi < 10; ++pi) {
+        const ExpertStore::LayerBanks& b = store.host_banks(rep_layer[pi]);
+        const size_t slot_bytes = size_t(b.gate.matrix_bytes + b.up.matrix_bytes + b.down.matrix_bytes);
+        expected_floor += size_t(kFloorSlots) * slot_bytes;
+    }
+    CHECK(floor == expected_floor);
+    CHECK(floor < store.bytes() / 4); // far below the old 1-layer (512-slot) floor
+
+    const size_t full = store.bytes();
+    const size_t mid = floor + (full - floor) * 35 / 100;
+    const size_t gran = must(gpu::list_devices())[0].vram_granularity;
+    const size_t max_chunks = MoeExecutor::cache_chunks_for(store, full, gran);
+    const size_t pf_chunks = MoeExecutor::prefill_chunks_for(store, max_decode, max_prefill, full, false, gran);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, (max_chunks + pf_chunks + 8) * gran));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, max_decode, full, floor, max_prefill));
+    must(exec.resize_prefill(max_prefill, /*need_stream_buf=*/false));
+
+    // At the floor, every pool gets exactly 80 slots (< 512).
+    {
+        const MoeCacheStats s = exec.stats(stream.get());
+        REQUIRE(s.pools.size() == 10);
+        for (const auto& p : s.pools)
+            CHECK(p.slots == kFloorSlots);
+    }
+
+    // Decode (T=1, 3) and multi-slice routed prefill (T=16 -> 160 routes > 80 slots) on 1-layer and 4-layer pools.
+    DeviceInputs in = device_inputs(max_prefill, top_k, n_embd);
+    std::mt19937 rng(2026);
+    uint64_t seed = 21000;
+    for (int l : {rep_layer[0], rep_layer[9]}) {
+        for (int64_t T : {int64_t(1), int64_t(3), int64_t(16)}) {
+            CAPTURE(l);
+            CAPTURE(T);
+            std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            const auto got = run(exec, l, in, T, true, n_embd, stream);
+            // Multi-slice (nt = 8) matches the sliced oracle bit-for-bit; full T=16 oracle uses MMQ vs mmvq.
+            const auto expected = sliced_oracle(store.host_banks(l), in, T, 8, true, stream);
+            CHECK(same_bits(got, expected));
+            if (T > 8)
+                CHECK(rel_rms_of(got, oracle(store.host_banks(l), in, T, true, stream)) <= 5e-3);
+        }
+    }
+
+    // Hybrid CPU offload at the 80-slot floor (T=1, 3).
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, cpu, /*n_threads=*/0, max_decode));
+    must(exec.attach_cpu_pool(&cpu_pool));
+    exec.set_decode_use_cpu(true);
+    uint64_t seq = 0;
+    for (float share : {0.0f, 0.25f, 1.0f}) {
+        exec.set_decode_fetch_share(share, stream.get());
+        stream.sync();
+        for (int64_t T : {int64_t(1), int64_t(3)}) {
+            CAPTURE(share);
+            CAPTURE(T);
+            std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            exec.begin_decode_step(++seq, /*use_cpu=*/true);
+            const auto got = run(exec, rep_layer[9], in, T, true, n_embd, stream);
+            exec.end_decode_step();
+            CHECK(rel_rms_of(got, oracle(store.host_banks(rep_layer[9]), in, T, true, stream)) <= 0.08);
+        }
+    }
+    exec.set_decode_use_cpu(false);
+    must(exec.attach_cpu_pool(nullptr));
+
+    // Grow to ~35% of remaining bytes: all 10 pools get nearly uniform residency (no 100% vs 25% starvation).
+    must(exec.resize(mid, stream.get()));
+    {
+        const MoeCacheStats s = exec.stats(stream.get());
+        double min_res = 1.0, max_res = 0.0;
+        for (const auto& p : s.pools) {
+            const double res = double(p.slots) / double(p.experts);
+            min_res = std::min(min_res, res);
+            max_res = std::max(max_res, res);
+            CHECK(p.slots > kFloorSlots);
+        }
+        CAPTURE(min_res);
+        CAPTURE(max_res);
+        CHECK(min_res >= 0.35);
+        CHECK(max_res <= 0.50);
+    }
+
+    // Shrink back to the 80-slot floor and verify decode still matches bit-for-bit.
+    must(exec.resize(floor, stream.get()));
+    {
+        const MoeCacheStats s = exec.stats(stream.get());
+        for (const auto& p : s.pools)
+            CHECK(p.slots == kFloorSlots);
+        std::vector<int32_t> ids = routes(3, top_k, n_expert, rng);
+        upload_inputs(in, ids, 3, top_k, n_embd, ++seed, stream);
+        CHECK(same_bits(run(exec, rep_layer[9], in, 3, true, n_embd, stream),
+                        oracle(store.host_banks(rep_layer[9]), in, 3, true, stream)));
+    }
+}
+
+TEST_CASE("MoeExecutor streamed prefill at sub-layer floor (max_slots=80 < n_expert=512)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const CpuInfo cpu = detect_cpu();
+
+    constexpr int64_t n_embd = 256, n_ff = 32;
+    constexpr int n_expert = 512, top_k = 10, max_decode = 16, max_prefill = 32;
+    constexpr int kFloorSlots = 80; // max(64, top_k * 8)
+
+    Banks banks(6);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::MXFP4, QuantType::MXFP4, 30000);
+    banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_0, QuantType::Q4_0, 30100);
+
+    ExpertStore store = must(ExpertStore::load(banks.descs, cpu, am::test::default_ram_budget()));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    const size_t gran = must(gpu::list_devices())[0].vram_granularity;
+    const size_t cache_chunks = MoeExecutor::cache_chunks_for(store, floor, gran);
+    const size_t pf_chunks =
+        MoeExecutor::prefill_chunks_for(store, max_decode, max_prefill, floor, /*need_stream_buf=*/true, gran);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, (cache_chunks + pf_chunks + 8) * gran));
+    // max_cache_bytes == floor forces max_slots[pi] == 80 < n_expert == 512 on both pools.
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, max_decode, floor, floor, max_prefill));
+    must(exec.resize_prefill(max_prefill, /*need_stream_buf=*/true));
+    exec.set_prefill_streamed(true);
+
+    const MoeCacheStats s = exec.stats(stream.get());
+    REQUIRE(s.pools.size() == 2);
+    for (const auto& p : s.pools)
+        CHECK(p.slots == kFloorSlots);
+
+    DeviceInputs in = device_inputs(max_prefill, top_k, n_embd);
+    std::mt19937 rng(3026);
+    uint64_t seed = 31000;
+    // T=16 hits decode_scratch and T=32 hits prefill_scratch; both exceed MXFP4's 128-row small path (n_rows >= 160).
+    for (int64_t T : {int64_t(16), int64_t(32)}) {
+        exec.begin_prefill(T, stream.get());
+        for (int l : {0, 1}) {
+            CAPTURE(T);
+            CAPTURE(l);
+            const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
+            const auto got = run(exec, l, in, T, true, n_embd, stream);
+            const auto expected = oracle(store.host_banks(l), in, T, true, stream);
+            CHECK(rel_rms_of(got, expected) <= 5e-3);
+        }
+        exec.end_prefill(stream.get());
+    }
+    exec.set_prefill_streamed(false);
 }

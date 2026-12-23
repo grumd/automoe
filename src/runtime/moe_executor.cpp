@@ -150,6 +150,7 @@ void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
 
 void MoeExecutor::end_decode_step() {
     impl_->step_cpu_active = false;
+    impl_->prepared_layer = -1;
     if (impl_->fetch_pending && impl_->fetch_stream) {
         impl_->fetch_stream->sync();
         impl_->fetch_pending = false;
@@ -159,6 +160,7 @@ void MoeExecutor::end_decode_step() {
 }
 
 void MoeExecutor::begin_decode_forward(cudaStream_t stream) {
+    impl_->prepared_layer = -1;
     if (impl_->fetch_pending) {
         impl_->fetch_done->make_wait(stream);
         impl_->fetch_pending = false;
@@ -167,11 +169,91 @@ void MoeExecutor::begin_decode_forward(cudaStream_t stream) {
 }
 
 void MoeExecutor::end_decode_forward(cudaStream_t stream) {
+    impl_->prepared_layer = -1;
     if (impl_->fetch_pending) {
         impl_->fetch_done->make_wait(stream);
         impl_->fetch_pending = false;
     }
     impl_->decode_async_bracket = false;
+}
+
+bool MoeExecutor::can_prepare_decode(int layer, int64_t n_tokens) const {
+    if (n_tokens <= 0 || n_tokens > impl_->max_decode_tokens || n_tokens > kMaxMoeCallTokens)
+        return false;
+    if (layer < 0 || size_t(layer) >= impl_->layers.size())
+        return false;
+    const Impl::Layer& l = impl_->layers[size_t(layer)];
+    if (l.pool < 0 || !impl_->store->has_layer(layer))
+        return false;
+    if (impl_->active_span_stream || impl_->stream_active || impl_->prefill_serial)
+        return false;
+    if (!impl_->fetch_stream.has_value())
+        return false;
+    const bool will_stream = !impl_->force_routed && impl_->stream_buf_mapped &&
+                             (impl_->force_streamed || n_tokens > impl_->stream_cutoff);
+    if (will_stream)
+        return false;
+    const Impl::Pool& pool = impl_->pools[size_t(l.pool)];
+    const int top_k = impl_->store->host_banks(layer).top_k;
+    const int64_t routes = n_tokens * int64_t(top_k);
+    return routes < pool.n_expert && routes <= pool.n_slots;
+}
+
+void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights,
+                                 int64_t n_tokens, cudaStream_t stream) {
+    if (!can_prepare_decode(layer, n_tokens))
+        fatal("MoeExecutor::prepare_decode: layer {} with n_tokens {} is not eligible for decode overlap", layer,
+              n_tokens);
+    // Join any prior background fetch before mutating impl_->fetch.
+    if (impl_->fetch_pending) {
+        impl_->fetch_done->make_wait(stream);
+        impl_->fetch_pending = false;
+    }
+    const CallScratch& sc = impl_->decode_scratch;
+    const ExpertStore::LayerBanks& b = impl_->store->host_banks(layer);
+    const Impl::Layer& l = impl_->layers[size_t(layer)];
+    const Impl::Pool& pool = impl_->pools[size_t(l.pool)];
+    const int64_t n_rows = n_tokens * b.top_k;
+    const int64_t n_embd = b.down.n_out;
+    const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
+                        impl_->done_dbs[size_t(layer)].has_value();
+    const bool decode_cpu = impl_->decode_use_cpu && has_db && impl_->mailbox != nullptr;
+    const bool async_promote = decode_cpu && l.n_copies > 0;
+
+    kernels::ExpertSplitParams split{};
+    if (decode_cpu) {
+        split = {
+            .fetch_share_q16 = impl_->fetch_share_q16,
+            .mailbox = impl_->mailbox,
+            .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
+            .x = x,
+            .topk_weights = topk_weights,
+            .n_tokens = int(n_tokens),
+            .n_embd = int(n_embd),
+            .layer = layer,
+            .rank_by_frequency = false,
+            .async_promote = async_promote,
+        };
+    }
+
+    kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, topk_ids, int(n_rows), sc.slot_ids,
+                                   impl_->fetch, impl_->stats + size_t(layer) * 3, stream, /*demote=*/false,
+                                   decode_cpu ? &split : nullptr);
+    if (l.n_copies > 0) {
+        impl_->classify_done->record(stream);
+        impl_->classify_done->make_wait(*impl_->fetch_stream);
+        // Limit side-stream CTAs so concurrent mixer/shared-expert kernels keep SMs while PCIe stays saturated.
+        const int async_blocks = decode_cpu ? std::min(16, impl_->fetch_blocks) : std::min(32, impl_->fetch_blocks);
+        kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
+                                    impl_->fetch_stream->get());
+        impl_->fetch_done->record(*impl_->fetch_stream);
+        impl_->fetch_pending = true;
+    }
+
+    impl_->prepared_layer = layer;
+    impl_->prepared_n_tokens = n_tokens;
+    impl_->prepared_use_cpu = decode_cpu;
+    impl_->prepared_async_promote = async_promote;
 }
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
@@ -224,25 +306,43 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     }
 
     // Path 1 (on-demand: n_rows < n_expert, demote=false) and Path 2 (routed prefill: n_rows >= n_expert, demote=true).
-    if (impl_->fetch_pending) {
-        impl_->fetch_done->make_wait(stream);
-        impl_->fetch_pending = false;
+    const bool is_prepared = impl_->prepared_layer == layer;
+    if (is_prepared) {
+        if (n_tokens != impl_->prepared_n_tokens)
+            fatal("MoeExecutor::run: prepared layer {} has n_tokens {}, got {}", layer, impl_->prepared_n_tokens,
+                  n_tokens);
+        impl_->prepared_layer = -1;
+    } else {
+        impl_->prepared_layer = -1;
+        if (impl_->fetch_pending) {
+            impl_->fetch_done->make_wait(stream);
+            impl_->fetch_pending = false;
+        }
     }
-    const bool demote = n_rows >= pool.n_expert;
+    // Slice calls whose routes exceed live pool slots so every classify call satisfies n_active <= n_slots.
+    const int64_t slice_cap = pool.n_slots < pool.n_expert
+                                  ? std::max<int64_t>(1, int64_t(pool.n_slots) / top_k)
+                                  : int64_t(kMaxMoeCallTokens);
+    const bool demote = is_prepared ? false : (n_rows > pool.n_slots || n_rows >= pool.n_expert);
     const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
                         impl_->done_dbs[size_t(layer)].has_value();
-    const bool decode_cpu =
-        !demote && impl_->decode_use_cpu && has_db && n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr;
+    const bool decode_cpu = is_prepared ? impl_->prepared_use_cpu
+                                        : (!demote && impl_->decode_use_cpu && has_db &&
+                                           n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr);
     // Routed CPU offload requires an active begin_decode_step(..., true) bracket so CpuMoePool and its watchdog are
     // armed, and one call per (step_seq, layer): callers that run multiple sub-chunks of the same layer in one step
     // leave the mailbox already consumed for later sub-chunks, so those run GPU-only instead of reusing stale cpu_out.
-    if (impl_->routed_cpu_layer_seq.size() < impl_->layers.size())
-        impl_->routed_cpu_layer_seq.resize(impl_->layers.size(), 0);
-    const bool routed_cpu_seen =
-        layer >= 0 && size_t(layer) < impl_->routed_cpu_layer_seq.size() &&
-        impl_->routed_cpu_layer_seq[size_t(layer)] == impl_->decode_step_seq;
-    const bool routed_cpu = demote && impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial &&
-                            has_db && n_tokens <= kMaxMoeCallTokens && !routed_cpu_seen;
+    // Multi-slice calls also stay GPU-only because slices share one mailbox and doorbell sequence value.
+    bool routed_cpu = false;
+    if (!is_prepared && demote) {
+        if (impl_->routed_cpu_layer_seq.size() < impl_->layers.size())
+            impl_->routed_cpu_layer_seq.resize(impl_->layers.size(), 0);
+        const bool routed_cpu_seen =
+            layer >= 0 && size_t(layer) < impl_->routed_cpu_layer_seq.size() &&
+            impl_->routed_cpu_layer_seq[size_t(layer)] == impl_->decode_step_seq;
+        routed_cpu = impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial && has_db &&
+                     n_tokens <= slice_cap && n_tokens <= kMaxMoeCallTokens && !routed_cpu_seen;
+    }
     const bool use_cpu = decode_cpu || routed_cpu;
     kernels::ExpertCpuMailbox* active_mb = nullptr;
     if (decode_cpu) {
@@ -257,10 +357,11 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     }
     const auto& [gate, up, gate_up, down] = pool.slots;
     const int32_t* ids = sc.slot_ids;
-    const bool async_promote = decode_cpu && impl_->fetch_stream.has_value() && l.n_copies > 0;
+    const bool async_promote = is_prepared ? impl_->prepared_async_promote
+                                           : (decode_cpu && impl_->fetch_stream.has_value() && l.n_copies > 0);
 
-    for (int64_t t0 = 0; t0 < n_tokens; t0 += kMaxMoeCallTokens) {
-        const int64_t nt = std::min<int64_t>(kMaxMoeCallTokens, n_tokens - t0);
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += slice_cap) {
+        const int64_t nt = std::min<int64_t>(slice_cap, n_tokens - t0);
         const int64_t nr = nt * top_k;
         const float* x_t = x + t0 * n_embd;
         const int32_t* ids_t = topk_ids + t0 * top_k;
@@ -277,38 +378,45 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                 kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };
 
-        kernels::ExpertSplitParams split{};
-        if (use_cpu) {
-            split = {
-                .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
-                .mailbox = active_mb,
-                .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
-                .x = x_t,
-                .topk_weights = w_t,
-                .n_tokens = int(nt),
-                .n_embd = int(n_embd),
-                .layer = layer,
-                .rank_by_frequency = routed_cpu,
-                .async_promote = async_promote,
-            };
-        }
+        if (is_prepared) {
+            if (!async_promote && impl_->fetch_pending) {
+                impl_->fetch_done->make_wait(stream);
+                impl_->fetch_pending = false;
+            }
+        } else {
+            kernels::ExpertSplitParams split{};
+            if (use_cpu) {
+                split = {
+                    .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
+                    .mailbox = active_mb,
+                    .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
+                    .x = x_t,
+                    .topk_weights = w_t,
+                    .n_tokens = int(nt),
+                    .n_embd = int(n_embd),
+                    .layer = layer,
+                    .rank_by_frequency = routed_cpu,
+                    .async_promote = async_promote,
+                };
+            }
 
-        kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, ids_t, int(nr), sc.slot_ids,
-                                       impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
-                                       use_cpu ? &split : nullptr);
-        if (l.n_copies > 0) {
-            if (async_promote) {
-                // Promote selected misses asynchronously on fetch_stream while GPU runs pre-existing hits and CPU
-                // computes all misses in parallel.
-                impl_->classify_done->record(stream);
-                impl_->classify_done->make_wait(*impl_->fetch_stream);
-                const int async_blocks = std::min(16, impl_->fetch_blocks);
-                kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
-                                            impl_->fetch_stream->get());
-                impl_->fetch_done->record(*impl_->fetch_stream);
-                impl_->fetch_pending = true;
-            } else {
-                kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
+            kernels::expert_cache_classify(pool.tables, l.pool_layer, pool.n_expert, ids_t, int(nr), sc.slot_ids,
+                                           impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
+                                           use_cpu ? &split : nullptr);
+            if (l.n_copies > 0) {
+                if (async_promote) {
+                    // Promote selected misses asynchronously on fetch_stream while GPU runs pre-existing hits and CPU
+                    // computes all misses in parallel.
+                    impl_->classify_done->record(stream);
+                    impl_->classify_done->make_wait(*impl_->fetch_stream);
+                    const int async_blocks = std::min(16, impl_->fetch_blocks);
+                    kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
+                                                impl_->fetch_stream->get());
+                    impl_->fetch_done->record(*impl_->fetch_stream);
+                    impl_->fetch_pending = true;
+                } else {
+                    kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, impl_->fetch_blocks, stream);
+                }
             }
         }
 
@@ -323,7 +431,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
             slice_gate_up_mm(up, ids, sc.up_buf);
             kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
         }
-        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nr, 1, sc.routed_buf, ws, stream);
+        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nt, top_k, sc.routed_buf, ws, stream, true);
         if (use_cpu) {
             impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
             kernels::moe_combine(sc.routed_buf, w_t, ids, sh_t, sgl_t, shared_gate_stride, out_t, nt, top_k, n_embd,

@@ -88,6 +88,7 @@ inline std::array<const kernels::BankView*, 4> matrices(const ExpertStore::Layer
 struct PoolPlan {
     std::array<MatrixShape, 4> shapes;
     int n_expert = 0;
+    int max_top_k = 1;
     std::vector<int> layers;
     uint64_t slot_bytes = 0;
     std::string layout;
@@ -130,6 +131,7 @@ struct ScratchLayout {
 
 std::vector<PoolPlan> plan_pools(const ExpertStore& store);
 size_t mul_div(size_t a, size_t b, size_t c);
+int pool_floor_slots(const PoolPlan& p);
 size_t pool_floor_bytes(const PoolPlan& p);
 size_t cache_floor_from_plans(const std::vector<PoolPlan>& plans);
 std::string layer_ranges(const std::vector<int>& layers);
@@ -212,6 +214,10 @@ struct MoeExecutor::Impl {
     std::optional<gpu::Event> fetch_done;
     bool decode_async_bracket = false;
     bool fetch_pending = false;
+    int prepared_layer = -1;
+    int64_t prepared_n_tokens = 0;
+    bool prepared_use_cpu = false;
+    bool prepared_async_promote = false;
     std::array<std::optional<gpu::Event>, 2> buf_ready;
     std::array<std::optional<gpu::Event>, 2> buf_done;
     std::optional<gpu::Event> prefill_fence;

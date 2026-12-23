@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(kClassifyThreads)
 
     const int n_slots = *t.n_slots;
     if (tid == 0) {
-        if (n_slots < n_expert)
+        if (n_slots < n_active)
             __trap();
         if (!has_split || n_miss == 0) {
             s_n_fetch = n_miss;
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(kClassifyThreads)
         block_argmin(best_u, best_s, warp_u, warp_s);
         if (tid == 0) {
             if (best_s == INT_MAX)
-                __trap(); // below the floor: create() rules this out
+                __trap(); // below n_active: caller violated the slot invariant
             const int e = miss[i];
             const int old = t.owner[best_s];
             if (old >= 0)

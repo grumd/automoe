@@ -16,7 +16,7 @@ struct ExpertCacheTables {
     int32_t* owner = nullptr;         // [max_slots]: the key held by a slot, or -1 when empty
     uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used
     uint64_t* step = nullptr;         // [1]: the number of classify calls on this pool
-    const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_expert)
+    const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_active per call)
     // Optional hybrid-split state (allocated when CPU offload is attached, nullptr otherwise):
     uint64_t* last_seen_step = nullptr;   // [n_pool_layers * n_expert]: last step each expert was routed (recency)
     uint32_t* fetch_credit_q16 = nullptr; // [n_pool_layers]: carried Q16 fractional fetch credit across steps
@@ -76,7 +76,8 @@ constexpr uint64_t kPrefillUsage = 1;
 //   so a call never evicts its own routes; when demote=true, newly fetched miss slots are stamped with kPrefillUsage;
 // - writes slot_ids[r], the slot of route r (-1 if inactive or CPU-routed), and the fetch list;
 // - adds the call, its distinct active experts and its misses to stats[0], stats[1], stats[2].
-// The pool must hold at least n_expert slots (the cache floor), so every miss finds a victim. One block.
+// The pool must hold at least n_active distinct experts per classify call (enforced by the floor and caller slicing),
+// so every fetched miss finds a victim without evicting a hit of the current call. One block.
 void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int n_expert, const int32_t* ids,
                            int n_routes, int32_t* slot_ids, const ExpertFetchList& fetch, uint64_t* stats,
                            cudaStream_t stream, bool demote = false, const ExpertSplitParams* split = nullptr);

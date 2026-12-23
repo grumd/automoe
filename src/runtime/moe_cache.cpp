@@ -347,6 +347,7 @@ Status MoeExecutor::resize_prefill(int max_tokens, bool need_stream_buf) {
     if (impl_->fetch_stream)
         impl_->fetch_stream->sync();
     impl_->fetch_pending = false;
+    impl_->prepared_layer = -1;
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
     impl_->stream_active = false;
@@ -438,6 +439,7 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
     if (impl_->fetch_stream)
         impl_->fetch_stream->sync();
     impl_->fetch_pending = false;
+    impl_->prepared_layer = -1;
     if (impl_->copy_stream)
         impl_->copy_stream->sync();
     impl_->stream_snapshot_valid = false;
