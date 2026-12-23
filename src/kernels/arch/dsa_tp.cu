@@ -86,14 +86,14 @@ __global__ void k_dsa_tp_pack(float* ws, const int32_t* sel_pos, int64_t top_k, 
 
 __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float* __restrict__ ws, int64_t top_k,
                                                                     int32_t* __restrict__ sel_pos_out,
-                                                                    int32_t* __restrict__ sel_count_out,
-                                                                    int n_keep_max) {
+                                                                    int32_t* __restrict__ sel_count_out) {
     extern __shared__ __align__(16) std::byte dyn[];
     const size_t cand_bytes = size_t(2 * top_k) * sizeof(uint64_t);
     uint64_t* cand = reinterpret_cast<uint64_t*>(dyn);
     uint32_t* hist = reinterpret_cast<uint32_t*>(dyn + cand_bytes);
     uint32_t* bits = hist + kDsaTpHistBins;
-    uint64_t* sel_buf = reinterpret_cast<uint64_t*>(dyn + cand_bytes);
+    uint32_t* sort_src = reinterpret_cast<uint32_t*>(dyn + cand_bytes);
+    uint32_t* sort_dst = sort_src + top_k;
 
     __shared__ uint32_t s_count;
     __shared__ uint32_t s_max_cell;
@@ -102,6 +102,7 @@ __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float*
     __shared__ uint64_t s_keep;
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_done;
+    __shared__ uint32_t s_wh[kDsaScoreWarps * 16];
     __shared__ DsaScanScratch scan;
 
     const int64_t tok = int64_t(blockIdx.x);
@@ -174,6 +175,10 @@ __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float*
     const bool use_bitset = s_max_cell < uint32_t(kDsaTpBitsetMaxCells);
     const int words = use_bitset ? int((s_max_cell + 32u) / 32u) : 0;
 
+    int cell_bits = 4;
+    while (cell_bits < 32 && (uint64_t(1) << cell_bits) <= uint64_t(s_max_cell))
+        cell_bits += 4;
+
     // Fast path: every candidate fits in top_k, so skip score sorting completely.
     if (total <= int(top_k)) {
         if (use_bitset) {
@@ -187,21 +192,12 @@ __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float*
             __syncthreads();
             dsa_bitset_emit(bits, words, out_row, top_k, total, scan);
         } else {
-            int n_keep = 1;
-            while (n_keep < total)
-                n_keep <<= 1;
-            for (int i = tid; i < n_keep; i += kDsaSelectThreads) {
-                if (i < total) {
-                    const uint32_t cell = ~uint32_t(cand[i] & 0xFFFFFFFFu);
-                    cand[i] = uint64_t(cell) << 32;
-                } else {
-                    cand[i] = ~uint64_t(0);
-                }
-            }
+            for (int i = tid; i < total; i += kDsaSelectThreads)
+                sort_src[i] = ~uint32_t(cand[i] & 0xFFFFFFFFu);
             __syncthreads();
-            dsa_bitonic_sort(cand, n_keep, true);
+            uint32_t* sorted = dsa_radix_sort_cells<uint32_t>(sort_src, sort_dst, total, cell_bits, s_wh, scan);
             for (int64_t j = int64_t(tid); j < top_k; j += kDsaSelectThreads)
-                out_row[j] = j < total ? int32_t(uint32_t(cand[j] >> 32)) : -1;
+                out_row[j] = j < total ? int32_t(sorted[j]) : -1;
         }
         if (tid == 0)
             sel_count_out[tok] = total;
@@ -304,7 +300,7 @@ __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float*
         __syncthreads();
         dsa_bitset_emit(bits, words, out_row, top_k, K, scan);
     } else {
-        // Disjoint output buffer (overlaps hist+bits) for cells >= 65536.
+        // Disjoint output/ping-pong buffers (overlap hist+bits) for cells >= 65536.
         for (int base = 0; base < total; base += kDsaSelectThreads) {
             const int i = base + tid;
             const uint64_t v = i < total ? cand[i] : 0ull;
@@ -314,17 +310,13 @@ __global__ void __launch_bounds__(kDsaSelectThreads) k_dsa_tp_merge(const float*
             if (lane == 0 && mask != 0u)
                 wbase = atomicAdd(&s_sel_count, uint32_t(__popc(mask)));
             wbase = __shfl_sync(0xffffffffu, wbase, 0);
-            if (keep) {
-                const uint32_t cell = ~uint32_t(v & 0xFFFFFFFFu);
-                sel_buf[wbase + uint32_t(__popc(mask & low_mask))] = uint64_t(cell) << 32;
-            }
+            if (keep)
+                sort_src[wbase + uint32_t(__popc(mask & low_mask))] = ~uint32_t(v & 0xFFFFFFFFu);
         }
-        for (int i = K + tid; i < n_keep_max; i += kDsaSelectThreads)
-            sel_buf[i] = ~uint64_t(0);
         __syncthreads();
-        dsa_bitonic_sort(sel_buf, n_keep_max, true);
+        uint32_t* sorted = dsa_radix_sort_cells<uint32_t>(sort_src, sort_dst, K, cell_bits, s_wh, scan);
         for (int64_t j = int64_t(tid); j < top_k; j += kDsaSelectThreads)
-            out_row[j] = j < K ? int32_t(uint32_t(sel_buf[j] >> 32)) : -1;
+            out_row[j] = j < K ? int32_t(sorted[j]) : -1;
     }
     if (tid == 0)
         sel_count_out[tok] = K;
@@ -384,19 +376,16 @@ void dsa_indexer_tp_merge(const float* ws, int64_t top_k, int32_t* sel_pos_out, 
                           cudaStream_t stream) {
     if (top_k <= 0)
         return;
-    int n_keep_max = 1;
-    while (n_keep_max < top_k)
-        n_keep_max <<= 1;
     const size_t cand_bytes = size_t(2 * top_k) * sizeof(uint64_t);
     const size_t hist_bytes = size_t(kDsaTpHistBins) * sizeof(uint32_t);
     const size_t bits_bytes = size_t(kDsaTpBitsetWords) * sizeof(uint32_t);
-    const size_t aux_bytes = std::max(hist_bytes + bits_bytes, size_t(n_keep_max) * sizeof(uint64_t));
+    const size_t sort_bytes = size_t(2) * size_t(top_k) * sizeof(uint32_t);
+    const size_t aux_bytes = std::max(hist_bytes + bits_bytes, sort_bytes);
     const size_t smem = cand_bytes + aux_bytes;
     const size_t optin = gpu::current_device_info().smem_per_block_optin;
     if (smem + 2048 > optin)
         fatal("dsa_indexer_tp_merge: top_k {} needs {} B shared memory, device allows {} B", top_k, smem, optin);
-    k_dsa_tp_merge<<<1u, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(ws, top_k, sel_pos_out, sel_count_out,
-                                                                               n_keep_max);
+    k_dsa_tp_merge<<<1u, dim3(WARP_SIZE, kDsaScoreWarps, 1u), smem, stream>>>(ws, top_k, sel_pos_out, sel_count_out);
     gpu::check_last_error("dsa_tp_merge");
 }
 

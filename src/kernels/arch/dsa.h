@@ -56,9 +56,10 @@ size_t dsa_indexer_select_workspace_bytes(int64_t max_context);
 // Exact top-k per-token selection over per-token F16 indexer keys (no compression):
 // - sel_pos_out [n_tokens, top_k] int32 cells in ascending cell order, unused slots -1.
 // - sel_count_out [n_tokens] int32 valid selected count.
-// - If max_context <= top_k, emits 0..cell directly without scoring. For T == 1 with large contexts and a valid
-//   workspace (`dsa_indexer_select_workspace_bytes(max_context)`), splits KV scoring across SMs then selects from
-//   the L2 score buffer. Otherwise fuses tensor-core scoring with streaming per-token top-k in shared memory.
+// - If max_context <= top_k, emits 0..cell directly without scoring. For small steps (1 <= n_tokens <= 8) with
+//   large contexts and a valid workspace (`dsa_indexer_select_workspace_bytes(max_context)`), splits KV scoring
+//   and top-k selection across SMs sequentially per token using dynamic device-side chunking (CUDA-graph safe).
+//   Otherwise fuses tensor-core scoring with streaming per-token top-k in shared memory.
 void dsa_indexer_select(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
                         int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
                         const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
@@ -75,6 +76,17 @@ void dsa_indexer_select_range(const float* idx_q, const float* weights, const ui
                               float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
                               int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k,
                               int64_t cell_begin, int64_t cell_end, Workspace ws, cudaStream_t stream);
+
+// Dynamic TP context-split selection: computes each token's live visible span full_vis = min(cells[t] + 1, max_context)
+// on-device and partitions it evenly across split_size ranks:
+//   [floor(full_vis * split_rank / split_size), floor(full_vis * (split_rank + 1) / split_size)).
+// Safe to capture in any context-bucket CUDA graph while keeping all ranks balanced at every depth.
+void dsa_indexer_select_tp_split(const float* idx_q, const float* weights, const uint16_t* idx_raw_cache,
+                                 int64_t idx_raw_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                                 const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                                 float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
+                                 int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t top_k,
+                                 int split_rank, int split_size, Workspace ws, cudaStream_t stream);
 
 // Workspace bytes of the TP=2 indexer exchanges:
 // - dsa_indexer_tp_merge_workspace_bytes: fixed exchange/merge buffer for T == 1 context-split decode.

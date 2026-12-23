@@ -1289,7 +1289,318 @@ TEST_CASE("dsa_indexer_tp_merge matches reference across total sizes, ties and l
     check_case(1500, 1200, 0, false, 4);     // total > top_k
     check_case(2048, 2048, 0, false, 5);     // total == 2 * top_k
     check_case(2048, 2048, 0, true, 6);      // total == 2 * top_k, 100% score tie
-    check_case(500, 300, 70000, false, 7);   // cell >= 65536, total < top_k
-    check_case(2048, 2048, 70000, false, 8); // cell >= 65536, total == 2 * top_k
-    check_case(2048, 2048, 70000, true, 9);  // cell >= 65536, 100% score tie
+    check_case(500, 300, 70000, false, 7);    // cell >= 65536, total < top_k
+    check_case(2048, 2048, 70000, false, 8);  // cell >= 65536, total == 2 * top_k
+    check_case(2048, 2048, 70000, true, 9);   // cell >= 65536, 100% score tie
+    check_case(500, 300, 131072, false, 10);  // cell >= 131072, total < top_k
+    check_case(2048, 2048, 131072, false, 11); // cell >= 131072, total == 2 * top_k
+    check_case(2048, 2048, 131072, true, 12);  // cell >= 131072, 100% score tie
+}
+
+TEST_CASE("dsa_indexer_select multi-token split-KV matches single-CTA and exact reference up to 131k") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t max_context = 131072;
+    constexpr int64_t n_heads = 4;
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t top_k = 2048;
+    const int64_t n_pages = max_context / page_tokens;
+
+    // Permuted page table covering two sequences with distinct pages.
+    constexpr int64_t pages_per_seq = n_pages / 2;
+    std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+    for (int64_t p = 0; p < n_pages; ++p)
+        pt[size_t(p)] = int32_t((p * 37 + 11) % n_pages);
+    auto keys = random_range(size_t(max_context * idx_dim), 7777, -1.0f, 1.0f);
+    RawKeys raw = RawKeys::create(n_pages, page_tokens, idx_dim);
+    for (int64_t b = 0; b < max_context; ++b) {
+        const int64_t pp = pt[size_t(b / page_tokens)];
+        const int64_t off = b % page_tokens;
+        for (int64_t d = 0; d < idx_dim; ++d)
+            raw.host[size_t(pp * raw.page_stride + off * idx_dim + d)] = f16_bits(keys[size_t(b * idx_dim + d)]);
+    }
+    raw.commit(stream);
+
+    auto d_pt = upload(pt, stream);
+    const size_t ws_bytes = kernels::dsa_indexer_select_workspace_bytes(max_context);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+    const kernels::Workspace split_ws{d_ws.data(), ws_bytes};
+
+    // n_tokens = 2, 3, 4 with mixed depths and weights (including all-zero tie token) vs single-CTA reference.
+    for (int64_t T : {int64_t(2), int64_t(3), int64_t(4)}) {
+        auto q = random_range(size_t(T * n_heads * idx_dim), uint64_t(5000 + T), -1.0f, 1.0f);
+        auto w = random_range(size_t(T * n_heads), uint64_t(6000 + T), -0.5f, 1.5f);
+        // Force token 1 to be a complete ReLU-zero tie storm spanning > 65536 cells (exercises mode == 4 tie filter).
+        for (int64_t h = 0; h < n_heads; ++h)
+            w[size_t(n_heads + h)] = 0.0f;
+        std::vector<int32_t> cells{131071, 70000, 16383, 1200};
+        cells.resize(static_cast<size_t>(T));
+        auto d_q = upload(q, stream);
+        auto d_w = upload(w, stream);
+        auto d_cells = upload(cells, stream);
+
+        auto d_sel_ref = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+        auto d_cnt_ref = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+        auto d_sel_got = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+        auto d_cnt_got = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_ref.data()), as<int32_t>(d_cnt_ref.data()), T, max_context,
+                                    page_tokens, n_heads, idx_dim, top_k, {}, stream.get());
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_got.data()), as<int32_t>(d_cnt_got.data()), T, max_context,
+                                    page_tokens, n_heads, idx_dim, top_k, split_ws, stream.get());
+        CHECK(download<int32_t>(d_cnt_got, size_t(T), stream) == download<int32_t>(d_cnt_ref, size_t(T), stream));
+        CHECK(download<int32_t>(d_sel_got, size_t(T * top_k), stream) ==
+              download<int32_t>(d_sel_ref, size_t(T * top_k), stream));
+
+        // Token 1 is all-zero weights at cell 70000 -> must select exact lowest cells [0..2047].
+        const auto sel_got = download<int32_t>(d_sel_got, size_t(T * top_k), stream);
+        for (int64_t j = 0; j < top_k; ++j)
+            CHECK(sel_got[size_t(top_k + j)] == int32_t(j));
+    }
+
+    // Multi-sequence split-KV with scores (exercises seq_ids + t and uint64 radix sort > 65536).
+    {
+        constexpr int64_t T = 3;
+        const std::vector<int32_t> seq_ids{0, 1, 0};
+        const std::vector<int32_t> cells{65535, 65535, 4000};
+        auto q = random_range(size_t(T * n_heads * idx_dim), 8123, -1.0f, 1.0f);
+        auto w = random_range(size_t(T * n_heads), 8124, -0.5f, 1.5f);
+        auto d_q = upload(q, stream);
+        auto d_w = upload(w, stream);
+        auto d_cells = upload(cells, stream);
+        auto d_seqs = upload(seq_ids, stream);
+        auto d_sel_ref = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+        auto d_sc_ref = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(float)));
+        auto d_cnt_ref = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+        auto d_sel_got = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(int32_t)));
+        auto d_sc_got = must(gpu::DeviceBuffer::create(0, size_t(T * top_k) * sizeof(float)));
+        auto d_cnt_got = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+
+        kernels::dsa_indexer_select_range(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                          as<int32_t>(d_cells.data()), as<int32_t>(d_seqs.data()),
+                                          as<int32_t>(d_pt.data()), pages_per_seq, as<int32_t>(d_sel_ref.data()),
+                                          as<float>(d_sc_ref.data()), as<int32_t>(d_cnt_ref.data()), T,
+                                          pages_per_seq * page_tokens, page_tokens, n_heads, idx_dim, top_k, 0,
+                                          pages_per_seq * page_tokens, {}, stream.get());
+        kernels::dsa_indexer_select_range(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                          as<int32_t>(d_cells.data()), as<int32_t>(d_seqs.data()),
+                                          as<int32_t>(d_pt.data()), pages_per_seq, as<int32_t>(d_sel_got.data()),
+                                          as<float>(d_sc_got.data()), as<int32_t>(d_cnt_got.data()), T,
+                                          pages_per_seq * page_tokens, page_tokens, n_heads, idx_dim, top_k, 0,
+                                          pages_per_seq * page_tokens, split_ws, stream.get());
+        const auto cnt_ref = download<int32_t>(d_cnt_ref, size_t(T), stream);
+        const auto cnt_got = download<int32_t>(d_cnt_got, size_t(T), stream);
+        CHECK(cnt_got == cnt_ref);
+        CHECK(download<int32_t>(d_sel_got, size_t(T * top_k), stream) ==
+              download<int32_t>(d_sel_ref, size_t(T * top_k), stream));
+        CHECK(download<float>(d_sc_got, size_t(T * top_k), stream) ==
+              download<float>(d_sc_ref, size_t(T * top_k), stream));
+    }
+
+    // Tightly clustered scores differing only in low bits (exercises mode == 3 multi-pass refinement).
+    {
+        constexpr int64_t ctx = 131072;
+        constexpr int64_t tk = 64;
+        const int64_t np = ctx / page_tokens;
+        std::vector<int32_t> pt_lin(static_cast<size_t>(np));
+        for (int64_t p = 0; p < np; ++p)
+            pt_lin[size_t(p)] = int32_t(p);
+        RawKeys craw = RawKeys::create(np, page_tokens, idx_dim);
+        for (int64_t b = 0; b < ctx; ++b) {
+            const int64_t pp = b / page_tokens;
+            const int64_t off = b % page_tokens;
+            // All cells share the same coarse F16 component (2.0), plus tiny variation so pass 0 bin holds all ctx.
+            craw.host[size_t(pp * craw.page_stride + off * idx_dim + 0)] = f16_bits(2.0f);
+            craw.host[size_t(pp * craw.page_stride + off * idx_dim + 1)] = f16_bits(float((b * 29) % 101) * 1e-4f);
+        }
+        craw.commit(stream);
+        std::vector<float> q(size_t(n_heads * idx_dim), 0.0f);
+        q[0] = 1.0f;
+        q[1] = 1.0f;
+        std::vector<float> w(size_t(n_heads), 0.0f);
+        w[0] = 1.0f;
+        const std::vector<int32_t> cells{int32_t(ctx - 1)};
+        auto d_q = upload(q, stream);
+        auto d_w = upload(w, stream);
+        auto d_pt_lin = upload(pt_lin, stream);
+        auto d_cells = upload(cells, stream);
+        auto d_sel_ref = must(gpu::DeviceBuffer::create(0, size_t(tk) * sizeof(int32_t)));
+        auto d_cnt_ref = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+        auto d_sel_got = must(gpu::DeviceBuffer::create(0, size_t(tk) * sizeof(int32_t)));
+        auto d_cnt_got = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), craw.ptr(), craw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt_lin.data()), np,
+                                    as<int32_t>(d_sel_ref.data()), as<int32_t>(d_cnt_ref.data()), 1, ctx, page_tokens,
+                                    n_heads, idx_dim, tk, {}, stream.get());
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), craw.ptr(), craw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt_lin.data()), np,
+                                    as<int32_t>(d_sel_got.data()), as<int32_t>(d_cnt_got.data()), 1, ctx, page_tokens,
+                                    n_heads, idx_dim, tk, split_ws, stream.get());
+        CHECK(download<int32_t>(d_cnt_got, 1, stream) == download<int32_t>(d_cnt_ref, 1, stream));
+        CHECK(download<int32_t>(d_sel_got, size_t(tk), stream) == download<int32_t>(d_sel_ref, size_t(tk), stream));
+    }
+}
+
+TEST_CASE("dsa_indexer_select_tp_split matches full selection bit-identically across depths up to 131k") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t max_context = 131072;
+    constexpr int64_t n_heads = 4;
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t top_k = 2048;
+    const int64_t n_pages = max_context / page_tokens;
+
+    std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+    for (int64_t p = 0; p < n_pages; ++p)
+        pt[size_t(p)] = int32_t((p * 19 + 3) % n_pages);
+    auto keys = random_range(size_t(max_context * idx_dim), 9191, -1.0f, 1.0f);
+    RawKeys raw = RawKeys::create(n_pages, page_tokens, idx_dim);
+    for (int64_t b = 0; b < max_context; ++b) {
+        const int64_t pp = pt[size_t(b / page_tokens)];
+        const int64_t off = b % page_tokens;
+        for (int64_t d = 0; d < idx_dim; ++d)
+            raw.host[size_t(pp * raw.page_stride + off * idx_dim + d)] = f16_bits(keys[size_t(b * idx_dim + d)]);
+    }
+    raw.commit(stream);
+
+    auto q = random_range(size_t(n_heads * idx_dim), 9292, -1.0f, 1.0f);
+    auto w = random_range(size_t(n_heads), 9393, -0.5f, 1.5f);
+    auto d_q = upload(q, stream);
+    auto d_w = upload(w, stream);
+    auto d_pt = upload(pt, stream);
+
+    const size_t merge_bytes = kernels::dsa_indexer_tp_merge_workspace_bytes(top_k);
+    const size_t select_bytes = kernels::dsa_indexer_select_workspace_bytes(max_context);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, select_bytes));
+    const kernels::Workspace select_ws{d_ws.data(), select_bytes};
+    auto d_merge0 = must(gpu::DeviceBuffer::create(0, merge_bytes));
+    auto d_merge1 = must(gpu::DeviceBuffer::create(0, merge_bytes));
+
+    auto d_sel_full = must(gpu::DeviceBuffer::create(0, size_t(top_k) * sizeof(int32_t)));
+    auto d_cnt_full = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+    auto d_sel0 = must(gpu::DeviceBuffer::create(0, size_t(top_k) * sizeof(int32_t)));
+    auto d_cnt0 = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+    auto d_sel1 = must(gpu::DeviceBuffer::create(0, size_t(top_k) * sizeof(int32_t)));
+    auto d_cnt1 = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+    auto d_sel_m = must(gpu::DeviceBuffer::create(0, size_t(top_k) * sizeof(int32_t)));
+    auto d_cnt_m = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+
+    for (int64_t depth : {int64_t(100), int64_t(4096), int64_t(16384), int64_t(70000), int64_t(131072)}) {
+        const std::vector<int32_t> cells{int32_t(depth - 1)};
+        auto d_cells = upload(cells, stream);
+
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_full.data()), as<int32_t>(d_cnt_full.data()), 1, max_context,
+                                    page_tokens, n_heads, idx_dim, top_k, select_ws, stream.get());
+
+        auto* m0 = as<float>(d_merge0.data());
+        auto* m1 = as<float>(d_merge1.data());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                             as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                             as<int32_t>(d_sel0.data()), m0 + 2 * top_k, as<int32_t>(d_cnt0.data()), 1,
+                                             max_context, page_tokens, n_heads, idx_dim, top_k, 0, 2, select_ws,
+                                             stream.get());
+        kernels::dsa_indexer_tp_pack(m0, as<int32_t>(d_sel0.data()), top_k, 0, stream.get());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                             as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                             as<int32_t>(d_sel1.data()), m1 + 3 * top_k, as<int32_t>(d_cnt1.data()), 1,
+                                             max_context, page_tokens, n_heads, idx_dim, top_k, 1, 2, select_ws,
+                                             stream.get());
+        kernels::dsa_indexer_tp_pack(m1, as<int32_t>(d_sel1.data()), top_k, 1, stream.get());
+
+        // Simulate TP=2 all_reduce_f32 over 4 * top_k floats.
+        const auto h0 = download<float>(d_merge0, size_t(4 * top_k), stream);
+        const auto h1 = download<float>(d_merge1, size_t(4 * top_k), stream);
+        std::vector<float> combined(size_t(4 * top_k));
+        for (size_t i = 0; i < combined.size(); ++i)
+            combined[i] = h0[i] + h1[i];
+        auto d_comb = upload(combined, stream);
+
+        kernels::dsa_indexer_tp_merge(as<float>(d_comb.data()), top_k, as<int32_t>(d_sel_m.data()),
+                                      as<int32_t>(d_cnt_m.data()), stream.get());
+        CAPTURE(depth);
+        CHECK(download<int32_t>(d_cnt_m, 1, stream) == download<int32_t>(d_cnt_full, 1, stream));
+        CHECK(download<int32_t>(d_sel_m, size_t(top_k), stream) ==
+              download<int32_t>(d_sel_full, size_t(top_k), stream));
+    }
+
+    // All-zero weights at depth 131072: massive exact tie spanning both dynamic halves.
+    {
+        const std::vector<float> w_zero(size_t(n_heads), 0.0f);
+        auto d_wzero = upload(w_zero, stream);
+        const std::vector<int32_t> cells{131071};
+        auto d_cells = upload(cells, stream);
+        auto* m0 = as<float>(d_merge0.data());
+        auto* m1 = as<float>(d_merge1.data());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_wzero.data()), raw.ptr(),
+                                             raw.page_stride, as<int32_t>(d_cells.data()), nullptr,
+                                             as<int32_t>(d_pt.data()), n_pages, as<int32_t>(d_sel0.data()),
+                                             m0 + 2 * top_k, as<int32_t>(d_cnt0.data()), 1, max_context, page_tokens,
+                                             n_heads, idx_dim, top_k, 0, 2, select_ws, stream.get());
+        kernels::dsa_indexer_tp_pack(m0, as<int32_t>(d_sel0.data()), top_k, 0, stream.get());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_wzero.data()), raw.ptr(),
+                                             raw.page_stride, as<int32_t>(d_cells.data()), nullptr,
+                                             as<int32_t>(d_pt.data()), n_pages, as<int32_t>(d_sel1.data()),
+                                             m1 + 3 * top_k, as<int32_t>(d_cnt1.data()), 1, max_context, page_tokens,
+                                             n_heads, idx_dim, top_k, 1, 2, select_ws, stream.get());
+        kernels::dsa_indexer_tp_pack(m1, as<int32_t>(d_sel1.data()), top_k, 1, stream.get());
+        const auto h0 = download<float>(d_merge0, size_t(4 * top_k), stream);
+        const auto h1 = download<float>(d_merge1, size_t(4 * top_k), stream);
+        std::vector<float> combined(size_t(4 * top_k));
+        for (size_t i = 0; i < combined.size(); ++i)
+            combined[i] = h0[i] + h1[i];
+        auto d_comb = upload(combined, stream);
+        kernels::dsa_indexer_tp_merge(as<float>(d_comb.data()), top_k, as<int32_t>(d_sel_m.data()),
+                                      as<int32_t>(d_cnt_m.data()), stream.get());
+        const auto sel_m = download<int32_t>(d_sel_m, size_t(top_k), stream);
+        CHECK(download<int32_t>(d_cnt_m, 1, stream) == std::vector<int32_t>{int32_t(top_k)});
+        for (int64_t j = 0; j < top_k; ++j)
+            CHECK(sel_m[size_t(j)] == int32_t(j));
+    }
+
+    // Dynamic TP split with null workspace (falls back to k_dsa_indexer_select_tc).
+    {
+        const std::vector<int32_t> cells{4095};
+        auto d_cells = upload(cells, stream);
+        auto* m0 = as<float>(d_merge0.data());
+        auto* m1 = as<float>(d_merge1.data());
+        kernels::dsa_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                    as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                    as<int32_t>(d_sel_full.data()), as<int32_t>(d_cnt_full.data()), 1, max_context,
+                                    page_tokens, n_heads, idx_dim, top_k, {}, stream.get());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                             as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                             as<int32_t>(d_sel0.data()), m0 + 2 * top_k, as<int32_t>(d_cnt0.data()), 1,
+                                             max_context, page_tokens, n_heads, idx_dim, top_k, 0, 2, {}, stream.get());
+        kernels::dsa_indexer_tp_pack(m0, as<int32_t>(d_sel0.data()), top_k, 0, stream.get());
+        kernels::dsa_indexer_select_tp_split(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
+                                             as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                             as<int32_t>(d_sel1.data()), m1 + 3 * top_k, as<int32_t>(d_cnt1.data()), 1,
+                                             max_context, page_tokens, n_heads, idx_dim, top_k, 1, 2, {}, stream.get());
+        kernels::dsa_indexer_tp_pack(m1, as<int32_t>(d_sel1.data()), top_k, 1, stream.get());
+        const auto h0 = download<float>(d_merge0, size_t(4 * top_k), stream);
+        const auto h1 = download<float>(d_merge1, size_t(4 * top_k), stream);
+        std::vector<float> combined(size_t(4 * top_k));
+        for (size_t i = 0; i < combined.size(); ++i)
+            combined[i] = h0[i] + h1[i];
+        auto d_comb = upload(combined, stream);
+        kernels::dsa_indexer_tp_merge(as<float>(d_comb.data()), top_k, as<int32_t>(d_sel_m.data()),
+                                      as<int32_t>(d_cnt_m.data()), stream.get());
+        CHECK(download<int32_t>(d_cnt_m, 1, stream) == download<int32_t>(d_cnt_full, 1, stream));
+        CHECK(download<int32_t>(d_sel_m, size_t(top_k), stream) ==
+              download<int32_t>(d_sel_full, size_t(top_k), stream));
+    }
 }
