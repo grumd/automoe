@@ -65,6 +65,7 @@ Status MtpDraft::bind(const BoundTarget& target) {
         gpu::set_device(rank.device);
         AM_TRY(gpu::DeviceBuffer seq_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs) * h_bytes));
         AM_TRY(gpu::DeviceBuffer prev_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs) * h_bytes));
+        AM_TRY(gpu::DeviceBuffer draft_in_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
         AM_TRY(gpu::DeviceBuffer draft_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
         AM_TRY(gpu::DeviceBuffer zero_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
         AM_TRY(gpu::DeviceBuffer short_h, gpu::DeviceBuffer::create(rank.device, size_t(short_tokens_) * h_bytes));
@@ -74,10 +75,14 @@ Status MtpDraft::bind(const BoundTarget& target) {
                           .stream = &stream,
                           .seq_h = std::move(seq_h),
                           .prev_h = std::move(prev_h),
+                          .draft_in_h = std::move(draft_in_h),
                           .draft_h = std::move(draft_h),
                           .zero_h = std::move(zero_h),
-                          .short_h = std::move(short_h)});
+                          .short_h = std::move(short_h),
+                          .graphs = {}});
     }
+    graph_key_ = {};
+    graph_buckets_.clear();
     AM_TRY(gpu::PinnedBuffer draft_id, gpu::PinnedBuffer::create(sizeof(int32_t)));
     draft_id_.emplace(std::move(draft_id));
     AM_TRY(gpu::PinnedBuffer draft_p, gpu::PinnedBuffer::create(sizeof(float)));
@@ -90,6 +95,12 @@ Status MtpDraft::bind(const BoundTarget& target) {
     cand_ids_ = static_cast<int32_t*>(draft_cands.host());
     cand_q_ = reinterpret_cast<float*>(cand_ids_ + size_t(max_drafts_) * n_cand);
     draft_cands_.emplace(std::move(draft_cands));
+    AM_TRY(gpu::PinnedBuffer step_cands, gpu::PinnedBuffer::create(n_cand * (sizeof(int32_t) + sizeof(float))));
+    step_cand_ids_host_ = static_cast<const int32_t*>(step_cands.host());
+    step_cand_q_host_ = reinterpret_cast<const float*>(step_cand_ids_host_ + n_cand);
+    step_cand_ids_dev_ = static_cast<int32_t*>(step_cands.device_ptr());
+    step_cand_q_dev_ = reinterpret_cast<float*>(step_cand_ids_dev_ + n_cand);
+    step_cands_.emplace(std::move(step_cands));
     AM_TRY(gpu::DeviceBuffer draft_ws,
            gpu::DeviceBuffer::create(models_[0].device, kernels::draft_sample_workspace_bytes(1, n_vocab_)));
     draft_ws_.emplace(std::move(draft_ws));
@@ -174,8 +185,72 @@ void MtpDraft::invalidate(int slot) {
     slots_[size_t(slot)].has_prev = false;
 }
 
+void MtpDraft::sync_graph_key(std::span<const ModelRuntime> rts) {
+    GraphKey key;
+    key.max_context = models_[0].model->reserved_max_context();
+    key.has_p_min = p_min_ > 0.0f;
+    key.n_ranks = ranks_.size();
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        const KvPool& kv = rts[r].kv[0];
+        key.k_base[r] = kv.k_base(0);
+        key.tier_k_base[r] = kv.is_tiered() ? kv.tier_k_vram(0) : nullptr;
+        key.side_raw_base[r] = kv.side_raw_base(0);
+        key.moe[r] = rts[r].moe;
+        key.tp[r] = rts[r].tp;
+        key.states[r] = rts[r].states;
+    }
+    if (key == graph_key_)
+        return;
+    graph_key_ = key;
+    graph_buckets_.clear();
+    if (key.max_context > kShortGraphContext)
+        graph_buckets_.push_back(kShortGraphContext);
+    if (key.max_context > 0)
+        graph_buckets_.push_back(key.max_context);
+    for (RankState& rk : ranks_) {
+        rk.graphs.clear();
+        rk.graphs.resize(graph_buckets_.size());
+    }
+}
+
+Status MtpDraft::ensure_graph(size_t bucket_idx, bool need_logits, std::span<const ModelRuntime> rts) {
+    StepShape bucket_shape{};
+    bucket_shape.n_seqs = 1;
+    bucket_shape.n_seq_tokens = 1;
+    bucket_shape.max_context = graph_buckets_[bucket_idx];
+    bucket_shape.all_logits = false;
+    bucket_shape.position_table = false;
+    bucket_shape.max_position = graph_buckets_[bucket_idx];
+    float* const p_dev = p_min_ > 0.0f ? static_cast<float*>(draft_p_->device_ptr()) : nullptr;
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        RankState& rk = ranks_[r];
+        std::optional<gpu::Graph>& slot = need_logits ? rk.graphs[bucket_idx].draft : rk.graphs[bucket_idx].catchup;
+        if (slot.has_value())
+            continue;
+        gpu::set_device(rk.rank.device);
+        gpu::Graph::begin_capture(*rk.stream);
+        auto enqueued = rk.rank.model->enqueue_mtp(bucket_shape, static_cast<const float*>(rk.draft_in_h.data()),
+                                                   rts[r], rk.stream->get(), need_logits,
+                                                   need_logits ? static_cast<float*>(rk.draft_h.data()) : nullptr);
+        if (enqueued && r == 0 && need_logits) {
+            kernels::sample_draft(enqueued.value(), 1, n_vocab_,
+                                  static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
+                                  static_cast<int32_t*>(draft_id_->device_ptr()), p_dev, step_cand_ids_dev_,
+                                  step_cand_q_dev_, n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.stream->get());
+        }
+        Result<gpu::Graph> captured = gpu::Graph::end_capture(*rk.stream);
+        if (!enqueued)
+            return enqueued.error();
+        if (!captured)
+            return captured.error();
+        slot.emplace(std::move(captured).value());
+    }
+    return {};
+}
+
 Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
-                          int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts) {
+                          int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts,
+                          bool allow_graph) {
     if (!valid_rts(rts))
         return make_error("MtpDraft::run_step: {} runtimes for {} ranks", rts.size(), ranks_.size());
     if (h_in.size() != ranks_.size())
@@ -185,45 +260,89 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
             return make_error("MtpDraft::run_step: a runtime has no kv, states or moe");
     if (sample != nullptr && (sample->params == nullptr || sample->cand_ids == nullptr || sample->cand_q == nullptr))
         return make_error("MtpDraft::run_step: a sample target is missing params or candidate buffers");
-    auto launch = [&](size_t r) -> Status {
+
+    // The MTP block's MoE runs through the target's executors on the GPU-resident cache path; CPU offload and
+    // streamed prefill brackets belong to target steps, not to draft interleaving.
+    std::array<StepShape, 2> shapes{};
+    bool graph_eligible = allow_graph && plan.tokens.size() == 1 && plan.seqs.size() == 1 &&
+                          plan.seqs[0].n_tokens == 1 && !plan.all_logits &&
+                          (!need_logits || (out_token != nullptr && sample != nullptr &&
+                                            sample->params == draft_params_->device_ptr() &&
+                                            (sample->p == nullptr || sample->p == draft_p_->device_ptr()) &&
+                                            (sample->p != nullptr) == (p_min_ > 0.0f)));
+    for (size_t r = 0; r < ranks_.size(); ++r) {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
-        // The MTP block's MoE runs through the target's executors on the GPU-resident cache path; CPU offload and
-        // streamed prefill brackets belong to target steps, not to draft interleaving.
-        if (rts[r].moe != nullptr) {
-            rts[r].moe->set_decode_use_cpu(false);
-            rts[r].moe->set_prefill_streamed(false);
+        rts[r].moe->set_decode_use_cpu(false);
+        rts[r].moe->set_prefill_streamed(false);
+        AM_TRY(shapes[r], rk.rank.model->prepare_mtp(plan, rts[r], need_logits));
+        if (shapes[r].position_table || shapes[r].staging_set != 0)
+            graph_eligible = false;
+    }
+
+    const int64_t reserved_ctx = models_[0].model->reserved_max_context();
+    if (graph_eligible && reserved_ctx > 0 && shapes[0].max_context <= reserved_ctx) {
+        sync_graph_key(rts);
+        const size_t bucket_idx =
+            (graph_buckets_.size() > 1 && shapes[0].max_context > graph_buckets_[0]) ? size_t(1) : size_t(0);
+        AM_CHECK(ensure_graph(bucket_idx, need_logits, rts));
+        const size_t h_bytes = size_t(h_embd_) * sizeof(float);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            if (h_in[r] != rk.draft_in_h.data())
+                gpu::copy_async(rk.draft_in_h.data(), h_in[r], h_bytes, *rk.stream);
+            gpu::Graph& graph = need_logits ? *rk.graphs[bucket_idx].draft : *rk.graphs[bucket_idx].catchup;
+            graph.launch(*rk.stream, 1);
+            rk.rank.model->fence_staging(rk.stream->get());
         }
+        if (need_logits && out_token != nullptr) {
+            for (RankState& rk : ranks_)
+                rk.stream->sync();
+            *out_token = *static_cast<const int32_t*>(draft_id_->host());
+            std::copy_n(step_cand_ids_host_, size_t(n_cand_), sample->cand_ids);
+            std::copy_n(step_cand_q_host_, size_t(n_cand_), sample->cand_q);
+        }
+        return {};
+    }
+
+    // Eager fallback (T > 1 after_prefill, position tables, non-zero staging set, or greedy sample == nullptr).
+    // On TP=2, run both ranks concurrently: MoeExecutor::run_streamed can sync a copy stream behind all_reduce_f32.
+    auto launch_eager = [&](size_t r) -> Status {
+        RankState& rk = ranks_[r];
+        gpu::set_device(rk.rank.device);
         float* h_out = write_draft_h ? static_cast<float*>(rk.draft_h.data()) : nullptr;
-        AM_TRY(const float* logits,
-               rk.rank.model->mtp_forward(plan, h_in[r], rts[r], rk.stream->get(), need_logits, h_out));
+        auto logits = rk.rank.model->enqueue_mtp(shapes[r], h_in[r], rts[r], rk.stream->get(), need_logits, h_out);
+        if (!logits) {
+            rk.rank.model->fence_staging(rk.stream->get());
+            return logits.error();
+        }
         if (r == 0 && need_logits && out_token != nullptr) {
             auto* id = static_cast<int32_t*>(draft_id_->device_ptr());
             if (sample != nullptr)
-                kernels::sample_draft(logits, 1, n_vocab_, sample->params, id, sample->p, sample->cand_ids,
+                kernels::sample_draft(logits.value(), 1, n_vocab_, sample->params, id, sample->p, sample->cand_ids,
                                       sample->cand_q, n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.stream->get());
             else
-                kernels::sample_greedy(logits, 1, n_vocab_, id, rk.stream->get());
+                kernels::sample_greedy(logits.value(), 1, n_vocab_, id, rk.stream->get());
         }
+        rk.rank.model->fence_staging(rk.stream->get());
         return {};
     };
-    Status st0;
+    Status first_err;
     if (ranks_.size() == 2) {
         Status st1;
-        std::thread t1([&] { st1 = launch(1); });
-        st0 = launch(0);
+        std::thread t1([&] { st1 = launch_eager(1); });
+        first_err = launch_eager(0);
         t1.join();
-        if (st0.ok() && !st1.ok())
-            st0 = std::move(st1);
+        if (first_err.ok() && !st1.ok())
+            first_err = std::move(st1);
     } else {
-        st0 = launch(0);
+        first_err = launch_eager(0);
     }
-    // Only a sampled token is read back on the host. The no-logits steps (prefill population, catch-ups, the
-    // n-gram resync replay) leave their output for the next launch on the same stream.
     if (need_logits && out_token != nullptr)
         for (RankState& rk : ranks_)
             rk.stream->sync();
-    AM_CHECK(st0);
+    AM_CHECK(first_err);
     if (need_logits && out_token != nullptr)
         *out_token = *static_cast<const int32_t*>(draft_id_->host());
     return {};
@@ -570,13 +689,15 @@ Status MtpDraft::warm(const StepPlan& plan, bool zero_h, bool need_logits, bool 
     }
     int32_t sampled = 0;
     if (!need_logits)
-        return run_step(plan, h_in, /*need_logits=*/false, write_draft_h, nullptr, nullptr, rts);
+        return run_step(plan, h_in, /*need_logits=*/false, write_draft_h, nullptr, nullptr, rts,
+                        /*allow_graph=*/false);
     auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
     *params = kernels::SamplingParams{.temperature = 0.0f};
     const SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
                               .cand_ids = cand_ids_,
                               .cand_q = cand_q_};
-    return run_step(plan, h_in, /*need_logits=*/true, write_draft_h, &sampled, &sample, rts);
+    return run_step(plan, h_in, /*need_logits=*/true, write_draft_h, &sampled, &sample, rts,
+                    /*allow_graph=*/false);
 }
 
 } // namespace am::nemochonk

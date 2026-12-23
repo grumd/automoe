@@ -141,12 +141,13 @@ Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers
     };
 
     // Project q, k, v, gate, alpha and beta from xn in one fused decode launch (individual matmuls otherwise).
-    // q, k and v land in three contiguous slices of the conv scratch, then pack through one gdp_qkv copy each;
-    // gate stays in gdp_tmp until the gated recurrence reads it.
+    // For T == 1, q, k and v form one contiguous row of gdp_qkv so no pack copies are needed; gate stays in gdp_tmp
+    // until the gated recurrence reads it.
+    float* const qkv_base = T == 1 ? b.gdp_qkv : b.gdp_conv;
     float* const gdp_qkv_ys[6] = {
-        b.gdp_conv,
-        b.gdp_conv + T * q_width,
-        b.gdp_conv + T * (q_width + k_width),
+        qkv_base,
+        qkv_base + T * q_width,
+        qkv_base + T * (q_width + k_width),
         b.gdp_tmp,
         b.gdp_alpha,
         b.gdp_beta_logit,
@@ -155,14 +156,17 @@ Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers
         gw.q.view(), gw.k.view(), gw.v.view(), gw.gate.view(), gw.alpha.view(), gw.beta.view(),
     };
     kernels::matmul_multi(gdp_proj, gdp_qkv_ys, 6, b.xn, T, ws, stream);
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv, size_t(conv_dim) * sizeof(float), b.gdp_conv, size_t(q_width) * sizeof(float),
-                                size_t(q_width) * sizeof(float), size_t(T), stream));
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width, size_t(conv_dim) * sizeof(float),
-                                b.gdp_conv + T * q_width, size_t(k_width) * sizeof(float),
-                                size_t(k_width) * sizeof(float), size_t(T), stream));
-    AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width + k_width, size_t(conv_dim) * sizeof(float),
-                                b.gdp_conv + T * (q_width + k_width), size_t(v_width) * sizeof(float),
-                                size_t(v_width) * sizeof(float), size_t(T), stream));
+    if (T > 1) {
+        AM_CHECK(gpu::copy_2d_async(b.gdp_qkv, size_t(conv_dim) * sizeof(float), b.gdp_conv,
+                                    size_t(q_width) * sizeof(float), size_t(q_width) * sizeof(float), size_t(T),
+                                    stream));
+        AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width, size_t(conv_dim) * sizeof(float), b.gdp_conv + T * q_width,
+                                    size_t(k_width) * sizeof(float), size_t(k_width) * sizeof(float), size_t(T),
+                                    stream));
+        AM_CHECK(gpu::copy_2d_async(b.gdp_qkv + q_width + k_width, size_t(conv_dim) * sizeof(float),
+                                    b.gdp_conv + T * (q_width + k_width), size_t(v_width) * sizeof(float),
+                                    size_t(v_width) * sizeof(float), size_t(T), stream));
+    }
     dump("gdp_qkv", b.gdp_qkv, {conv_dim, T, 1, 1});
     kernels::gdp_gates(b.gdp_alpha, b.gdp_beta_logit, gw.a.f32(), gw.dt_bias.f32(), b.gdp_g, b.gdp_beta, T,
                        c.ssm_n_v_head, c.gdp_householder, c.gdp_decay_clamp, c.gdp_decay_min, stream);
@@ -279,7 +283,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
         rt.tp->all_reduce_f32(tp_rank, reinterpret_cast<float*>(b.sel_pos), T * top_k, stream);
         kernels::dsa_indexer_tp_decode_inplace(b.sel_pos, b.sel_cnt, T, top_k, stream);
     } else {
-        // TP decode: split the KV context 50/50, then merge the two local top-k lists exactly.
+        // TP decode: split the live KV context evenly on-device, then merge the two local top-k lists exactly.
         if (rt.tp == nullptr)
             return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
         const size_t merge_bytes = kernels::dsa_indexer_tp_merge_workspace_bytes(top_k);
@@ -288,14 +292,11 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
                               b.ws_bytes, top_k);
         auto* merge_ws = static_cast<float*>(b.ws);
         const kernels::Workspace select_ws{static_cast<std::byte*>(b.ws) + merge_bytes, b.ws_bytes - merge_bytes};
-        const int64_t mid = meta.max_context / 2;
-        const int64_t lo = tp_rank == 0 ? 0 : mid;
-        const int64_t hi = tp_rank == 0 ? mid : meta.max_context;
         float* local_scores = merge_ws + size_t(2 + tp_rank) * size_t(top_k);
-        kernels::dsa_indexer_select_range(b.idx_q, b.idx_weights, raw_base, raw_stride, meta.d_cells, seq_ids_arg,
-                                          meta.d_page_table, meta.page_table_stride, b.sel_pos, local_scores,
-                                          b.sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
-                                          c.index_head_dim, top_k, lo, hi, select_ws, stream);
+        kernels::dsa_indexer_select_tp_split(b.idx_q, b.idx_weights, raw_base, raw_stride, meta.d_cells, seq_ids_arg,
+                                             meta.d_page_table, meta.page_table_stride, b.sel_pos, local_scores,
+                                             b.sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
+                                             c.index_head_dim, top_k, tp_rank, tp_size, select_ws, stream);
         kernels::dsa_indexer_tp_pack(merge_ws, b.sel_pos, top_k, tp_rank, stream);
         rt.tp->all_reduce_f32(tp_rank, merge_ws, 4 * top_k, stream);
         kernels::dsa_indexer_tp_merge(merge_ws, top_k, b.sel_pos, b.sel_cnt, stream);
@@ -341,7 +342,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
 Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const StepBuffers& b, int64_t T,
                                 const float* ffn_input, const float* routed_input, const ModelRuntime& rt,
                                 cudaStream_t stream, ActivationDumper* dumper, int32_t* router_ids_out,
-                                float* router_weights_out) const {
+                                float* router_weights_out, bool pre_routed) const {
     const NemochonkConfig& c = config;
     const kernels::Workspace ws{b.ws, b.ws_bytes};
     if (rt.moe == nullptr)
@@ -356,8 +357,10 @@ Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const 
     };
 
     // Router and latent shortcut both read the shortcut normed input; the shared expert reads the FFN input.
-    kernels::matmul(mw.router.view(), routed_input, b.router_logits, T, ws, stream);
-    kernels::matmul(mw.latent_down.view(), routed_input, b.moe_latent_in, T, ws, stream);
+    if (!pre_routed) {
+        kernels::matmul(mw.router.view(), routed_input, b.router_logits, T, ws, stream);
+        kernels::matmul(mw.latent_down.view(), routed_input, b.moe_latent_in, T, ws, stream);
+    }
     kernels::matmul(mw.shared_up.view(), ffn_input, b.ffn_tmp, T, ws, stream);
     kernels::unary_act(kernels::UnaryAct::ClampedSqrRelu, b.ffn_tmp, b.ffn_tmp, T * c.expert_ffn, stream);
     // The routed shortcut is dead now; reuse its buffer for the shared-expert output.
@@ -365,10 +368,12 @@ Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const 
 
     int32_t* ids = router_ids_dst(b, router_ids_out);
     float* probs = router_weights_dst(b, router_weights_out);
-    kernels::router_sigmoid_topk(b.router_logits, mw.probs_bias.f32(), ids, probs, T, c.n_expert, c.n_expert_used, 0,
-                                 c.router_bias_space, c.expert_scale, stream);
-    dump_f32("ffn_moe_logits", b.router_logits, {c.n_expert, T, 1, 1});
-    dump_i32("ffn_moe_topk", ids, {c.n_expert_used, T, 1, 1});
+    if (!pre_routed) {
+        kernels::router_sigmoid_topk(b.router_logits, mw.probs_bias.f32(), ids, probs, T, c.n_expert, c.n_expert_used,
+                                     0, c.router_bias_space, c.expert_scale, stream);
+        dump_f32("ffn_moe_logits", b.router_logits, {c.n_expert, T, 1, 1});
+        dump_i32("ffn_moe_topk", ids, {c.n_expert_used, T, 1, 1});
+    }
 
     rt.moe->run(layer, b.moe_latent_in, ids, probs, T, b.moe_latent_out, stream);
     // Routed experts and the shared expert are partial sums on TP; reduce the narrower latent routed output
@@ -397,9 +402,21 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
                                      c.n_stream, T, stream);
     dump("attn_norm", b.xn, {E, T, 1, 1});
     // The MoE shortcut reads the pre-attention streams, before the attention update is written.
-    if (lc.ffn == NemochonkFfnKind::Moe)
+    bool pre_routed = false;
+    if (lc.ffn == NemochonkFfnKind::Moe) {
         kernels::wide_residual_read_norm(b.residual, lw.hc_moe_read.f32(), lw.moe.pre_exp_norm.f32(), c.rms_eps,
                                          b.shortcut, E, c.n_stream, T, stream);
+        if (b.can_overlap_moe && dumper == nullptr && rt.moe != nullptr && rt.moe->can_prepare_decode(il, T)) {
+            int32_t* ids = router_ids_dst(b, router_ids_out);
+            float* probs = router_weights_dst(b, router_weights_out);
+            kernels::matmul(lw.moe.router.view(), b.shortcut, b.router_logits, T, ws, stream);
+            kernels::matmul(lw.moe.latent_down.view(), b.shortcut, b.moe_latent_in, T, ws, stream);
+            kernels::router_sigmoid_topk(b.router_logits, lw.moe.probs_bias.f32(), ids, probs, T, c.n_expert,
+                                         c.n_expert_used, 0, c.router_bias_space, c.expert_scale, stream);
+            rt.moe->prepare_decode(il, b.moe_latent_in, ids, probs, T, stream);
+            pre_routed = true;
+        }
+    }
 
     if (lc.mixer == NemochonkMixerKind::Gdp)
         AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, dumper));
@@ -426,8 +443,8 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
             AM_CHECK(reduce_full_wide_write(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
                                             lw.hc_ffn_write.f32(), hc_retention(il, false), E, c.n_stream, T, stream));
         } else {
-            AM_CHECK(
-                run_moe(lw.moe, il, b, T, b.xn, b.shortcut, rt, stream, dumper, router_ids_out, router_weights_out));
+            AM_CHECK(run_moe(lw.moe, il, b, T, b.xn, b.shortcut, rt, stream, dumper, router_ids_out, router_weights_out,
+                             pre_routed));
             AM_CHECK(reduce_full_wide_write(rt, tp_rank, tp_size, b.shortcut, b.blk_out, b.residual,
                                             lw.hc_ffn_write.f32(), hc_retention(il, false), E, c.n_stream, T, stream));
         }
@@ -496,8 +513,8 @@ Status Nemochonk::Impl::run_layer_span_moe(const StepBuffers& b, int il, const S
 }
 
 const float* Nemochonk::Impl::lm_head(const StepBuffers& b, const float* lm_in, int64_t n_out,
-                                     const ModelRuntime* rt, cudaStream_t stream) const {
-    const DenseWeight& out = weights.global.output;
+                                     const ModelRuntime* rt, cudaStream_t stream, const DenseWeight* weight) const {
+    const DenseWeight& out = weight != nullptr ? *weight : weights.global.output;
     const kernels::Workspace ws{b.ws, b.ws_bytes};
     if (tp_size == 1) {
         kernels::matmul(out.view(), lm_in, b.logits, n_out, ws, stream);

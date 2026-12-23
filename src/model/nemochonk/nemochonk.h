@@ -73,9 +73,17 @@ public:
                                  const char* dump_dir = nullptr) override;
     void fence_staging(cudaStream_t stream) override;
 
+    // Reserved decode step max_context (0 before reserve()).
+    int64_t reserved_max_context() const;
+
     // Runs the MTP block (blk.<n_layer>) on `plan`'s tokens and trunk/prev-draft hidden `h_dev` [T, n_embd].
+    // Split into prepare_mtp() (host staging & validation) and enqueue_mtp() (pure GPU enqueue, graph-capturable).
     // Writes the MTP block's normalized output [T, n_embd] to `h_out_dev` when non-null. When `need_logits` is
-    // true, projects the shared LM head and returns device logits [n_out, n_vocab]; otherwise returns nullptr.
+    // true, projects the MTP LM head (nextn.output.weight when narrower, else shared output.weight) and returns
+    // device logits [n_out, n_vocab]; otherwise returns nullptr.
+    Result<StepShape> prepare_mtp(const StepPlan& plan, const ModelRuntime& rt, bool need_logits);
+    Result<const float*> enqueue_mtp(const StepShape& shape, const float* h_dev, const ModelRuntime& rt,
+                                     cudaStream_t stream, bool need_logits, float* h_out_dev = nullptr);
     Result<const float*> mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
                                      cudaStream_t stream, bool need_logits = true, float* h_out_dev = nullptr);
 

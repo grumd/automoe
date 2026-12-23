@@ -825,6 +825,111 @@ TEST_CASE("NemoChonk MTP binding covers inline, companion-pack and standalone dr
         draft.write_hc_head_read = false;
         CHECK(load_error(draft, true, true).find("no MTP block") != std::string::npos);
     }
+    SUBCASE("nextn.output.weight binds with load_mtp and is ignored without it") {
+        TempDir dir;
+        TinyNemochonk trunk;
+        trunk.types["output.weight"] = QuantType::BF16;
+        trunk.write_mtp = false;
+        GgufWriter pk;
+        pk.str("general.architecture", "nemochonk");
+        TinyNemochonk full;
+        full.mtp_meta = true;
+        full.write_mtp = true;
+        // Build a trunk GGUF and a companion pack with a narrower Q8_0 output.weight + blk.4 MTP block.
+        const std::string trunk_path = dir.file("trunk_bf16.gguf");
+        {
+            GgufModel tm = open_model(trunk, dir, "trunk_bf16.gguf");
+            (void)tm;
+        }
+        pk.tensor("output.weight", QuantType::Q8_0, {trunk.n_embd, trunk.n_vocab});
+        pk.tensor("blk.4.attn_norm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.attn_q.weight", QuantType::Q8_0, {trunk.n_embd, int64_t(trunk.n_head) * trunk.head_dim});
+        pk.tensor("blk.4.attn_k.weight", QuantType::Q8_0, {trunk.n_embd, trunk.head_dim});
+        pk.tensor("blk.4.attn_v.weight", QuantType::Q8_0, {trunk.n_embd, trunk.head_dim});
+        pk.tensor("blk.4.attn_output.weight", QuantType::Q8_0, {int64_t(trunk.n_head) * trunk.head_dim, trunk.n_embd});
+        pk.tensor("blk.4.indexer.q_norm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.indexer.q_norm.bias", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.indexer.k_norm.weight", QuantType::F32, {trunk.index_dim});
+        pk.tensor("blk.4.indexer.k_norm.bias", QuantType::F32, {trunk.index_dim});
+        pk.tensor("blk.4.indexer.attn_q_b.weight", QuantType::Q8_0,
+                  {trunk.n_embd, int64_t(trunk.index_heads) * trunk.index_dim});
+        pk.tensor("blk.4.indexer.attn_k.weight", QuantType::Q8_0, {trunk.n_embd, trunk.index_dim});
+        pk.tensor("blk.4.indexer.proj.weight", QuantType::F32, {trunk.n_embd, trunk.index_heads});
+        pk.tensor("blk.4.ffn_norm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.ffn_pre_exp_norm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.ffn_gate_inp.weight", QuantType::F32, {trunk.n_embd, trunk.n_expert});
+        pk.tensor("blk.4.exp_probs_b.bias", QuantType::F32, {trunk.n_expert});
+        pk.tensor("blk.4.ffn_latent_down.weight", QuantType::Q8_0, {trunk.n_embd, trunk.moe_latent});
+        pk.tensor("blk.4.ffn_latent_up.weight", QuantType::Q8_0, {trunk.moe_latent, trunk.n_embd});
+        pk.tensor("blk.4.ffn_routed_norm.weight", QuantType::F32, {trunk.moe_latent});
+        pk.tensor("blk.4.ffn_up_shexp.weight", QuantType::Q8_0, {trunk.n_embd, trunk.expert_ffn});
+        pk.tensor("blk.4.ffn_down_shexp.weight", QuantType::Q8_0, {trunk.expert_ffn, trunk.n_embd});
+        pk.tensor("blk.4.ffn_up_exps.weight", QuantType::MXFP4, {trunk.moe_latent, trunk.expert_ffn, trunk.n_expert});
+        pk.tensor("blk.4.ffn_down_exps.weight", QuantType::MXFP4, {trunk.expert_ffn, trunk.moe_latent, trunk.n_expert});
+        pk.tensor("blk.4.nextn.eh_proj.weight", QuantType::Q8_0, {2 * trunk.n_embd, trunk.n_embd});
+        pk.tensor("blk.4.nextn.enorm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.nextn.hnorm.weight", QuantType::F32, {trunk.n_embd});
+        pk.tensor("blk.4.nextn.shared_head_norm.weight", QuantType::F32, {trunk.n_embd});
+        const std::string pack_path = dir.file("pack_q8.gguf");
+        pk.write(pack_path);
+
+        const std::vector<std::string> paths{trunk_path, pack_path};
+        GgufModel merged = GgufModel::open(paths).value();
+        REQUIRE(merged.tensor("nextn.output.weight") != nullptr);
+        const NemochonkConfig c = NemochonkConfig::from_gguf(merged).value();
+        CHECK(c.has_mtp);
+
+        NemochonkWeights w_no_mtp;
+        auto r0 = bind_nemochonk_weights(merged, c, w_no_mtp, /*load_mtp=*/false);
+        REQUIRE_MESSAGE(r0.ok(), r0.error().message);
+        CHECK_FALSE(w_no_mtp.has_mtp);
+        CHECK(w_no_mtp.mtp.output.tensor == nullptr);
+
+        NemochonkWeights w_mtp;
+        auto r1 = bind_nemochonk_weights(merged, c, w_mtp, /*load_mtp=*/true);
+        REQUIRE_MESSAGE(r1.ok(), r1.error().message);
+        CHECK(w_mtp.has_mtp);
+        REQUIRE(w_mtp.mtp.output.tensor != nullptr);
+        CHECK(w_mtp.mtp.output.tensor->name == "nextn.output.weight");
+        CHECK(w_mtp.mtp.output.tensor->type == QuantType::Q8_0);
+        CHECK(w_mtp.global.output.tensor->type == QuantType::BF16);
+    }
+    SUBCASE("a standalone draft binds output.weight only when strictly narrower than the target") {
+        TempDir dir;
+        TinyNemochonk trunk_bf16;
+        trunk_bf16.types["output.weight"] = QuantType::BF16;
+        GgufModel target_bf16 = open_model(trunk_bf16, dir, "target_bf16.gguf");
+        const NemochonkConfig tc_bf16 = NemochonkConfig::from_gguf(target_bf16).value();
+
+        TinyNemochonk trunk_q8;
+        trunk_q8.types["output.weight"] = QuantType::Q8_0;
+        GgufModel target_q8 = open_model(trunk_q8, dir, "target_q8.gguf");
+        const NemochonkConfig tc_q8 = NemochonkConfig::from_gguf(target_q8).value();
+
+        TinyNemochonk draft;
+        draft.mtp_meta = true;
+        draft.write_trunk = false;
+        draft.write_mtp = true;
+        draft.write_output_norm = false;
+        draft.write_hc_head_read = false;
+        draft.types["output.weight"] = QuantType::Q8_0;
+        GgufModel draft_m = open_model(draft, dir, "draft_q8.gguf");
+        const NemochonkConfig dc = NemochonkConfig::from_gguf(draft_m).value();
+
+        NemochonkWeights w_narrow;
+        REQUIRE(bind_nemochonk_weights(target_bf16, tc_bf16, w_narrow, false).ok());
+        auto r_narrow = bind_nemochonk_mtp_weights(draft_m, dc, w_narrow);
+        REQUIRE_MESSAGE(r_narrow.ok(), r_narrow.error().message);
+        REQUIRE(w_narrow.mtp.output.tensor != nullptr);
+        CHECK(w_narrow.mtp.output.tensor->type == QuantType::Q8_0);
+        CHECK(w_narrow.mtp.output.tensor->file_index == 0);
+
+        NemochonkWeights w_equal;
+        REQUIRE(bind_nemochonk_weights(target_q8, tc_q8, w_equal, false).ok());
+        auto r_equal = bind_nemochonk_mtp_weights(draft_m, dc, w_equal);
+        REQUIRE_MESSAGE(r_equal.ok(), r_equal.error().message);
+        CHECK(w_equal.mtp.output.tensor == nullptr);
+    }
 }
 
 TEST_CASE("NemoChonk tensor errors name the tensor") {

@@ -72,7 +72,8 @@ struct StepBuffers {
     int32_t* sel_pos = nullptr;   // [T, index_top_k]
     int32_t* sel_cnt = nullptr;   // [T]
 
-    // FFN / MoE scratch (aliases into scratch)
+    // FFN / MoE scratch (aliases into scratch unless can_overlap_moe keeps routing inputs live across the mixer)
+    bool can_overlap_moe = false;
     float* ffn_tmp = nullptr;        // [T, max(dense_ffn, expert_ffn)] (aliases scratch base)
     float* moe_latent_in = nullptr;  // [T, moe_latent]
     float* moe_latent_out = nullptr; // [T, moe_latent]
@@ -210,9 +211,10 @@ struct Nemochonk::Impl {
                    cudaStream_t stream) const;
     Status run_moe(const NemochonkMoeWeights& mw, int layer, const nemochonk_detail::StepBuffers& b, int64_t T,
                    const float* ffn_input, const float* routed_input, const ModelRuntime& rt, cudaStream_t stream,
-                   ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) const;
+                   ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out,
+                   bool pre_routed = false) const;
     const float* lm_head(const nemochonk_detail::StepBuffers& b, const float* lm_in, int64_t n_out,
-                         const ModelRuntime* rt, cudaStream_t stream) const;
+                         const ModelRuntime* rt, cudaStream_t stream, const DenseWeight* weight = nullptr) const;
     const float* run_head(const nemochonk_detail::StepBuffers& b, const nemochonk_detail::StepMeta& meta,
                           const ModelRuntime* rt, cudaStream_t stream, ActivationDumper* dumper);
 };

@@ -160,6 +160,8 @@ Status bind_mtp_block(WeightBinder& b, const GgufModel& model, const NemochonkCo
     AM_CHECK(b.dense(w.mtp.enorm, name("enorm.weight"), WeightRole::F32, {c.n_embd}));
     AM_CHECK(b.dense(w.mtp.hnorm, name("hnorm.weight"), WeightRole::F32, {c.n_embd}));
     AM_CHECK(b.dense(w.mtp.shared_head_norm, name("shared_head_norm.weight"), WeightRole::F32, {c.n_embd}));
+    if (model.tensor("nextn.output.weight") != nullptr)
+        AM_CHECK(b.dense(w.mtp.output, "nextn.output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
     w.has_mtp = true;
     return {};
 }
@@ -189,7 +191,7 @@ Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model,
         if (model.has_mmproj() && x.file_index == model.mmproj_file())
             return true;
         // Without load_mtp the inline/companion MTP block and its nextn heads are ignored.
-        if (!bind_mtp && c.has_mtp && block_of(x.name) == c.n_layer)
+        if (!bind_mtp && c.has_mtp && (block_of(x.name) == c.n_layer || x.name == "nextn.output.weight"))
             return true;
         return false;
     });
@@ -205,9 +207,15 @@ Result<std::vector<DenseWeight*>> bind_nemochonk_mtp_weights(const GgufModel& mo
     std::vector<DenseWeight*> dense;
     WeightBinder b(model, dense);
     // The standalone draft may carry copies of the shared embedding table and LM head; validate their shapes/types
-    // here and keep the target's own bound tensors.
+    // here, keep the target's embedding table, and keep the draft's LM head only when it is strictly smaller.
     AM_CHECK(check_optional_global(b, model, "token_embd.weight", WeightRole::Rows, {c.n_embd, c.n_vocab}));
-    AM_CHECK(check_optional_global(b, model, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
+    const TensorInfo* draft_out = model.tensor("output.weight");
+    const bool use_draft_out =
+        draft_out != nullptr && w.global.output.tensor != nullptr && draft_out->bytes < w.global.output.tensor->bytes;
+    if (use_draft_out)
+        AM_CHECK(b.dense(w.mtp.output, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
+    else
+        AM_CHECK(check_optional_global(b, model, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
     w.has_mtp = false;
     AM_CHECK(bind_mtp_block(b, model, c, w));
     const TensorInfo* t =

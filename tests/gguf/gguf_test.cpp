@@ -367,6 +367,55 @@ TEST_CASE("companions") {
         check_fails(open_files({dir.file("main.gguf"), dir.file("pack_a.gguf"), dir.file("pack_b.gguf")}),
                     {"blk.40.nextn.eh_proj.weight"});
     }
+    SUBCASE("an MTP pack preserves a narrower output.weight as nextn.output.weight") {
+        GgufWriter trunk = minimal();
+        trunk.tensor("token_embd.weight", QuantType::F32, {32, 4});
+        trunk.tensor("output.weight", QuantType::BF16, {32, 4});
+        trunk.write(dir.file("trunk_bf16.gguf"));
+
+        GgufWriter narrow = minimal();
+        narrow.tensor("output.weight", QuantType::Q8_0, {32, 4});
+        narrow.tensor("blk.40.nextn.eh_proj.weight", QuantType::Q8_0, {32, 4});
+        narrow.write(dir.file("pack_q8.gguf"));
+
+        auto r = open_files({dir.file("trunk_bf16.gguf"), dir.file("pack_q8.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        const GgufModel& m = r.value();
+        REQUIRE(m.tensor("output.weight") != nullptr);
+        CHECK(m.tensor("output.weight")->file_index == 0);
+        CHECK(m.tensor("output.weight")->type == QuantType::BF16);
+        REQUIRE(m.tensor("nextn.output.weight") != nullptr);
+        CHECK(m.tensor("nextn.output.weight")->file_index == 1);
+        CHECK(m.tensor("nextn.output.weight")->type == QuantType::Q8_0);
+
+        // Equal or wider output.weight is dropped so no extra tensor is added.
+        GgufWriter trunk_q8 = minimal();
+        trunk_q8.tensor("token_embd.weight", QuantType::F32, {32, 4});
+        trunk_q8.tensor("output.weight", QuantType::Q8_0, {32, 4});
+        trunk_q8.write(dir.file("trunk_q8.gguf"));
+
+        auto r_eq = open_files({dir.file("trunk_q8.gguf"), dir.file("pack_q8.gguf")});
+        REQUIRE_MESSAGE(r_eq.ok(), r_eq.error().message);
+        CHECK(r_eq.value().tensor("output.weight")->file_index == 0);
+        CHECK(r_eq.value().tensor("nextn.output.weight") == nullptr);
+
+        GgufWriter wide = minimal();
+        wide.tensor("output.weight", QuantType::F32, {32, 4});
+        wide.tensor("blk.40.nextn.eh_proj.weight", QuantType::Q8_0, {32, 4});
+        wide.write(dir.file("pack_f32.gguf"));
+        auto r_wide = open_files({dir.file("trunk_bf16.gguf"), dir.file("pack_f32.gguf")});
+        REQUIRE_MESSAGE(r_wide.ok(), r_wide.error().message);
+        CHECK(r_wide.value().tensor("output.weight")->file_index == 0);
+        CHECK(r_wide.value().tensor("nextn.output.weight") == nullptr);
+
+        // A second pack carrying a narrower output.weight fails on the duplicate alias.
+        GgufWriter narrow2 = minimal();
+        narrow2.tensor("output.weight", QuantType::Q8_0, {32, 4});
+        narrow2.tensor("blk.41.nextn.eh_proj.weight", QuantType::Q8_0, {32, 4});
+        narrow2.write(dir.file("pack_q8_2.gguf"));
+        check_fails(open_files({dir.file("trunk_bf16.gguf"), dir.file("pack_q8.gguf"), dir.file("pack_q8_2.gguf")}),
+                    {"nextn.output.weight"});
+    }
     SUBCASE("a non-PLE companion with a duplicate name fails") {
         GgufWriter other;
         other.tensor("per_layer_token_embd.weight", QuantType::Q8_0, {32, 4});

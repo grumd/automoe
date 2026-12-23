@@ -34,7 +34,7 @@ Status validate_mtp_draft(const GgufModel& target, const NemochonkConfig& tc, co
                 s += std::format("{}{}", i ? ", " : "", t.ne[size_t(i)]);
             return s + "]";
         };
-        if (dt->ne != tt->ne || dt->type != tt->type)
+        if (dt->ne != tt->ne || (name != "output.weight" && dt->type != tt->type))
             return make_error("--draft-model: the draft's '{}' ({}, {}) differs from the target's ({}, {})", name,
                               quant_info(dt->type)->name, shape(*dt), quant_info(tt->type)->name, shape(*tt));
     }

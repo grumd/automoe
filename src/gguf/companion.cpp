@@ -190,6 +190,18 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
             if (from_main && (ple_only[i] || (pack[i] && t.name.starts_with("blk.")))) {
                 log_info("gguf: {} replaces {} of {}", impl->paths[i], t.name, impl->paths[size_t(old.file_index)]);
                 old = std::move(t);
+            } else if (from_main && pack[i] && t.name == "output.weight" && t.bytes < old.bytes) {
+                const std::string alias = "nextn.output.weight";
+                const auto [ait, ains] = impl->index.try_emplace(alias, impl->tensors.size());
+                if (!ains) {
+                    const TensorInfo& existing = impl->tensors[ait->second];
+                    return make_error("tensor '{}' is in both {} and {}", alias,
+                                      impl->paths[size_t(existing.file_index)], impl->paths[i]);
+                }
+                log_info("gguf: {} keeps {} as {} (narrower than {})", impl->paths[i], t.name, alias,
+                         impl->paths[size_t(old.file_index)]);
+                t.name = alias;
+                impl->tensors.push_back(std::move(t));
             } else if (from_main && pack[i]) {
                 log_info("gguf: {} keeps {} of {} (mtp pack copy dropped)", impl->paths[i], t.name,
                          impl->paths[size_t(old.file_index)]);

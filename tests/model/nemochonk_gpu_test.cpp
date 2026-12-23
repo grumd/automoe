@@ -10,6 +10,8 @@
 #include "gpu/stream.h"
 #include "kernels/arch/wide_residual.h"
 #include "kernels/kernels.h"
+#include "kernels/sampler.h"
+#include "model/nemochonk/mtp_draft.h"
 #include "model/nemochonk/nemochonk.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
@@ -40,12 +42,13 @@ struct Rig {
 
     static std::unique_ptr<Rig> create(const std::string& path, bool load_mtp = false,
                                        am::KvType kv_type = am::KvType::F16, int max_tokens = 16, int max_seqs = 4,
-                                       int64_t max_context = 256, bool stream_prefill = false) {
+                                       int64_t max_context = 256, bool stream_prefill = false,
+                                       const am::GgufModel* mtp_draft = nullptr) {
         auto r = std::make_unique<Rig>();
         am::gpu::set_device(0);
         must(am::kernels::init());
         r->gguf.emplace(must(am::GgufModel::open(std::vector<std::string>{path})));
-        r->model.emplace(must(am::Nemochonk::load(*r->gguf, 0, 0, 1, load_mtp, 64, kv_type)));
+        r->model.emplace(must(am::Nemochonk::load(*r->gguf, 0, 0, 1, load_mtp, 64, kv_type, mtp_draft)));
         am::Nemochonk& m = *r->model;
         if (!m.moe_layers().empty()) {
             r->store.emplace(
@@ -751,4 +754,257 @@ TEST_CASE("NemoChonk inline MTP block plumbing runs with and without ffn_pre_exp
         const std::vector<float> logits_copy = read_f32(d_copy, size_t(m.config().n_vocab), stream);
         CHECK(rel_rms_between(logits_alias, logits_copy) < 1e-4);
     }
+}
+
+TEST_CASE("NemoChonk MTP uses narrower output.weight and split prepare/enqueue matches mtp_forward") {
+    am::test::TempDir dir;
+    const std::string target_path = am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true,
+                                                                           /*all_f32=*/true);
+    const std::string draft_path = am::test::write_forward_tiny_nemochonk(
+        dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/false, 32, /*mtp_only=*/true,
+        /*draft_shared_tensors=*/true);
+    const am::GgufModel draft_gguf = must(am::GgufModel::open(std::vector<std::string>{draft_path}));
+    auto rig = Rig::create(target_path, /*load_mtp=*/true, am::KvType::F16, 16, 4, 256, false, &draft_gguf);
+    am::Nemochonk& m = *rig->model;
+    REQUIRE(m.has_mtp());
+    REQUIRE(m.weights().global.output.tensor->type == am::QuantType::F32);
+    REQUIRE(m.weights().mtp.output.tensor != nullptr);
+    CHECK(m.weights().mtp.output.tensor->type == am::QuantType::Q8_0);
+
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5};
+    const int slot = rig->states->allocate();
+    const int page = rig->kv->allocate();
+    rig->states->reset(slot, stream);
+    am::ModelRuntime rt = rig->rt();
+    must(m.forward(one_seq_plan(std::span(tokens).first(4), slot, 0, 0, page, false), rt, stream.get()));
+    const int64_t E = m.config().n_embd;
+    const int64_t V = m.config().n_vocab;
+    auto d_h = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    auto d_h_in = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    am::gpu::copy_async(d_h_in.data(), m.h_nextn_ptr() + size_t(3 * E), size_t(E) * sizeof(float), stream);
+
+    HeldPlan mp = one_seq_plan(std::span(tokens).subspan(4, 1), slot, 4, 4, page, false);
+    const float* d_logits =
+        must(m.mtp_forward(mp, static_cast<const float*>(d_h_in.data()), rt, stream.get(), true,
+                           static_cast<float*>(d_h.data())));
+    const std::vector<float> got_logits = read_f32(d_logits, size_t(V), stream);
+
+    // Confirm logits match mtp.output and differ from global.output.
+    auto d_ref_mtp = must(am::gpu::DeviceBuffer::create(0, size_t(V) * sizeof(float)));
+    auto d_ref_global = must(am::gpu::DeviceBuffer::create(0, size_t(V) * sizeof(float)));
+    const size_t ws_bytes = std::max(
+        am::kernels::matmul_workspace_bytes(m.weights().mtp.output.tensor->type, E, 1),
+        am::kernels::matmul_workspace_bytes(m.weights().global.output.tensor->type, E, 1));
+    auto d_ws = must(am::gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 256)));
+    am::kernels::matmul(m.weights().mtp.output.view(), static_cast<const float*>(d_h.data()),
+                        static_cast<float*>(d_ref_mtp.data()), 1, {d_ws.data(), d_ws.bytes()}, stream.get());
+    am::kernels::matmul(m.weights().global.output.view(), static_cast<const float*>(d_h.data()),
+                        static_cast<float*>(d_ref_global.data()), 1, {d_ws.data(), d_ws.bytes()}, stream.get());
+    const std::vector<float> ref_mtp = read_f32(static_cast<const float*>(d_ref_mtp.data()), size_t(V), stream);
+    const std::vector<float> ref_global = read_f32(static_cast<const float*>(d_ref_global.data()), size_t(V), stream);
+    CHECK(got_logits == ref_mtp);
+    CHECK(rel_rms_between(got_logits, ref_global) > 1e-3);
+
+    // Split prepare_mtp + enqueue_mtp + fence_staging matches mtp_forward bit-exactly.
+    const am::StepShape sh = must(m.prepare_mtp(mp, rt, true));
+    const float* d_split =
+        must(m.enqueue_mtp(sh, static_cast<const float*>(d_h_in.data()), rt, stream.get(), true, nullptr));
+    m.fence_staging(stream.get());
+    const std::vector<float> split_logits = read_f32(d_split, size_t(V), stream);
+    CHECK(split_logits == got_logits);
+}
+
+TEST_CASE("NemoChonk MtpDraft graphs T=1 draft and catchup bit-exactly across context buckets") {
+    constexpr int64_t kMaxCtx = 70000;
+    am::test::TempDir dir;
+    const std::string path =
+        am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/true, /*mtp_pre_norm=*/true, /*all_f32=*/true);
+    auto graphed_rig = Rig::create(path, /*load_mtp=*/true, am::KvType::F16, 16, 2, kMaxCtx);
+    auto eager_rig = Rig::create(path, /*load_mtp=*/true, am::KvType::F16, 16, 2, kMaxCtx);
+    am::Nemochonk& mg = *graphed_rig->model;
+    am::Nemochonk& me = *eager_rig->model;
+    const int64_t E = mg.config().n_embd;
+    const int64_t V = mg.config().n_vocab;
+    const int n_cand = std::min(am::kernels::kDraftCandidates, int(V));
+
+    am::gpu::Stream sg = must(am::gpu::Stream::create(0));
+    am::gpu::Stream se = must(am::gpu::Stream::create(0));
+    am::gpu::Stream* sg_ptr = &sg;
+    const am::DraftConfig dcfg{.kind = "mtp", .n_max = 2, .p_min = 0.0f};
+    std::unique_ptr<am::nemochonk::MtpDraft> drafter =
+        must(am::nemochonk::MtpDraft::create({{.model = &mg, .device = 0}}, dcfg));
+    must(drafter->bind({.streams = std::span(&sg_ptr, 1), .max_seqs = 2, .max_step_tokens = 16, .shared_rounds = true}));
+    must(drafter->on_admit(0, 0));
+
+    const int n_pages = int((kMaxCtx + 63) / 64);
+    std::vector<int32_t> pages_g(static_cast<size_t>(n_pages), 0), pages_e(static_cast<size_t>(n_pages), 0);
+    for (int i = 0; i < n_pages; ++i) {
+        pages_g[size_t(i)] = graphed_rig->kv->allocate();
+        pages_e[size_t(i)] = eager_rig->kv->allocate();
+    }
+    // Zero-fill KV slabs so the long-bucket indexer scan over cells [0, 65536) sees identical values on both rigs.
+    for (Rig* r : {graphed_rig.get(), eager_rig.get()}) {
+        const size_t np = size_t(r->kv->n_pages());
+        am::gpu::memset_async(r->kv->k_base(0), 0, np * size_t(r->kv->k_page_stride_bytes()), sg);
+    }
+    sg.sync();
+    const std::array<std::span<const int32_t>, 1> tab_g{std::span<const int32_t>(pages_g)};
+    const std::array<std::span<const int32_t>, 1> tab_e{std::span<const int32_t>(pages_e)};
+    const int slot_g = graphed_rig->states->allocate();
+    const int slot_e = eager_rig->states->allocate();
+    graphed_rig->states->reset(slot_g, sg);
+    eager_rig->states->reset(slot_e, se);
+
+    const am::ModelRuntime rtg = graphed_rig->rt();
+    const am::ModelRuntime rte = eager_rig->rt();
+
+    auto e_params = must(am::gpu::PinnedBuffer::create(sizeof(am::kernels::SamplingParams)));
+    auto e_id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)));
+    auto e_cands = must(am::gpu::PinnedBuffer::create(size_t(n_cand) * (sizeof(int32_t) + sizeof(float))));
+    auto e_ws = must(am::gpu::DeviceBuffer::create(0, am::kernels::draft_sample_workspace_bytes(1, int(V))));
+    auto e_h0 = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    auto e_h1 = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    auto* e_cids = static_cast<int32_t*>(e_cands.host());
+    auto* e_cq = reinterpret_cast<float*>(e_cids + n_cand);
+
+    const am::kernels::SamplingParams sampling{.temperature = 0.8f, .top_k = 8, .top_p = 0.9f, .seed = 123, .step = 5};
+
+    auto check_bucket = [&](int64_t start_tok, int expected_new_captures) {
+        CAPTURE(start_tok);
+        std::vector<int32_t> tokens(size_t(start_tok + 16), 1);
+        for (int i = 0; i < 16; ++i)
+            tokens[size_t(start_tok + i)] = int32_t((i * 5 + 3) % V);
+
+        const std::span<const int32_t> prefill_toks = std::span(tokens).subspan(size_t(start_tok), 4);
+        am::StepPlan pg;
+        pg.tokens = prefill_toks;
+        pg.seqs = {{.state_slot = slot_g,
+                    .first_token = 0,
+                    .n_tokens = 4,
+                    .start_pos = start_tok,
+                    .start_tok = start_tok,
+                    .kv_pages = tab_g}};
+        am::StepPlan pe = pg;
+        pe.seqs[0].state_slot = slot_e;
+        pe.seqs[0].kv_pages = tab_e;
+        graphed_rig->states->reset(slot_g, sg);
+        eager_rig->states->reset(slot_e, se);
+        must(mg.forward(pg, rtg, sg.get()));
+        must(me.forward(pe, rte, se.get()));
+        sg.sync();
+        se.sync();
+        must(drafter->on_admit(0, start_tok));
+        must(drafter->on_target_step({.kind = am::TargetStep::Kind::Prefill,
+                                      .seq = 0,
+                                      .state_slot = slot_g,
+                                      .cell = start_tok,
+                                      .pos = start_tok,
+                                      .n_tokens = 4,
+                                      .plan = &pg,
+                                      .rts = std::span(&rtg, 1)}));
+
+        // Eager prefill population matching MtpDraft::after_prefill (copy h_nextn_ptr before ep1 overwrites b.x).
+        auto zero_h = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+        auto e_h_prefill = must(am::gpu::DeviceBuffer::create(0, size_t(3 * E) * sizeof(float)));
+        am::gpu::memset_async(zero_h.data(), 0, size_t(E) * sizeof(float), se);
+        am::gpu::copy_async(e_h_prefill.data(), me.h_nextn_ptr(), size_t(3 * E) * sizeof(float), se);
+        am::gpu::copy_async(e_h0.data(), me.h_nextn_ptr() + size_t(3 * E), size_t(E) * sizeof(float), se);
+        am::StepPlan ep1;
+        ep1.tokens = prefill_toks.first(1);
+        ep1.seqs = {{.state_slot = slot_e,
+                     .first_token = 0,
+                     .n_tokens = 1,
+                     .start_pos = start_tok,
+                     .start_tok = start_tok,
+                     .kv_pages = tab_e}};
+        must(me.mtp_forward(ep1, static_cast<const float*>(zero_h.data()), rte, se.get(), false, nullptr));
+        am::StepPlan ep2;
+        ep2.tokens = prefill_toks.subspan(1, 3);
+        ep2.seqs = {{.state_slot = slot_e,
+                     .first_token = 0,
+                     .n_tokens = 3,
+                     .start_pos = start_tok + 1,
+                     .start_tok = start_tok + 1,
+                     .kv_pages = tab_e}};
+        must(me.mtp_forward(ep2, static_cast<const float*>(e_h_prefill.data()), rte, se.get(), false, nullptr));
+        se.sync();
+
+        const uint64_t before_draft = am::gpu::Graph::capture_count();
+        std::array<int32_t, 2> st_toks{};
+        std::vector<int32_t> st_cids(size_t(2 * n_cand));
+        std::vector<float> st_cq(size_t(2 * n_cand));
+        am::DraftStaging staging{.tokens = st_toks.data(), .cand_ids = st_cids.data(), .cand_q = st_cq.data(),
+                                 .n_cand = n_cand};
+        am::DraftQuery q{.seq = 0,
+                         .state_slot = slot_g,
+                         .n_done = start_tok + 4,
+                         .next_pos = start_tok + 4,
+                         .max_k = 2,
+                         .tokens = tokens,
+                         .sampling = sampling,
+                         .rts = std::span(&rtg, 1),
+                         .map_cells = [&](int64_t) { return am::KvPageTables(tab_g.data(), 1); }};
+        const am::Proposal prop1 = drafter->propose(q, staging);
+        REQUIRE(prop1.outcome == am::DraftOutcome::Proposed);
+        REQUIRE(prop1.n == 2);
+        const uint64_t after_draft = am::gpu::Graph::capture_count();
+        CHECK(int(after_draft - before_draft) == expected_new_captures);
+
+        // Compare both drafted tokens and full candidate distributions bit-exactly with eager path.
+        for (int j = 0; j < 2; ++j) {
+            const int32_t in_tok = j == 0 ? tokens[size_t(start_tok + 4)] : *static_cast<const int32_t*>(e_id.host());
+            am::StepPlan ed;
+            ed.tokens = std::span(&in_tok, 1);
+            ed.seqs = {{.state_slot = slot_e,
+                        .first_token = 0,
+                        .n_tokens = 1,
+                        .start_pos = start_tok + 4 + j,
+                        .start_tok = start_tok + 4 + j,
+                        .kv_pages = tab_e}};
+            const am::StepShape sh = must(me.prepare_mtp(ed, rte, true));
+            const float* d_logits = must(me.enqueue_mtp(sh, static_cast<const float*>(j == 0 ? e_h0.data() : e_h1.data()),
+                                                       rte, se.get(), true, static_cast<float*>(e_h1.data())));
+            auto* sp = static_cast<am::kernels::SamplingParams*>(e_params.host());
+            *sp = sampling;
+            sp->step += uint64_t(j);
+            am::kernels::sample_draft(d_logits, 1, int(V),
+                                      static_cast<const am::kernels::SamplingParams*>(e_params.device_ptr()),
+                                      static_cast<int32_t*>(e_id.device_ptr()), nullptr,
+                                      static_cast<int32_t*>(e_cands.device_ptr()),
+                                      reinterpret_cast<float*>(static_cast<int32_t*>(e_cands.device_ptr()) + n_cand),
+                                      n_cand, e_ws.data(), e_ws.bytes(), se.get());
+            me.fence_staging(se.get());
+            se.sync();
+            CHECK(st_toks[size_t(j)] == *static_cast<const int32_t*>(e_id.host()));
+            for (int c = 0; c < n_cand; ++c) {
+                CHECK(st_cids[size_t(j * n_cand + c)] == e_cids[c]);
+                CHECK(st_cq[size_t(j * n_cand + c)] == e_cq[c]);
+            }
+        }
+
+        // Replaying the same bucket (catchup + draft) must not capture any additional graph.
+        // Re-run mg.forward first because prop1 overwrote mg's shared b.x (h_nextn_ptr()).
+        graphed_rig->states->reset(slot_g, sg);
+        must(mg.forward(pg, rtg, sg.get()));
+        sg.sync();
+        must(drafter->on_admit(0, start_tok));
+        must(drafter->on_target_step({.kind = am::TargetStep::Kind::Prefill,
+                                      .seq = 0,
+                                      .state_slot = slot_g,
+                                      .cell = start_tok,
+                                      .pos = start_tok,
+                                      .n_tokens = 4,
+                                      .plan = &pg,
+                                      .rts = std::span(&rtg, 1)}));
+        const am::Proposal prop2 = drafter->propose(q, staging);
+        CHECK(prop2.outcome == am::DraftOutcome::Proposed);
+        CHECK(am::gpu::Graph::capture_count() == after_draft);
+    };
+
+    // Short bucket (<= 65536): captures catchup (during after_prefill) + draft = 2 graphs.
+    check_bucket(0, 1);
+    // Long bucket (> 65536): captures catchup + draft = 2 graphs; draft adds 1.
+    check_bucket(65536, 1);
+    CHECK(am::gpu::Graph::capture_count() >= 4);
 }

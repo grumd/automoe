@@ -34,6 +34,7 @@ size_t compute_step_ws(const NemochonkConfig& c, const NemochonkWeights& w, cons
         consider_layer(lw);
     if (w.has_mtp) {
         consider(w.mtp.eh_proj, act_tokens);
+        consider(w.mtp.output, lm_tokens);
         consider_layer(w.mtp.layer);
     }
 
@@ -86,6 +87,7 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
     const size_t n_v_heads = size_t(c.ssm_n_v_head);
     const size_t ffn_width = size_t(std::max(c.dense_ffn, c.expert_ffn));
     const size_t latent = size_t(std::max(0, c.moe_latent));
+    const bool overlap_moe = L.max_tokens <= 64;
 
     Carver cv(dev);
     b.residual = cv.take<float>(mul(mul(T_span, S), E));
@@ -98,6 +100,13 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
     b.x = cv.take<float>(mul(T, E));
     b.shortcut = cv.take<float>(mul(T, E));
     b.blk_out = cv.take<float>(mul(T, E));
+    // Keep decode/verify routing outputs outside shared scratch so pre-attention MoE overlaps the mixer.
+    b.can_overlap_moe = overlap_moe;
+    if (overlap_moe) {
+        b.moe_latent_in = cv.take<float>(mul(T, latent));
+        b.topk_ids = cv.take<int32_t>(mul(T, size_t(c.n_expert_used)));
+        b.topk_weights = cv.take<float>(mul(T, size_t(c.n_expert_used)));
+    }
 
     const auto layout_gdp = [&](std::byte* base) -> size_t {
         Carver cc(base);
@@ -128,11 +137,14 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
     const auto layout_ffn = [&](std::byte* base) -> size_t {
         Carver cc(base);
         b.ffn_tmp = cc.take<float>(mul(T, ffn_width));
-        b.moe_latent_in = cc.take<float>(mul(T, latent));
+        if (!overlap_moe)
+            b.moe_latent_in = cc.take<float>(mul(T, latent));
         b.moe_latent_out = cc.take<float>(mul(T, latent));
         b.router_logits = cc.take<float>(mul(T, size_t(c.n_expert)));
-        b.topk_ids = cc.take<int32_t>(mul(T, size_t(c.n_expert_used)));
-        b.topk_weights = cc.take<float>(mul(T, size_t(c.n_expert_used)));
+        if (!overlap_moe) {
+            b.topk_ids = cc.take<int32_t>(mul(T, size_t(c.n_expert_used)));
+            b.topk_weights = cc.take<float>(mul(T, size_t(c.n_expert_used)));
+        }
         return cc.failed() ? SIZE_MAX : cc.used();
     };
 
@@ -164,6 +176,7 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const NemochonkConfig& c, 
         b.idx_q_in = b.idx_q = b.idx_k_raw = b.idx_weights = nullptr;
         b.sel_pos = nullptr;
         b.sel_cnt = nullptr;
+        b.can_overlap_moe = false;
         b.ffn_tmp = b.moe_latent_in = b.moe_latent_out = b.router_logits = b.topk_weights = nullptr;
         b.topk_ids = nullptr;
         b.mtp_eh = nullptr;

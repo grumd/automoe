@@ -34,7 +34,8 @@ int block_of(std::string_view name) {
 // Every tensor not bound must belong to an ignored MTP block or the vision projector.
 Status check_all_bound(const WeightBinder& b, const GgufModel& m, const Qwen4Config& c) {
     const TensorInfo* t = b.first_unbound([&](const TensorInfo& x) {
-        return (m.has_mmproj() && x.file_index == m.mmproj_file()) || (c.has_mtp && block_of(x.name) >= c.n_layer);
+        return (m.has_mmproj() && x.file_index == m.mmproj_file()) ||
+               (c.has_mtp && (block_of(x.name) >= c.n_layer || x.name == "nextn.output.weight"));
     });
     if (t != nullptr)
         return make_error("unknown tensor '{}': not part of the qwen4exp layout this engine loads", t->name);

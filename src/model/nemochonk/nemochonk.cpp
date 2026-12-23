@@ -336,6 +336,10 @@ const float* Nemochonk::decode_h_ptr() const {
     return impl_->scratch.b.x;
 }
 
+int64_t Nemochonk::reserved_max_context() const {
+    return impl_->scratch.limits.max_context;
+}
+
 Result<const float*> Nemochonk::forward(const StepPlan& plan, const ModelRuntime& rt, cudaStream_t stream,
                                         const char* dump_dir) {
     AM_TRY(const StepShape shape, prepare(plan, rt));
@@ -617,21 +621,35 @@ void Nemochonk::fence_staging(cudaStream_t stream) {
     s.host_staging_pending = true;
 }
 
-Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
-                                            cudaStream_t stream, bool need_logits, float* h_out_dev) {
+Result<StepShape> Nemochonk::prepare_mtp(const StepPlan& plan, const ModelRuntime& rt, bool need_logits) {
     Impl& m = *impl_;
     if (!m.weights.has_mtp)
-        return make_error("Nemochonk::mtp_forward: model was not loaded with MTP weights");
-    if (h_dev == nullptr)
-        return make_error("Nemochonk::mtp_forward: h_dev is null");
-    const NemochonkConfig& c = m.config;
+        return make_error("Nemochonk::prepare_mtp: model was not loaded with MTP weights");
     AM_TRY(const StepShape shape, m.stage(plan, &rt, need_logits));
     const int64_t T = int64_t(shape.n_seqs) * shape.n_seq_tokens;
     if (T > kSpanSubchunkTokens)
-        return make_error("Nemochonk::mtp_forward: {} tokens exceeds the activation sub-chunk {}", T,
+        return make_error("Nemochonk::prepare_mtp: {} tokens exceeds the activation sub-chunk {}", T,
                           kSpanSubchunkTokens);
     if (rt.moe != nullptr && T > rt.moe->max_tokens())
-        return make_error("Nemochonk::mtp_forward: {} tokens exceeds MoeExecutor::max_tokens ({})", T,
+        return make_error("Nemochonk::prepare_mtp: {} tokens exceeds MoeExecutor::max_tokens ({})", T,
+                          rt.moe->max_tokens());
+    return shape;
+}
+
+Result<const float*> Nemochonk::enqueue_mtp(const StepShape& shape, const float* h_dev, const ModelRuntime& rt,
+                                            cudaStream_t stream, bool need_logits, float* h_out_dev) {
+    Impl& m = *impl_;
+    if (!m.weights.has_mtp)
+        return make_error("Nemochonk::enqueue_mtp: model was not loaded with MTP weights");
+    if (h_dev == nullptr)
+        return make_error("Nemochonk::enqueue_mtp: h_dev is null");
+    const NemochonkConfig& c = m.config;
+    const int64_t T = int64_t(shape.n_seqs) * shape.n_seq_tokens;
+    if (T > kSpanSubchunkTokens)
+        return make_error("Nemochonk::enqueue_mtp: {} tokens exceeds the activation sub-chunk {}", T,
+                          kSpanSubchunkTokens);
+    if (rt.moe != nullptr && T > rt.moe->max_tokens())
+        return make_error("Nemochonk::enqueue_mtp: {} tokens exceeds MoeExecutor::max_tokens ({})", T,
                           rt.moe->max_tokens());
     AM_TRY(const StepBuffers* sbuf, m.select_buffers(shape, need_logits));
     gpu::set_device(m.device);
@@ -656,24 +674,35 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
     kernels::matmul(mtp.eh_proj.view(), b.mtp_eh, b.x, T, ws, stream);
 
     // Single-residual-stream SparseMQA + MoE block.
+    const bool has_shortcut = lw.moe.pre_exp_norm.tensor != nullptr;
+    bool pre_routed = false;
+    if (has_shortcut) {
+        kernels::rms_norm(b.x, lw.moe.pre_exp_norm.f32(), b.shortcut, T, E, 1, c.rms_eps, stream);
+        if (b.can_overlap_moe && rt.moe != nullptr && rt.moe->can_prepare_decode(c.n_layer, T)) {
+            kernels::matmul(lw.moe.router.view(), b.shortcut, b.router_logits, T, ws, stream);
+            kernels::matmul(lw.moe.latent_down.view(), b.shortcut, b.moe_latent_in, T, ws, stream);
+            kernels::router_sigmoid_topk(b.router_logits, lw.moe.probs_bias.f32(), b.topk_ids, b.topk_weights, T,
+                                         c.n_expert, c.n_expert_used, 0, c.router_bias_space, c.expert_scale, stream);
+            rt.moe->prepare_decode(c.n_layer, b.moe_latent_in, b.topk_ids, b.topk_weights, T, stream);
+            pre_routed = true;
+        }
+    }
     kernels::rms_norm(b.x, lw.attn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream);
     AM_CHECK(
         m.run_mqa(lw.mqa, b, rt, meta, c.n_sparse_layers(), /*reset_tier_cache=*/true, stream));
     if (m.tp_size > 1) {
         if (rt.tp == nullptr)
-            return make_error("Nemochonk::mtp_forward: TP={} needs ModelRuntime::tp", m.tp_size);
+            return make_error("Nemochonk::enqueue_mtp: TP={} needs ModelRuntime::tp", m.tp_size);
         rt.tp->all_reduce_f32(m.tp_rank, b.blk_out, T * E, stream);
     }
-    const bool has_shortcut = lw.moe.pre_exp_norm.tensor != nullptr;
-    if (has_shortcut)
-        kernels::rms_norm(b.x, lw.moe.pre_exp_norm.f32(), b.shortcut, T, E, 1, c.rms_eps, stream);
     kernels::add_inplace(b.x, b.blk_out, T * E, stream);
     kernels::rms_norm(b.x, lw.ffn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream);
     const float* routed_input = has_shortcut ? b.shortcut : b.xn;
-    AM_CHECK(m.run_moe(lw.moe, c.n_layer, b, T, b.xn, routed_input, rt, stream, nullptr, nullptr, nullptr));
+    AM_CHECK(
+        m.run_moe(lw.moe, c.n_layer, b, T, b.xn, routed_input, rt, stream, nullptr, nullptr, nullptr, pre_routed));
     if (m.tp_size > 1) {
         if (rt.tp == nullptr)
-            return make_error("Nemochonk::mtp_forward: TP={} needs ModelRuntime::tp", m.tp_size);
+            return make_error("Nemochonk::enqueue_mtp: TP={} needs ModelRuntime::tp", m.tp_size);
         rt.tp->all_reduce_f32(m.tp_rank, b.shortcut, T * E, stream);
     }
     // residual + (routed + shared)
@@ -701,8 +730,18 @@ Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h
                 lm_in = b.xn + (T - 1) * E;
             }
         }
-        logits = m.lm_head(b, lm_in, n_out, &rt, stream);
+        const DenseWeight* head = mtp.output.tensor != nullptr ? &mtp.output : nullptr;
+        logits = m.lm_head(b, lm_in, n_out, &rt, stream, head);
     }
+    return logits;
+}
+
+Result<const float*> Nemochonk::mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
+                                            cudaStream_t stream, bool need_logits, float* h_out_dev) {
+    if (h_dev == nullptr)
+        return make_error("Nemochonk::mtp_forward: h_dev is null");
+    AM_TRY(const StepShape shape, prepare_mtp(plan, rt, need_logits));
+    auto logits = enqueue_mtp(shape, h_dev, rt, stream, need_logits, h_out_dev);
     fence_staging(stream);
     return logits;
 }

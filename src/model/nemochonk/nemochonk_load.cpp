@@ -162,6 +162,8 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
         };
 
         AM_CHECK(row(impl->weights.global.output, impl->vocab_offset, impl->local_vocab));
+        if (impl->weights.mtp.output.tensor != nullptr)
+            AM_CHECK(row(impl->weights.mtp.output, impl->vocab_offset, impl->local_vocab));
 
         const auto shard_layer = [&](const NemochonkLayerWeights& lw, const NemochonkLayerConfig& lc) -> Status {
             if (lc.mixer == NemochonkMixerKind::Gdp) {

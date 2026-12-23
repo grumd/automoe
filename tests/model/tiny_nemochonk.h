@@ -19,7 +19,7 @@ namespace am::test {
 
 inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mtp = false, bool mtp_pre_norm = true,
                                                 bool all_f32 = false, int64_t index_top_k = 32, bool mtp_only = false,
-                                                bool draft_shared_tensors = false) {
+                                                bool draft_shared_tensors = false, bool q8_output = false) {
     constexpr int64_t E = 64, S = 3;
     constexpr int64_t n_head = 4, head_dim = 64, index_heads = 2, index_dim = 16;
     constexpr int64_t ssm_conv = 4, ssm_state = 16, ssm_heads = 2, ssm_inner = 32;
@@ -77,7 +77,8 @@ inline std::string write_forward_tiny_nemochonk(const TempDir& dir, bool with_mt
 
     const auto add = [&](const std::string& name, QuantType type, std::vector<int64_t> ne) {
         // The embedding table stays Q8_0: F32 has no row-gather kernel.
-        w.tensor(name, all_f32 && name != "token_embd.weight" ? Q::F32 : type, std::move(ne));
+        const bool keep_type = name == "token_embd.weight" || (q8_output && name == "output.weight");
+        w.tensor(name, all_f32 && !keep_type ? Q::F32 : type, std::move(ne));
     };
     if (!mtp_only || draft_shared_tensors) {
         add("token_embd.weight", Q::Q8_0, {E, n_vocab});

@@ -7,6 +7,8 @@
 #include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/sampler.h"
+#include "model/nemochonk/mtp_draft.h"
 #include "model/nemochonk/nemochonk.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
@@ -453,4 +455,219 @@ TEST_CASE("NemoChonk TP=2 matches 1-GPU inline MTP forward") {
     CHECK(rel_rms(got_h1, ref_h) < 1e-3);
     std::vector<float> ref_shard(ref_logits.begin() + local_vocab, ref_logits.end());
     CHECK(rel_rms(got_local, ref_shard) < 1e-3);
+}
+
+TEST_CASE("NemoChonk TP=2 shards nextn.output.weight and runs graphed MtpDraft bit-exactly") {
+    if (!have_two_p2p_gpus())
+        return;
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    am::gpu::set_device(1);
+    must(am::kernels::init());
+
+    am::test::TempDir dir;
+    const std::string target_path =
+        am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
+                                               /*index_top_k=*/4);
+    const std::string draft_path = am::test::write_forward_tiny_nemochonk(
+        dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
+        /*index_top_k=*/4, /*mtp_only=*/true, /*draft_shared_tensors=*/true, /*q8_output=*/true);
+    const am::GgufModel target_gguf = must(am::GgufModel::open(std::vector<std::string>{target_path}));
+    const am::GgufModel draft_gguf = must(am::GgufModel::open(std::vector<std::string>{draft_path}));
+
+    am::Nemochonk ref = must(am::Nemochonk::load(target_gguf, 0, 0, 1, /*load_mtp=*/true, 64, am::KvType::F16,
+                                                 &draft_gguf));
+    const am::NemochonkConfig rc = ref.config();
+    DeviceRig rig_ref = make_rig(ref, 0, 0, 1, 16, 2, true);
+
+    const std::array<int, 2> devs = {0, 1};
+    am::TpComm comm = must(am::TpComm::create(devs));
+    am::Nemochonk q0 = must(am::Nemochonk::load(target_gguf, 0, 0, 2, /*load_mtp=*/true, 64, am::KvType::F16,
+                                                &draft_gguf));
+    am::Nemochonk q1 = must(am::Nemochonk::load(target_gguf, 1, 1, 2, /*load_mtp=*/true, 64, am::KvType::F16,
+                                                &draft_gguf));
+    REQUIRE(q0.weights().mtp.output.tensor != nullptr);
+    REQUIRE(q1.weights().mtp.output.tensor != nullptr);
+    CHECK(q0.weights().mtp.output.n_out == q0.weights().global.output.n_out);
+    CHECK(q1.weights().mtp.output.n_out == q1.weights().global.output.n_out);
+    CHECK(q0.weights().mtp.output.tensor->type == am::QuantType::Q8_0);
+    CHECK(q0.weights().global.output.tensor->type == am::QuantType::F32);
+
+    DeviceRig rig0 = make_rig(q0, 0, 0, 2, 16, 2, true);
+    DeviceRig rig1 = make_rig(q1, 1, 1, 2, 16, 2, true);
+    comm.set_rank0_logits(q0.logits_ptr());
+    const am::ModelRuntime rtr = rt_of(rig_ref);
+    const am::ModelRuntime rt0 = rt_of(rig0, &comm);
+    const am::ModelRuntime rt1 = rt_of(rig1, &comm);
+    const std::array<am::ModelRuntime, 2> tp_rts{rt0, rt1};
+
+    const int32_t page_ref = rig_ref.kv->allocate();
+    const int32_t page0 = rig0.kv->allocate();
+    const int32_t page1 = rig1.kv->allocate();
+    const int slot_ref = rig_ref.states->allocate();
+    const int slot0 = rig0.states->allocate();
+    const int slot1 = rig1.states->allocate();
+    rig_ref.states->reset(slot_ref, *rig_ref.stream);
+    rig0.states->reset(slot0, *rig0.stream);
+    rig1.states->reset(slot1, *rig1.stream);
+
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+    const int64_t E = rc.n_embd;
+    const int64_t V = rc.n_vocab;
+    const int n_cand = std::min(am::kernels::kDraftCandidates, int(V));
+
+    // Prefill 4 tokens on TP=1 and TP=2, then compare sharded nextn.output.weight MTP forward parity.
+    const std::span<const int32_t> prefill_toks = std::span<const int32_t>(tokens).first(4);
+    const std::span<const int32_t> next_tok = std::span<const int32_t>(tokens).subspan(4, 1);
+    HeldPlan pr(prefill_toks, slot_ref, 0, 0, page_ref, false);
+    HeldPlan p0(prefill_toks, slot0, 0, 0, page0, false);
+    HeldPlan p1(prefill_toks, slot1, 0, 0, page1, false);
+    must(ref.forward(pr.plan, rtr, rig_ref.stream->get()));
+    const am::StepShape s0 = must(q0.prepare(p0.plan, rt0));
+    const am::StepShape s1 = must(q1.prepare(p1.plan, rt1));
+    must(q0.enqueue(s0, rt0, rig0.stream->get()));
+    must(q1.enqueue(s1, rt1, rig1.stream->get()));
+    q0.fence_staging(rig0.stream->get());
+    q1.fence_staging(rig1.stream->get());
+    rig_ref.stream->sync();
+    rig0.stream->sync();
+    rig1.stream->sync();
+
+    auto h_ref_in = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    auto h0_in = must(am::gpu::DeviceBuffer::create(0, size_t(E) * sizeof(float)));
+    auto h1_in = must(am::gpu::DeviceBuffer::create(1, size_t(E) * sizeof(float)));
+    am::gpu::copy_async(h_ref_in.data(), ref.h_nextn_ptr() + 3 * E, size_t(E) * sizeof(float), *rig_ref.stream);
+    am::gpu::copy_async(h0_in.data(), q0.h_nextn_ptr() + 3 * E, size_t(E) * sizeof(float), *rig0.stream);
+    am::gpu::copy_async(h1_in.data(), q1.h_nextn_ptr() + 3 * E, size_t(E) * sizeof(float), *rig1.stream);
+    rig_ref.stream->sync();
+    rig0.stream->sync();
+    rig1.stream->sync();
+
+    HeldPlan mp_ref(next_tok, slot_ref, 4, 4, page_ref, false);
+    HeldPlan mp0(next_tok, slot0, 4, 4, page0, false);
+    HeldPlan mp1(next_tok, slot1, 4, 4, page1, false);
+    const float* l_ref = must(
+        ref.mtp_forward(mp_ref.plan, static_cast<const float*>(h_ref_in.data()), rtr, rig_ref.stream->get(), true));
+    const float* l0 =
+        must(q0.mtp_forward(mp0.plan, static_cast<const float*>(h0_in.data()), rt0, rig0.stream->get(), true));
+    const float* l1 =
+        must(q1.mtp_forward(mp1.plan, static_cast<const float*>(h1_in.data()), rt1, rig1.stream->get(), true));
+    const std::vector<float> ref_logits = read_f32(l_ref, size_t(V), *rig_ref.stream);
+    const std::vector<float> got_logits = read_f32(l0, size_t(V), *rig0.stream);
+    const int local_vocab = int(q0.weights().mtp.output.n_out);
+    const std::vector<float> got_local = read_f32(l1, size_t(local_vocab), *rig1.stream);
+    CHECK(rel_rms(got_logits, ref_logits) < 1e-3);
+    std::vector<float> ref_shard(ref_logits.begin() + local_vocab, ref_logits.end());
+    CHECK(rel_rms(got_local, ref_shard) < 1e-3);
+
+    // Graphed TP=2 MtpDraft (draft + catchup, no std::thread spawn) matches eager TP=2 bit-exactly.
+    std::array<am::gpu::Stream*, 2> streams{&*rig0.stream, &*rig1.stream};
+    std::unique_ptr<am::nemochonk::MtpDraft> drafter =
+        must(am::nemochonk::MtpDraft::create({{.model = &q0, .device = 0}, {.model = &q1, .device = 1}},
+                                             {.kind = "mtp", .n_max = 2, .p_min = 0.0f}));
+    must(drafter->bind({.streams = streams, .tp = &comm, .max_seqs = 2, .max_step_tokens = 16, .shared_rounds = true}));
+    must(drafter->on_admit(0, 0));
+
+    // Re-run prefill from a clean state so h_nextn_ptr() holds the trunk readout, then run MtpDraft (T=1 catchup graph + T=3 eager).
+    rig0.states->reset(slot0, *rig0.stream);
+    rig1.states->reset(slot1, *rig1.stream);
+    must(q0.enqueue(must(q0.prepare(p0.plan, rt0)), rt0, rig0.stream->get()));
+    must(q1.enqueue(must(q1.prepare(p1.plan, rt1)), rt1, rig1.stream->get()));
+    q0.fence_staging(rig0.stream->get());
+    q1.fence_staging(rig1.stream->get());
+    rig0.stream->sync();
+    rig1.stream->sync();
+
+    const uint64_t c0 = am::gpu::Graph::capture_count();
+    must(drafter->on_target_step({.kind = am::TargetStep::Kind::Prefill,
+                                  .seq = 0,
+                                  .state_slot = slot0,
+                                  .cell = 0,
+                                  .pos = 0,
+                                  .n_tokens = 4,
+                                  .plan = &p0.plan,
+                                  .rts = tp_rts}));
+    const uint64_t c1 = am::gpu::Graph::capture_count();
+    CHECK(c1 == c0 + 2); // 1 catchup graph per rank
+
+    const am::kernels::SamplingParams sampling{.temperature = 0.7f, .top_k = 8, .top_p = 0.9f, .seed = 77, .step = 2};
+    std::array<int32_t, 2> st_toks{};
+    std::vector<int32_t> st_cids(size_t(2 * n_cand));
+    std::vector<float> st_cq(size_t(2 * n_cand));
+    am::DraftStaging staging{.tokens = st_toks.data(),
+                             .cand_ids = st_cids.data(),
+                             .cand_q = st_cq.data(),
+                             .n_cand = n_cand};
+    am::DraftQuery dq{.seq = 0,
+                      .state_slot = slot0,
+                      .n_done = 4,
+                      .next_pos = 4,
+                      .max_k = 2,
+                      .tokens = tokens,
+                      .sampling = sampling,
+                      .rts = tp_rts,
+                      .map_cells = [&](int64_t) { return am::KvPageTables(p0.table.data(), 1); }};
+    const am::Proposal prop = drafter->propose(dq, staging);
+    REQUIRE(prop.outcome == am::DraftOutcome::Proposed);
+    REQUIRE(prop.n == 2);
+    const uint64_t c2 = am::gpu::Graph::capture_count();
+    CHECK(c2 == c1 + 2); // 1 draft graph per rank
+
+    const std::array<int32_t, 2> saved_toks = st_toks;
+    const std::vector<int32_t> saved_cids = st_cids;
+    const std::vector<float> saved_cq = st_cq;
+
+    // Replaying catchup + draft must not capture any extra graphs.
+    rig0.states->reset(slot0, *rig0.stream);
+    rig1.states->reset(slot1, *rig1.stream);
+    must(q0.enqueue(must(q0.prepare(p0.plan, rt0)), rt0, rig0.stream->get()));
+    must(q1.enqueue(must(q1.prepare(p1.plan, rt1)), rt1, rig1.stream->get()));
+    q0.fence_staging(rig0.stream->get());
+    q1.fence_staging(rig1.stream->get());
+    rig0.stream->sync();
+    rig1.stream->sync();
+    must(drafter->on_admit(0, 0));
+    must(drafter->on_target_step({.kind = am::TargetStep::Kind::Prefill,
+                                  .seq = 0,
+                                  .state_slot = slot0,
+                                  .cell = 0,
+                                  .pos = 0,
+                                  .n_tokens = 4,
+                                  .plan = &p0.plan,
+                                  .rts = tp_rts}));
+    const am::Proposal prop2 = drafter->propose(dq, staging);
+    REQUIRE(prop2.outcome == am::DraftOutcome::Proposed);
+    CHECK(am::gpu::Graph::capture_count() == c2);
+    CHECK(st_toks == saved_toks);
+
+    // Compare step j=0 proposal against eager TP=2 prepare_mtp + enqueue_mtp + sample_draft bit-exactly.
+    auto e_params = must(am::gpu::PinnedBuffer::create(sizeof(am::kernels::SamplingParams)));
+    auto e_id = must(am::gpu::PinnedBuffer::create(sizeof(int32_t)));
+    auto e_cands = must(am::gpu::PinnedBuffer::create(size_t(n_cand) * (sizeof(int32_t) + sizeof(float))));
+    auto e_ws = must(am::gpu::DeviceBuffer::create(0, am::kernels::draft_sample_workspace_bytes(1, int(V))));
+    *static_cast<am::kernels::SamplingParams*>(e_params.host()) = sampling;
+    const am::StepShape es0 = must(q0.prepare_mtp(mp0.plan, rt0, true));
+    const am::StepShape es1 = must(q1.prepare_mtp(mp1.plan, rt1, true));
+    am::gpu::set_device(0);
+    const float* el0 = must(q0.enqueue_mtp(es0, static_cast<const float*>(h0_in.data()), rt0, rig0.stream->get(), true));
+    am::kernels::sample_draft(el0, 1, int(V),
+                              static_cast<const am::kernels::SamplingParams*>(e_params.device_ptr()),
+                              static_cast<int32_t*>(e_id.device_ptr()), nullptr,
+                              static_cast<int32_t*>(e_cands.device_ptr()),
+                              reinterpret_cast<float*>(static_cast<int32_t*>(e_cands.device_ptr()) + n_cand), n_cand,
+                              e_ws.data(), e_ws.bytes(), rig0.stream->get());
+    q0.fence_staging(rig0.stream->get());
+    am::gpu::set_device(1);
+    must(q1.enqueue_mtp(es1, static_cast<const float*>(h1_in.data()), rt1, rig1.stream->get(), true));
+    q1.fence_staging(rig1.stream->get());
+    rig0.stream->sync();
+    rig1.stream->sync();
+
+    const auto* e_cids = static_cast<const int32_t*>(e_cands.host());
+    const auto* e_cq = reinterpret_cast<const float*>(e_cids + n_cand);
+    CHECK(saved_toks[0] == *static_cast<const int32_t*>(e_id.host()));
+    for (int c = 0; c < n_cand; ++c) {
+        CHECK(saved_cids[size_t(c)] == e_cids[c]);
+        CHECK(saved_cq[size_t(c)] == e_cq[c]);
+    }
 }

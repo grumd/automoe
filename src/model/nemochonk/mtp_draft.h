@@ -6,6 +6,7 @@
 #include "model/drafter.h"
 #include "model/nemochonk/nemochonk.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -56,14 +57,33 @@ private:
         bool has_h = false;    // h(slot) holds the trunk hidden at n_done - 1
         bool has_prev = false; // prev_h(slot) holds the trunk hidden at n_done - 2
     };
+    static constexpr int64_t kShortGraphContext = 65536;
+    struct GraphKey {
+        std::array<const void*, 2> k_base{};
+        std::array<const void*, 2> tier_k_base{};
+        std::array<const void*, 2> side_raw_base{};
+        std::array<const void*, 2> moe{};
+        std::array<const void*, 2> tp{};
+        std::array<const void*, 2> states{};
+        int64_t max_context = 0;
+        bool has_p_min = false;
+        size_t n_ranks = 0;
+        bool operator==(const GraphKey&) const = default;
+    };
+    struct GraphBucket {
+        std::optional<gpu::Graph> draft;
+        std::optional<gpu::Graph> catchup;
+    };
     struct RankState {
         Rank rank;
         gpu::Stream* stream = nullptr;
-        gpu::DeviceBuffer seq_h;   // [max_seqs, h_embd]
-        gpu::DeviceBuffer prev_h;  // [max_seqs, h_embd]
-        gpu::DeviceBuffer draft_h; // [h_embd]
-        gpu::DeviceBuffer zero_h;  // [h_embd]
-        gpu::DeviceBuffer short_h; // [short_tokens, h_embd]
+        gpu::DeviceBuffer seq_h;      // [max_seqs, h_embd]
+        gpu::DeviceBuffer prev_h;     // [max_seqs, h_embd]
+        gpu::DeviceBuffer draft_in_h; // [h_embd] fixed input buffer for graphed T=1 steps
+        gpu::DeviceBuffer draft_h;    // [h_embd]
+        gpu::DeviceBuffer zero_h;     // [h_embd]
+        gpu::DeviceBuffer short_h;    // [short_tokens, h_embd]
+        std::vector<GraphBucket> graphs;
     };
 
     MtpDraft() = default;
@@ -111,7 +131,10 @@ private:
                 std::span<const ModelRuntime> rts);
 
     Status run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
-                    int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts);
+                    int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts,
+                    bool allow_graph = true);
+    void sync_graph_key(std::span<const ModelRuntime> rts);
+    Status ensure_graph(size_t bucket_idx, bool need_logits, std::span<const ModelRuntime> rts);
 
     std::vector<Rank> models_;     // from create()
     std::vector<RankState> ranks_; // from bind()
@@ -120,9 +143,16 @@ private:
     std::optional<gpu::PinnedBuffer> draft_p_;      // mapped-pinned, one float (drawn token's proposal probability)
     std::optional<gpu::PinnedBuffer> draft_params_; // mapped-pinned, one SamplingParams
     std::optional<gpu::PinnedBuffer> draft_cands_;  // mapped-pinned, ids then q, [max_drafts, n_cand]
+    std::optional<gpu::PinnedBuffer> step_cands_;   // mapped-pinned single-row scratch for graphed sample_draft
     std::optional<gpu::DeviceBuffer> draft_ws_;     // rank 0 draft-sampler workspace
     int32_t* cand_ids_ = nullptr;                   // mapped-pinned host view of draft_cands_
     float* cand_q_ = nullptr;                       // mapped-pinned host view of draft_cands_
+    const int32_t* step_cand_ids_host_ = nullptr;   // host view of step_cands_
+    const float* step_cand_q_host_ = nullptr;       // host view of step_cands_
+    int32_t* step_cand_ids_dev_ = nullptr;          // device view of step_cands_
+    float* step_cand_q_dev_ = nullptr;              // device view of step_cands_
+    GraphKey graph_key_{};
+    std::vector<int64_t> graph_buckets_;
     int h_embd_ = 0;
     int short_tokens_ = 0; // the largest prefill chunk that still uses the fixed decode step buffers
     int max_drafts_ = 0;   // --spec-mtp-n-max (1..3)
