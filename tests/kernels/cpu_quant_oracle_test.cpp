@@ -87,6 +87,8 @@ std::vector<CpuIsa> supported_isas() {
         out.push_back(CpuIsa::Avx2);
     if (host >= CpuIsa::Avx512)
         out.push_back(CpuIsa::Avx512);
+    if (host >= CpuIsa::Avx512Vnni)
+        out.push_back(CpuIsa::Avx512Vnni);
     return out;
 }
 

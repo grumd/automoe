@@ -23,6 +23,7 @@ const CpuQuantOps& ops_scalar();
 #if defined(__x86_64__) || defined(_M_X64)
 const CpuQuantOps& ops_avx2();
 const CpuQuantOps& ops_avx512();
+const CpuQuantOps& ops_avx512_vnni();
 #endif
 
 // Exact IEEE 754 binary16 -> binary32 conversion without hardware F16C (used by scalar fallback).
@@ -72,6 +73,23 @@ inline uint32_t load_u32(const uint8_t* p) {
     uint32_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
+}
+
+inline uint64_t load_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Expands eight 7-bit ksigns indices (four in low 28 bits of a_lo, four in a_hi) into 8 parity-completed sign bytes.
+inline uint64_t expand_ksigns_8_u64(uint32_t a_lo, uint32_t a_hi) {
+    const uint64_t raw = uint64_t(a_lo & 0x0FFFFFFFu) | (uint64_t(a_hi & 0x0FFFFFFFu) << 32);
+    const uint64_t b = (raw & 0x0000007F0000007Full) | ((raw & 0x00003F8000003F80ull) << 1) |
+                       ((raw & 0x001FC000001FC000ull) << 2) | ((raw & 0x0FE000000FE00000ull) << 3);
+    uint64_t p = b ^ (b >> 4);
+    p ^= (p >> 2);
+    p ^= (p >> 1);
+    return b | ((p & 0x0101010101010101ull) << 7);
 }
 
 // Exact IEEE 754 bfloat16 -> binary32 conversion: the stored bits are the top half of the float.

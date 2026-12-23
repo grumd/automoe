@@ -12,8 +12,6 @@ namespace {
 CpuIsa clamp_isa(CpuIsa requested, CpuIsa host_max) {
     CpuIsa eff = requested < host_max ? requested : host_max;
 #if defined(__x86_64__) || defined(_M_X64)
-    if (eff == CpuIsa::Avx512Vnni)
-        eff = CpuIsa::Avx512;
     return eff;
 #else
     (void)eff;
@@ -29,6 +27,8 @@ CpuIsa detected_isa() {
 const cpu_detail::CpuQuantOps& ops_for_isa(CpuIsa isa) {
     const CpuIsa eff = clamp_isa(isa, detected_isa());
 #if defined(__x86_64__) || defined(_M_X64)
+    if (eff == CpuIsa::Avx512Vnni)
+        return cpu_detail::ops_avx512_vnni();
     if (eff == CpuIsa::Avx512)
         return cpu_detail::ops_avx512();
     if (eff == CpuIsa::Avx2)
