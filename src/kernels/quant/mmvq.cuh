@@ -14,8 +14,9 @@ namespace am::kernels {
 #define MMVQ_MAX_BATCH_SIZE 8 // most tokens per mmvq launch
 
 // dst[t, o] = sum_i x[o, i] * y[t, i] for t < ncols_dst, with y in the q8_1 row layout (quantize_row_q8_1).
-// With ids (routed), token t and route j use matrix ids[t * ids_stride + j] of the bank and write row
-// t * stride_col_dst + j * stride_channel_dst; routes with a negative id are skipped.
+// With ids (routed), token t and route j use matrix ids[t * ids_stride + j] of the bank, read activation row
+// t * stride_col_y + j * stride_channel_y, and write row t * stride_col_dst + j * stride_channel_dst; routes with
+// a negative id are skipped.
 struct MmvqArgs {
     QuantType type;
     const void* x;                      // weights, matrix 0 of the bank with ids
@@ -30,10 +31,11 @@ struct MmvqArgs {
     int stride_col_y;   // in q8_1 blocks, between tokens
     int stride_col_dst; // in floats, between tokens
     // ids only:
-    int nchannels_dst;      // routes per token
-    int stride_channel_x;   // in blocks, between matrices of the bank
-    int stride_channel_dst; // in floats, between routes
-    int ids_stride;         // between tokens in ids
+    int nchannels_dst;        // routes per token
+    int stride_channel_x;     // in blocks, between matrices of the bank
+    int stride_channel_dst;   // in floats, between routes
+    int ids_stride;           // between tokens in ids
+    int stride_channel_y = 0; // in q8_1 blocks, between routes of one token (0 when shared across routes)
 };
 
 // How one mmvq launch divides its work. nwarps warps per block split each row's K; a block computes rows_per_block
@@ -62,5 +64,25 @@ bool mmvq_pair_fits(const MmvqArgs& a, const MmvqArgs& b);
 // Two dense calls that read the same q8_1 activations, in one launch (the model's gate/up, k/v and qkv/beta pairs;
 // the second matrix may have its own n_out and output stride). Every row is computed by the single call's code.
 void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream);
+
+constexpr int kMmvqMultiMax = 6;
+
+// Up to kMmvqMultiMax dense calls that share the same type, n_in, token count, weight row stride and q8_1 activations,
+// in one launch. Every row is computed by the single call's code, so outputs are bit-identical to individual launches.
+struct MmvqMultiArgs {
+    QuantType type = QuantType::F32;
+    const void* y = nullptr;
+    int ncols_x = 0;
+    int ncols_dst = 0;
+    int stride_row_x = 0;
+    int stride_col_y = 0;
+    int n_matrices = 0;
+    const void* x[kMmvqMultiMax] = {};
+    float* dst[kMmvqMultiMax] = {};
+    int nrows_x[kMmvqMultiMax] = {};
+    int stride_col_dst[kMmvqMultiMax] = {};
+};
+
+void mul_mat_vec_q_multi(const MmvqMultiArgs& args, cudaStream_t stream);
 
 } // namespace am::kernels

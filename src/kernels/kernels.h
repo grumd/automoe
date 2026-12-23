@@ -148,15 +148,18 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
                   cudaStream_t stream);
 
 // Routed matmul over a bank: for every token t and route j < n_routes, with m = ids[t * n_routes + j],
-// y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. Routes with m < 0 are skipped (their rows
-// are left untouched), which lets one launch cover only the routes resident in a given bank. Other ids must be
-// below bank.n_matrices. One call routes to at most max_used distinct matrices (n_matrices for an expert bank, the
-// layer's expert count for a cache with more slots): tile shapes and per-matrix work follow it, not n_matrices, and
-// the result depends only on which routes share a matrix, not on the ids themselves.
+// y[(t * n_routes + j), o] = sum_i bank[m][o, i] * x[t, i]. When x_per_route is true, each route reads its own
+// activation row x[(t * n_routes + j), i] (as in MoE down projection), so quantized mmvq dispatch still keys on the
+// true token count n_tokens instead of n_tokens * n_routes; larger batches and non-mmvq bank types flatten to
+// (n_tokens * n_routes, 1). Routes with m < 0 are skipped (their rows are left untouched), which lets one launch
+// cover only the routes resident in a given bank. Other ids must be below bank.n_matrices. One call routes to at
+// most max_used distinct matrices (n_matrices for an expert bank, the layer's expert count for a cache with more
+// slots): tile shapes and per-matrix work follow it, not n_matrices, and the result depends only on which routes
+// share a matrix, not on the ids themselves.
 size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
-                                  int n_routes);
+                                  int n_routes, bool x_per_route = false);
 void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
-                int n_routes, float* y, Workspace ws, cudaStream_t stream);
+                int n_routes, float* y, Workspace ws, cudaStream_t stream, bool x_per_route = false);
 // As above, reusing qx's q8_1 on the mmvq path (the route layouts depend on the ids and are never shared).
 void matmul_ids(const BankView& bank, int64_t max_used, Q8_1Activations& qx, const int32_t* ids, int64_t n_tokens,
                 int n_routes, float* y, Workspace ws, cudaStream_t stream);

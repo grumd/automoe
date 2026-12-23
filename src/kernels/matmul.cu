@@ -229,12 +229,13 @@ int64_t used_matrices(int64_t n_matrices, int64_t max_used, int64_t n_rows) {
 }
 
 RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
-                         int n_routes) {
+                         int n_routes, bool x_per_route) {
     RoutedParts p{};
-    const int64_t n_used = used_matrices(n_matrices, max_used, n_tokens * n_routes);
+    const int64_t n_rows = n_tokens * n_routes;
+    const int64_t n_used = used_matrices(n_matrices, max_used, n_rows);
     switch (path) {
     case Path::mmvq:
-        p.y = c.take<void>(mmvq_y_bytes(n_in, n_tokens));
+        p.y = c.take<void>(mmvq_y_bytes(n_in, x_per_route ? n_rows : n_tokens));
         return p;
     case Path::few: {
         const int npairs_max = mmq_few_npairs_max(n_used, n_tokens, n_routes);
@@ -245,7 +246,6 @@ RoutedParts carve_routed(Carver& c, Path path, int64_t n_in, int64_t n_matrices,
     case Path::mmq:
         break;
     }
-    const int64_t n_rows = n_tokens * n_routes;
     p.y = c.take<void>(mmq_y_bytes(n_in, n_rows));
     p.fixup = c.take<float>(mmq_fixup_bytes());
     p.ids_src1_inv = c.take<int32_t>(size_t(n_rows) * sizeof(int32_t));
@@ -635,6 +635,12 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
 
 namespace {
 
+// Whether a quantized matrix takes the dense mmvq path for n_tokens, as matmul_impl would dispatch it.
+bool quant_mmvq_eligible(const WeightView& w, int64_t n_tokens) {
+    return !is_float(w.type) && w.type != QuantType::MXFP4 && gpu_supports(w.type) &&
+           n_tokens <= MMVQ_MAX_BATCH_SIZE && dense_path(w, n_tokens) == Path::mmvq;
+}
+
 // Whether a float matrix takes the small-batch matvec path for n_tokens, as float_matmul would dispatch it.
 bool float_mmvf_eligible(const WeightView& w, int64_t n_tokens) {
     return n_tokens <= MMVF_ONE_ROW_MAX_BATCH_SIZE && is_float(w.type) &&
@@ -696,7 +702,77 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
     for (int m = 1; m < n_matrices; ++m)
         if (w[m].n_in != w[0].n_in)
             fatal("matmul_multi: matrix {} has n_in {}, matrix 0 has {}", m, w[m].n_in, w[0].n_in);
+    static_assert(kMatmulMultiMax <= kMmvqMultiMax);
     bool done[kMatmulMultiMax] = {};
+
+    // Quantized mmvq pass first: all mmvq-eligible matrices share one q8_1 copy in ws before any non-mmvq matrix can
+    // reuse ws. Same-(type, row_bytes) subsets fuse into one mul_mat_vec_q_multi launch.
+    bool mmvq_elig[kMatmulMultiMax] = {};
+    int64_t mmvq_stride_row[kMatmulMultiMax] = {};
+    int mmvq_count = 0;
+    for (int m = 0; m < n_matrices; ++m) {
+        if (quant_mmvq_eligible(w[m], n_tokens)) {
+            const QuantInfo& q = checked_info(w[m].type, w[m].n_in, "matmul_multi");
+            check_call(x, ws, w[m].n_out, "matmul_multi");
+            mmvq_stride_row[m] = blocks(q, w[m].row_bytes, "matmul_multi");
+            mmvq_elig[m] = true;
+            ++mmvq_count;
+        }
+    }
+    if (mmvq_count > 0) {
+        Carver c(ws.data);
+        void* qy_shared = carve_dense(c, Path::mmvq, w[0].n_in, n_tokens).y;
+        check_workspace(c, ws, "matmul_multi");
+        quantize_row_q8_1(x, qy_shared, w[0].n_in, w[0].n_in, padded(w[0].n_in), n_tokens, stream);
+        const int blocks_y = int(padded(w[0].n_in) / QK8_1);
+        for (int i = 0; i < n_matrices; ++i) {
+            if (done[i] || !mmvq_elig[i])
+                continue;
+            int idx[kMatmulMultiMax];
+            int count = 0;
+            for (int j = i; j < n_matrices; ++j) {
+                if (!done[j] && mmvq_elig[j] && w[j].type == w[i].type && w[j].row_bytes == w[i].row_bytes) {
+                    idx[count++] = j;
+                    done[j] = true;
+                }
+            }
+            if (count >= 2) {
+                MmvqMultiArgs a{};
+                a.type = w[i].type;
+                a.y = qy_shared;
+                a.ncols_x = int(w[i].n_in);
+                a.ncols_dst = int(n_tokens);
+                a.stride_row_x = int(mmvq_stride_row[i]);
+                a.stride_col_y = blocks_y;
+                a.n_matrices = count;
+                for (int k = 0; k < count; ++k) {
+                    const int m = idx[k];
+                    a.x[k] = w[m].data;
+                    a.dst[k] = y[m];
+                    a.nrows_x[k] = int(w[m].n_out);
+                    a.stride_col_dst[k] = int(w[m].n_out);
+                }
+                mul_mat_vec_q_multi(a, stream);
+            } else {
+                const int m = idx[0];
+                const WeightView& wm = w[m];
+                MmvqArgs a{};
+                a.type = wm.type;
+                a.x = wm.data;
+                a.y = qy_shared;
+                a.dst = y[m];
+                a.ncols_x = int(wm.n_in);
+                a.nrows_x = int(wm.n_out);
+                a.ncols_dst = int(n_tokens);
+                a.stride_row_x = int(mmvq_stride_row[m]);
+                a.stride_col_y = blocks_y;
+                a.stride_col_dst = int(wm.n_out);
+                a.nchannels_dst = 1;
+                mul_mat_vec_q(a, stream);
+            }
+        }
+    }
+
     for (int i = 0; i < n_matrices; ++i) {
         if (done[i])
             continue;
@@ -762,22 +838,25 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
 }
 
 size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matrices, int64_t max_used, int64_t n_tokens,
-                                  int n_routes) {
+                                  int n_routes, bool x_per_route) {
     if (is_float(type))
         return 0; // the routed float kernel has no workspace
     if (type == QuantType::MXFP4)
         return n_tokens <= 0 || n_routes <= 0 ? 0 : mxfp4_matmul_ids_workspace_bytes(n_matrices, n_tokens * n_routes);
     size_t bytes = 0;
-    const auto path_bytes = [&](Path path, int64_t n) {
+    const auto path_bytes = [&](Path path, int64_t n, int r, bool per_route) {
         Carver c(nullptr);
-        carve_routed(c, path, n_in, n_matrices, max_used, n, n_routes);
+        carve_routed(c, path, n_in, n_matrices, max_used, n, r, per_route);
         bytes = std::max(bytes, c.used());
     };
     const int64_t mmvq_max = mmvq_max_tokens_routed(type);
-    path_bytes(Path::mmvq, std::min(n_tokens, mmvq_max));
+    path_bytes(Path::mmvq, std::min(n_tokens, mmvq_max), n_routes, x_per_route);
     if (n_tokens > mmvq_max && gpu_has_mmq(type)) {
-        path_bytes(Path::few, std::min(n_tokens, kFewMaxTokens));
-        path_bytes(Path::mmq, n_tokens);
+        // x_per_route flattens to (n_tokens * n_routes, 1) once n_tokens exceeds the mmvq cutoff.
+        const int64_t n_non_mmvq = x_per_route ? n_tokens * n_routes : n_tokens;
+        const int r_non_mmvq = x_per_route ? 1 : n_routes;
+        path_bytes(Path::few, std::min(n_non_mmvq, kFewMaxTokens), r_non_mmvq, false);
+        path_bytes(Path::mmq, n_non_mmvq, r_non_mmvq, false);
     }
     return bytes;
 }
@@ -816,9 +895,14 @@ void matmul_ids_float(const BankView& bank, const float* x, const int32_t* ids, 
 }
 
 void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_1Activations* shared,
-                     const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws, cudaStream_t stream) {
+                     const int32_t* ids, int64_t n_tokens, int n_routes, float* y, Workspace ws, bool x_per_route,
+                     cudaStream_t stream) {
     if (is_float(bank.type)) {
         (void)shared;
+        if (x_per_route) {
+            n_tokens *= n_routes;
+            n_routes = 1;
+        }
         matmul_ids_float(bank, x, ids, n_tokens, n_routes, y, stream);
         return;
     }
@@ -827,12 +911,24 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         return;
     check_call(x, ws, bank.n_out, "matmul_ids");
     if (bank.type == QuantType::MXFP4) {
+        if (x_per_route) {
+            n_tokens *= n_routes;
+            n_routes = 1;
+        }
         mxfp4_matmul_ids(bank, x, ids, n_tokens, n_routes, y, ws, stream);
         return;
     }
-    const Path path = routed_path(bank, n_tokens);
+    Path path = routed_path(bank, n_tokens);
+    if (x_per_route && path != Path::mmvq) {
+        // Re-pick path after flattening so few-row MMQ limits apply to n_tokens * n_routes.
+        n_tokens *= n_routes;
+        n_routes = 1;
+        x_per_route = false;
+        path = routed_path(bank, n_tokens);
+    }
     Carver c(ws.data);
-    const RoutedParts parts = carve_routed(c, path, bank.n_in, bank.n_matrices, max_used, n_tokens, n_routes);
+    const RoutedParts parts =
+        carve_routed(c, path, bank.n_in, bank.n_matrices, max_used, n_tokens, n_routes, x_per_route);
     const int64_t n_used = used_matrices(bank.n_matrices, max_used, n_tokens * n_routes);
     check_workspace(c, ws, "matmul_ids");
     const int64_t stride_row = blocks(q, bank.row_bytes, "matmul_ids");
@@ -841,15 +937,18 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
     switch (path) {
     case Path::mmvq: {
         // The routed mmvq layout is the dense one's (one row per token), so a caller that already quantized x for
-        // its dense consumers shares it here. The route layouts below depend on the ids and are never shared.
+        // its dense consumers shares it here. When x_per_route is set each (token, route) has its own activation row
+        // and cannot share a dense copy. The route layouts below depend on the ids and are never shared.
+        const int64_t q_rows = x_per_route ? n_tokens * n_routes : n_tokens;
         void* qy = parts.y;
         bool filled = false;
-        if (shared != nullptr) {
+        if (shared != nullptr && !x_per_route) {
             if (void* s = shared->slot(bank.n_in, n_tokens, int(Path::mmvq) + 1, -1, filled); s != nullptr)
                 qy = s;
         }
         if (!filled)
-            quantize_row_q8_1(x, qy, bank.n_in, bank.n_in, padded(bank.n_in), n_tokens, stream);
+            quantize_row_q8_1(x, qy, bank.n_in, bank.n_in, padded(bank.n_in), q_rows, stream);
+        const int blocks_y = int(padded(bank.n_in) / QK8_1);
         MmvqArgs a{};
         a.type = bank.type;
         a.x = bank.data;
@@ -861,12 +960,13 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         a.nrows_x = int(bank.n_out);
         a.ncols_dst = int(n_tokens);
         a.stride_row_x = int(stride_row);
-        a.stride_col_y = int(padded(bank.n_in) / QK8_1);
+        a.stride_col_y = x_per_route ? n_routes * blocks_y : blocks_y;
         a.stride_col_dst = int(n_routes * bank.n_out);
         a.nchannels_dst = n_routes;
         a.stride_channel_x = int(stride_matrix);
         a.stride_channel_dst = int(bank.n_out);
         a.ids_stride = n_routes;
+        a.stride_channel_y = x_per_route ? blocks_y : 0;
         mul_mat_vec_q(a, stream);
         return;
     }
@@ -927,13 +1027,13 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
 } // namespace
 
 void matmul_ids(const BankView& bank, int64_t max_used, const float* x, const int32_t* ids, int64_t n_tokens,
-                int n_routes, float* y, Workspace ws, cudaStream_t stream) {
-    matmul_ids_impl(bank, max_used, x, nullptr, ids, n_tokens, n_routes, y, ws, stream);
+                int n_routes, float* y, Workspace ws, cudaStream_t stream, bool x_per_route) {
+    matmul_ids_impl(bank, max_used, x, nullptr, ids, n_tokens, n_routes, y, ws, x_per_route, stream);
 }
 
 void matmul_ids(const BankView& bank, int64_t max_used, Q8_1Activations& qx, const int32_t* ids, int64_t n_tokens,
                 int n_routes, float* y, Workspace ws, cudaStream_t stream) {
-    matmul_ids_impl(bank, max_used, qx.x(), &qx, ids, n_tokens, n_routes, y, ws, stream);
+    matmul_ids_impl(bank, max_used, qx.x(), &qx, ids, n_tokens, n_routes, y, ws, false, stream);
 }
 
 } // namespace am::kernels

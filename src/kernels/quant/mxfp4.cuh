@@ -11,8 +11,9 @@
 
 namespace am::kernels {
 
-// Routed calls with at most this many (token, route) rows use the simple route-major kernel; larger calls sort routes
-// by matrix and share each decoded weight tile across a 128-row token tile.
+// Routed calls with at most this many (token, route) rows use the fp32 small-batch kernels (with expert deduplication
+// into groups of up to 4 routes when n_rows exceeds the single-token threshold); larger calls sort routes by matrix and
+// share each decoded weight tile across a 128-row token tile.
 inline constexpr int64_t kMxfp4RoutedSmallMaxRows = 128;
 
 // Recomputed on the host and in the workspace query; both must agree.

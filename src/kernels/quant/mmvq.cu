@@ -171,7 +171,8 @@ __launch_bounds__(nwarps* WARP_SIZE, 1) __global__
                               const void* __restrict__ vy, const int32_t* __restrict__ ids, float* __restrict__ dst,
                               const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t stride_row_x,
                               const uint32_t stride_col_y, const uint32_t stride_col_dst,
-                              const uint32_t stride_channel_x, const uint32_t stride_channel_dst) {
+                              const uint32_t stride_channel_x, const uint32_t stride_channel_dst,
+                              const uint32_t stride_channel_y) {
     __shared__ float tmp_shared[mmvq_shared_warps(ncols_dst, nwarps, rows_per_block)][ncols_dst][rows_per_block]
                                 [WARP_SIZE];
 
@@ -184,38 +185,36 @@ __launch_bounds__(nwarps* WARP_SIZE, 1) __global__
     const void* vx_cur = static_cast<const char*>(vx) + x_byte_off;
     const int eff_channel = (ids && x_offsets) ? 0 : channel_x;
     const uint32_t dst_offset = ids ? channel_dst * stride_channel_dst : 0u;
-    mmvq_row_group<type, ncols_dst, nwarps, rows_per_block>(vx_cur, (const block_q8_1*)vy, dst, ncols_x, nrows_x,
+    const block_q8_1* y_cur = ((const block_q8_1*)vy) + (ids ? channel_dst * stride_channel_y : 0u);
+    mmvq_row_group<type, ncols_dst, nwarps, rows_per_block>(vx_cur, y_cur, dst, ncols_x, nrows_x,
                                                             stride_row_x, stride_col_y, stride_col_dst, dst_offset,
                                                             eff_channel, stride_channel_x, blockIdx.x, tmp_shared);
 }
 
-// Two matrices on one q8_1 activation in one launch: the first `blocks0` row groups are matrix 0, the rest matrix 1.
+// Up to kMmvqMultiMax matrices on one q8_1 activation in one launch. `blocks_end` holds the exclusive cumulative
+// row-group counts for matrices 0..n_matrices-1.
+struct MmvqMultiParams {
+    const void* vx[kMmvqMultiMax];
+    float* dst[kMmvqMultiMax];
+    uint32_t nrows_x[kMmvqMultiMax];
+    uint32_t stride_col_dst[kMmvqMultiMax];
+    uint32_t blocks_end[kMmvqMultiMax];
+};
+
 template <QuantType type, int ncols_dst, int nwarps, int rows_per_block>
 __launch_bounds__(nwarps* WARP_SIZE, 1) __global__
-    void mul_mat_vec_q_pair_kernel(const void* __restrict__ vx0, const void* __restrict__ vx1,
-                                   const void* __restrict__ vy, float* __restrict__ dst0, float* __restrict__ dst1,
-                                   const uint32_t ncols_x, const uint32_t nrows0, const uint32_t nrows1,
-                                   const uint32_t stride_row_x, const uint32_t stride_col_y,
-                                   const uint32_t stride_col_dst0, const uint32_t stride_col_dst1,
-                                   const uint32_t blocks0) {
+    void mul_mat_vec_q_multi_kernel(const MmvqMultiParams p, const void* __restrict__ vy, const uint32_t ncols_x,
+                                    const uint32_t stride_row_x, const uint32_t stride_col_y, const int n_matrices) {
     __shared__ float tmp_shared[mmvq_shared_warps(ncols_dst, nwarps, rows_per_block)][ncols_dst][rows_per_block]
                                 [WARP_SIZE];
 
-    uint32_t block = blockIdx.x;
-    const void* vx = vx0;
-    float* dst = dst0;
-    uint32_t nrows = nrows0;
-    uint32_t stride_col_dst = stride_col_dst0;
-    if (block >= blocks0) {
-        block -= blocks0;
-        vx = vx1;
-        dst = dst1;
-        nrows = nrows1;
-        stride_col_dst = stride_col_dst1;
-    }
-    mmvq_row_group<type, ncols_dst, nwarps, rows_per_block>(vx, (const block_q8_1*)vy, dst, ncols_x, nrows,
-                                                            stride_row_x, stride_col_y, stride_col_dst, 0u, 0, 0u,
-                                                            block, tmp_shared);
+    const uint32_t block = blockIdx.x;
+    int m = 0;
+    for (; m + 1 < n_matrices && block >= p.blocks_end[m]; ++m) {}
+    const uint32_t local_block = m == 0 ? block : block - p.blocks_end[m - 1];
+    mmvq_row_group<type, ncols_dst, nwarps, rows_per_block>(
+        p.vx[m], (const block_q8_1*)vy, p.dst[m], ncols_x, p.nrows_x[m], stride_row_x, stride_col_y,
+        p.stride_col_dst[m], 0u, 0, 0u, local_block, tmp_shared);
 }
 
 // Routed matmul for several tokens. Grid: (row groups, routes), block: (warp_size, tokens); each warp handles one
@@ -227,8 +226,8 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
                                   float* __restrict__ dst, const uint32_t ncols_x, const uint32_t nrows_x,
                                   const uint32_t stride_row_x, const uint32_t stride_col_y,
                                   const uint32_t stride_col_dst, const uint32_t stride_channel_x,
-                                  const uint32_t stride_channel_dst, const uint32_t ncols_dst,
-                                  const uint32_t ids_stride) {
+                                  const uint32_t stride_channel_dst, const uint32_t stride_channel_y,
+                                  const uint32_t ncols_dst, const uint32_t ids_stride) {
     using T = QuantTraits<type>;
     constexpr int qk = T::qk;
     constexpr int qi = T::qi;
@@ -251,7 +250,7 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
     if (int32_t(channel_x) < 0)
         return;
 
-    const block_q8_1* y = ((const block_q8_1*)vy) + token_idx * stride_col_y;
+    const block_q8_1* y = ((const block_q8_1*)vy) + token_idx * stride_col_y + channel_dst * stride_channel_y;
     const int64_t x_byte_off = x_offsets ? x_offsets[channel_x] : 0;
     const void* vx_cur = static_cast<const char*>(vx) + x_byte_off;
     const int kbx_offset = (x_offsets ? 0 : int(channel_x * stride_channel_x)) + row0_x * stride_row_x;
@@ -288,7 +287,7 @@ void launch_mmvq(const MmvqArgs& a, cudaStream_t stream) {
     const dim3 block_dims(WARP_SIZE, unsigned(nwarps), 1);
     mul_mat_vec_q_kernel<type, ncols_dst, nwarps, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
         a.x, a.x_offsets, a.y, a.ids, a.dst, a.ncols_x, a.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
-        a.stride_channel_x, a.stride_channel_dst);
+        a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y);
 }
 
 // The plans the shape gate times and the dispatch can return, instantiated per token count: 2-8 warps and 1-4 rows
@@ -315,78 +314,93 @@ void launch_mmvq_rows(const MmvqArgs& a, int rows_per_block, cudaStream_t stream
 }
 
 template <QuantType type, int ncols_dst, int nwarps, int rows_per_block>
-void launch_mmvq_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream) {
-    const uint32_t blocks0 = uint32_t((a.nrows_x + rows_per_block - 1) / rows_per_block);
-    const uint32_t blocks1 = uint32_t((b.nrows_x + rows_per_block - 1) / rows_per_block);
-    const dim3 block_nums(blocks0 + blocks1, 1, 1);
+void launch_mmvq_multi(const MmvqMultiArgs& a, cudaStream_t stream) {
+    MmvqMultiParams p{};
+    uint32_t total_blocks = 0;
+    for (int m = 0; m < a.n_matrices; ++m) {
+        p.vx[m] = a.x[m];
+        p.dst[m] = a.dst[m];
+        p.nrows_x[m] = uint32_t(a.nrows_x[m]);
+        p.stride_col_dst[m] = uint32_t(a.stride_col_dst[m]);
+        total_blocks += uint32_t((a.nrows_x[m] + rows_per_block - 1) / rows_per_block);
+        p.blocks_end[m] = total_blocks;
+    }
+    const dim3 block_nums(total_blocks, 1, 1);
     const dim3 block_dims(WARP_SIZE, unsigned(nwarps), 1);
-    mul_mat_vec_q_pair_kernel<type, ncols_dst, nwarps, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
-        a.x, b.x, a.y, a.dst, b.dst, a.ncols_x, a.nrows_x, b.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
-        b.stride_col_dst, blocks0);
+    mul_mat_vec_q_multi_kernel<type, ncols_dst, nwarps, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
+        p, a.y, uint32_t(a.ncols_x), uint32_t(a.stride_row_x), uint32_t(a.stride_col_y), a.n_matrices);
 }
 
 template <QuantType type, int ncols_dst, int nwarps>
-void launch_mmvq_pair_rows(const MmvqArgs& a, const MmvqArgs& b, int rows_per_block, cudaStream_t stream) {
+void launch_mmvq_multi_rows(const MmvqMultiArgs& a, int rows_per_block, cudaStream_t stream) {
     if (rows_per_block == 1) {
-        launch_mmvq_pair<type, ncols_dst, nwarps, 1>(a, b, stream);
+        launch_mmvq_multi<type, ncols_dst, nwarps, 1>(a, stream);
         return;
     }
-    if constexpr (nwarps % 2 == 0) {
+    if constexpr (nwarps >= 2 && nwarps % 2 == 0) {
         if (rows_per_block == 2) {
-            launch_mmvq_pair<type, ncols_dst, nwarps, 2>(a, b, stream);
+            launch_mmvq_multi<type, ncols_dst, nwarps, 2>(a, stream);
             return;
         }
     }
-    if (rows_per_block == 4) {
-        launch_mmvq_pair<type, ncols_dst, nwarps, 4>(a, b, stream);
-        return;
+    if constexpr (nwarps >= 4 && nwarps % 4 == 0) {
+        if (rows_per_block == 4) {
+            launch_mmvq_multi<type, ncols_dst, nwarps, 4>(a, stream);
+            return;
+        }
     }
-    fatal("mul_mat_vec_q_pair: no kernel for {} warps and {} rows per block", nwarps, rows_per_block);
+    fatal("mul_mat_vec_q_multi: no kernel for {} warps and {} rows per block", nwarps, rows_per_block);
 }
 
 template <QuantType type, int ncols_dst>
-void launch_mmvq_pair_plan(const MmvqArgs& a, const MmvqArgs& b, MmvqPlan plan, cudaStream_t stream) {
-    switch (plan.nwarps) {
-    case 2:
-        launch_mmvq_pair_rows<type, ncols_dst, 2>(a, b, plan.rows_per_block, stream);
+void launch_mmvq_multi_plan(const MmvqMultiArgs& a, MmvqPlan plan, cudaStream_t stream) {
+    if constexpr (ncols_dst <= 4) {
+        switch (plan.nwarps) {
+        case 2:
+            launch_mmvq_multi_rows<type, ncols_dst, 2>(a, plan.rows_per_block, stream);
+            return;
+        case 4:
+            launch_mmvq_multi_rows<type, ncols_dst, 4>(a, plan.rows_per_block, stream);
+            return;
+        default:
+            break;
+        }
+    } else if (plan.nwarps == 2 && plan.rows_per_block == 2) {
+        launch_mmvq_multi<type, ncols_dst, 2, 2>(a, stream);
         return;
-    case 4:
-        launch_mmvq_pair_rows<type, ncols_dst, 4>(a, b, plan.rows_per_block, stream);
-        return;
-    default:
-        fatal("mul_mat_vec_q_pair: no kernel for {} warps", plan.nwarps);
     }
+    fatal("mul_mat_vec_q_multi: no kernel for {} warps and {} rows per block", plan.nwarps, plan.rows_per_block);
 }
 
 template <QuantType type>
-void mul_mat_vec_q_pair_type(const MmvqArgs& a, const MmvqArgs& b, MmvqPlan plan, cudaStream_t stream) {
+void mul_mat_vec_q_multi_type(const MmvqMultiArgs& a, MmvqPlan plan, cudaStream_t stream) {
     switch (a.ncols_dst) {
     case 1:
-        launch_mmvq_pair_plan<type, 1>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 1>(a, plan, stream);
         return;
     case 2:
-        launch_mmvq_pair_plan<type, 2>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 2>(a, plan, stream);
         return;
     case 3:
-        launch_mmvq_pair_plan<type, 3>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 3>(a, plan, stream);
         return;
     case 4:
-        launch_mmvq_pair_plan<type, 4>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 4>(a, plan, stream);
         return;
     case 5:
-        launch_mmvq_pair_plan<type, 5>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 5>(a, plan, stream);
         return;
     case 6:
-        launch_mmvq_pair_plan<type, 6>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 6>(a, plan, stream);
         return;
     case 7:
-        launch_mmvq_pair_plan<type, 7>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 7>(a, plan, stream);
         return;
     case 8:
-        launch_mmvq_pair_plan<type, 8>(a, b, plan, stream);
+        launch_mmvq_multi_plan<type, 8>(a, plan, stream);
         return;
     default:
-        fatal("mul_mat_vec_q_pair: {} tokens, at most {} supported", a.ncols_dst, MMVQ_MAX_BATCH_SIZE);
+        fatal("mul_mat_vec_q_multi: {} tokens, at most {} supported", a.ncols_dst, MMVQ_MAX_BATCH_SIZE);
     }
 }
 
@@ -419,7 +433,7 @@ void mul_mat_vec_q_type(const MmvqArgs& a, MmvqPlan plan, cudaStream_t stream) {
         const dim3 block_dims(WARP_SIZE, unsigned(a.ncols_dst));
         mul_mat_vec_q_moe_kernel<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
             a.x, a.x_offsets, a.y, a.ids, a.dst, a.ncols_x, a.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
-            a.stride_channel_x, a.stride_channel_dst, a.ncols_dst, a.ids_stride);
+            a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y, a.ncols_dst, a.ids_stride);
         return;
     }
 
@@ -491,22 +505,44 @@ bool mmvq_pair_fits(const MmvqArgs& a, const MmvqArgs& b) {
            a.ids == nullptr && b.ids == nullptr && a.x_offsets == nullptr && b.x_offsets == nullptr;
 }
 
+void mul_mat_vec_q_multi(const MmvqMultiArgs& args, cudaStream_t stream) {
+    if (args.n_matrices < 1 || args.n_matrices > kMmvqMultiMax)
+        fatal("mul_mat_vec_q_multi: {} matrices (expected 1..{})", args.n_matrices, kMmvqMultiMax);
+    const MmvqPlan plan = mmvq_plan(args.type, args.ncols_dst, args.ncols_x);
+    switch (args.type) {
+#define AM_MMVQ_MULTI_CASE_(name)                                                                                      \
+    case QuantType::name:                                                                                              \
+        mul_mat_vec_q_multi_type<QuantType::name>(args, plan, stream);                                                 \
+        break;
+        AM_GPU_QUANT_TYPES(AM_MMVQ_MULTI_CASE_)
+#undef AM_MMVQ_MULTI_CASE_
+    default:
+        fatal("mul_mat_vec_q_multi: no kernel for this quant type");
+    }
+    gpu::check_last_error("mul_mat_vec_q_multi");
+}
+
 void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t stream) {
     if (!mmvq_pair_fits(a, b))
         fatal("mul_mat_vec_q_pair: the two calls must be dense, share the weight row layout and read the same q8_1 "
               "activations");
-    const MmvqPlan plan = mmvq_plan(a.type, a.ncols_dst, a.ncols_x);
-    switch (a.type) {
-#define AM_MMVQ_PAIR_CASE_(name)                                                                                       \
-    case QuantType::name:                                                                                              \
-        mul_mat_vec_q_pair_type<QuantType::name>(a, b, plan, stream);                                                  \
-        break;
-        AM_GPU_QUANT_TYPES(AM_MMVQ_PAIR_CASE_)
-#undef AM_MMVQ_PAIR_CASE_
-    default:
-        fatal("mul_mat_vec_q_pair: no kernel for this quant type");
-    }
-    gpu::check_last_error("mul_mat_vec_q_pair");
+    MmvqMultiArgs m{};
+    m.type = a.type;
+    m.y = a.y;
+    m.ncols_x = a.ncols_x;
+    m.ncols_dst = a.ncols_dst;
+    m.stride_row_x = a.stride_row_x;
+    m.stride_col_y = a.stride_col_y;
+    m.n_matrices = 2;
+    m.x[0] = a.x;
+    m.x[1] = b.x;
+    m.dst[0] = a.dst;
+    m.dst[1] = b.dst;
+    m.nrows_x[0] = a.nrows_x;
+    m.nrows_x[1] = b.nrows_x;
+    m.stride_col_dst[0] = a.stride_col_dst;
+    m.stride_col_dst[1] = b.stride_col_dst;
+    mul_mat_vec_q_multi(m, stream);
 }
 
 } // namespace am::kernels

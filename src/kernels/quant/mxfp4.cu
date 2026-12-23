@@ -27,8 +27,19 @@ constexpr int kTcPairs = 128;
 constexpr int kTcPitch = 40; // halves per shared row: 32 + 8 padding keeps ldmatrix rows on distinct banks
 constexpr int kTcWarps = 8;
 constexpr int kTcStages = 2;
-constexpr int kSmallTile = 32; // output rows per small-batch block
-constexpr int kSmallAhead = 8; // 32-value blocks prefetched per group
+constexpr int kSmallTile = 16;         // output rows per small-batch block (64 threads)
+constexpr int kSmallAhead = 4;         // 32-value blocks processed per aligned group
+constexpr int kSmallGroupMaxRows = 4;  // max routes sharing one matrix load in small-W dedup
+constexpr int kSmallDedupMinRows = 12; // skip grouping overhead on W=1 decode (top_k <= 12)
+static_assert(kMxfp4RoutedSmallMaxRows == 128, "small grouping kernel assumes 128 max rows");
+
+// Compact 16-byte record emitted by k_mxfp4_routed_small_group.
+struct alignas(16) Mxfp4SmallGroup {
+    int32_t matrix_id;
+    int32_t count;
+    uint16_t rows[kSmallGroupMaxRows];
+};
+static_assert(sizeof(Mxfp4SmallGroup) == 16);
 
 __host__ __device__ constexpr int64_t ceil_div(int64_t a, int64_t b) {
     return (a + b - 1) / b;
@@ -79,71 +90,116 @@ __device__ __forceinline__ void codes_half(unsigned codes, int shift, unsigned& 
 // ---------------------------------------------------------------------------------------------------------------------
 // Small-batch fp32 kernels
 
-// Dot products of one weight row against NT activation rows, with 4 threads per row. Thread `quarter` owns columns
-// 4q..4q+3 and 16+4q..16+4q+3 of every 32-value block; the four partial sums are reduced across the 4 threads.
-template <int NT, bool Full>
-__device__ __forceinline__ void mxfp4_small_group(const uint8_t* __restrict__ wbase, int first, int cnt,
-                                                  const float* const (&xr)[NT], int quarter, float (&acc)[NT]) {
-    const uintptr_t waddr = reinterpret_cast<uintptr_t>(wbase);
-    const uintptr_t aligned = waddr & ~uintptr_t(3);
-    const unsigned lead = unsigned(waddr) & 3u;
-    const uintptr_t base_q = aligned + uintptr_t(quarter * 4);
-    const float* xp[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t)
-        xp[t] = xr[t] + int64_t(first) * kQk + 4 * quarter;
-    unsigned low[kSmallAhead], high[kSmallAhead], scale[kSmallAhead];
+// Four 17-byte blocks (68 bytes = 17 uint32 words) from a 4-byte aligned start: the 4 threads of a row load a
+// contiguous 16-byte stripe plus one tail word with zero byte loads and zero redundant sector reads, then shuffle
+// adjacent words and block scales across the 4-thread group. All 32 lanes in the warp must enter unconditionally.
+template <int NT>
+__device__ __forceinline__ void mxfp4_small_group4_aligned(const uint8_t* __restrict__ wbase, int first,
+                                                           const float* const (&xr)[NT], int quarter, int row_lane0,
+                                                           float (&acc)[NT]) {
+    const unsigned* wp = reinterpret_cast<const unsigned*>(wbase);
+    const unsigned a0 = __ldg(wp + quarter);
+    const unsigned a1 = __ldg(wp + 4 + quarter);
+    const unsigned a2 = __ldg(wp + 8 + quarter);
+    const unsigned a3 = __ldg(wp + 12 + quarter);
+    const unsigned a4 = quarter == 3 ? __ldg(wp + 16) : 0u;
+
+    const int next_lane = row_lane0 + ((quarter + 1) & 3);
+    const unsigned b0_hi = __shfl_sync(0xffffffff, quarter == 0 ? a1 : a0, next_lane);
+    const unsigned b1_hi = __shfl_sync(0xffffffff, quarter == 0 ? a2 : a1, next_lane);
+    const unsigned b2_hi = __shfl_sync(0xffffffff, quarter == 0 ? a3 : a2, next_lane);
+    const unsigned b3_shfl = __shfl_sync(0xffffffff, a3, next_lane);
+    const unsigned b3_lo = quarter == 3 ? a4 : b3_shfl;
+
+    const unsigned codes[kSmallAhead] = {
+        __funnelshift_rc(a0, b0_hi, 8),
+        __funnelshift_rc(a1, b1_hi, 16),
+        __funnelshift_rc(a2, b2_hi, 24),
+        b3_lo,
+    };
+    const unsigned scales[kSmallAhead] = {
+        __shfl_sync(0xffffffff, a0, row_lane0) & 0xffu,
+        (__shfl_sync(0xffffffff, a1, row_lane0) >> 8) & 0xffu,
+        (__shfl_sync(0xffffffff, a2, row_lane0) >> 16) & 0xffu,
+        (__shfl_sync(0xffffffff, a3, row_lane0) >> 24) & 0xffu,
+    };
 #pragma unroll
     for (int i = 0; i < kSmallAhead; ++i) {
-        if (Full || i < cnt) {
-            const unsigned off = lead + unsigned(i * kBlockBytes + 1);
-            low[i] = __ldg(reinterpret_cast<const unsigned*>(base_q + (off & ~3u)));
-            high[i] = __ldg(reinterpret_cast<const unsigned*>(base_q + ((off + 3u) & ~3u)));
-            scale[i] = wbase[i * kBlockBytes];
-        }
-    }
+        const int64_t xoff = int64_t(first + i) * kQk + 4 * quarter;
+        float block_sum[NT] = {};
 #pragma unroll
-    for (int i = 0; i < kSmallAhead; ++i) {
-        if (Full || i < cnt) {
-            const unsigned off = lead + unsigned(i * kBlockBytes + 1);
-            const unsigned codes = __funnelshift_rc(low[i], high[i], 8 * (off & 3u));
-            float block_sum[NT] = {};
+        for (int half = 0; half < 2; ++half) {
+            unsigned a, b;
+            codes_bf16(codes[i], 4 * half, a, b);
+            const float2 p = pair_of(a), q = pair_of(b);
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                unsigned a, b;
-                codes_bf16(codes, 4 * half, a, b);
-                const float2 p = pair_of(a), q = pair_of(b);
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    const float4 v = *reinterpret_cast<const float4*>(xp[t] + i * kQk + 16 * half);
-                    block_sum[t] = __fmaf_rn(p.x, v.x, block_sum[t]);
-                    block_sum[t] = __fmaf_rn(p.y, v.y, block_sum[t]);
-                    block_sum[t] = __fmaf_rn(q.x, v.z, block_sum[t]);
-                    block_sum[t] = __fmaf_rn(q.y, v.w, block_sum[t]);
-                }
+            for (int t = 0; t < NT; ++t) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(xr[t] + xoff + 16 * half));
+                block_sum[t] = __fmaf_rn(p.x, v.x, block_sum[t]);
+                block_sum[t] = __fmaf_rn(p.y, v.y, block_sum[t]);
+                block_sum[t] = __fmaf_rn(q.x, v.z, block_sum[t]);
+                block_sum[t] = __fmaf_rn(q.y, v.w, block_sum[t]);
             }
-            const float s = mxfp4_block_scale(scale[i]);
-#pragma unroll
-            for (int t = 0; t < NT; ++t)
-                acc[t] = __fmaf_rn(s, block_sum[t], acc[t]);
         }
+        const float s = mxfp4_block_scale(scales[i]);
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            acc[t] = __fmaf_rn(s, block_sum[t], acc[t]);
     }
 }
 
+// Fallback for unaligned row starts or tail blocks (< 4 remaining). Broadcasts each block scale from quarter == 0.
+template <int NT>
+__device__ __forceinline__ void mxfp4_small_block_any(const uint8_t* __restrict__ blk, int block_idx,
+                                                      const float* const (&xr)[NT], int quarter, int row_lane0,
+                                                      float (&acc)[NT]) {
+    const uintptr_t waddr = reinterpret_cast<uintptr_t>(blk);
+    const uintptr_t aligned = waddr & ~uintptr_t(3);
+    const unsigned off = (unsigned(waddr) & 3u) + 1u;
+    const unsigned low = __ldg(reinterpret_cast<const unsigned*>(aligned + quarter * 4 + (off & ~3u)));
+    const unsigned high = __ldg(reinterpret_cast<const unsigned*>(aligned + quarter * 4 + ((off + 3u) & ~3u)));
+    unsigned sc = quarter == 0 ? __ldg(blk) : 0u;
+    sc = __shfl_sync(0xffffffff, sc, row_lane0);
+    const unsigned codes = __funnelshift_rc(low, high, 8 * (off & 3u));
+    const int64_t xoff = int64_t(block_idx) * kQk + 4 * quarter;
+    float block_sum[NT] = {};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        unsigned a, b;
+        codes_bf16(codes, 4 * half, a, b);
+        const float2 p = pair_of(a), q = pair_of(b);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4 v = *reinterpret_cast<const float4*>(xr[t] + xoff + 16 * half);
+            block_sum[t] = __fmaf_rn(p.x, v.x, block_sum[t]);
+            block_sum[t] = __fmaf_rn(p.y, v.y, block_sum[t]);
+            block_sum[t] = __fmaf_rn(q.x, v.z, block_sum[t]);
+            block_sum[t] = __fmaf_rn(q.y, v.w, block_sum[t]);
+        }
+    }
+    const float s = mxfp4_block_scale(sc);
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        acc[t] = __fmaf_rn(s, block_sum[t], acc[t]);
+}
+
+// `aligned4` must be warp-uniform: true iff the matrix base pointer and row_bytes are both 4-byte aligned.
 template <int NT>
 __device__ __forceinline__ void mxfp4_small_partial(const uint8_t* __restrict__ wrow, int b_begin, int b_end,
-                                                    const float* const (&xr)[NT], int quarter, float (&acc)[NT]) {
+                                                    const float* const (&xr)[NT], int quarter, int row_lane0,
+                                                    bool aligned4, float (&acc)[NT]) {
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         acc[t] = 0.0f;
-    for (int first = b_begin; first < b_end; first += kSmallAhead) {
-        const int cnt = min(kSmallAhead, b_end - first);
-        const uint8_t* wbase = wrow + uint64_t(first) * kBlockBytes;
-        if (cnt == kSmallAhead)
-            mxfp4_small_group<NT, true>(wbase, first, cnt, xr, quarter, acc);
-        else
-            mxfp4_small_group<NT, false>(wbase, first, cnt, xr, quarter, acc);
+    int first = b_begin;
+    if (aligned4) {
+        for (; (first & 3) != 0 && first < b_end; ++first)
+            mxfp4_small_block_any<NT>(wrow + uint64_t(first) * kBlockBytes, first, xr, quarter, row_lane0, acc);
+        for (; first + kSmallAhead <= b_end; first += kSmallAhead)
+            mxfp4_small_group4_aligned<NT>(wrow + uint64_t(first) * kBlockBytes, first, xr, quarter, row_lane0, acc);
     }
+    for (; first < b_end; ++first)
+        mxfp4_small_block_any<NT>(wrow + uint64_t(first) * kBlockBytes, first, xr, quarter, row_lane0, acc);
 }
 
 template <int NT>
@@ -158,7 +214,7 @@ __device__ __forceinline__ void mxfp4_small_reduce(const float (&acc)[NT], float
 }
 
 template <int NT>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(kSmallTile * 4)
     k_mxfp4_dense_small(const uint8_t* __restrict__ weights, uint64_t row_bytes, int64_t n_in, int64_t n_out,
                         const float* __restrict__ x, float* __restrict__ y) {
     const int tid = int(threadIdx.x);
@@ -166,13 +222,15 @@ __global__ void __launch_bounds__(128)
     const bool row_valid = row_idx < n_out;
     const int row = row_valid ? row_idx : int(n_out) - 1;
     const int quarter = tid & 3;
+    const int row_lane0 = tid & 28;
     const uint8_t* wrow = weights + uint64_t(row) * row_bytes;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(weights) | row_bytes) & 3u) == 0;
     const float* xr[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         xr[t] = x + int64_t(t) * n_in;
     float acc[NT], out[NT];
-    mxfp4_small_partial<NT>(wrow, 0, int(n_in / kQk), xr, quarter, acc);
+    mxfp4_small_partial<NT>(wrow, 0, int(n_in / kQk), xr, quarter, row_lane0, aligned4, acc);
     mxfp4_small_reduce<NT>(acc, out);
     if (row_valid && quarter == 0) {
 #pragma unroll
@@ -182,53 +240,186 @@ __global__ void __launch_bounds__(128)
 }
 
 template <int kSplit>
-__global__ void __launch_bounds__(128 * kSplit)
+__global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
     k_mxfp4_routed_small(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets, uint64_t row_bytes,
                          uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const float* __restrict__ x,
                          const int32_t* __restrict__ ids, int64_t n_rows, int n_routes, float* __restrict__ y) {
-    static_assert(kSplit == 1 || kSplit == 2 || kSplit == 4, "bad K split");
+    static_assert(kSplit == 1 || kSplit == 2, "bad K split");
     const int64_t r = int64_t(blockIdx.y);
     if (r >= n_rows)
         return;
     const int32_t m = ids[r];
     if (m < 0)
         return;
+    constexpr int kGroupThreads = kSmallTile * 4;
     const int tid = int(threadIdx.x);
-    const int local_tid = tid & 127;
+    const int local_tid = tid & (kGroupThreads - 1);
     const int row_local = local_tid >> 2;
     const int row_idx = int(blockIdx.x) * kSmallTile + row_local;
     const bool row_valid = row_idx < n_out;
     const int row = row_valid ? row_idx : int(n_out) - 1;
     const int quarter = local_tid & 3;
+    const int row_lane0 = local_tid & 28;
     const uint8_t* mat = data + (offsets != nullptr ? offsets[m] : int64_t(m) * int64_t(matrix_bytes));
     const uint8_t* wrow = mat + uint64_t(row) * row_bytes;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(mat) | row_bytes) & 3u) == 0;
     const float* xr[1] = {x + int64_t(r / n_routes) * n_in};
     const int nb = int(n_in / kQk);
     if constexpr (kSplit == 1) {
         float acc[1], out[1];
-        mxfp4_small_partial<1>(wrow, 0, nb, xr, quarter, acc);
+        mxfp4_small_partial<1>(wrow, 0, nb, xr, quarter, row_lane0, aligned4, acc);
         mxfp4_small_reduce<1>(acc, out);
         if (row_valid && quarter == 0)
             y[r * n_out + row_idx] = out[0];
     } else {
         __shared__ float partial[kSplit][kSmallTile][4];
-        const int group = tid >> 7;
+        const int group = tid / kGroupThreads;
+        const int mid = nb >= 8 ? ((nb / 2) & ~3) : (nb / 2);
+        const int b_begin = group == 0 ? 0 : mid;
+        const int b_end = group == 0 ? mid : nb;
         float acc[1];
-        const int b_begin = int(int64_t(group) * nb / kSplit);
-        const int b_end = int(int64_t(group + 1) * nb / kSplit);
-        mxfp4_small_partial<1>(wrow, b_begin, b_end, xr, quarter, acc);
+        mxfp4_small_partial<1>(wrow, b_begin, b_end, xr, quarter, row_lane0, aligned4, acc);
         partial[group][row_local][quarter] = acc[0];
         __syncthreads();
         if (group != 0)
             return;
-        float sum = 0.0f;
-#pragma unroll
-        for (int g = 0; g < kSplit; ++g)
-            sum += partial[g][row_local][quarter];
+        float sum = partial[0][row_local][quarter] + partial[1][row_local][quarter];
         sum += __shfl_xor_sync(0xffffffff, sum, 1);
         sum += __shfl_xor_sync(0xffffffff, sum, 2);
         if (row_valid && quarter == 0)
             y[r * n_out + row_idx] = sum;
+    }
+}
+
+// Groups valid routes in ids[0..n_rows) by matrix id into chunks of up to kSmallGroupMaxRows routes.
+// Single CTA, zero atomics, deterministic order. For n_rows <= 32, uses one warp with no __syncthreads().
+template <int kThreads>
+__global__ void __launch_bounds__(kThreads)
+    k_mxfp4_routed_small_group(const int32_t* __restrict__ ids, int n_rows, Mxfp4SmallGroup* __restrict__ groups,
+                               int32_t* __restrict__ n_groups) {
+    static_assert(kThreads == 32 || kThreads == 128);
+    __shared__ int32_t s_ids[kThreads];
+    __shared__ int32_t s_warp_off[kThreads / 32];
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int32_t m = tid < n_rows ? ids[tid] : -1;
+    s_ids[tid] = m;
+    if constexpr (kThreads == 32)
+        __syncwarp();
+    else
+        __syncthreads();
+
+    int rank = 0;
+    if (m >= 0) {
+        for (int j = 0; j < tid; ++j)
+            rank += (s_ids[j] == m);
+    }
+    const bool is_head = m >= 0 && (rank & (kSmallGroupMaxRows - 1)) == 0;
+    const unsigned mask = __ballot_sync(0xffffffff, is_head);
+    int g_idx = 0;
+    if constexpr (kThreads == 32) {
+        if (tid == 0)
+            *n_groups = __popc(mask);
+        g_idx = __popc(mask & ((1u << lane) - 1u));
+    } else {
+        if (lane == 0)
+            s_warp_off[warp] = __popc(mask);
+        __syncthreads();
+        int total = 0;
+        int warp_base = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp)
+                warp_base += s_warp_off[w];
+            total += s_warp_off[w];
+        }
+        if (tid == 0)
+            *n_groups = total;
+        g_idx = warp_base + __popc(mask & ((1u << lane) - 1u));
+    }
+
+    if (is_head) {
+        Mxfp4SmallGroup g;
+        g.matrix_id = m;
+        g.rows[0] = uint16_t(tid);
+        int cnt = 1;
+        for (int j = tid + 1; j < n_rows && cnt < kSmallGroupMaxRows; ++j) {
+            if (s_ids[j] == m)
+                g.rows[cnt++] = uint16_t(j);
+        }
+        g.count = cnt;
+        for (int k = cnt; k < kSmallGroupMaxRows; ++k)
+            g.rows[k] = 0;
+        groups[g_idx] = g;
+    }
+}
+
+template <int NT, bool AlignedFull>
+__device__ __forceinline__ void mxfp4_grouped_eval(const uint8_t* __restrict__ wrow, int nb,
+                                                   const float* __restrict__ x, const Mxfp4SmallGroup& g, int n_routes,
+                                                   int64_t n_in, int64_t n_out, int row_idx, bool row_valid,
+                                                   int quarter, int row_lane0, bool aligned4, float* __restrict__ y) {
+    const float* xr[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        xr[t] = x + int64_t(n_routes == 1 ? int(g.rows[t]) : int(g.rows[t] / n_routes)) * n_in;
+    float acc[NT], out[NT];
+    if constexpr (AlignedFull) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            acc[t] = 0.0f;
+        for (int first = 0; first < nb; first += kSmallAhead)
+            mxfp4_small_group4_aligned<NT>(wrow + uint64_t(first) * kBlockBytes, first, xr, quarter, row_lane0, acc);
+    } else {
+        mxfp4_small_partial<NT>(wrow, 0, nb, xr, quarter, row_lane0, aligned4, acc);
+    }
+    mxfp4_small_reduce<NT>(acc, out);
+    if (row_valid && quarter == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            y[int64_t(g.rows[t]) * n_out + row_idx] = out[t];
+    }
+}
+
+template <bool AlignedFull>
+__global__ void __launch_bounds__(kSmallTile * 4)
+    k_mxfp4_routed_grouped_small(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets,
+                                 uint64_t row_bytes, uint64_t matrix_bytes, int64_t n_in, int64_t n_out,
+                                 const float* __restrict__ x, const Mxfp4SmallGroup* __restrict__ groups,
+                                 const int32_t* __restrict__ n_groups, int n_routes, float* __restrict__ y) {
+    if (int(blockIdx.y) >= *n_groups)
+        return;
+    const Mxfp4SmallGroup g = groups[blockIdx.y];
+    const int tid = int(threadIdx.x);
+    const int row_idx = int(blockIdx.x) * kSmallTile + (tid >> 2);
+    const bool row_valid = row_idx < n_out;
+    const int row = row_valid ? row_idx : int(n_out) - 1;
+    const int quarter = tid & 3;
+    const int row_lane0 = tid & 28;
+    const uint8_t* mat =
+        data + (offsets != nullptr ? offsets[g.matrix_id] : int64_t(g.matrix_id) * int64_t(matrix_bytes));
+    const uint8_t* wrow = mat + uint64_t(row) * row_bytes;
+    const bool aligned4 = AlignedFull || (((reinterpret_cast<uintptr_t>(mat) | row_bytes) & 3u) == 0);
+    const int nb = int(n_in / kQk);
+    switch (g.count) {
+    case 1:
+        mxfp4_grouped_eval<1, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
+                                           row_lane0, aligned4, y);
+        break;
+    case 2:
+        mxfp4_grouped_eval<2, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
+                                           row_lane0, aligned4, y);
+        break;
+    case 3:
+        mxfp4_grouped_eval<3, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
+                                           row_lane0, aligned4, y);
+        break;
+    default:
+        mxfp4_grouped_eval<4, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
+                                           row_lane0, aligned4, y);
+        break;
     }
 }
 
@@ -554,10 +745,29 @@ __global__ void k_mxfp4_scatter(int32_t* __restrict__ cursor, const int32_t* __r
 
 } // namespace
 
+struct SmallRoutedWorkspace {
+    size_t groups = 0;
+    size_t n_groups = 0;
+    size_t total = 0;
+};
+
+SmallRoutedWorkspace small_routed_layout(int64_t n_rows) {
+    SmallRoutedWorkspace w;
+    size_t off = 0;
+    w.groups = off;
+    off += align256(size_t(n_rows) * sizeof(Mxfp4SmallGroup));
+    w.n_groups = off;
+    off += align256(sizeof(int32_t));
+    w.total = off;
+    return w;
+}
+
 size_t mxfp4_matmul_ids_workspace_bytes(int64_t n_matrices, int64_t n_rows) {
-    if (n_matrices <= 0 || n_rows <= kMxfp4RoutedSmallMaxRows)
+    if (n_matrices <= 0 || n_rows <= kSmallDedupMinRows)
         return 0;
-    return routed_layout(n_matrices, n_rows).total;
+    if (n_rows <= kMxfp4RoutedSmallMaxRows)
+        return small_routed_layout(n_rows).total;
+    return std::max(small_routed_layout(kMxfp4RoutedSmallMaxRows).total, routed_layout(n_matrices, n_rows).total);
 }
 
 void mxfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_tokens, cudaStream_t stream) {
@@ -567,30 +777,31 @@ void mxfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
     const auto* weights = static_cast<const uint8_t*>(w.data);
     if (n_tokens <= 8) {
         const dim3 grid(unsigned(ceil_div(w.n_out, kSmallTile)));
+        constexpr int kThreads = kSmallTile * 4;
         switch (n_tokens) {
         case 1:
-            k_mxfp4_dense_small<1><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<1><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 2:
-            k_mxfp4_dense_small<2><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<2><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 3:
-            k_mxfp4_dense_small<3><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<3><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 4:
-            k_mxfp4_dense_small<4><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<4><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 5:
-            k_mxfp4_dense_small<5><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<5><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 6:
-            k_mxfp4_dense_small<6><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<6><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         case 7:
-            k_mxfp4_dense_small<7><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<7><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         default:
-            k_mxfp4_dense_small<8><<<grid, 128, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            k_mxfp4_dense_small<8><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
             break;
         }
     } else {
@@ -613,16 +824,47 @@ void mxfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
     const uint64_t row_bytes = bank.row_bytes;
     const uint64_t matrix_bytes = bank.matrix_bytes;
 
-    if (n_rows <= kMxfp4RoutedSmallMaxRows) {
+    if (n_rows <= kSmallDedupMinRows) {
+        constexpr int kThreads = kSmallTile * 4;
         const dim3 grid(unsigned(ceil_div(bank.n_out, kSmallTile)), unsigned(n_rows));
         const int64_t blocks = ceil_div(bank.n_out, kSmallTile) * n_rows;
-        const int64_t split_threshold = int64_t(gpu::current_device_info().sm_count) * 6;
-        if (blocks < split_threshold)
-            k_mxfp4_routed_small<4><<<grid, 512, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes, bank.n_in,
-                                                              bank.n_out, x, ids, n_rows, n_routes, y);
+        const int64_t nb = bank.n_in / kQk;
+        const int64_t split_threshold = int64_t(gpu::current_device_info().sm_count) * 4;
+        if (blocks < split_threshold && nb >= 16)
+            k_mxfp4_routed_small<2><<<grid, kThreads * 2, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes,
+                                                                       bank.n_in, bank.n_out, x, ids, n_rows, n_routes,
+                                                                       y);
         else
-            k_mxfp4_routed_small<1><<<grid, 128, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes, bank.n_in,
-                                                              bank.n_out, x, ids, n_rows, n_routes, y);
+            k_mxfp4_routed_small<1><<<grid, kThreads, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes,
+                                                                   bank.n_in, bank.n_out, x, ids, n_rows, n_routes, y);
+        gpu::check_last_error("mxfp4_matmul_ids");
+        return;
+    }
+
+    if (n_rows <= kMxfp4RoutedSmallMaxRows) {
+        const SmallRoutedWorkspace wl = small_routed_layout(n_rows);
+        if (ws.data == nullptr || ws.bytes < wl.total)
+            fatal("matmul_ids: MXFP4 small grouped workspace of {} bytes, got {}", wl.total, ws.bytes);
+        if (uintptr_t(ws.data) % 256 != 0)
+            fatal("matmul_ids: MXFP4 workspace must be 256-byte aligned");
+        auto* base = static_cast<std::byte*>(ws.data);
+        auto* groups = reinterpret_cast<Mxfp4SmallGroup*>(base + wl.groups);
+        auto* n_groups = reinterpret_cast<int32_t*>(base + wl.n_groups);
+        if (n_rows <= 32)
+            k_mxfp4_routed_small_group<32><<<1, 32, 0, stream>>>(ids, int(n_rows), groups, n_groups);
+        else
+            k_mxfp4_routed_small_group<128><<<1, 128, 0, stream>>>(ids, int(n_rows), groups, n_groups);
+        const dim3 grid(unsigned(ceil_div(bank.n_out, kSmallTile)), unsigned(n_rows));
+        const int64_t nb = bank.n_in / kQk;
+        const bool aligned_full = bank.offsets == nullptr &&
+                                  ((reinterpret_cast<uintptr_t>(data) | row_bytes | matrix_bytes) & 3u) == 0 &&
+                                  (nb & 3) == 0;
+        if (aligned_full)
+            k_mxfp4_routed_grouped_small<true><<<grid, kSmallTile * 4, 0, stream>>>(
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, n_routes, y);
+        else
+            k_mxfp4_routed_grouped_small<false><<<grid, kSmallTile * 4, 0, stream>>>(
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, n_routes, y);
         gpu::check_last_error("mxfp4_matmul_ids");
         return;
     }
