@@ -1,5 +1,7 @@
 {
   "family": "nemochonk",
+  "gate": 1.02,
+  "absolute_floor": 0.01,
   "note": "Tier 3 fast stratified corpus (~15k tokens, K=512); reference is the native NemoChonk Nano GGUF unfused. llama is native-fused; automoe is build/release/bin/automoe_kld --chunk 512.",
   "parts": {
     "fast": {

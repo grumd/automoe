@@ -154,6 +154,7 @@ Status Qwen4::resize_prefill(int max_tokens, bool split) {
 
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = split ? half : max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, cur.max_tokens);
     const bool reuse_pf_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
     const size_t hc_dim = size_t(m.config.hc_count) * size_t(m.config.n_embd);

@@ -36,7 +36,12 @@ inline fs::path data_root() {
 }
 
 // Prints the CTest skip marker and returns. Call from a TEST_CASE, then return.
+// When AUTOMOE_TEST_REQUIRE_ALL is set (and not "0"), skips become test failures.
 inline void skip(std::string_view why) {
+    if (const char* req = std::getenv("AUTOMOE_TEST_REQUIRE_ALL"); req != nullptr && *req != '\0' && std::string_view(req) != "0") {
+        FAIL("required test skipped (AUTOMOE_TEST_REQUIRE_ALL): ", why);
+        return;
+    }
     MESSAGE("[SKIP] ", why);
 }
 

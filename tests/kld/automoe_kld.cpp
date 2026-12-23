@@ -1,35 +1,26 @@
 // End-to-end KLD evaluation binary for automoe against the BF16 top-2048 reference.
-// Reuses the exact binary reference format and KLD scoring math from tools/kld/kld.cpp.
+// Uses Engine::prefill_logits (TP=1 and TP=2) and GPU-accelerated fp64 KLD scoring.
 //
 // Usage:
-//   automoe_kld --model <gguf> [--ple <engram.gguf>] --mmproj <mmproj.gguf> --ref <prefix> --out <file.json>
-//               [--chunk N] [--device D]
-//               [--cache-mib N] [--kv-cache-type f16|q8_0]
-//   automoe_kld --model <gguf> [--ple <engram.gguf>] --data-dir <kld_dir> --out-dir <dir> [--parts p1,p2,...] [--chunk
-//   N] [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
+//   automoe_kld --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out <file.json>
+//               [--chunk N] [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
+//   automoe_kld --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --data-dir <kld_dir> --out-dir <dir>
+//               [--parts p1,p2,...] [--chunk N] [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] [--chunk N]
-//               [--device D] [--cache-mib N] [--kv-cache-type f16|q8_0]
-// --cache-mib sets the VRAM expert cache; the default is all VRAM left after the model, KV/state and step workspace
-// (with fixed headroom; pass `--cache-mib` to cap it explicitly).
+//               [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
+// --cache-mib caps the VRAM expert cache; 0 (default) uses all VRAM left in the elastic pool.
 // --corpus records an automoe-kld 1 reference: one `.ids` sequence per line, `label first gen id ...`.
 
-#include "../support/page_tables.h"
-#include "../support/ram_budget.h"
-#include "../support/text_view.h"
 #include "base/cpu.h"
-#include "base/log.h"
+#include "engine/engine.h"
 #include "gguf/gguf.h"
-#include "gpu/device.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
-#include "kernels/kernels.h"
-#include "model/gemma4/gemma4.h"
-#include "model/nemochonk/nemochonk.h"
-#include "model/qwen4/qwen4.h"
+#include "kld_score.h"
+#include "model/gemma4/gemma4_loader.h"
+#include "model/nemochonk/nemochonk_loader.h"
+#include "model/qwen4/qwen4_loader.h"
 #include "model/vision_image.h"
-#include "runtime/kv_pool.h"
-#include "runtime/moe.h"
-#include "runtime/state_slots.h"
 
 #include <algorithm>
 #include <array>
@@ -315,74 +306,20 @@ void parallel_for_tid(int n_threads, int64_t n, const std::function<void(int, in
         w.join();
 }
 
+const am::ModelLoader* pick_loader(std::string_view arch) {
+    if (arch == "qwen4exp")
+        return &am::qwen4_loader();
+    if (arch == "gemma4")
+        return &am::gemma4_loader();
+    if (arch == "nemochonk")
+        return &am::nemochonk_loader();
+    return nullptr;
+}
+
 struct PartJob {
     std::string ref_prefix;
     std::string out_path;
     Reference ref;
-};
-
-// Per-sequence logical page tables over a fixed KvPool per table. The full table grows to the context; windowed
-// tables recycle pages behind their window after each committed chunk (the engine's B1 rule), so a long Gemma KLD
-// sequence fits without mapping every cell of every table.
-struct KldPages {
-    const am::KvLayout* layout = nullptr;
-    int page_tokens = 0;
-    int chunk_tokens = 1;
-    std::vector<am::KvPool>* pools = nullptr;
-    std::vector<std::vector<int32_t>> logical;
-    std::vector<int> freed;
-
-    static int pages_for(int64_t cells, int p) { return int((std::max<int64_t>(cells, 0) + p - 1) / p); }
-
-    void init(const am::KvLayout& l, int p, int chunk, std::vector<am::KvPool>& kv) {
-        layout = &l;
-        page_tokens = p;
-        chunk_tokens = chunk;
-        pools = &kv;
-        logical.assign(l.size(), {});
-        freed.assign(l.size(), 0);
-    }
-    void release_all() {
-        for (size_t t = 0; t < logical.size(); ++t)
-            for (int32_t id : logical[t])
-                if (id >= 0)
-                    pools->at(t).release(id);
-        logical.assign(logical.size(), {});
-        freed.assign(freed.size(), 0);
-    }
-    bool grow(int64_t cells) {
-        for (size_t t = 0; t < logical.size(); ++t) {
-            const int need = pages_for(cells, page_tokens);
-            while (int(logical[t].size()) < need) {
-                const int id = pools->at(t).allocate();
-                if (id < 0)
-                    return false;
-                logical[t].push_back(id);
-            }
-        }
-        return true;
-    }
-    void reclaim(int64_t cells) {
-        for (size_t t = 0; t < logical.size(); ++t) {
-            if ((*layout)[t].window <= 0)
-                continue;
-            const int first = int(std::max<int64_t>(0, cells - (*layout)[t].window + 1) / page_tokens);
-            const size_t stop = std::min(size_t(first), logical[t].size());
-            for (size_t i = size_t(freed[t]); i < stop; ++i) {
-                if (logical[t][i] >= 0) {
-                    pools->at(t).release(logical[t][i]);
-                    logical[t][i] = -1;
-                }
-            }
-            freed[t] = std::max(freed[t], int(stop));
-        }
-    }
-    std::vector<std::span<const int32_t>> tables() const {
-        std::vector<std::span<const int32_t>> out(logical.size());
-        for (size_t t = 0; t < logical.size(); ++t)
-            out[t] = logical[t];
-        return out;
-    }
 };
 
 } // namespace
@@ -402,6 +339,7 @@ int main(int argc, char** argv) {
     int chunk_size = 4096;
     int record_k = 2048;
     int device = 0;
+    std::vector<int> gpus;
     size_t cache_mib = 0;
     am::KvType kv_type = am::KvType::F16;
 
@@ -438,6 +376,16 @@ int main(int argc, char** argv) {
             chunk_size = std::stoi(need("--chunk"));
         } else if (a == "--device") {
             device = std::stoi(need("--device"));
+            gpus.clear();
+        } else if (a == "--gpus") {
+            gpus.clear();
+            for (const std::string& g : split_csv(need("--gpus")))
+                gpus.push_back(std::stoi(g));
+            if (gpus.empty() || gpus.size() > 2) {
+                std::fprintf(stderr, "error: --gpus expects 1 or 2 comma-separated device indices\n");
+                return 1;
+            }
+            device = gpus[0];
         } else if (a == "--cache-mib") {
             cache_mib = std::stoull(need("--cache-mib"));
         } else if (a == "--kv-cache-type") {
@@ -456,6 +404,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (gpus.empty())
+        gpus.push_back(device);
+
     if (model_path.empty() || chunk_size <= 0) {
         std::fprintf(stderr,
                      "usage: %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out "
@@ -464,7 +415,7 @@ int main(int argc, char** argv) {
                      "--out-dir <dir> [--parts p1,p2,...] [--chunk N] [--cache-mib N]\n"
                      "       %s --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] "
                      "[--chunk N] [--cache-mib N]\n"
-                     "       all score/record modes accept [--kv-cache-type f16|q8_0] [--device D]\n",
+                     "       all score/record modes accept [--kv-cache-type f16|q8_0] [--device D | --gpus 0,1]\n",
                      argv[0], argv[0], argv[0]);
         return 1;
     }
@@ -510,50 +461,42 @@ int main(int argc, char** argv) {
     if (!mmproj_path.empty())
         model_paths.push_back(mmproj_path);
 
-    am::gpu::set_device(device);
-    if (auto st = am::kernels::init(); !st) {
-        std::fprintf(stderr, "error: kernels::init: %s\n", st.error().message.c_str());
-        return 1;
-    }
-
     auto model_r = am::GgufModel::open(model_paths);
     if (!model_r) {
         std::fprintf(stderr, "error: GgufModel::open: %s\n", model_r.error().message.c_str());
         return 1;
     }
     const am::GgufModel& gguf = model_r.value();
-
-    constexpr int kPageTokens = 64;
-    const std::string arch(gguf.arch());
-    std::unique_ptr<am::Model> model;
-    if (arch == "qwen4exp") {
-        auto q_r = am::Qwen4::load(gguf, device, 0, 1, false, kPageTokens, kv_type);
-        if (!q_r) {
-            std::fprintf(stderr, "error: Qwen4::load: %s\n", q_r.error().message.c_str());
-            return 1;
-        }
-        model = std::make_unique<am::Qwen4>(std::move(q_r).value());
-    } else if (arch == "gemma4") {
-        auto g_r = am::Gemma4::load(gguf, device, kPageTokens, kv_type);
-        if (!g_r) {
-            std::fprintf(stderr, "error: Gemma4::load: %s\n", g_r.error().message.c_str());
-            return 1;
-        }
-        model = std::make_unique<am::Gemma4>(std::move(g_r).value());
-    } else if (arch == "nemochonk") {
-        auto n_r = am::Nemochonk::load(gguf, device, 0, 1, false, kPageTokens, kv_type);
-        if (!n_r) {
-            std::fprintf(stderr, "error: Nemochonk::load: %s\n", n_r.error().message.c_str());
-            return 1;
-        }
-        model = std::make_unique<am::Nemochonk>(std::move(n_r).value());
-    } else {
-        std::fprintf(stderr, "error: unsupported architecture '%s'\n", arch.c_str());
+    const am::ModelLoader* loader = pick_loader(gguf.arch());
+    if (loader == nullptr) {
+        std::fprintf(stderr, "error: unsupported architecture '%.*s'\n", int(gguf.arch().size()), gguf.arch().data());
         return 1;
     }
-    const am::ModelSpec& sp = model->spec();
-    const int n_vocab = sp.n_vocab;
-    const int n_embd = sp.n_embd;
+
+    constexpr int kPageTokens = 64;
+    const int64_t max_context = std::max<int64_t>(kPageTokens, ((max_seq_len + kPageTokens - 1) / kPageTokens) * kPageTokens);
+    am::EngineOptions opts;
+    opts.device = gpus[0];
+    opts.devices = gpus;
+    opts.keep_free_vram_bytes = uint64_t(128) << 20; // headroom for GpuKldScorer device buffers
+    opts.probe_min_h2d_s = 0.0;
+    opts.autotune = false;
+    opts.prefix_cache = false;
+    opts.decode_graphs = false;
+    opts.max_seqs = 1;
+    opts.max_context = int(max_context);
+    opts.max_chunk = chunk_size;
+    opts.cache_bytes = cache_mib << 20;
+    opts.kv_type = kv_type;
+
+    auto engine_r = am::Engine::create(gguf, *loader, opts);
+    if (!engine_r) {
+        std::fprintf(stderr, "error: Engine::create: %s\n", engine_r.error().message.c_str());
+        return 1;
+    }
+    am::Engine engine = std::move(engine_r).value();
+    const int n_vocab = engine.n_vocab();
+    const uint64_t expert_cache_bytes = engine.memory_plan().cache;
 
     if (record_mode) {
         if (record_k > n_vocab) {
@@ -575,7 +518,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             for (const Sequence& s : job.ref.seqs) {
-                if (s.media && model->vision() == nullptr) {
+                if (s.media && !engine.has_vision()) {
                     std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
                     return 1;
                 }
@@ -583,104 +526,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    const am::CpuInfo cpu = am::detect_cpu();
-    auto store_r = am::ExpertStore::load(sp.moe_layers, cpu, am::test::default_ram_budget());
-    if (!store_r) {
-        std::fprintf(stderr, "error: ExpertStore::load: %s\n", store_r.error().message.c_str());
-        return 1;
-    }
-    am::ExpertStore store = std::move(store_r).value();
-
-    const int n_pages = std::max(1, int((max_seq_len + kPageTokens - 1) / kPageTokens));
-    std::vector<am::KvPool> kv;
-    for (size_t t = 0; t < sp.kv.size(); ++t) {
-        const int full_pages = std::max(1, n_pages);
-        int capacity = full_pages;
-        if (sp.kv[t].window > 0) {
-            const int64_t chunk =
-                std::max<int64_t>(1, std::min<int64_t>(chunk_size, std::max<int64_t>(max_seq_len, 1)));
-            const int64_t peak = (sp.kv[t].window - 1 + chunk + kPageTokens - 1) / kPageTokens + 3;
-            capacity = int(std::min<int64_t>(full_pages, std::max<int64_t>(peak, 1)));
-        }
-        auto kv_r = am::KvPool::create(device, sp.kv[t], capacity);
-        if (!kv_r) {
-            std::fprintf(stderr, "error: KvPool::create table %zu: %s\n", t, kv_r.error().message.c_str());
-            return 1;
-        }
-        kv.push_back(std::move(kv_r).value());
-    }
-
-    std::optional<am::StateSlots> states;
-    int slot = -1;
-    if (!sp.state.empty()) {
-        auto states_r = am::StateSlots::create(device, sp.state, 1);
-        if (!states_r) {
-            std::fprintf(stderr, "error: StateSlots::create: %s\n", states_r.error().message.c_str());
-            return 1;
-        }
-        states.emplace(std::move(states_r).value());
-        slot = states->allocate();
-    }
-    if (auto st = model->reserve({.max_tokens = chunk_size,
-                                  .max_seqs = 1,
-                                  .max_context = int64_t(n_pages) * kPageTokens,
-                                  .max_logit_rows = chunk_size,
-                                  .page_tokens = kPageTokens});
-        !st) {
-        std::fprintf(stderr, "error: model reserve: %s\n", st.error().message.c_str());
-        return 1;
-    }
-
-    auto stream_r = am::gpu::Stream::create(device);
-    if (!stream_r) {
-        std::fprintf(stderr, "error: Stream::create: %s\n", stream_r.error().message.c_str());
-        return 1;
-    }
-    const am::gpu::Stream& stream = stream_r.value();
-
-    // --cache-mib N caps the cache explicitly; otherwise use all VRAM left after the dense arena, KV/state pools,
-    // step workspace and this stream (keeping a fixed headroom for driver allocations). This raises the expert
-    // cache well above the floor on a 20 GB card without guessing the model's fixed footprint.
-    size_t cache_bytes = 0;
-    if (cache_mib > 0) {
-        cache_bytes = cache_mib << 20;
-    } else {
-        const size_t floor = am::MoeExecutor::cache_floor_bytes(store);
-        constexpr size_t kHeadroom = size_t(512) << 20;
-        const size_t free_now = am::gpu::vram_free(device);
-        const size_t upper = std::min(store.bytes(), free_now > kHeadroom ? free_now - kHeadroom : size_t(0));
-        size_t scratch = am::MoeExecutor::scratch_bytes_for(store, chunk_size, upper);
-        if (scratch == SIZE_MAX)
-            scratch = am::MoeExecutor::scratch_bytes_for(store, chunk_size, floor);
-        if (scratch == SIZE_MAX)
-            scratch = 0;
-        if (free_now > scratch + kHeadroom + floor)
-            cache_bytes = std::min(store.bytes(), free_now - scratch - kHeadroom);
-        else
-            cache_bytes = floor;
-        cache_bytes = std::max(cache_bytes, floor);
-    }
-    auto moe_r = am::MoeExecutor::create(store, device, chunk_size, cache_bytes);
-    if (!moe_r) {
-        std::fprintf(stderr, "error: MoeExecutor::create: %s\n", moe_r.error().message.c_str());
-        return 1;
-    }
-    am::MoeExecutor moe = std::move(moe_r).value();
-
-    const am::ModelRuntime rt{
-        .moe = &moe,
-        .kv = std::span(kv),
-        .states = states ? &*states : nullptr,
-    };
-    KldPages pages;
-    pages.init(sp.kv, kPageTokens, chunk_size, kv);
-
-    const int n_threads = std::max(1, cpu.logical_cpus);
-    std::vector<std::vector<uint8_t>> mark(size_t(n_threads), std::vector<uint8_t>(size_t(n_vocab), 0));
-    std::vector<float> host_logits(size_t(chunk_size) * size_t(n_vocab));
     const std::string cmd = join_args(argc, argv);
 
     if (record_mode) {
+        const am::CpuInfo cpu = am::detect_cpu();
+        const int n_threads = std::max(1, cpu.logical_cpus);
         const size_t rec_bytes = 8 + 8 * size_t(record_k);
         std::string part = corpus_path.substr(corpus_path.find_last_of('/') + 1);
         if (const size_t dot = part.find_last_of('.'); dot != std::string::npos)
@@ -696,6 +546,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<std::vector<int32_t>> idx{size_t(n_threads)};
+        std::vector<float> host_logits;
         std::vector<uint8_t> recs;
         uint64_t offset = 0;
         std::atomic<bool> bad_logits = false;
@@ -710,104 +561,71 @@ int main(int argc, char** argv) {
                 return 1;
             }
             offset += 4 * uint64_t(n);
-            pages.release_all();
-            if (states)
-                states->reset(slot, stream);
-            const am::SequenceView view = am::test::text_view(s.tokens);
             int64_t scored = 0;
-            for (int64_t b = 0; b < n; b += chunk_size) {
-                const int64_t m = std::min<int64_t>(chunk_size, n - b);
-                if (!pages.grow(b + m)) {
-                    std::fprintf(stderr, "error: KLD page table exhausted on %s pos %lld\n", s.label.c_str(),
-                                 static_cast<long long>(b));
-                    std::fclose(bin);
-                    return 1;
-                }
-                const std::vector<std::span<const int32_t>> step_tables = pages.tables();
-                const am::KvPageTables step_pages(step_tables);
-                am::StepPlan plan;
-                plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
-                plan.seqs = {{
-                    .state_slot = slot,
-                    .first_token = 0,
-                    .n_tokens = int(m),
-                    .start_pos = b,
-                    .start_tok = b,
-                    .kv_pages = step_pages,
-                    .seq = &view,
-                }};
-                plan.all_logits = b + m > s.first;
-                auto d_logits_r = model->forward(plan, rt, stream.get());
-                if (!d_logits_r) {
-                    std::fprintf(stderr, "error: forward failed on %s pos %lld: %s\n", s.label.c_str(),
-                                 static_cast<long long>(b), d_logits_r.error().message.c_str());
-                    std::fclose(bin);
-                    return 1;
-                }
-                const int64_t p_begin = std::max(b, s.first);
-                const int64_t p_end = std::min(b + m, n - 1);
-                if (p_begin >= p_end) {
-                    stream.sync();
-                    pages.reclaim(b + m);
-                    continue;
-                }
-                const int64_t n_score = p_end - p_begin;
-                const float* d_src = d_logits_r.value() + (p_begin - b) * int64_t(n_vocab);
-                am::gpu::copy_async(host_logits.data(), d_src, size_t(n_score) * size_t(n_vocab) * sizeof(float),
-                                    stream);
-                stream.sync();
-                pages.reclaim(b + m);
-                recs.assign(size_t(n_score) * rec_bytes, 0);
-                parallel_for_tid(n_threads, n_score, [&](int tid, int64_t i) {
-                    const float* l = host_logits.data() + i * int64_t(n_vocab);
-                    if (!all_finite(l, n_vocab)) {
-                        bad_logits = true;
-                        return;
-                    }
-                    const int64_t pos = p_begin + i;
-                    float mx = l[0];
-                    for (int j = 1; j < n_vocab; ++j)
-                        mx = std::max(mx, l[j]);
-                    double sum = 0.0;
-                    for (int j = 0; j < n_vocab; ++j)
-                        sum += std::exp(double(l[j] - mx));
-                    std::vector<int32_t>& ix = idx[size_t(tid)];
-                    ix.resize(size_t(n_vocab));
-                    std::iota(ix.begin(), ix.end(), 0);
-                    const auto before = [l](int32_t a, int32_t b2) {
-                        return l[a] > l[b2] || (l[a] == l[b2] && a < b2);
-                    };
-                    if (record_k < n_vocab)
-                        std::nth_element(ix.begin(), ix.begin() + record_k, ix.end(), before);
-                    std::sort(ix.begin(), ix.begin() + record_k, before);
-                    double rest = 0.0;
-                    for (int j = record_k; j < n_vocab; ++j)
-                        rest += std::exp(double(l[ix[size_t(j)]] - mx));
-                    const double lse = double(mx) + std::log(sum);
-                    const int32_t next = s.tokens[size_t(pos + 1)];
-                    uint8_t* r = recs.data() + size_t(i) * rec_bytes;
-                    std::memcpy(r, &next, 4);
-                    std::memcpy(r + 4, ix.data(), 4 * size_t(record_k));
-                    auto* lp = reinterpret_cast<float*>(r + 4 + 4 * size_t(record_k));
-                    for (int j = 0; j < record_k; ++j)
-                        lp[j] = float(double(l[ix[size_t(j)]]) - lse);
-                    lp[record_k] = rest > 0 ? float(std::log(rest / sum)) : -std::numeric_limits<float>::infinity();
+
+            am::Request req;
+            req.prompt = s.tokens;
+            auto st = engine.prefill_logits(
+                req, s.first, [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
+                    const int64_t p_begin = std::max(start_tok, s.first);
+                    const int64_t p_end = std::min(start_tok + int64_t(n_tokens), n - 1);
+                    if (p_begin >= p_end)
+                        return {};
+                    const int64_t n_score = p_end - p_begin;
+                    const float* d_src = d_logits + (p_begin - start_tok) * int64_t(n_vocab);
+                    host_logits.resize(size_t(n_score) * size_t(n_vocab));
+                    am::gpu::copy_async(host_logits.data(), d_src, host_logits.size() * sizeof(float), stream);
+                    am::gpu::sync_stream(stream);
+
+                    recs.assign(size_t(n_score) * rec_bytes, 0);
+                    parallel_for_tid(n_threads, n_score, [&](int tid, int64_t i) {
+                        const float* l = host_logits.data() + i * int64_t(n_vocab);
+                        if (!all_finite(l, n_vocab)) {
+                            bad_logits = true;
+                            return;
+                        }
+                        const int64_t pos = p_begin + i;
+                        float mx = l[0];
+                        for (int j = 1; j < n_vocab; ++j)
+                            mx = std::max(mx, l[j]);
+                        double sum = 0.0;
+                        for (int j = 0; j < n_vocab; ++j)
+                            sum += std::exp(double(l[j] - mx));
+                        std::vector<int32_t>& ix = idx[size_t(tid)];
+                        ix.resize(size_t(n_vocab));
+                        std::iota(ix.begin(), ix.end(), 0);
+                        const auto before = [l](int32_t a, int32_t b2) {
+                            return l[a] > l[b2] || (l[a] == l[b2] && a < b2);
+                        };
+                        if (record_k < n_vocab)
+                            std::nth_element(ix.begin(), ix.begin() + record_k, ix.end(), before);
+                        std::sort(ix.begin(), ix.begin() + record_k, before);
+                        double rest = 0.0;
+                        for (int j = record_k; j < n_vocab; ++j)
+                            rest += std::exp(double(l[ix[size_t(j)]] - mx));
+                        const double lse = double(mx) + std::log(sum);
+                        const int32_t next = s.tokens[size_t(pos + 1)];
+                        uint8_t* r = recs.data() + size_t(i) * rec_bytes;
+                        std::memcpy(r, &next, 4);
+                        std::memcpy(r + 4, ix.data(), 4 * size_t(record_k));
+                        auto* lp = reinterpret_cast<float*>(r + 4 + 4 * size_t(record_k));
+                        for (int j = 0; j < record_k; ++j)
+                            lp[j] = float(double(l[ix[size_t(j)]]) - lse);
+                        lp[record_k] = rest > 0 ? float(std::log(rest / sum)) : -std::numeric_limits<float>::infinity();
+                    });
+                    if (bad_logits)
+                        return am::make_error("non-finite logits at pos {}", start_tok);
+                    if (std::fwrite(recs.data(), 1, recs.size(), bin) != recs.size())
+                        return am::make_error("cannot write records of {}", s.label);
+                    offset += uint64_t(recs.size());
+                    scored += n_score;
+                    return {};
                 });
-                if (bad_logits) {
-                    std::fprintf(stderr, "error: %s: non-finite logits at pos %lld\n", s.label.c_str(),
-                                 static_cast<long long>(b));
-                    std::fclose(bin);
-                    return 1;
-                }
-                if (std::fwrite(recs.data(), 1, recs.size(), bin) != recs.size()) {
-                    std::fprintf(stderr, "error: cannot write records of %s\n", s.label.c_str());
-                    std::fclose(bin);
-                    return 1;
-                }
-                offset += uint64_t(recs.size());
-                scored += n_score;
+            if (!st) {
+                std::fprintf(stderr, "error: %s: %s\n", s.label.c_str(), st.error().message.c_str());
+                std::fclose(bin);
+                return 1;
             }
-            pages.release_all();
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_seq_start).count();
             std::printf("[record] %s: %lld tok in %.1f s (%.0f tok/s), %lld records\n", s.label.c_str(),
                         static_cast<long long>(n), sec, double(n) / sec, static_cast<long long>(scored));
@@ -842,6 +660,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    const int scorer_max_batch = std::max(1, std::min(chunk_size, 2048));
+    std::optional<am::kld::GpuKldScorer> scorer;
+    int scorer_k = -1;
+    std::vector<am::kld::TokenScore> chunk_scores;
+
     double pooled_kld_sum = 0.0;
     int64_t pooled_positions = 0;
 
@@ -849,6 +672,16 @@ int main(int argc, char** argv) {
         const Reference& ref = job.ref;
         const std::string part = ref.keys.count("part") ? ref.keys.at("part") : "unknown";
         const int kf = ref.k;
+
+        if (!scorer || scorer_k != kf) {
+            auto sc_r = am::kld::GpuKldScorer::create(gpus[0], scorer_max_batch, n_vocab, kf);
+            if (!sc_r) {
+                std::fprintf(stderr, "error: GpuKldScorer::create: %s\n", sc_r.error().message.c_str());
+                return 1;
+            }
+            scorer.emplace(std::move(sc_r).value());
+            scorer_k = kf;
+        }
 
         std::ifstream bin(job.ref_prefix + ".bin", std::ios::binary);
         if (!bin) {
@@ -858,8 +691,6 @@ int main(int argc, char** argv) {
 
         std::vector<std::vector<Score>> scores(ref.seqs.size());
         std::vector<uint8_t> recs;
-        std::atomic<bool> bad = false;
-        std::atomic<bool> bad_logits = false;
 
         int64_t total_tokens = 0;
         for (const Sequence& s : ref.seqs)
@@ -882,25 +713,16 @@ int main(int argc, char** argv) {
             std::vector<Score>& sc = scores[si];
             sc.resize(size_t(s.n_records()));
 
-            pages.release_all();
-            if (states)
-                states->reset(slot, stream);
             const int64_t n = int64_t(s.tokens.size());
-            // The history, with the position table for vision: the model derives the PLE predecessors and each
-            // token's indexer block-first position from it, as the engine's steps do.
-            std::vector<std::array<int32_t, 4>> table;
-            if (s.media)
-                for (int64_t i = 0; i < n; ++i)
-                    table.push_back({s.positions[size_t(4 * i)], s.positions[size_t(4 * i + 1)],
-                                     s.positions[size_t(4 * i + 2)], s.positions[size_t(4 * i + 3)]});
-            const am::SequenceView view{.tokens = s.tokens, .prompt_positions = table, .n_prompt = n, .gen_pos0 = n};
-
-            // Vision: preprocess and encode once, then splice the rows into the prefill chunks by prompt cell.
-            std::optional<am::gpu::DeviceBuffer> image_buf;
-            std::optional<am::ImageSlice> image_slice;
-            std::vector<int32_t> image_cells;
+            am::Request req;
+            req.prompt = s.tokens;
             if (s.media) {
                 const Media& md = *s.media;
+                req.prompt_positions.reserve(size_t(n));
+                for (int64_t i = 0; i < n; ++i)
+                    req.prompt_positions.push_back({s.positions[size_t(4 * i)], s.positions[size_t(4 * i + 1)],
+                                                    s.positions[size_t(4 * i + 2)], s.positions[size_t(4 * i + 3)]});
+
                 const std::vector<std::byte> bytes = read_bytes(md.path);
                 if (bytes.empty()) {
                     std::fprintf(stderr, "error: cannot read the image %s\n", md.path.c_str());
@@ -911,12 +733,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), img_r.error().message.c_str());
                     return 1;
                 }
-                const am::VisionEncoder* encoder = model->vision();
-                if (encoder == nullptr) {
-                    std::fprintf(stderr, "error: %s is a vision reference but no mmproj is loaded\n", s.label.c_str());
+                auto cfg_r = engine.vision_preprocess_config();
+                if (!cfg_r) {
+                    std::fprintf(stderr, "error: %s\n", cfg_r.error().message.c_str());
                     return 1;
                 }
-                auto pre_r = am::vision::preprocess(img_r.value(), encoder->preprocess_config());
+                auto spec_r = engine.vision_prompt_spec();
+                if (!spec_r) {
+                    std::fprintf(stderr, "error: %s\n", spec_r.error().message.c_str());
+                    return 1;
+                }
+                auto pre_r = am::vision::preprocess(img_r.value(), cfg_r.value());
                 if (!pre_r) {
                     std::fprintf(stderr, "error: %s: %s\n", md.path.c_str(), pre_r.error().message.c_str());
                     return 1;
@@ -928,149 +755,61 @@ int main(int argc, char** argv) {
                                  md.path.c_str(), pre.grid.nx, pre.grid.ny, pre.image_tokens(), md.nx, md.ny);
                     return 1;
                 }
-                auto buf_r =
-                    am::gpu::DeviceBuffer::create(device, size_t(pre.image_tokens()) * size_t(n_embd) * sizeof(float));
-                if (!buf_r) {
-                    std::fprintf(stderr, "error: image buffer: %s\n", buf_r.error().message.c_str());
-                    return 1;
-                }
-                image_buf.emplace(std::move(buf_r).value());
-                auto emb_r = model->encode_image_copy(pre, static_cast<float*>(image_buf->data()), stream.get());
-                if (!emb_r) {
-                    std::fprintf(stderr, "error: encode_image_copy: %s\n", emb_r.error().message.c_str());
-                    return 1;
-                }
-                // RowsBreakEnd keeps [IMG_BREAK]/[IMG_END] cells between the image cells; only the nx*ny image
-                // cells receive tower rows.
-                const bool rows_break = encoder->prompt_spec().layout == am::vision::PromptLayout::RowsBreakEnd;
-                image_cells.reserve(size_t(pre.image_tokens()));
+                const bool rows_break = spec_r.value().layout == am::vision::PromptLayout::RowsBreakEnd;
+                am::ImageSpan span;
+                span.cells.reserve(size_t(pre.image_tokens()));
                 for (int row = 0; row < pre.grid.ny; ++row)
                     for (int col = 0; col < pre.grid.nx; ++col)
-                        image_cells.push_back(int32_t(md.image_start) +
-                                              (rows_break ? row * (pre.grid.nx + 1) + col : row * pre.grid.nx + col));
-                for (int32_t cell : image_cells)
-                    if (cell < 0 || size_t(cell) >= s.tokens.size()) {
-                        std::fprintf(stderr, "error: %s: image cell %d is outside the reference tokens\n",
-                                     md.path.c_str(), cell);
-                        return 1;
-                    }
-                image_slice = am::ImageSlice{.cells = image_cells,
-                                             .embeddings = {static_cast<const float*>(image_buf->data()), nullptr}};
+                        span.cells.push_back(int32_t(md.image_start) +
+                                             (rows_break ? row * (pre.grid.nx + 1) + col : row * pre.grid.nx + col));
+                req.images.push_back(std::move(pre_r).value());
+                req.image_spans.push_back(std::move(span));
             }
 
-            for (int64_t b = 0; b < n; b += chunk_size) {
-                const int64_t m = std::min<int64_t>(chunk_size, n - b);
-                if (!pages.grow(b + m)) {
-                    std::fprintf(stderr, "error: KLD page table exhausted on %s pos %lld\n", s.label.c_str(),
-                                 static_cast<long long>(b));
-                    return 1;
-                }
-                const std::vector<std::span<const int32_t>> step_tables = pages.tables();
-                const am::KvPageTables step_pages(step_tables);
+            auto st = engine.prefill_logits(
+                req, s.first, [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
+                    const int64_t p_begin = std::max(start_tok, s.first);
+                    const int64_t p_end = std::min(start_tok + int64_t(n_tokens), n - 1);
+                    if (p_begin >= p_end)
+                        return {};
 
-                const std::span<const int32_t> positions =
-                    s.media ? std::span<const int32_t>(s.positions).subspan(size_t(4 * b), size_t(4 * m))
-                            : std::span<const int32_t>{};
-                const std::span<const am::ImageSlice> images =
-                    image_slice ? std::span<const am::ImageSlice>(&*image_slice, 1) : std::span<const am::ImageSlice>{};
-                am::StepPlan plan;
-                plan.tokens = std::span(s.tokens).subspan(size_t(b), size_t(m));
-                plan.seqs = {{
-                    .state_slot = slot,
-                    .first_token = 0,
-                    .n_tokens = int(m),
-                    .start_pos = s.media ? int64_t(s.positions[size_t(4 * b)]) : b,
-                    .start_tok = b,
-                    .positions = positions,
-                    .kv_pages = step_pages,
-                    .seq = &view,
-                    .images = images,
-                }};
-                plan.all_logits = b + m > s.first;
-
-                auto d_logits_r = model->forward(plan, rt, stream.get());
-                if (!d_logits_r) {
-                    std::fprintf(stderr, "error: forward failed on %s pos %lld: %s\n", s.label.c_str(),
-                                 static_cast<long long>(b), d_logits_r.error().message.c_str());
-                    return 1;
-                }
-
-                const int64_t p_begin = std::max(b, s.first);
-                const int64_t p_end = std::min(b + m, n - 1);
-                if (p_begin >= p_end) {
-                    stream.sync();
-                    pages.reclaim(b + m);
-                    continue;
-                }
-
-                const int64_t n_score = p_end - p_begin;
-                const float* d_src = d_logits_r.value() + (p_begin - b) * int64_t(n_vocab);
-                am::gpu::copy_async(host_logits.data(), d_src, size_t(n_score) * size_t(n_vocab) * sizeof(float),
-                                    stream);
-                stream.sync();
-                pages.reclaim(b + m);
-
-                parallel_for_tid(n_threads, n_score, [&](int tid, int64_t i) {
-                    const float* l = host_logits.data() + i * int64_t(n_vocab);
-                    const int64_t pos = p_begin + i;
-                    const uint8_t* r = recs.data() + size_t(pos - s.first) * ref.rec_bytes;
-                    int32_t next = 0;
-                    std::memcpy(&next, r, 4);
-                    const auto* ids = reinterpret_cast<const int32_t*>(r + 4);
-                    const auto* lp = reinterpret_cast<const float*>(r + 4 + 4 * size_t(kf));
-                    if (next != s.tokens[size_t(pos + 1)]) {
-                        bad = true;
-                        return;
+                    const int64_t n_score = p_end - p_begin;
+                    for (int64_t i = 0; i < n_score; ++i) {
+                        const int64_t pos = p_begin + i;
+                        const uint8_t* r = recs.data() + size_t(pos - s.first) * ref.rec_bytes;
+                        int32_t next = 0;
+                        std::memcpy(&next, r, 4);
+                        if (next != s.tokens[size_t(pos + 1)])
+                            return am::make_error("record mismatch at pos {}", pos);
                     }
-                    if (!all_finite(l, n_vocab)) {
-                        bad_logits = true;
-                        return;
-                    }
-                    float mx = l[0];
-                    int32_t top = 0;
-                    for (int j = 1; j < n_vocab; ++j) {
-                        if (l[j] > mx) {
-                            mx = l[j];
-                            top = j;
+
+                    int64_t done = 0;
+                    while (done < n_score) {
+                        const int batch = int(std::min<int64_t>(n_score - done, scorer->max_batch()));
+                        const float* d_src = d_logits + (p_begin - start_tok + done) * int64_t(n_vocab);
+                        const uint8_t* h_src = recs.data() + size_t(p_begin - s.first + done) * ref.rec_bytes;
+                        AM_CHECK(scorer->score(d_src, batch, h_src, chunk_scores, stream));
+                        for (int i = 0; i < batch; ++i) {
+                            const am::kld::TokenScore& ts = chunk_scores[size_t(i)];
+                            if (ts.bad_logits)
+                                return am::make_error("non-finite logits at pos {}", p_begin + done + i);
+                            const int64_t pos = p_begin + done + i;
+                            Score& o = sc[size_t(pos - s.first)];
+                            o.kld = ts.kld;
+                            o.nll = ts.nll;
+                            o.same_top = ts.same_top != 0;
+                            o.generated = (pos + 1 >= s.gen);
+                            o.pos = pos;
                         }
+                        done += batch;
                     }
-                    std::vector<uint8_t>& mk = mark[size_t(tid)];
-                    for (int i2 = 0; i2 < kf; ++i2)
-                        mk[size_t(ids[i2])] = 1;
-                    double sum = 0.0, q_rest = 0.0;
-                    for (int j = 0; j < n_vocab; ++j) {
-                        const double e = std::exp(double(l[j] - mx));
-                        sum += e;
-                        q_rest += mk[size_t(j)] ? 0.0 : e;
-                    }
-                    const double lse = double(mx) + std::log(sum);
-                    q_rest = std::max(q_rest / sum, std::numeric_limits<double>::min());
-                    const double p_rest = std::exp(double(lp[kf]));
-                    double kld = 0.0;
-                    for (int i2 = 0; i2 < kf; ++i2) {
-                        mk[size_t(ids[i2])] = 0;
-                        const double logp = double(lp[i2]);
-                        const double logq = double(l[ids[i2]]) - lse;
-                        kld += std::exp(logp) * (logp - logq);
-                    }
-                    if (p_rest > 0.0)
-                        kld += p_rest * (std::log(p_rest) - std::log(q_rest));
-                    Score& o = sc[size_t(pos - s.first)];
-                    o.kld = kld;
-                    o.nll = lse - double(l[next]);
-                    o.same_top = (top == ids[0]);
-                    o.generated = (pos + 1 >= s.gen);
-                    o.pos = pos;
+                    return {};
                 });
-
-                if (bad || bad_logits) {
-                    std::fprintf(stderr, "error: %s: %s\n", s.label.c_str(),
-                                 bad ? "record mismatch" : "non-finite logits");
-                    return 1;
-                }
+            if (!st) {
+                std::fprintf(stderr, "error: %s: %s\n", s.label.c_str(), st.error().message.c_str());
+                return 1;
             }
 
-            pages.release_all();
             done_tokens += n;
             const auto now = std::chrono::steady_clock::now();
             const double sec = std::chrono::duration<double>(now - t_seq_start).count();
@@ -1092,9 +831,10 @@ int main(int argc, char** argv) {
             j["mmproj"] = mmproj_path;
         j["command"] = cmd;
         j["engine"] = "automoe";
-        j["arch"] = sp.arch;
+        j["arch"] = engine.arch();
+        j["gpus"] = gpus;
         j["kv_cache_type"] = am::kv_type_name(kv_type);
-        j["expert_cache_bytes"] = cache_bytes;
+        j["expert_cache_bytes"] = expert_cache_bytes;
 
         std::vector<const Score*> all, prompt, gen;
         bool long_seqs = false;

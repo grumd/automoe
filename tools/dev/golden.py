@@ -3,7 +3,7 @@
 set of server configurations, and compares two recordings bit-for-bit.
 
   python3 -I tools/dev/golden.py record --bin build/release/bin/automoe --out DIR [--model qwen4|gemma4|nemochonk]
-        [--configs a,b] [--port 18200]
+        [--profile core|full] [--configs a,b] [--port 18200]
   python3 -I tools/dev/golden.py compare DIR_A DIR_B
 
 Needs the environment of .env (AUTOMOE_TEST_MODEL_DIR for qwen4, AUTOMOE_TEST_GEMMA4_DIR for gemma4,
@@ -15,13 +15,11 @@ excluded) and the startup `memory plan:` / `speculative decoding:` lines (ms val
 """
 import argparse
 import concurrent.futures
-import fcntl
 import hashlib
 import http.client
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -30,9 +28,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from dev_env import model_dir, model_entry, model_path, nemochonk_mmproj, nemochonk_mtp  # noqa: E402
+from server_harness import ServerProcess, gpu_lock  # noqa: E402
 
 PROMPTS = HERE.parent / 'bench' / 'prompts'
-LOCK = '/tmp/automoe-gpu.lock'
 MAX_TOKENS = 96
 DEBUG_BASE = 'autotune=off'
 SPEC_RE = re.compile(r'req \d+: speculate .*')
@@ -93,6 +91,11 @@ NEMOCHONK_CONFIGS = {
                 'requires': ['mtp'], 'deterministic': True},
 }
 MODEL_CONFIGS = {'qwen4': CONFIGS, 'gemma4': GEMMA4_CONFIGS, 'nemochonk': NEMOCHONK_CONFIGS}
+CORE_CONFIGS = {
+    'qwen4': ['base', 'tp2', 'mtp', 'kvq8', 'vision'],
+    'gemma4': ['base', 'ngram', 'kvq8'],
+    'nemochonk': ['base', 'tp2', 'kvq8', 'vision', 'mtp'],
+}
 
 
 def die(msg):
@@ -134,8 +137,9 @@ def env_paths(model='qwen4'):
 
 # ---- prompts -------------------------------------------------------------------------------------------------
 
-def corpus_slice(start_tokens, n_tokens):
-    meta = json.loads((PROMPTS / 'offsets.json').read_text())
+def corpus_slice(start_tokens, n_tokens, model='qwen4'):
+    offsets_file = PROMPTS / model_entry(model)['offsets']
+    meta = json.loads(offsets_file.read_text())
     data = (PROMPTS / 'corpus.txt').read_bytes()
     start = meta['offsets'][start_tokens // meta['step']]
     return data[start:start + round(n_tokens * meta['bytes_per_token'])].decode(errors='ignore')
@@ -145,8 +149,8 @@ def user(text):
     return {'role': 'user', 'content': text}
 
 
-def standard_requests(p):
-    long_text = corpus_slice(2048, 3000)
+def standard_requests(p, model='qwen4'):
+    long_text = corpus_slice(2048, 3000, model)
     turn1 = [user('Explain in two short paragraphs why the sky is blue.')]
     return [
         ('short', [user('What is the capital of Australia, and why was it chosen?')]),
@@ -159,7 +163,7 @@ def standard_requests(p):
     ]
 
 
-def ngram_requests(p):
+def ngram_requests(p, model='qwen4'):
     para = ('The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. '
             'How vexingly quick daft zebras jump. ')
     return [
@@ -169,14 +173,15 @@ def ngram_requests(p):
     ]
 
 
-def long_requests(p):
+def long_requests(p, model='qwen4'):
     return [
         ('short', [user('Name three prime numbers above one hundred.')]),
-        ('long6k', [user('Read the following text and summarize it in three sentences.\n\n' + corpus_slice(4096, 6000))]),
+        ('long6k', [user('Read the following text and summarize it in three sentences.\n\n' +
+                         corpus_slice(4096, 6000, model))]),
     ]
 
 
-def vision_requests(p):
+def vision_requests(p, model='qwen4'):
     if 'images' not in p:
         die(f'the vision images are missing from AUTOMOE_TEST_VISION_IMAGES ({", ".join(VISION_IMAGES.values())}; '
             'run tools/fixtures/vision_fixtures.py fetch)')
@@ -188,11 +193,11 @@ def vision_requests(p):
     return out + [('text_after', [user('What is the capital of Australia?')])]
 
 
-def concurrent_requests(p):
+def concurrent_requests(p, model='qwen4'):
     return [
         ('c_short', [user('What is the capital of Australia, and why was it chosen?')]),
         ('c_code', [user('Write a Python function that merges overlapping intervals, with a short docstring.')]),
-        ('c_long', [user('Summarize the following text in three sentences.\n\n' + corpus_slice(1024, 1500))]),
+        ('c_long', [user('Summarize the following text in three sentences.\n\n' + corpus_slice(1024, 1500, model))]),
     ]
 
 
@@ -243,35 +248,10 @@ def server_command(binary, name, cfg, paths, port, logit_file, extra_debug):
     return cmd
 
 
-def stop(proc):
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
-def wait_ready(proc, port, log_path, timeout=900):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            tail = Path(log_path).read_text(errors='replace')[-2000:]
-            raise RuntimeError(f'server exited with {proc.returncode} before ready; log tail:\n{tail}')
-        try:
-            return http_json(port, 'GET', '/v1/models', timeout=5)['data'][0]['id']
-        except (OSError, RuntimeError, ValueError, KeyError):
-            time.sleep(1)
-    raise RuntimeError('server did not answer /v1/models in time')
-
-
-def new_spec_lines(log_path, offset):
+def new_spec_lines(srv, offset):
     time.sleep(0.5)  # the engine logs the stats just after the response is complete
-    with open(log_path, 'rb') as f:
-        f.seek(offset)
-        text = f.read().decode(errors='replace')
-        return [m.group(0) for m in SPEC_RE.finditer(text)], offset + len(text.encode())
+    text, new_offset = srv.log_slice(offset)
+    return [m.group(0) for m in SPEC_RE.finditer(text)], new_offset
 
 
 def entry(name, resp, logit_file, spec):
@@ -284,16 +264,16 @@ def entry(name, resp, logit_file, spec):
             'logits': file_digest(logit_file), 'spec_stats': spec}
 
 
-def run_requests(port, model, kind, paths, logit_file, log_path):
-    requests = REQUEST_SETS[kind](paths)
+def run_requests(port, model_id, model_family, kind, paths, logit_file, srv):
+    requests = REQUEST_SETS[kind](paths, model_family)
     results = []
-    offset = Path(log_path).stat().st_size
+    offset = srv.log_offset()
     if kind == 'concurrent':
         Path(logit_file).unlink(missing_ok=True)
         with concurrent.futures.ThreadPoolExecutor(len(requests)) as pool:
-            futs = [pool.submit(chat, port, model, m) for _, m in requests]
+            futs = [pool.submit(chat, port, model_id, m) for _, m in requests]
             resps = [f.result() for f in futs]
-        spec, offset = new_spec_lines(log_path, offset)
+        spec, offset = new_spec_lines(srv, offset)
         for i, ((name, _), resp) in enumerate(zip(requests, resps)):
             results.append(entry(name, resp, logit_file, spec if i == 0 else []))  # stats are not attributable
         return results
@@ -306,8 +286,8 @@ def run_requests(port, model, kind, paths, logit_file, log_path):
             else:
                 messages = history['multi_t2'] + [user('Translate that sentence into French.')]
         Path(logit_file).unlink(missing_ok=True)
-        resp = chat(port, model, messages)
-        spec, offset = new_spec_lines(log_path, offset)
+        resp = chat(port, model_id, messages)
+        spec, offset = new_spec_lines(srv, offset)
         results.append(entry(name, resp, logit_file, spec))
         history[name] = messages + [{'role': 'assistant', 'content': results[-1]['text']}]
     return results
@@ -322,19 +302,15 @@ def record_config(binary, out, name, cfg, paths, port, model):
            'logits_comparable': cfg.get('logits_comparable', True),
            'binary': str(binary), 'binary_mtime': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(binary.stat().st_mtime)),
            'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
-    with open(log_path, 'wb') as log:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
     try:
-        model = wait_ready(proc, port, log_path)
-        rec['startup_s'] = round(time.time() - t0, 1)
-        rec['requests'] = run_requests(port, model, cfg['requests'], paths, logit_file, log_path)
-        rec['status'] = 'ok'
+        with ServerProcess(cmd, port, log_path=log_path, timeout=900) as srv:
+            model_id = http_json(port, 'GET', '/v1/models', timeout=5)['data'][0]['id']
+            rec['startup_s'] = round(time.time() - t0, 1)
+            rec['requests'] = run_requests(port, model_id, model, cfg['requests'], paths, logit_file, srv)
+            rec['status'] = 'ok'
     except Exception as e:  # recorded, so that a broken config shows up in compare
         rec['status'] = 'error'
         rec['error'] = str(e)
-    finally:
-        stop(proc)
     logit_file.unlink(missing_ok=True)
     rec['wall_s'] = round(time.time() - t0, 1)
     (out / f'{name}.json').write_text(json.dumps(rec, indent=1))
@@ -369,26 +345,22 @@ def cmd_record(args):
             if missing:
                 die(f'config {n} needs {", ".join(missing)}, which is not configured')
     else:
-        names = [n for n in configs if all(k in paths for k in configs[n].get('requires', []))]
+        pool = CORE_CONFIGS[model] if args.profile == 'core' else list(configs)
+        names = [n for n in pool if n in configs and all(k in paths for k in configs[n].get('requires', []))]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    lock = open(LOCK, 'w')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(f'waiting for {LOCK}', flush=True)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    while not gpus_idle():
-        print('waiting for GPUs to become idle (nvidia-smi)', flush=True)
-        time.sleep(30)
     t0 = time.time()
     failed = 0
-    for i, name in enumerate(names):
-        rec = record_config(binary, out, name, configs[name], paths, args.port + i, model)
-        n = len(rec.get('requests', []))
-        print(f'{name}: {rec["status"]} ({n} requests, {rec["wall_s"]} s)' +
-              (f' {rec["error"][:300]}' if rec['status'] != 'ok' else ''), flush=True)
-        failed += rec['status'] != 'ok'
+    with gpu_lock():
+        while not gpus_idle():
+            print('waiting for GPUs to become idle (nvidia-smi)', flush=True)
+            time.sleep(30)
+        for i, name in enumerate(names):
+            rec = record_config(binary, out, name, configs[name], paths, args.port + i, model)
+            n = len(rec.get('requests', []))
+            print(f'{name}: {rec["status"]} ({n} requests, {rec["wall_s"]} s)' +
+                  (f' {rec["error"][:300]}' if rec['status'] != 'ok' else ''), flush=True)
+            failed += rec['status'] != 'ok'
     print(f'total {time.time() - t0:.0f} s', flush=True)
     sys.exit(1 if failed else 0)
 
@@ -547,7 +519,9 @@ def main():
     r.add_argument('--model', choices=tuple(MODEL_CONFIGS), default='qwen4', help='model family (default qwen4)')
     r.add_argument('--bin', required=True)
     r.add_argument('--out', required=True)
-    r.add_argument('--configs', help=f'comma list, default all of the model family: {",".join(CONFIGS)} (qwen4), '
+    r.add_argument('--profile', choices=('core', 'full'), default='full',
+                   help='config subset to record when --configs is omitted (default full)')
+    r.add_argument('--configs', help=f'comma list (overrides --profile), default all of the model family: {",".join(CONFIGS)} (qwen4), '
                                      f'{",".join(GEMMA4_CONFIGS)} (gemma4), '
                                      f'{",".join(NEMOCHONK_CONFIGS)} (nemochonk)')
     r.add_argument('--port', type=int, default=18200)

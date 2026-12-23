@@ -14,10 +14,20 @@ Steps:
   record [part ...]  the BF16 reference, unfused, into ref/<part>.{txt,bin} (both GPUs, under the lock)
   score RUN [part ...]
                      score a candidate (a key of RUNS) against the reference into scores/RUN/<part>.json
-  automoe [part ...] score automoe_kld against the reference into scores/automoe/<part>.json (default: fast)
-  fast               the Tier 3 stratified tier: corpus fast, reference record, llama.cpp baseline and automoe
+  automoe [part ...] [options]
+                     score automoe_kld against the reference into scores/automoe/<part>.json (default: fast;
+                     overwrites existing scores unless --resume is passed; non-vision parts run in one process)
+  fast [options]     the Tier 3 stratified tier: corpus fast, reference record, llama.cpp baseline, automoe,
+                     and automatic gate if `fast` exists in baselines/<family>.json
+  gate [SCORES_DIR] [--parts p1,p2] [--record] [--update-baseline] [--baseline FILE]
+                     check a score directory against tools/kld/baselines/<family>.json (exit 0 pass, 1 fail, 2 error)
+  compare --gguf PATH [--ple PATH] [--no-ple] [--parts p1,p2] [--gpus LIST] [--kv-cache-type f16|q8_0] [--run NAME]
+                     score llama.cpp and automoe on the same GGUF and print the per-part + pooled ratio table
   table RUN ...      print the Markdown tables of finished score runs
   manifest           rewrite the model's manifest from the corpus and reference files
+
+Options for `automoe` and `fast`: --gpus LIST, --kv-cache-type f16|q8_0, --bin PATH, --out-dir DIR, --resume,
+--cache-mib N (and --record for `fast`).
 
 `fast` builds corpus/fast.ids from the same sources as the full parts: 2x2048 wiki, 2x2048 code, 2x1024 text,
 8 chat prompts (<=512 tokens each, rendered with the model's template but no BF16 generation) and 4096 long
@@ -35,24 +45,30 @@ pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR
 model snapshot directory); for vision also AUTOMOE_TEST_VISION_IMAGES (the images, see
 tools/fixtures/vision_fixtures.py fetch) and, for qwen4, AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
+import argparse
 import concurrent.futures
 import fcntl
 import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'kld'
+BASELINES = HERE / 'baselines'
 sys.path.insert(0, str(REPO / 'tools'))
 from dev_env import data_root, llama_cpp, model_dir, model_entry, vision_images  # noqa: E402
+from server_harness import GPU_LOCK  # noqa: E402
 
 TOOL = REPO / 'build' / 'kld' / 'kld'
-GPU_LOCK = '/tmp/automoe-gpu.lock'
+DEFAULT_AUTOMOE_BIN = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
 SERVER_PORT = 18094
 
 # Generation: the GGUF's general.sampling.* defaults (temp 1, top-k 20, top-p 0.95), every other sampler off.
@@ -107,7 +123,7 @@ AUTOMOE_DIR = None
 BASELINE_RUN = None
 
 
-def configure(name):
+def configure(name, need_env=True):
     """Resolves the paths and run tables of model family `name`."""
     global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, CORPUS, CHAT
     global GEN_ARGS, BF16_ARGS, Q4_ARGS, REFERENCE, RUNS, HAS_VISION
@@ -115,17 +131,19 @@ def configure(name):
     global AUTOMOE_MODEL, AUTOMOE_PLE, AUTOMOE_MMPROJ, AUTOMOE_CHUNK, AUTOMOE_DIR, BASELINE_RUN
     MODEL = name
     DATA = data_root()
-    LLAMA = llama_cpp()
-    BIN = LLAMA / 'build' / 'bin'
     entry = model_entry(name)
-    root = model_dir(name)
     OUT = DATA / entry['kld']
     CORPUS = OUT / 'corpus'
     CHAT = CORPUS / 'chat'
     AUTOMOE_DIR = OUT / 'scores' / 'automoe'
+    BASELINE_RUN = 'native-fused' if name == 'nemochonk' else 'q4-fused'
+    AUTOMOE_CHUNK = 512 if name == 'nemochonk' else 4096
+    if not need_env:
+        return
+    LLAMA = llama_cpp()
+    BIN = LLAMA / 'build' / 'bin'
+    root = model_dir(name)
     AUTOMOE_MODEL = AUTOMOE_PLE = AUTOMOE_MMPROJ = None
-    AUTOMOE_CHUNK = 4096
-    BASELINE_RUN = 'q4-fused'
     if name == 'qwen4':
         BF16 = root / entry['bf16']
         Q4 = root / entry['q4']
@@ -667,16 +685,37 @@ def step_score(name, *parts):
              env, out / f'{part}.log')
 
 
-def step_automoe(*parts):
-    """Scores automoe_kld against the recorded reference using the family's candidate model, into
-    scores/automoe/<part>.json. Defaults to the fast part. AUTOMOE_KLD_CACHE_MIB overrides --cache-mib."""
-    automoe_bin = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
+def _add_automoe_args(ap):
+    ap.add_argument('--gpus', default=None, help='comma-separated GPU indices passed to automoe_kld --gpus')
+    ap.add_argument('--kv-cache-type', choices=('f16', 'q8_0'), default=None,
+                    help='KV cache type passed to automoe_kld --kv-cache-type')
+    ap.add_argument('--bin', dest='automoe_bin', type=Path, default=DEFAULT_AUTOMOE_BIN,
+                    help='path to automoe_kld binary (default: build/release/bin/automoe_kld)')
+    ap.add_argument('--out-dir', type=Path, default=None, help='output directory (default: scores/automoe)')
+    ap.add_argument('--resume', action='store_true', help='skip parts whose output JSON already exists')
+    ap.add_argument('--cache-mib', default=None, help='VRAM expert cache in MiB (or AUTOMOE_KLD_CACHE_MIB)')
+
+
+def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, automoe_bin=DEFAULT_AUTOMOE_BIN,
+                       gpus=None, kv_cache_type=None, resume=False, cache_mib=None):
+    """Scores requested parts with automoe_kld. Non-vision parts run in one process; vision runs separately."""
+    automoe_bin = Path(automoe_bin)
     if not automoe_bin.is_file():
         sys.exit(f'{automoe_bin} is missing: build the automoe_kld target first')
-    AUTOMOE_DIR.mkdir(parents=True, exist_ok=True)
-    for part in parts or (FAST,):
+    out_dir = Path(out_dir) if out_dir is not None else AUTOMOE_DIR
+    model_path = Path(model_path) if model_path is not None else AUTOMOE_MODEL
+    if ple_path is None:
+        ple_path = AUTOMOE_PLE
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache = cache_mib or os.environ.get('AUTOMOE_KLD_CACHE_MIB')
+
+    seen = []
+    for part in parts:
         if part not in (*PARTS, FAST, 'vision'):
             sys.exit(f'unknown part {part}; parts: {" ".join(PARTS)} {FAST} vision')
+        if part not in seen:
+            seen.append(part)
+    for part in seen:
         if part == 'vision':
             require_vision('automoe vision')
             if AUTOMOE_MMPROJ is None or not Path(AUTOMOE_MMPROJ).is_file():
@@ -684,34 +723,460 @@ def step_automoe(*parts):
         prefix = OUT / 'ref' / part
         if not Path(f'{prefix}.txt').exists():
             sys.exit(f'{prefix}.txt is missing: run the record step first')
-        out_file = AUTOMOE_DIR / f'{part}.json'
-        if out_file.exists():
+
+    todo = []
+    for part in seen:
+        out_file = out_dir / f'{part}.json'
+        if resume and out_file.exists():
             log(f'automoe {part}: done')
-            continue
-        cmd = [automoe_bin, '--model', AUTOMOE_MODEL, '--ref', prefix, '--out', out_file,
-               '--chunk', AUTOMOE_CHUNK]
-        if AUTOMOE_PLE is not None:
-            cmd += ['--ple', AUTOMOE_PLE]
-        if part == 'vision':
-            if AUTOMOE_MMPROJ is None or not Path(AUTOMOE_MMPROJ).is_file():
-                sys.exit(f'vision requires an mmproj for {MODEL}')
-            cmd += ['--mmproj', AUTOMOE_MMPROJ]
-        if cache := os.environ.get('AUTOMOE_KLD_CACHE_MIB'):
-            cmd += ['--cache-mib', cache]
+        else:
+            todo.append(part)
+    if not todo:
+        return
+
+    extra = []
+    if ple_path is not None:
+        extra += ['--ple', ple_path]
+    if gpus:
+        extra += ['--gpus', gpus]
+    if kv_cache_type:
+        extra += ['--kv-cache-type', kv_cache_type]
+    if cache:
+        extra += ['--cache-mib', str(cache)]
+
+    text_todo = [p for p in todo if p != 'vision']
+    if text_todo:
+        parts_csv = ','.join(text_todo)
+        cmd = [automoe_bin, '--model', model_path, '--data-dir', OUT, '--out-dir', out_dir,
+               '--parts', parts_csv, '--chunk', AUTOMOE_CHUNK, *extra]
         log(' '.join(str(c) for c in cmd))
         started = time.time()
-        with open(AUTOMOE_DIR / f'{part}.log', 'w') as logf:
+        with open(out_dir / 'automoe.log', 'w') as logf:
             run(['flock', GPU_LOCK, *cmd], stdout=logf, stderr=subprocess.STDOUT)
-        log(f'automoe {part}: {time.time() - started:.0f} s')
+        log(f'automoe {parts_csv}: {time.time() - started:.0f} s')
+
+    if 'vision' in todo:
+        cmd = [automoe_bin, '--model', model_path, '--ref', OUT / 'ref' / 'vision',
+               '--out', out_dir / 'vision.json', '--chunk', AUTOMOE_CHUNK, '--mmproj', AUTOMOE_MMPROJ, *extra]
+        log(' '.join(str(c) for c in cmd))
+        started = time.time()
+        with open(out_dir / 'vision.log', 'w') as logf:
+            run(['flock', GPU_LOCK, *cmd], stdout=logf, stderr=subprocess.STDOUT)
+        log(f'automoe vision: {time.time() - started:.0f} s')
 
 
-def step_fast():
-    """Runs the fast stratified tier: corpus fast, the reference record, llama.cpp's baseline score and automoe's
-    score. Every finished artifact is reused."""
+def step_automoe(*raw_args):
+    """Scores automoe_kld against the recorded reference using the family's candidate model."""
+    ap = argparse.ArgumentParser(prog='kld.py automoe', description=step_automoe.__doc__)
+    ap.add_argument('parts', nargs='*', default=[FAST], help='parts to score (default: fast)')
+    _add_automoe_args(ap)
+    args = ap.parse_args(raw_args)
+    _run_automoe_parts(args.parts, out_dir=args.out_dir, automoe_bin=args.automoe_bin, gpus=args.gpus,
+                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+
+
+def step_fast(*raw_args):
+    """Runs the fast stratified tier: corpus fast, reference record, llama.cpp baseline, automoe, and gate."""
+    ap = argparse.ArgumentParser(prog='kld.py fast', description=step_fast.__doc__)
+    _add_automoe_args(ap)
+    ap.add_argument('--record', action='store_true', help='print the gate markdown table')
+    args = ap.parse_args(raw_args)
     step_corpus(FAST)
     step_record(FAST)
     step_score(BASELINE_RUN, FAST)
-    step_automoe(FAST)
+    out_dir = args.out_dir if args.out_dir is not None else AUTOMOE_DIR
+    _run_automoe_parts([FAST], out_dir=out_dir, automoe_bin=args.automoe_bin, gpus=args.gpus,
+                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+    baseline_path = BASELINES / f'{MODEL}.json'
+    if baseline_path.is_file():
+        baseline = _load_baseline(baseline_path, MODEL)
+        if FAST in baseline.get('parts', {}):
+            gate_args = [str(out_dir), '--parts', FAST]
+            if args.record:
+                gate_args.append('--record')
+            step_gate(*gate_args)
+
+
+# ---------------------------------------------------------------------------------------------------------- gate
+
+METRICS = ('kld_mean', 'kld_p99', 'same_top', 'ppl')
+
+
+def _load_baseline(path, family):
+    if not path.is_file():
+        print(f'kld gate: baseline file not found: {path}', file=sys.stderr)
+        sys.exit(2)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f'kld gate: {path}: {exc}', file=sys.stderr)
+        sys.exit(2)
+    if data.get('family', family) != family:
+        print(f'kld gate: {path} is for family {data.get("family")!r}, not {family}', file=sys.stderr)
+        sys.exit(2)
+    return data
+
+
+def _extract_metrics(d):
+    return {k: float(d[k]) for k in METRICS if k in d}
+
+
+def _mean_passes(mean, ref, gate, floor, use_slack):
+    if ref > 0.0 and mean / ref <= gate:
+        return True
+    if use_slack and mean <= ref + 0.0005:
+        return True
+    return floor is not None and 0.0 < ref < floor and mean <= ref + floor
+
+
+def _check_part_metrics(actual, ref, gate, floor, prefix, is_ratchet):
+    failures = []
+    has_extended = any(k in ref for k in ('kld_p99', 'same_top', 'ppl'))
+    ref_mean = float(ref['kld_mean'])
+    if is_ratchet:
+        mean_ok = actual['kld_mean'] <= max(ref_mean * gate, ref_mean + 0.0005)
+    else:
+        mean_ok = _mean_passes(actual['kld_mean'], ref_mean, gate, floor, has_extended)
+    if not mean_ok:
+        failures.append(f'{prefix}.mean')
+    if 'kld_p99' in ref and 'kld_p99' in actual:
+        ref_p99 = float(ref['kld_p99'])
+        if actual['kld_p99'] > max(ref_p99 * 1.5, ref_p99 + 0.02):
+            failures.append(f'{prefix}.p99')
+    if 'same_top' in ref and 'same_top' in actual:
+        ref_same = float(ref['same_top'])
+        bound = ref_same - 0.005 if is_ratchet else min(0.98, ref_same - 0.005)
+        if actual['same_top'] < bound:
+            failures.append(f'{prefix}.same_top')
+    if 'ppl' in ref and 'ppl' in actual:
+        ref_ppl = float(ref['ppl'])
+        if abs(actual['ppl'] - ref_ppl) > max(0.005 * abs(ref_ppl), 0.02):
+            failures.append(f'{prefix}.ppl')
+    return failures, has_extended
+
+
+def step_gate(*raw_args):
+    """Checks a score directory against tools/kld/baselines/<family>.json."""
+    ap = argparse.ArgumentParser(prog='kld.py gate', description=step_gate.__doc__)
+    ap.add_argument('scores', nargs='?', type=Path, default=None,
+                    help='directory of automoe_kld part JSONs (default: <OUT>/scores/automoe)')
+    ap.add_argument('--parts', default='', help='comma-separated subset (default: every JSON present)')
+    ap.add_argument('--baseline', type=Path, default=None,
+                    help='baseline JSON (default: tools/kld/baselines/<family>.json)')
+    ap.add_argument('--record', action='store_true', help='print the markdown table')
+    ap.add_argument('--update-baseline', action='store_true',
+                    help='update automoe (and llama if scored) metrics in the baseline JSON for gated parts')
+    args = ap.parse_args(raw_args)
+
+    scores_dir = args.scores if args.scores is not None else AUTOMOE_DIR
+    if not scores_dir.is_dir():
+        print(f'kld gate: {scores_dir} is not a directory', file=sys.stderr)
+        sys.exit(2)
+    wanted = [p.strip() for p in args.parts.split(',') if p.strip()] or None
+    rows = []
+    for path in sorted(scores_dir.glob('*.json')):
+        if path.name == 'compare.json':
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f'kld gate: {path}: {exc}', file=sys.stderr)
+            sys.exit(2)
+        part = data.get('part', path.stem)
+        if wanted is not None and part not in wanted:
+            continue
+        rows.append((part, data))
+    if not rows:
+        print(f'kld gate: no part JSONs in {scores_dir} (wanted {wanted})', file=sys.stderr)
+        sys.exit(2)
+
+    baseline_path = args.baseline if args.baseline is not None else BASELINES / f'{MODEL}.json'
+    baseline = _load_baseline(baseline_path, MODEL)
+    gate = float(baseline.get('gate', 1.02))
+    floor = baseline.get('absolute_floor')
+    base_parts = baseline.get('parts', {})
+
+    text_rows = [(p, d) for p, d in rows if p != 'vision']
+    vision_rows = [(p, d) for p, d in rows if p == 'vision']
+
+    if args.update_baseline:
+        parts_obj = baseline.setdefault('parts', {})
+        for part, data in text_rows:
+            entry = parts_obj.setdefault(part, {})
+            entry['n'] = int(data['all']['n'])
+            entry['automoe'] = _extract_metrics(data['all'])
+            llama_file = OUT / 'scores' / BASELINE_RUN / f'{part}.json'
+            if llama_file.is_file():
+                llama_data = json.loads(llama_file.read_text(encoding='utf-8'))
+                entry['llama'] = _extract_metrics(llama_data['all'])
+        write_atomic(baseline_path, (json.dumps(baseline, indent=2) + '\n').encode('utf-8'))
+        log(f'updated baseline {baseline_path} for {[p for p, _ in text_rows]}')
+        return
+
+    failed = []
+    pooled_n = 0
+    pooled_sum = 0.0
+    pooled_ref = 0.0
+    all_extended = True
+
+    if text_rows:
+        unknown = [p for p, _ in text_rows if p not in base_parts]
+        if unknown:
+            print(f'kld gate: no {MODEL} baseline entry for {unknown}', file=sys.stderr)
+            sys.exit(2)
+        any_ext = any(
+            any(k in base_parts[p].get(side, {}) for k in ('kld_p99', 'same_top', 'ppl'))
+            for p, _ in text_rows
+            for side in ('llama', 'automoe')
+        )
+        if args.record:
+            if any_ext:
+                print('| part | positions | automoe mean | llama mean | ratio | p99 | same top | PPL | gate |')
+                print('|---|---:|---:|---:|---:|---:|---:|---:|---|')
+            else:
+                print('| part | positions | automoe | llama.cpp | ratio | gate |')
+                print('|---|---:|---:|---:|---:|---|')
+
+        for part, data in text_rows:
+            base = base_parts[part]
+            a = _extract_metrics(data['all'])
+            n = int(data['all']['n'])
+            if 'n' in base and int(base['n']) != n:
+                print(f'kld gate: {part}: {n} positions, the baseline has {base["n"]}', file=sys.stderr)
+                sys.exit(2)
+            part_failures = []
+            notes = []
+            part_ext = False
+            if 'llama' in base:
+                f, ext = _check_part_metrics(a, base['llama'], gate, floor, 'llama', is_ratchet=False)
+                part_failures += f
+                part_ext = part_ext or ext
+                ref_m = float(base['llama']['kld_mean'])
+                ratio = a['kld_mean'] / ref_m if ref_m else 0.0
+                if ext:
+                    notes.append(f'llama mean {ref_m:.6f} ratio {ratio:.4f}, p99 {base["llama"]["kld_p99"]:.6f}, '
+                                 f'same_top {base["llama"]["same_top"]:.4f}, ppl {base["llama"]["ppl"]:.4f}')
+                else:
+                    notes.append(f'{a["kld_mean"]:.6f} / {ref_m:.6f} = {ratio:.4f}x')
+            if 'automoe' in base:
+                f, ext = _check_part_metrics(a, base['automoe'], gate, None, 'ratchet', is_ratchet=True)
+                part_failures += f
+                part_ext = part_ext or ext
+                ref_m = float(base['automoe']['kld_mean'])
+                ratio = a['kld_mean'] / ref_m if ref_m else 0.0
+                notes.append(f'automoe baseline mean {ref_m:.6f} ratio {ratio:.4f}')
+            if not part_ext:
+                all_extended = False
+
+            ok = not part_failures
+            if not ok:
+                failed.append(part)
+            ref_obj = base.get('llama', base.get('automoe'))
+            ref_mean = float(ref_obj['kld_mean']) if ref_obj else 0.0
+            ratio_str = f'{a["kld_mean"] / ref_mean:.4f}' if ref_mean else '-'
+            verdict = 'pass' if ok else 'FAIL'
+            if args.record:
+                if any_ext:
+                    p99 = f'{a["kld_p99"]:.6f}' if 'kld_p99' in a else ''
+                    same = f'{100 * a["same_top"]:.2f}%' if 'same_top' in a else ''
+                    ppl = f'{a["ppl"]:.4f}' if 'ppl' in a else ''
+                    print(f'| {part} | {n:,} | {a["kld_mean"]:.6f} | {ref_mean:.6f} | {ratio_str} | '
+                          f'{p99} | {same} | {ppl} | {verdict} |')
+                else:
+                    print(f'| {part} | {n:,} | {a["kld_mean"]:.6f} | {ref_mean:.6f} | {ratio_str} | {verdict} |')
+            else:
+                if part_ext:
+                    print(f'{part:>6}: mean {a["kld_mean"]:.6f} p99 {a.get("kld_p99", 0.0):.6f} '
+                          f'same_top {100 * a.get("same_top", 0.0):.2f}% ppl {a.get("ppl", 0.0):.4f} '
+                          f'({"; ".join(notes)})' + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
+                else:
+                    print(f'{part:>6}: {a["kld_mean"]:.6f} / {ref_mean:.6f} = {ratio_str}x'
+                          + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
+            pooled_n += n
+            pooled_sum += n * a['kld_mean']
+            pooled_ref += n * ref_mean
+
+        if pooled_n > 0:
+            pooled = pooled_sum / pooled_n
+            pooled_ref_mean = pooled_ref / pooled_n
+            ok_pooled = _mean_passes(pooled, pooled_ref_mean, gate, floor, all_extended)
+            if not ok_pooled:
+                failed.append('pooled')
+            pratio = f'{pooled / pooled_ref_mean:.4f}' if pooled_ref_mean else '-'
+            verdict = 'pass' if ok_pooled else 'FAIL'
+            if args.record:
+                if any_ext:
+                    print(f'| **pooled** | {pooled_n:,} | {pooled:.6f} | {pooled_ref_mean:.6f} | '
+                          f'{pratio} | | | | {verdict} |')
+                else:
+                    print(f'| **pooled** | {pooled_n:,} | {pooled:.6f} | {pooled_ref_mean:.6f} | {pratio} | {verdict} |')
+            else:
+                print(f'pooled: {pooled:.6f} / {pooled_ref_mean:.6f} = {pratio}x')
+
+    vision_base = baseline.get('vision', {})
+    for _, data in vision_rows:
+        mmproj = Path(data.get('mmproj', '')).name
+        if mmproj not in vision_base:
+            print(f'kld gate: no {MODEL} vision reference for mmproj {mmproj!r}', file=sys.stderr)
+            sys.exit(2)
+        vref = vision_base[mmproj]
+        ref_n, ref_mean = int(vref['all']['n']), float(vref['all']['kld_mean'])
+        n, mean = int(data['all']['n']), float(data['all']['kld_mean'])
+        if n != ref_n:
+            print(f'kld gate: vision: {n} positions, the reference has {ref_n}', file=sys.stderr)
+            sys.exit(2)
+        ratio = mean / ref_mean
+        ok = ratio <= gate
+        if not ok:
+            failed.append('vision')
+        if args.record:
+            print('\n| mmproj | positions | automoe | llama.cpp | ratio | gate |')
+            print('|---|---:|---:|---:|---:|---|')
+            print(f'| {mmproj} | {n:,} | {mean:.6f} | {ref_mean:.6f} | {ratio:.4f} | {"pass" if ok else "FAIL"} |')
+        else:
+            print(f'vision: {mean:.6f} / {ref_mean:.6f} = {ratio:.4f}x ({mmproj})')
+        images = data.get('groups', {}).get('images', {})
+        if args.record and images:
+            print('\n| image | positions | automoe | llama.cpp | ratio | |')
+            print('|---|---:|---:|---:|---:|---|')
+        for image, stats in images.items():
+            iref = vref.get('images', {}).get(image)
+            if iref is None:
+                print(f'kld gate: no vision reference for image {image}', file=sys.stderr)
+                sys.exit(2)
+            if int(stats['n']) != int(iref['n']):
+                print(f'kld gate: image {image}: {stats["n"]} positions, reference has {iref["n"]}', file=sys.stderr)
+                sys.exit(2)
+            imean = float(stats['kld_mean'])
+            iratio = imean / float(iref['kld_mean'])
+            if args.record:
+                print(f'| {image} | {int(stats["n"]):,} | {imean:.6f} | {float(iref["kld_mean"]):.6f} | '
+                      f'{iratio:.4f} | |')
+            else:
+                print(f'vision/{image}: {imean:.6f} / {float(iref["kld_mean"]):.6f} = {iratio:.4f}x (recorded)')
+
+    if text_rows and all_extended and not vision_rows:
+        limit = 'baseline bounds (mean/p99/same-top/PPL and automoe ratchet)'
+    else:
+        limit = f'at most {gate:.2f}x llama.cpp, pooled and per part'
+    if failed:
+        print(f'kld gate: FAIL on {", ".join(failed)} ({limit})')
+        sys.exit(1)
+    print(f'kld gate: pass ({limit})')
+
+
+# ------------------------------------------------------------------------------------------------------- compare
+
+def step_compare(*raw_args):
+    """Scores llama.cpp and automoe on the same GGUF and prints the per-part + pooled ratio table (1.02x gate)."""
+    ap = argparse.ArgumentParser(prog='kld.py compare', description=step_compare.__doc__)
+    ap.add_argument('--gguf', type=Path, required=True, help='main GGUF passed to both engines')
+    ap.add_argument('--ple', type=Path, default=None, help='optional PLE GGUF (defaults to family PLE if set)')
+    ap.add_argument('--no-ple', action='store_true', help='do not pass a PLE table')
+    ap.add_argument('--parts', default=','.join(PARTS), help='comma-separated parts (default: wiki,code,text,chat,long)')
+    ap.add_argument('--gpus', default=None, help='comma-separated GPU indices passed to automoe_kld --gpus')
+    ap.add_argument('--kv-cache-type', choices=('f16', 'q8_0'), default=None)
+    ap.add_argument('--bin', dest='automoe_bin', type=Path, default=DEFAULT_AUTOMOE_BIN)
+    ap.add_argument('--run', default=None, help='run directory name under <OUT>/scores/ (default: from GGUF name)')
+    ap.add_argument('--cache-mib', default=None, help='VRAM expert cache in MiB for automoe_kld')
+    ap.add_argument('--resume', action='store_true', help='skip already-scored automoe parts')
+    args = ap.parse_args(raw_args)
+
+    gguf = args.gguf
+    if not gguf.is_file():
+        print(f'kld compare: model not found: {gguf}', file=sys.stderr)
+        sys.exit(2)
+    ple = None if args.no_ple else (args.ple if args.ple is not None else AUTOMOE_PLE)
+    if ple is not None and not Path(ple).is_file():
+        print(f'kld compare: PLE table not found: {ple}', file=sys.stderr)
+        sys.exit(2)
+    parts = [p.strip() for p in args.parts.split(',') if p.strip()]
+    if args.parts == 'all':
+        parts = list(PARTS)
+    if not parts or any(p not in (*PARTS, FAST) for p in parts):
+        print(f'kld compare: invalid --parts {args.parts!r}', file=sys.stderr)
+        sys.exit(2)
+
+    run_name = args.run
+    if not run_name:
+        stem = re.sub(r'-00001-of-\d+$', '', gguf.stem)
+        run_name = re.sub(r'[^A-Za-z0-9._-]', '-', stem) or 'compare'
+    run_dir = OUT / 'scores' / run_name
+    llama_dir = run_dir / 'llama'
+    automoe_dir = run_dir / 'automoe'
+    llama_dir.mkdir(parents=True, exist_ok=True)
+    automoe_dir.mkdir(parents=True, exist_ok=True)
+
+    llama_base_flags = ['-m', gguf]
+    if ple is not None:
+        llama_base_flags += ['--ple', ple]
+    llama_base_flags += ['-fa', 'on', '-t', '8']
+    if MODEL == 'nemochonk':
+        llama_base_flags += ['-ngl', '99', '-ot', 'exps=CPU', '-fit', 'off']
+
+    for part in parts:
+        out_json = llama_dir / f'{part}.json'
+        if out_json.exists():
+            log(f'compare llama {part}: done')
+            continue
+        prefix = OUT / 'ref' / part
+        if not Path(f'{prefix}.txt').exists():
+            print(f'kld compare: missing reference {prefix}.txt', file=sys.stderr)
+            sys.exit(2)
+        tool('score', ['--ref', prefix, '--out', out_json],
+             [*llama_base_flags, *BATCH, '-c', context(Path(f'{prefix}.txt'))], {}, llama_dir / f'{part}.log')
+
+    _run_automoe_parts(parts, model_path=gguf, ple_path=ple, out_dir=automoe_dir,
+                       automoe_bin=args.automoe_bin, gpus=args.gpus,
+                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+
+    gate = 1.02
+    rows = []
+    for part in parts:
+        lj = json.loads((llama_dir / f'{part}.json').read_text(encoding='utf-8'))
+        aj = json.loads((automoe_dir / f'{part}.json').read_text(encoding='utf-8'))
+        nl, ml = int(lj['all']['n']), float(lj['all']['kld_mean'])
+        na, ma = int(aj['all']['n']), float(aj['all']['kld_mean'])
+        if nl != na or not math.isfinite(ml) or not math.isfinite(ma) or ml <= 0.0:
+            print(f'kld compare: {part}: incompatible scores (llama n={nl} mean={ml}, automoe n={na} mean={ma})',
+                  file=sys.stderr)
+            sys.exit(2)
+        ratio = ma / ml
+        rows.append({'part': part, 'positions': nl, 'llama_cpp': ml, 'automoe': ma,
+                     'ratio': ratio, 'pass': ratio <= gate})
+
+    total_n = sum(r['positions'] for r in rows)
+    pooled_l = sum(r['positions'] * r['llama_cpp'] for r in rows) / total_n
+    pooled_a = sum(r['positions'] * r['automoe'] for r in rows) / total_n
+    pooled_ratio = pooled_a / pooled_l
+    pooled = {'positions': total_n, 'llama_cpp': pooled_l, 'automoe': pooled_a,
+              'ratio': pooled_ratio, 'pass': pooled_ratio <= gate}
+    passed = all(r['pass'] for r in rows) and pooled['pass']
+
+    print('\n| part | positions | llama.cpp | automoe | ratio | pass |')
+    print('|---|---:|---:|---:|---:|---|')
+    for r in rows:
+        print(f'| {r["part"]} | {r["positions"]:,} | {r["llama_cpp"]:.6f} | {r["automoe"]:.6f} | '
+              f'{r["ratio"]:.4f} | {"pass" if r["pass"] else "**FAIL**"} |')
+    print(f'| **pooled** | {pooled["positions"]:,} | {pooled["llama_cpp"]:.6f} | {pooled["automoe"]:.6f} | '
+          f'{pooled["ratio"]:.4f} | {"pass" if pooled["pass"] else "**FAIL**"} |')
+
+    summary_path = run_dir / 'compare.json'
+    summary = {
+        'run': run_name,
+        'model': MODEL,
+        'gate': gate,
+        'parts': rows,
+        'pooled': pooled,
+        'pass': passed,
+        'generated': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+    }
+    write_atomic(summary_path, (json.dumps(summary, indent=2) + '\n').encode('utf-8'))
+    print(f'\nsummary: {summary_path}')
+    if not passed:
+        print(f'kld compare: FAIL (at most {gate:.2f}x llama.cpp, pooled and per part)')
+        sys.exit(1)
+    print('kld compare: PASS')
 
 
 def step_kcheck():
@@ -835,7 +1300,7 @@ def step_manifest():
 # ------------------------------------------------------------------------------------------------------------ main
 
 STEPS = ['build', 'corpus', 'generate', 'vision-generate', 'vision-corpus', 'kcheck', 'record', 'score', 'automoe',
-         'fast', 'table', 'manifest']
+         'fast', 'gate', 'compare', 'table', 'manifest']
 
 
 def parse_model(argv):
@@ -859,13 +1324,13 @@ def parse_model(argv):
 
 def main():
     raw = sys.argv[1:]
-    if any(a in ('-h', '--help') for a in raw):
+    model, argv = parse_model(raw)
+    if not argv or argv[0] in ('-h', '--help'):
         print(__doc__)
         return
-    model, argv = parse_model(raw)
-    if not argv or argv[0] not in STEPS:
+    if argv[0] not in STEPS:
         sys.exit(__doc__)
-    configure(model)
+    configure(model, need_env=(argv[0] != 'gate' and '-h' not in argv[1:] and '--help' not in argv[1:]))
     globals()[f'step_{argv[0].replace("-", "_")}'](*argv[1:])
 
 

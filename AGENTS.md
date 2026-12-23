@@ -31,10 +31,11 @@ See [docs/models/index.md](docs/models/index.md).
 | Task | Command |
 |---|---|
 | Configure & build | `cmake --preset release && cmake --build --preset release` (must build with 0 warnings) |
-| Fast unit/kernel tests | `ctest --preset fast` (iterate with this; skips slow `engine_test` / `engine_parity`) |
-| Full test suite | `ctest --preset release` (run once before finishing a code change) |
-| KLD quality gate | `python3 -I tools/kld/kld.py --model <family> fast` then `tools/dev/kld_gate.py <data>/kld-<family>/scores/automoe --parts fast --model <family>` (iterate; full 6-part before release) |
-| Benchmarks / timed runs | `tools/bench/` (compare A/B against `main`) |
+| Fast synthetic tests | `ctest --preset fast` (CPU + GPU tests without external weights; excludes `oracle`, `parity`, `e2e`) |
+| Full test suite | `ctest --preset release` (parallel; GPU tests serialize via `RESOURCE_LOCK gpu`; set `AUTOMOE_TEST_REQUIRE_ALL=1` to forbid `[SKIP]`) |
+| Sanitizer suite | `ctest --preset debug` (full test suite under ASan/UBSan) |
+| KLD quality gate | `python3 -I tools/kld/kld.py --model <family> fast` (re-scores automoe and gates automatically against `tools/kld/baselines/<family>.json`; full parts before release) |
+| Benchmarks / timed runs | `python3 -I tools/bench/run.py --model <family> [--profile quick|full] [--compare BASELINE.jsonl]` (exits 1 on >3% regression) |
 | Profiling (`nsys`) | `tools/dev/nsys_run.sh` + `tools/dev/nsys_trace.py` (see `docs/profiling.md`) |
 | Regenerate code map | `python3 tools/dev/code_map.py --graph-only` (add `--summarize` to run local LLM bottom-up map) |
 

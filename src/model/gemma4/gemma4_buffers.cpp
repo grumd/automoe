@@ -156,7 +156,10 @@ size_t Gemma4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, 
         return SIZE_MAX;
     StepBuffers b;
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
-    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b, true);
+    const bool reuse_fixed_logits =
+        impl_->scratch.limits.max_tokens == 0 || limits.max_logit_rows <= impl_->scratch.limits.max_logit_rows;
+    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), ws, nullptr, nullptr, b,
+                                     reuse_fixed_logits);
     if (!sizes)
         return SIZE_MAX;
     const size_t bytes = sizes.value().first;
@@ -174,6 +177,7 @@ size_t Gemma4::prefill_chunks_for(int max_tokens, bool split) const {
         return SIZE_MAX;
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     return prefill_chunks_for(cur, s.prefill_chunk_bytes, false);
 }
 
@@ -335,6 +339,7 @@ Status Gemma4::resize_prefill(int max_tokens, bool split) {
 
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     const bool reuse_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
     StepBuffers b;

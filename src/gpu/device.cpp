@@ -6,6 +6,8 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 
 #if defined(__SANITIZE_ADDRESS__)
 // Debug builds only. This file is linked into every program that uses the module (init() lives here), so ASan
@@ -250,6 +252,13 @@ size_t vram_allocatable(int device) {
 }
 
 size_t context_bytes(int device) {
+    static std::mutex mu;
+    static std::unordered_map<int, size_t> cache;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (auto it = cache.find(device); it != cache.end())
+            return it->second;
+    }
     const size_t before = vram_free(device);
     detail::DeviceGuard guard(device);
     CUdevice dev = 0;
@@ -263,7 +272,10 @@ size_t context_bytes(int device) {
     AM_CUDA(cuMemGetInfo(&after, &total));
     AM_CUDA(cuCtxDestroy(ctx));
     AM_CUDA(cudaSetDevice(device));
-    return before > after ? before - after : 0;
+    const size_t bytes = before > after ? before - after : 0;
+    std::lock_guard<std::mutex> lock(mu);
+    cache[device] = bytes;
+    return bytes;
 }
 
 void check_last_error(const char* what) {

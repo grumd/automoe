@@ -62,6 +62,7 @@ struct Fixture {
     }
     am::Engine create(am::EngineOptions o) {
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         return must(am::Engine::create(*model, am::nemochonk_loader(), o));
     }
 };
@@ -91,6 +92,7 @@ bool have_two_p2p_gpus() {
 
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
     o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
     Running r(must(am::Engine::create(model, am::nemochonk_loader(), o)));
     const Output out = collect(*r.submit(std::move(req)));
     REQUIRE(out.finish.reason == am::FinishReason::Length);
@@ -123,6 +125,7 @@ TEST_CASE("NemoChonk engine: concurrent sequences and n-gram speculation") {
     {
         am::EngineOptions o = opts;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
         auto ca = r.submit(greedy(pa, 4));
         auto cb = r.submit(greedy(pb, 4));
@@ -134,6 +137,7 @@ TEST_CASE("NemoChonk engine: concurrent sequences and n-gram speculation") {
     {
         am::EngineOptions o = opts;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         const am::DraftConfig d{.kind = "ngram", .n_max = 3, .p_min = 0.0f};
         o.drafts = {d};
         Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
@@ -143,6 +147,7 @@ TEST_CASE("NemoChonk engine: concurrent sequences and n-gram speculation") {
                 repeated.push_back(t);
         am::EngineOptions plain_opts = opts;
         plain_opts.probe_min_h2d_s = 0.0;
+        plain_opts.probe_vram = false;
         const std::vector<int32_t> plain = run_once(*fx.model, plain_opts, greedy(repeated, 6));
         const Output out = collect(*r.submit(greedy(repeated, 6)));
         CHECK(out.finish.reason == am::FinishReason::Length);
@@ -160,6 +165,7 @@ TEST_CASE("NemoChonk engine: Q8_0 KV, prefix cache and KV RAM offload") {
     {
         am::EngineOptions o{.max_seqs = 1, .max_context = 256, .max_chunk = 8, .decode_graphs = true};
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
         const Output first = collect(*r.submit(greedy(prompt, 4)));
         const Output second = collect(*r.submit(greedy(prompt, 4)));
@@ -187,6 +193,7 @@ TEST_CASE("NemoChonk engine: Q8_0 KV, prefix cache and KV RAM offload") {
                             .kv_ram_offload = am::KvRamOffload::On,
                             .kv_type = kv_type};
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         Running r(must(am::Engine::create(*fx.model, am::nemochonk_loader(), o)));
         const Output out = collect(*r.submit(greedy(prompt, 4)));
         CHECK(out.finish.reason == am::FinishReason::Length);
@@ -206,6 +213,7 @@ TEST_CASE("NemoChonk engine: TP=2 greedy output and prefix cache match 1-GPU") {
                                  .decode_graphs = true,
                                  .autotune = false,
                                  .probe_min_h2d_s = 0.0,
+                                 .probe_vram = false,
                                  .prefix_cache = true};
     am::EngineOptions tp = base;
     tp.devices = {0, 1};

@@ -52,8 +52,26 @@
   ],
   "testPresets": [
     {
+      "name": "fast",
+      "configurePreset": "release",
+      "execution": {
+        "jobs": 8
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "exclude": {
+          "label": "^(oracle|parity|e2e)$"
+        }
+      }
+    },
+    {
       "name": "release",
       "configurePreset": "release",
+      "execution": {
+        "jobs": 8
+      },
       "output": {
         "outputOnFailure": true
       }
@@ -61,32 +79,11 @@
     {
       "name": "debug",
       "configurePreset": "debug",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "unit",
-      "configurePreset": "release",
-      "output": {
-        "outputOnFailure": true
+      "execution": {
+        "jobs": 8
       },
-      "filter": {
-        "include": {
-          "label": "unit"
-        }
-      }
-    },
-    {
-      "name": "fast",
-      "configurePreset": "release",
       "output": {
         "outputOnFailure": true
-      },
-      "filter": {
-        "exclude": {
-          "name": "^(engine_test|engine_parity)$"
-        }
       }
     }
   ]

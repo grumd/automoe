@@ -87,6 +87,7 @@ bool have_two_p2p_gpus() {
 
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
     o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
     Running r(must(am::Engine::create(model, am::nemochonk_loader(), o)));
     const Output out = collect(*r.submit(std::move(req)));
     REQUIRE(out.finish.reason == am::FinishReason::Length);
@@ -118,6 +119,7 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
     {
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
         am::Engine engine = must(am::Engine::create(*inline_fx.model, am::nemochonk_loader(), o));
         std::thread thread([&] { engine.run(); });
@@ -137,6 +139,7 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
     {
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         o.drafts = {{.kind = "mtp", .n_max = 3, .p_min = 0.0f}, {.kind = "ngram", .n_max = 8, .p_min = 0.0f}};
         am::Engine engine = must(am::Engine::create(*inline_fx.model, am::nemochonk_loader(), o));
         std::thread thread([&] { engine.run(); });
@@ -153,6 +156,7 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
         const std::vector<int32_t> long_prompt = prompt_of(100, 5);
         am::EngineOptions plain_o = base;
         plain_o.probe_min_h2d_s = 0.0;
+        plain_o.probe_vram = false;
         am::EngineOptions mtp_o = plain_o;
         mtp_o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
         am::Engine plain_engine = must(am::Engine::create(*inline_fx.model, am::nemochonk_loader(), plain_o));
@@ -185,6 +189,7 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
         am::GgufModel draft = must(am::GgufModel::open(draft_paths));
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f, .model = &draft}};
         const std::vector<int32_t> plain = run_once(*fx.model, base, greedy(prompt, 8));
         am::Engine engine = must(am::Engine::create(*fx.model, am::nemochonk_loader(), o));
@@ -208,6 +213,7 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
         am::GgufModel draft = must(am::GgufModel::open(draft_paths));
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft}};
         const std::vector<int32_t> plain = run_once(*fx.model, base, greedy(prompt, 4));
         const std::vector<int32_t> got = run_once(*fx.model, o, greedy(prompt, 4));
@@ -228,6 +234,7 @@ TEST_CASE("NemoChonk MTP: depth 3 runs with KV RAM offload and tiered prefill") 
         CAPTURE(int(kv_type));
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
+    o.probe_vram = false;
         o.kv_type = kv_type;
         o.decode_graphs = true;
         o.kv_ram_offload = am::KvRamOffload::On;
@@ -256,6 +263,7 @@ TEST_CASE("NemoChonk MTP: TP=2 inline and separate drafts match plain greedy dec
                                  .decode_graphs = true,
                                  .autotune = false,
                                  .probe_min_h2d_s = 0.0,
+                                 .probe_vram = false,
                                  .prefix_cache = false,
                                  .kv_ram_offload = am::KvRamOffload::Off};
     am::EngineOptions tp = base;

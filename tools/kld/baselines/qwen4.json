@@ -1,0 +1,102 @@
+{
+  "family": "qwen4",
+  "gate": 1.02,
+  "note": "UD-Q4_K_XL fused (llama.cpp default) from `tools/kld/kld.py table q4-fused` and vision runs `q4-vision-*`.",
+  "parts": {
+    "wiki": {
+      "n": 49140,
+      "llama": {
+        "kld_mean": 0.033959
+      }
+    },
+    "code": {
+      "n": 98280,
+      "llama": {
+        "kld_mean": 0.019843
+      }
+    },
+    "text": {
+      "n": 102375,
+      "llama": {
+        "kld_mean": 0.067983
+      }
+    },
+    "chat": {
+      "n": 92667,
+      "llama": {
+        "kld_mean": 0.049623
+      }
+    },
+    "long": {
+      "n": 262142,
+      "llama": {
+        "kld_mean": 0.129854
+      }
+    }
+  },
+  "vision": {
+    "mmproj-BF16.gguf": {
+      "run": "q4-vision-bf16",
+      "all": {
+        "n": 2330,
+        "kld_mean": 0.042106603
+      },
+      "images": {
+        "kinsey_mess_hall": {
+          "n": 690,
+          "kld_mean": 0.056951612
+        },
+        "san_juan_valley": {
+          "n": 800,
+          "kld_mean": 0.048013623
+        },
+        "tornado_count_2019": {
+          "n": 840,
+          "kld_mean": 0.024286755
+        }
+      }
+    },
+    "mmproj-F16.gguf": {
+      "run": "q4-vision-f16",
+      "all": {
+        "n": 2330,
+        "kld_mean": 0.039944706
+      },
+      "images": {
+        "kinsey_mess_hall": {
+          "n": 690,
+          "kld_mean": 0.055283334
+        },
+        "san_juan_valley": {
+          "n": 800,
+          "kld_mean": 0.04348551
+        },
+        "tornado_count_2019": {
+          "n": 840,
+          "kld_mean": 0.023972926
+        }
+      }
+    },
+    "mmproj-Q8_0.gguf": {
+      "run": "q4-vision-q8_0",
+      "all": {
+        "n": 2330,
+        "kld_mean": 0.046231274
+      },
+      "images": {
+        "kinsey_mess_hall": {
+          "n": 690,
+          "kld_mean": 0.062104054
+        },
+        "san_juan_valley": {
+          "n": 800,
+          "kld_mean": 0.052418916
+        },
+        "tornado_count_2019": {
+          "n": 840,
+          "kld_mean": 0.027299926
+        }
+      }
+    }
+  }
+}

@@ -341,9 +341,11 @@ size_t Qwen4::prefill_chunks_for(const StepLimits& limits, size_t chunk_bytes, b
     }
     StepBuffers b;
     const size_t ws = compute_step_ws(impl_->config, impl_->weights, cur);
+    const bool reuse_fixed_logits =
+        impl_->scratch.limits.max_tokens == 0 || cur.max_logit_rows <= impl_->scratch.limits.max_logit_rows;
     auto sizes = layout_step_buffers(impl_->config, cur, max_pages_of(limits), ple_row_bytes_of(impl_->weights), ws,
                                      nullptr, nullptr, b, /*ple_iota_tokens=*/0, impl_->tp_rank, impl_->tp_size,
-                                     impl_->local_vocab, /*reuse_fixed_logits=*/true, impl_->weights.has_mtp, split);
+                                     impl_->local_vocab, reuse_fixed_logits, impl_->weights.has_mtp, split);
     if (!sizes)
         return SIZE_MAX;
     size_t bytes = sizes.value().first;
@@ -366,6 +368,7 @@ size_t Qwen4::prefill_chunks_for(int max_tokens, bool split) const {
         return SIZE_MAX;
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     return prefill_chunks_for(cur, s.prefill_chunk_bytes, split);
 }
 

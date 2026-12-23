@@ -272,6 +272,7 @@ size_t Nemochonk::prefill_chunks_for(int max_tokens, bool split) const {
         return SIZE_MAX;
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     return prefill_chunks_for(cur, s.prefill_chunk_bytes, false);
 }
 
@@ -453,6 +454,7 @@ Status Nemochonk::resize_prefill(int max_tokens, bool split) {
         return {};
     StepLimits cur = s.prefill_max_limits;
     cur.max_tokens = max_tokens;
+    cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     const bool reuse_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
     const size_t ws = compute_step_ws(m.config, m.weights, cur);
     StepBuffers b;

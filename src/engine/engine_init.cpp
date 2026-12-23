@@ -88,7 +88,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         const uint64_t d_total = devices[size_t(d)].vram_total;
         const uint64_t d_free = gpu::vram_free(d);
         const uint64_t d_ctx = gpu::context_bytes(d);
-        const uint64_t d_alloc = gpu::vram_allocatable(d);
+        const uint64_t d_alloc = o.probe_vram ? gpu::vram_allocatable(d) : d_free;
         vram_free_init[r] = d_free;
         if (o.keep_free_vram_bytes >= d_total)
             return make_error("too little memory for the minimum configuration: --keep-free-vram-mib {} keeps all of "

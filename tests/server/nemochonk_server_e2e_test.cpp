@@ -120,23 +120,50 @@ struct ServerJoiner {
 
 } // namespace
 
-TEST_CASE("the NemoChonk server answers chat, reasoning, tools and rejects unsupported effort") {
+TEST_CASE("the NemoChonk server answers chat, reasoning, tools, rejects unsupported effort, and handles vision") {
     const std::optional<std::string> path = test::nemochonk_model_path();
     if (!path) {
         test::skip("AUTOMOE_TEST_NEMOCHONK_DIR is not set");
         return;
     }
-    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{*path}));
+    const std::optional<std::string> mmproj = test::nemochonk_mmproj_path();
+    std::optional<std::filesystem::path> vision_root;
+    std::string image_path;
+    bool run_vision = false;
+    if (mmproj) {
+        const std::filesystem::path mmproj_path(*mmproj);
+        vision_root = test::nemochonk_fixture("vision/" + mmproj_path.stem().string());
+        if (vision_root) {
+            const std::filesystem::path dir = *vision_root / "kinsey_mess_hall";
+            std::ifstream mf(dir / "manifest.txt");
+            if (mf) {
+                for (std::string line; std::getline(mf, line);) {
+                    if (line.starts_with("image "))
+                        image_path = line.substr(6);
+                }
+                REQUIRE_MESSAGE(std::filesystem::exists(image_path), "source image not found: ", image_path);
+                run_vision = true;
+            }
+        }
+    }
+
+    // Load the 55 GiB model once for TP=1 text chat and (when mmproj + fixtures are available) vision.
+    std::vector<std::string> paths{*path};
+    if (run_vision)
+        paths.push_back(*mmproj);
+    const am::GgufModel model = must(am::GgufModel::open(paths));
     const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
     const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
     am::Engine engine = must(am::Engine::create(model, am::nemochonk_loader(),
                                                 {.keep_free_vram_bytes = uint64_t(512) << 20,
                                                  .keep_free_ram_bytes = uint64_t(2048) << 20,
                                                  .max_seqs = 2,
-                                                 .max_context = 2048,
+                                                 .max_context = run_vision ? 4096 : 2048,
                                                  .max_chunk = 512,
                                                  .autotune = false,
                                                  .probe_min_h2d_s = 0.0}));
+    if (run_vision)
+        REQUIRE(engine.has_vision());
     std::unique_ptr<am::Server> server =
         must(am::Server::bind(engine, tok, tmpl,
                               {.host = "127.0.0.1",
@@ -146,7 +173,7 @@ TEST_CASE("the NemoChonk server answers chat, reasoning, tools and rejects unsup
     std::thread runner([&] { server->run(); });
     const ServerJoiner joiner{server.get(), &runner};
     httplib::Client cli("127.0.0.1", server->port());
-    cli.set_read_timeout(600s);
+    cli.set_read_timeout(900s);
 
     {
         const httplib::Result models = cli.Get("/v1/models");
@@ -220,57 +247,13 @@ TEST_CASE("the NemoChonk server answers chat, reasoning, tools and rejects unsup
             CHECK(got_text);
         }
     }
-}
 
-TEST_CASE("the NemoChonk server renders the vision prompt and answers an image request") {
-    const std::optional<std::string> path = test::nemochonk_model_path();
-    const std::optional<std::string> mmproj = test::nemochonk_mmproj_path();
-    if (!path || !mmproj) {
-        test::skip("AUTOMOE_TEST_NEMOCHONK_DIR with an mmproj-*.gguf is required");
+    if (!run_vision) {
+        test::skip("AUTOMOE_TEST_NEMOCHONK_DIR with an mmproj-*.gguf and kinsey_mess_hall vision fixture are required");
         return;
     }
-    const std::filesystem::path mmproj_path(*mmproj);
-    const auto root = test::nemochonk_fixture("vision/" + mmproj_path.stem().string());
-    if (!root) {
-        test::skip("the NemoChonk vision fixtures are not present");
-        return;
-    }
-    const std::filesystem::path dir = *root / "kinsey_mess_hall";
-    std::ifstream mf(dir / "manifest.txt");
-    if (!mf) {
-        test::skip("the kinsey_mess_hall vision fixture is not present");
-        return;
-    }
-    std::string line, image_path;
-    while (std::getline(mf, line)) {
-        if (line.starts_with("image "))
-            image_path = line.substr(6);
-    }
-    REQUIRE_MESSAGE(std::filesystem::exists(image_path), "source image not found: ", image_path);
 
-    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{*path, *mmproj}));
-    const am::Tokenizer tok = must(am::Tokenizer::from_gguf(model));
-    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, tok));
-    am::Engine engine = must(am::Engine::create(model, am::nemochonk_loader(),
-                                                {.keep_free_vram_bytes = uint64_t(512) << 20,
-                                                 .keep_free_ram_bytes = uint64_t(2048) << 20,
-                                                 .max_seqs = 1,
-                                                 .max_context = 4096,
-                                                 .max_chunk = 512,
-                                                 .autotune = false,
-                                                 .probe_min_h2d_s = 0.0}));
-    REQUIRE(engine.has_vision());
-    std::unique_ptr<am::Server> server =
-        must(am::Server::bind(engine, tok, tmpl,
-                              {.host = "127.0.0.1",
-                               .port = 0,
-                               .model_id = "nemo-vision",
-                               .sampling = am::sampling_defaults(engine.sampling_defaults())}));
-    std::thread runner([&] { server->run(); });
-    const ServerJoiner joiner{server.get(), &runner};
-    httplib::Client cli("127.0.0.1", server->port());
-    cli.set_read_timeout(900s);
-
+    // Vision on the same TP=1 server.
     Json body = {
         {"messages",
          Json::array({{{"role", "user"},
@@ -281,8 +264,9 @@ TEST_CASE("the NemoChonk server renders the vision prompt and answers an image r
         {"temperature", 0}};
     const Reply r = post(cli, body);
     REQUIRE(r.status == 200);
-    const Json& msg = r.body["choices"][0]["message"];
-    CHECK_FALSE((msg.value("content", std::string()).empty() && msg.value("reasoning_content", std::string()).empty()));
+    const Json& vmsg = r.body["choices"][0]["message"];
+    CHECK_FALSE(
+        (vmsg.value("content", std::string()).empty() && vmsg.value("reasoning_content", std::string()).empty()));
 
     // The server tokenizes the row-break image expansion with only the nx*ny image cells spliced; the usage prompt
     // length matches build_image_prompt's expansion and no prefix cache is used for an image request.
@@ -332,7 +316,7 @@ TEST_CASE("the NemoChonk server renders the vision prompt and answers an image r
 
     // Two images in one message: the second image's cells follow its own [IMG]/[IMG_BREAK]/[IMG_END] expansion, and
     // the engine splices both images' rows into the non-contiguous cells.
-    const std::filesystem::path dir2 = *root / "tornado_count_2019";
+    const std::filesystem::path dir2 = *vision_root / "tornado_count_2019";
     std::string image_path2;
     {
         std::ifstream mf2(dir2 / "manifest.txt");

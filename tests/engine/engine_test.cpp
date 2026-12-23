@@ -26,6 +26,7 @@
 #include <chrono>
 #include <doctest.h>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -97,11 +98,48 @@ struct TinyFixture {
         const std::vector<std::string> paths{path};
         model.emplace(must(am::GgufModel::open(paths)));
     }
+    static TinyFixture& get(bool with_mtp = false, int index_top_k = 64) {
+        static std::map<std::pair<bool, int>, TinyFixture> cache;
+        const auto key = std::pair{with_mtp, index_top_k};
+        auto it = cache.find(key);
+        if (it == cache.end())
+            it = cache.emplace(std::piecewise_construct, std::forward_as_tuple(key),
+                               std::forward_as_tuple(with_mtp, index_top_k))
+                     .first;
+        return it->second;
+    }
     am::Engine create(am::EngineOptions o, const am::ModelLoader& loader = am::qwen4_loader()) {
         o.probe_min_h2d_s = 0.0;
+        o.probe_vram = false;
         return must(am::Engine::create(*model, loader, o));
     }
 };
+
+uint64_t cached_cache_floor(TinyFixture& fx, int max_seqs) {
+    static std::map<int, uint64_t> cache;
+    auto it = cache.find(max_seqs);
+    if (it == cache.end())
+        it = cache.emplace(max_seqs,
+                           fx.create({.max_seqs = max_seqs, .decode_graphs = false}).memory_plan().cache_floor)
+                 .first;
+    return it->second;
+}
+
+size_t cached_floor_chunks(TinyFixture& fx, int max_seqs) {
+    static std::map<int, size_t> cache;
+    auto it = cache.find(max_seqs);
+    if (it == cache.end()) {
+        const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
+        const uint64_t floor = cached_cache_floor(fx, max_seqs);
+        const size_t chunks =
+            fx.create({.max_seqs = max_seqs, .cache_bytes = floor, .decode_graphs = false})
+                .memory_plan()
+                .cache_mapped /
+            unit;
+        it = cache.emplace(max_seqs, chunks).first;
+    }
+    return it->second;
+}
 
 // The Qwen4 loader, remembering the rank 0 model it handed the engine (the engine owns it).
 struct WatchingLoader final : am::ModelLoader {
@@ -150,7 +188,7 @@ am::Request greedy(std::vector<int32_t> prompt, int max_tokens, std::vector<int3
 } // namespace
 
 TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward loop with the same chunking") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     constexpr int kChunk = 8, kPage = 64, kGen = 12;
     const std::vector<int32_t> prompt = prompt_of(21);
 
@@ -201,7 +239,7 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
         expected.assign(tokens.begin() + n_prompt, tokens.end());
     }
 
-    Running r(fx.create({.max_chunk = kChunk}));
+    Running r(fx.create({.max_chunk = kChunk, .decode_graphs = false}));
     const Output out = collect(*r.submit(greedy(prompt, kGen)));
     CHECK(out.finish.reason == am::FinishReason::Length);
     CHECK(out.finish.prompt_tokens == 21);
@@ -210,11 +248,12 @@ TEST_CASE("engine: a greedy request gives the tokens of a hand-written forward l
 }
 
 TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budget") {
-    TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .max_context = 256, .max_chunk = 8}));
+    TinyFixture& fx = TinyFixture::get();
+    Running r(fx.create({.max_seqs = 2, .max_context = 256, .max_chunk = 8, .decode_graphs = false}));
     const std::vector<int32_t> prompt = prompt_of(9, 1);
 
-    SUBCASE("max_tokens and an empty stop set run to max_tokens; a stop token ends it without being pushed") {
+    // max_tokens and an empty stop set run to max_tokens; a stop token ends it without being pushed.
+    {
         const Output five = collect(*r.submit(greedy(prompt, 5)));
         CHECK(five.finish.reason == am::FinishReason::Length);
         CHECK(five.tokens.size() == 5);
@@ -234,7 +273,8 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
         CHECK(stopped.finish.completion_tokens == int(first) + 1);
     }
 
-    SUBCASE("invalid requests are finished with an error at once") {
+    // Invalid requests are finished with an error at once.
+    {
         const auto check_error = [&](am::Request req, const char* what) {
             CAPTURE(what);
             const Output out = collect(*r.submit(std::move(req)), 1s);
@@ -276,7 +316,8 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
         CHECK(full.finish.completion_tokens == 1);
     }
 
-    SUBCASE("a sequence that can't get a KV page finishes with length, and its pages are returned") {
+    // A sequence that can't get a KV page finishes with length, and its pages are returned.
+    {
         const Output out = collect(*r.submit(greedy(prompt_of(200), 1000)));
         CHECK(out.finish.reason == am::FinishReason::Length);
         // Positions 200..255 are fed, each producing the next token, plus the token sampled by the prefill.
@@ -290,9 +331,9 @@ TEST_CASE("engine: max_tokens, stop tokens, rejected prompts and a full KV budge
 }
 
 TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and the pages") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     {
-        Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8}));
+        Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8, .decode_graphs = false}));
         auto decoding = r.submit(greedy(prompt_of(5), 100000));
         read_at_least(*decoding, 1);
         decoding->read(0ms); // drain
@@ -314,7 +355,7 @@ TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and 
     }
 
     // With a cap of 1, a second request queues until the first is cancelled mid-decode.
-    Running r(fx.create({.max_seqs = 1, .max_context = 2048, .max_chunk = 8}));
+    Running r(fx.create({.max_seqs = 1, .max_context = 2048, .max_chunk = 8, .decode_graphs = false}));
     auto a = r.submit(greedy(prompt_of(10), 100000));
     auto b = r.submit(greedy(prompt_of(12, 3), 6));
     const std::vector<int32_t> first = read_at_least(*a, 3);
@@ -331,8 +372,8 @@ TEST_CASE("engine: cancellation mid-prefill and mid-decode returns the slot and 
 }
 
 TEST_CASE("engine: a prefill longer than one chunk alternates with decode steps of a running sequence") {
-    TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8}));
+    TinyFixture& fx = TinyFixture::get();
+    Running r(fx.create({.max_seqs = 2, .max_context = 4096, .max_chunk = 8, .decode_graphs = false}));
     auto decoding = r.submit(greedy(prompt_of(5), 100000));
     read_at_least(*decoding, 1);
     decoding->read(0ms); // drain
@@ -349,8 +390,8 @@ TEST_CASE("engine: a prefill longer than one chunk alternates with decode steps 
 }
 
 TEST_CASE("engine: requests from many threads at once, more than the cap, all finish with their own counts") {
-    TinyFixture fx;
-    Running r(fx.create({.max_seqs = 3, .max_context = 4096, .max_chunk = 16}));
+    TinyFixture& fx = TinyFixture::get();
+    Running r(fx.create({.max_seqs = 3, .max_context = 4096, .max_chunk = 16, .decode_graphs = false}));
     constexpr int kThreads = 6, kPerThread = 2;
     std::vector<Output> outs(kThreads * kPerThread);
     std::vector<std::thread> threads;
@@ -377,8 +418,8 @@ TEST_CASE("engine: requests from many threads at once, more than the cap, all fi
 }
 
 TEST_CASE("engine: the same seed gives the same tokens") {
-    TinyFixture fx;
-    Running r(fx.create({.max_seqs = 2, .max_context = 1024, .max_chunk = 8}));
+    TinyFixture& fx = TinyFixture::get();
+    Running r(fx.create({.max_seqs = 2, .max_context = 1024, .max_chunk = 8, .decode_graphs = false}));
     const auto sampled = [&](uint64_t seed) {
         am::Request req = greedy(prompt_of(11, 5), 32);
         req.sampling = {.temperature = 1.5f, .top_p = 0.95f, .seed = seed};
@@ -391,8 +432,8 @@ TEST_CASE("engine: the same seed gives the same tokens") {
 }
 
 TEST_CASE("engine: channel and queue under many submitters and random cancels") {
-    TinyFixture fx;
-    Running r(fx.create({.max_seqs = 4, .max_context = 4096, .max_chunk = 8}));
+    TinyFixture& fx = TinyFixture::get();
+    Running r(fx.create({.max_seqs = 4, .max_context = 4096, .max_chunk = 8, .decode_graphs = false}));
     constexpr int kThreads = 8, kPerThread = 12;
     std::atomic<int> finished{0};
     std::vector<std::thread> threads;
@@ -433,7 +474,7 @@ TEST_CASE("engine: channel and queue under many submitters and random cancels") 
 }
 
 TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and steps allocate nothing") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const uint64_t total = am::gpu::current_device_info().vram_total;
     am::MemoryPlan plan;
     {
@@ -495,9 +536,10 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
     // budget, so the upper bound is not reachable here.)
     {
         const uint64_t floor = plan.cache_floor;
-        Running r(fx.create({.cache_bytes = floor}));
+        Running r(fx.create({.cache_bytes = floor, .decode_graphs = false}));
         CHECK(r.engine.memory_plan().cache == floor);
-        const auto e = am::Engine::create(*fx.model, am::qwen4_loader(), {.cache_bytes = floor - 1});
+        const auto e =
+            am::Engine::create(*fx.model, am::qwen4_loader(), {.cache_bytes = floor - 1, .decode_graphs = false});
         REQUIRE(!e);
         CHECK(e.error().message.find("--debug cache-mib") != std::string::npos);
     }
@@ -517,28 +559,31 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
 }
 
 TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay across cycles, and --max-context") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
 
     SUBCASE("--max-context validation at startup") {
         // Too small (< one page of 64 tokens).
-        const auto small = am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 32});
+        const auto small =
+            am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 32, .decode_graphs = false});
         REQUIRE(!small);
         CHECK(small.error().message.find("--max-context") != std::string::npos);
 
         // Larger than model context_length (4096).
-        const auto big = am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 8192});
+        const auto big =
+            am::Engine::create(*fx.model, am::qwen4_loader(), {.max_context = 8192, .decode_graphs = false});
         REQUIRE(!big);
         CHECK(big.error().message.find("--max-context") != std::string::npos);
 
         // Valid explicit cap (rounded down to whole pages).
-        const am::Engine e = fx.create({.max_context = 512});
+        const am::Engine e = fx.create({.max_context = 512, .decode_graphs = false});
         CHECK(e.memory_plan().max_context == 512);
     }
 
     SUBCASE("concurrent prompts whose combined pages exceed max_context defer admission and both finish normally") {
         // max_context = 256 (4 pages); two 200-token prompts each need 4 pages (combined 8 > 4), so the second must
         // wait in the queue until the first finishes and releases its pages.
-        Running r(fx.create({.max_seqs = 2, .max_context = 256, .kv_step_tokens = 128, .max_chunk = 32}));
+        Running r(fx.create(
+            {.max_seqs = 2, .max_context = 256, .kv_step_tokens = 128, .max_chunk = 32, .decode_graphs = false}));
         auto a = r.submit(greedy(prompt_of(200, 10), 16));
         auto b = r.submit(greedy(prompt_of(200, 20), 16));
         const Output out_a = collect(*a);
@@ -614,7 +659,7 @@ TEST_CASE("engine: elastic grow at admission, shrink at idle, graph replay acros
 }
 
 TEST_CASE("engine: graph decode is bit-identical to eager across changing batches, pages, and indexer cutoff") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     // Prompts cross KV page boundaries (64) and the tiny model's QSA indexer cutoff (n_sel_max = 19), while
     // staggered max_tokens vary the active decode batch size as sequences join and finish.
     const auto run = [&](bool graphs) {
@@ -643,7 +688,7 @@ TEST_CASE("engine: graph decode is bit-identical to eager across changing batche
 }
 
 TEST_CASE("engine: elastic prefill borrow returns 100% of chunks before decode and keeps graphs valid") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const auto run_case = [&](bool graphs) {
         Running r(fx.create({.max_seqs = 2,
                              .max_context = 2048,
@@ -683,7 +728,7 @@ TEST_CASE("engine: elastic prefill borrow returns 100% of chunks before decode a
 }
 
 TEST_CASE("qwen4: a prefetched prefill chunk gives the logits of its own PLE read") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     constexpr int kChunk = 16, kPage = 64;
     const std::vector<int32_t> prompt = prompt_of(2 * kChunk, 5);
     const std::vector<int32_t> other = prompt_of(1, 9);
@@ -775,7 +820,7 @@ TEST_CASE("qwen4: a prefetched prefill chunk gives the logits of its own PLE rea
 }
 
 TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk and eager decode") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     // Prompt of 95 tokens:
     // - single-chunk engine (max_chunk = 128) runs 1 prefill chunk (no read-ahead)
     // - multi-chunk engine (max_chunk = 16) runs 6 prefill chunks (exercises ping-pong ple_ahead_buf[0/1])
@@ -825,11 +870,11 @@ TEST_CASE("engine: multi-chunk prefill with PLE read-ahead matches single-chunk 
 }
 
 TEST_CASE("engine: plain and CPU-split decode graphs switch without re-capture") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const std::vector<int32_t> prompt = prompt_of(32, 19);
     // Cache at the floor so the fit test creates the CPU pool on this otherwise fully resident
     // tiny model; uncapped it would (correctly) create none and there would be no split arm to switch to.
-    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
+    const uint64_t floor = cached_cache_floor(fx, 2);
 
     Running r(fx.create(
         {.max_seqs = 2, .max_context = 256, .cache_bytes = floor, .decode_graphs = true, .decode_fetch_share = -1.0f}));
@@ -858,12 +903,12 @@ TEST_CASE("engine: plain and CPU-split decode graphs switch without re-capture")
 }
 
 TEST_CASE("engine: auto-tuner explores decode share without graph re-capture") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const std::vector<int32_t> prompt = prompt_of(32, 23);
 
     // Cache at the floor so a CPU pool exists for the probe/tuner (fit test); uncapped tiny is
     // fully resident and would have no pool to tune.
-    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
+    const uint64_t floor = cached_cache_floor(fx, 2);
     // Run 40 decode steps so ShareTuner executes multiple 8-step blocks and switches arms cleanly.
     Running r(
         fx.create({.max_seqs = 2, .max_context = 256, .cache_bytes = floor, .decode_graphs = true, .autotune = true}));
@@ -876,8 +921,8 @@ TEST_CASE("engine: auto-tuner explores decode share without graph re-capture") {
 }
 
 TEST_CASE("engine: a fully resident model creates no CPU pool or split graphs") {
-    TinyFixture fx;
-    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
+    TinyFixture& fx = TinyFixture::get();
+    const uint64_t floor = cached_cache_floor(fx, 2);
     const std::vector<int32_t> prompt = prompt_of(32, 24);
 
     // Uncapped tiny model: the whole store fits at the target context, so no pool is created and only the
@@ -952,7 +997,7 @@ am::ElasticSnapshot wait_snapshot(const am::Engine& e, Pred&& pred) {
 } // namespace
 
 TEST_CASE("engine prefix cache: the same prompt twice resumes from its turn edge and gives the same tokens") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     // One-page chunks on both engines: a hit at a page boundary keeps the cache-off step schedule.
     CacheAB ab(fx, {.max_seqs = 2, .max_context = 1024, .max_chunk = 64});
     const uint64_t captures = am::gpu::Graph::capture_count();
@@ -969,7 +1014,7 @@ TEST_CASE("engine prefix cache: the same prompt twice resumes from its turn edge
 }
 
 TEST_CASE("engine prefix cache: a multi-turn agent-like script gives the cache-off tokens, resuming each turn") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     for (const int max_chunk : {64, 16384}) {
         CAPTURE(max_chunk);
         CacheAB ab(fx, {.max_seqs = 2, .max_context = 4096, .max_chunk = max_chunk});
@@ -998,11 +1043,16 @@ TEST_CASE("engine prefix cache: a multi-turn agent-like script gives the cache-o
 }
 
 TEST_CASE("engine prefix cache: rewinds and branches resume from the older snapshots kept in RAM") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     // Older snapshots 512 tokens apart (8192 on the real model): turns end at 300, 600, 900, 1200 tokens, so the tips
     // are at 256, 576, 832 and 1152. 256 is discarded (< 512 past the start), 576 kept in RAM, 832 discarded (256 past
     // 576), 1152 is the VRAM tip.
-    CacheAB ab(fx, {.max_seqs = 2, .max_context = 2048, .max_chunk = 64, .older_snapshot_spacing = 512});
+    CacheAB ab(fx,
+               {.max_seqs = 2,
+                .max_context = 2048,
+                .max_chunk = 64,
+                .decode_graphs = false,
+                .older_snapshot_spacing = 512});
     const std::vector<int32_t> convo = prompt_of(1200, 21);
     const auto head = [&](int n) { return std::vector<int32_t>(convo.begin(), convo.begin() + n); };
     int64_t tip = 0;
@@ -1032,9 +1082,8 @@ namespace {
 // A tiny-model engine whose elastic pool is the expert cache floor, 2 state slots and `kv_chunks` chunks for KV, so
 // max_context comes from VRAM and every growth has to make room.
 am::EngineOptions tight_pool(TinyFixture& fx, int kv_chunks) {
-    const uint64_t floor = fx.create({.max_seqs = 2}).memory_plan().cache_floor;
     const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
-    const size_t floor_chunks = fx.create({.max_seqs = 2, .cache_bytes = floor}).memory_plan().cache_mapped / unit;
+    const size_t floor_chunks = cached_floor_chunks(fx, 2);
     return {.max_seqs = 2,
             .kv_step_tokens = 64,
             .max_chunk = 64,
@@ -1044,7 +1093,7 @@ am::EngineOptions tight_pool(TinyFixture& fx, int kv_chunks) {
 } // namespace
 
 TEST_CASE("engine prefix cache: tips move to RAM under pressure, and a warm cache still takes a max_context prompt") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const am::EngineOptions o = tight_pool(fx, 1);
     CacheAB ab(fx, o);
     const int max_context = ab.on.engine.memory_plan().max_context;
@@ -1064,16 +1113,21 @@ TEST_CASE("engine prefix cache: tips move to RAM under pressure, and a warm cach
     CHECK(s.ram_snapshots >= 1);
     CHECK(s.ram_pages > 0);
 
-    SUBCASE("a tip pushed to RAM resumes from RAM") {
+    // Run sequentially on the same warmed CacheAB to avoid re-creating the engines and re-running the 3-conversation
+    // warmup three times.
+    // 1. A tip pushed to RAM resumes from RAM.
+    {
         const Output hit = ab.run(greedy(concat(prompt_of(n, 30), prompt_of(20, 40)), 8));
         CHECK(hit.finish.cached_tokens == floor64(n - 16));
     }
-    SUBCASE("a prompt of max_context fits") {
+    // 2. A prompt of max_context fits.
+    {
         const Output full = ab.run(greedy(prompt_of(max_context, 41), 4));
         CHECK(full.finish.reason == am::FinishReason::Length);
         CHECK(full.finish.completion_tokens == 1); // the context is full after the first token
     }
-    SUBCASE("a sequence decodes to max_context") {
+    // 3. A sequence decodes to max_context.
+    {
         const int prompt = max_context - 150;
         const Output out = ab.run(greedy(prompt_of(prompt, 42), 100000));
         CHECK(out.finish.reason == am::FinishReason::Length);
@@ -1083,12 +1137,13 @@ TEST_CASE("engine prefix cache: tips move to RAM under pressure, and a warm cach
 }
 
 TEST_CASE("engine: prefill steps down cleanly when durable KV/state growth exhausts free chunks at cache floor") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
-    const am::MemoryPlan probe = fx.create({.max_seqs = 8}).memory_plan();
-    const uint64_t floor = probe.cache_floor;
-    const size_t floor_chunks = fx.create({.max_seqs = 8, .cache_bytes = floor}).memory_plan().cache_mapped / unit;
-    const int one_kv_chunk_ctx = fx.create(tight_pool(fx, 1)).memory_plan().max_context;
+    const uint64_t floor = cached_cache_floor(fx, 8);
+    const size_t floor_chunks = cached_floor_chunks(fx, 8);
+    am::EngineOptions tp = tight_pool(fx, 1);
+    tp.decode_graphs = false;
+    const int one_kv_chunk_ctx = fx.create(tp).memory_plan().max_context;
     REQUIRE(one_kv_chunk_ctx >= 2048);
 
     // Measure the exact elastic chunk count needed for a 128-token prefill workspace (no hardcoded constants).
@@ -1098,6 +1153,7 @@ TEST_CASE("engine: prefill steps down cleanly when durable KV/state growth exhau
     pf_probe.kv_step_tokens = one_kv_chunk_ctx;
     pf_probe.max_chunk = 128;
     pf_probe.cache_bytes = floor;
+    pf_probe.decode_graphs = false;
     pf_probe.prefix_cache = false;
     const size_t pf128_chunks = fx.create(pf_probe).elastic_snapshot().free_chunks;
     REQUIRE(pf128_chunks >= 1);
@@ -1116,6 +1172,7 @@ TEST_CASE("engine: prefill steps down cleanly when durable KV/state growth exhau
     tight.concurrent_max_chunk = 128;
     tight.cache_bytes = floor;
     tight.max_pool_bytes = uint64_t(floor_chunks + 1 + 1 + pf128_chunks) * unit;
+    tight.decode_graphs = false;
     tight.prefix_cache = true;
     Running r(fx.create(tight));
 
@@ -1152,8 +1209,9 @@ TEST_CASE("engine: prefill steps down cleanly when durable KV/state growth exhau
 }
 
 TEST_CASE("engine prefix cache: a full RAM tier drops its least recently used entries") {
-    TinyFixture fx;
-    const am::EngineOptions o = tight_pool(fx, 1);
+    TinyFixture& fx = TinyFixture::get();
+    am::EngineOptions o = tight_pool(fx, 1);
+    o.decode_graphs = false;
     const am::MemoryPlan p = fx.create(o).memory_plan();
     const uint64_t total = must(am::total_ram_bytes());
     // A RAM tier of 1 MiB: one spilled 1000-token tip (15 pages of ~42 KiB and a 0.2 MiB snapshot) fits, two don't.
@@ -1180,7 +1238,7 @@ TEST_CASE("engine prefix cache: a full RAM tier drops its least recently used en
 }
 
 TEST_CASE("engine prefix cache: idle shrink keeps the VRAM tips, which stay valid") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     CacheAB ab(fx, {.max_seqs = 4, .max_context = 2048, .kv_step_tokens = 128, .max_chunk = 64});
     const uint64_t captures = am::gpu::Graph::capture_count();
     const std::vector<int32_t> prompt = prompt_of(200, 40);
@@ -1216,9 +1274,9 @@ TEST_CASE("engine prefix cache: idle shrink keeps the VRAM tips, which stay vali
 }
 
 TEST_CASE("engine prefix cache: concurrent sequences sharing a prefix, and cancels before and after the tip") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     SUBCASE("two sequences sharing a prefix at once, then a third") {
-        CacheAB ab(fx, {.max_seqs = 2, .max_context = 2048, .max_chunk = 64});
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 2048, .max_chunk = 64, .decode_graphs = false});
         const std::vector<int32_t> prefix = prompt_of(300, 9);
         const auto suffixed = [&](int salt) { return concat(prefix, prompt_of(20, salt)); };
         auto a_on = ab.on.submit(greedy(suffixed(1), 30));
@@ -1236,7 +1294,7 @@ TEST_CASE("engine prefix cache: concurrent sequences sharing a prefix, and cance
         CHECK(c.finish.cached_tokens == 256);
     }
     SUBCASE("a cancel before the tip leaves nothing; after it, the tip") {
-        CacheAB ab(fx, {.max_seqs = 2, .max_context = 4096, .max_chunk = 64});
+        CacheAB ab(fx, {.max_seqs = 2, .max_context = 4096, .max_chunk = 64, .decode_graphs = false});
         auto decoding = ab.on.submit(greedy(prompt_of(5), 100000));
         read_at_least(*decoding, 1);
         decoding->read(0ms);
@@ -1261,7 +1319,7 @@ TEST_CASE("engine prefix cache: concurrent sequences sharing a prefix, and cance
 }
 
 TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exactly") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     // Repeating prompt triggers n-gram lookup matches during greedy decode.
     std::vector<int32_t> prompt;
     for (int rep = 0; rep < 6; ++rep)
@@ -1271,6 +1329,7 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
     am::EngineOptions base_opt{.max_seqs = 2,
                                .max_context = 512,
                                .max_chunk = 128,
+                               .decode_graphs = false,
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
@@ -1307,7 +1366,7 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
 }
 
 TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
-    TinyFixture fx(/*with_mtp=*/true);
+    TinyFixture& fx = TinyFixture::get(/*with_mtp=*/true);
 
     // Long enough for a prefix-cache tip at floor64(n - 16) = 64 on the second turn.
     std::vector<int32_t> prompt;
@@ -1320,6 +1379,7 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     am::EngineOptions base_opt{.max_seqs = 2,
                                .max_context = 512,
                                .max_chunk = 128,
+                               .decode_graphs = false,
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
@@ -1368,7 +1428,7 @@ TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
 }
 
 TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
-    TinyFixture fx(/*with_mtp=*/true);
+    TinyFixture& fx = TinyFixture::get(/*with_mtp=*/true);
     std::vector<int32_t> prompt;
     for (int i = 1; i <= 48; ++i)
         prompt.push_back(i % am::test::kForwardTinyVocab);
@@ -1376,6 +1436,7 @@ TEST_CASE("engine: sampled MTP runs and is reproducible for a seed") {
     am::EngineOptions opt{.max_seqs = 2,
                           .max_context = 512,
                           .max_chunk = 128,
+                          .decode_graphs = false,
                           .autotune = false,
                           .probe_min_h2d_s = 0.0,
                           .prefix_cache = true,
@@ -1437,6 +1498,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
     am::EngineOptions base_opt{.max_seqs = 2,
                                .max_context = 512,
                                .max_chunk = 128,
+                               .decode_graphs = false,
                                .autotune = false,
                                .probe_min_h2d_s = 0.0,
                                .prefix_cache = true,
@@ -1534,10 +1596,11 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
 }
 
 TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
-    TinyFixture fx; // no nextn block
+    TinyFixture& fx = TinyFixture::get(); // no nextn block
     am::EngineOptions opt{.max_seqs = 2,
                           .max_context = 256,
                           .max_chunk = 128,
+                          .decode_graphs = false,
                           .autotune = false,
                           .probe_min_h2d_s = 0.0,
                           .drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f}}};
@@ -1547,7 +1610,7 @@ TEST_CASE("engine: --spec mtp on a checkpoint without MTP fails loudly") {
 }
 
 TEST_CASE("engine: a position table drives cells and IMROPE positions separately and skips the prefix cache") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
     constexpr int kChunk = 64, kPage = 64, kContext = 256;
     // Four cells that are one image-like 2x2 block: one temporal position, y/x from the grid. The block's first cell
     // is cell 0, so qsa_pool_keys rotates the completed block at (2, 2, 2, 0).
@@ -1594,6 +1657,8 @@ TEST_CASE("engine: a position table drives cells and IMROPE positions separately
     Running r(fx.create({.max_seqs = 2,
                          .max_context = kContext,
                          .max_chunk = kChunk,
+                         .dump_dir = "",
+                         .decode_graphs = false,
                          .logit_dump = dump,
                          .autotune = false}));
     am::Request req = greedy(prompt, 1);
@@ -1633,7 +1698,7 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
     // index_top_k = 4 selects one 4-cell block, so the pooled key of the block that completes during decode decides
     // which cells attention reads. With the old cell fallback the block is rotated at 4 instead of its first cell's
     // (1, 2, 2, 0), and the activations differ.
-    TinyFixture fx(/*with_mtp=*/false, /*index_top_k=*/4);
+    TinyFixture& fx = TinyFixture::get(/*with_mtp=*/false, /*index_top_k=*/4);
     constexpr int kChunk = 64, kPage = 64, kContext = 256;
     // 6-cell prompt: vision_start at t=0, a 2x2 image at t=1 (y/x 1..2), vision_end at t=3; first generated t=4.
     // Cells 4..7 are indexer block 1: cell 4 is the image's bottom-right cell, and the block completes at generated
@@ -1747,6 +1812,7 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
                          .max_context = kContext,
                          .max_chunk = kChunk,
                          .dump_dir = engine_dump,
+                         .decode_graphs = false,
                          .autotune = false}));
     am::Request req = greedy(prompt_of(6, int(salt)), 3);
     req.prompt_positions = request_positions;
@@ -1764,20 +1830,25 @@ TEST_CASE("engine: a decode step after a position table rotates the completed in
 }
 
 TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts use 0 pinned expert RAM") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
+    const std::vector<int32_t> prompt = prompt_of(96, 17);
 
     // 1. Default prefix-cache-ram-mib is 8192 MiB; VRAM-resident experts use 0 pinned RAM on this tiny MoE model.
+    // Reuse this same engine to capture out_vram for check 4 below.
+    Output out_vram;
     {
-        am::Engine eng = fx.create({.max_seqs = 2,
-                                    .max_context = 512,
-                                    .max_chunk = 128,
-                                    .autotune = false,
-                                    .probe_min_h2d_s = 0.0,
-                                    .kv_ram_offload = am::KvRamOffload::Off});
-        const am::MemoryPlan& p = eng.memory_plan();
+        Running r(fx.create({.max_seqs = 2,
+                             .max_context = 512,
+                             .max_chunk = 128,
+                             .decode_graphs = false,
+                             .autotune = false,
+                             .probe_min_h2d_s = 0.0,
+                             .kv_ram_offload = am::KvRamOffload::Off}));
+        const am::MemoryPlan& p = r.engine.memory_plan();
         CHECK(p.ram_pinned == 0);
         CHECK(p.ram_tier <= (uint64_t(8192) << 20));
         CHECK(p.ram_tier <= p.ram_budget);
+        out_vram = collect(*r.submit(greedy(prompt, 16)));
     }
 
     // 2. Explicit small cap (64 MiB) and 0 (VRAM-only prefix cache) are honored.
@@ -1785,6 +1856,7 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
         am::Engine eng_64 = fx.create({.max_seqs = 2,
                                        .max_context = 512,
                                        .max_chunk = 128,
+                                       .decode_graphs = false,
                                        .autotune = false,
                                        .probe_min_h2d_s = 0.0,
                                        .prefix_cache_ram_bytes = uint64_t(64) << 20,
@@ -1794,6 +1866,7 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
         am::Engine eng_0 = fx.create({.max_seqs = 2,
                                       .max_context = 512,
                                       .max_chunk = 128,
+                                      .decode_graphs = false,
                                       .autotune = false,
                                       .probe_min_h2d_s = 0.0,
                                       .prefix_cache_ram_bytes = uint64_t(0),
@@ -1806,6 +1879,7 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
         am::Engine eng_auto = fx.create({.max_seqs = 2,
                                          .max_context = 512,
                                          .max_chunk = 128,
+                                         .decode_graphs = false,
                                          .autotune = false,
                                          .probe_min_h2d_s = 0.0,
                                          .prefix_cache_ram_bytes = std::nullopt,
@@ -1816,23 +1890,12 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
     }
 
     // 4. VRAM-resident experts match RAM-backed experts (forced via decode_fetch_share = 0.0) bit-for-bit.
-    const std::vector<int32_t> prompt = prompt_of(96, 17);
-    Output out_vram;
-    {
-        Running r(fx.create({.max_seqs = 2,
-                             .max_context = 512,
-                             .max_chunk = 128,
-                             .autotune = false,
-                             .probe_min_h2d_s = 0.0,
-                             .kv_ram_offload = am::KvRamOffload::Off}));
-        CHECK(r.engine.memory_plan().ram_pinned == 0);
-        out_vram = collect(*r.submit(greedy(prompt, 16)));
-    }
     Output out_pinned;
     {
         Running r(fx.create({.max_seqs = 2,
                              .max_context = 512,
                              .max_chunk = 128,
+                             .decode_graphs = false,
                              .autotune = false,
                              .decode_fetch_share = 0.0f, // forces pinned ExpertStore
                              .probe_min_h2d_s = 0.0,
@@ -1844,7 +1907,7 @@ TEST_CASE("Engine: prefix-cache-ram-mib caps HostTier and VRAM-resident experts 
 }
 
 TEST_CASE("Engine: Q8_0 KV cache works in VRAM, tiered KV RAM offload, and with prefix cache") {
-    TinyFixture fx;
+    TinyFixture& fx = TinyFixture::get();
 
     const std::vector<int32_t> prompt = prompt_of(96, 23);
 
@@ -1854,6 +1917,7 @@ TEST_CASE("Engine: Q8_0 KV cache works in VRAM, tiered KV RAM offload, and with 
         Running r(fx.create({.max_seqs = 2,
                              .max_context = 512,
                              .max_chunk = 128,
+                             .decode_graphs = false,
                              .autotune = false,
                              .probe_min_h2d_s = 0.0,
                              .prefix_cache = true,
@@ -1875,6 +1939,7 @@ TEST_CASE("Engine: Q8_0 KV cache works in VRAM, tiered KV RAM offload, and with 
         Running r(fx.create({.max_seqs = 2,
                              .max_context = 512,
                              .max_chunk = 128,
+                             .decode_graphs = false,
                              .autotune = false,
                              .probe_min_h2d_s = 0.0,
                              .prefix_cache = true,

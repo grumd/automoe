@@ -195,86 +195,80 @@ Generated generate(Engine& engine, const std::vector<int32_t>& prompt, int max_t
 
 } // namespace
 
-TEST_CASE("gemma4 greedy generation through the engine vs llama-server") {
-    const std::optional<std::string> path = test::gemma4_model_path();
-    const auto greedy_dir = test::gemma4_fixture("greedy");
-    if (!path || !greedy_dir) {
-        test::skip("AUTOMOE_TEST_GEMMA4_DIR and the gemma4 greedy references under AUTOMOE_TEST_DATA are required");
-        return;
-    }
-    std::vector<std::filesystem::path> files;
-    for (const auto& e : std::filesystem::directory_iterator(*greedy_dir))
-        if (e.path().extension() == ".json")
-            files.push_back(e.path());
-    std::sort(files.begin(), files.end());
-    REQUIRE(files.size() == 21);
-
-    const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
-    Engine engine = must(Engine::create(
-        model, gemma4_loader(), {.keep_free_ram_bytes = uint64_t(2048) << 20, .max_context = 8448, .autotune = false}));
-    std::thread runner([&] { engine.run(); });
-
-    int identical = 0;
-    int within_noise = 0;
-    int failed = 0;
-    for (const std::filesystem::path& f : files) {
-        CAPTURE(f.filename().string());
-        std::ifstream in(f);
-        const nlohmann::json j = nlohmann::json::parse(in);
-        const std::vector<int32_t> prompt = j["prompt"].get<std::vector<int32_t>>();
-        const std::vector<int32_t> ref = j["tokens"].get<std::vector<int32_t>>();
-        const Generated got = generate(engine, prompt, int(ref.size()));
-        size_t i = 0;
-        while (i < ref.size() && i < got.tokens.size() && got.tokens[i] == ref[i])
-            ++i;
-        if (i == ref.size()) {
-            ++identical;
-            std::printf("[gemma4_greedy] %-14s prompt %5zu: %zu/%zu tokens identical\n", f.stem().string().c_str(),
-                        prompt.size(), ref.size(), ref.size());
-            continue;
-        }
-        // At a divergence, llama.cpp's top-2 log-probabilities at that step differ by its top-2 logit margin. The
-        // quantized model is sensitive to op order: llama.cpp against itself (fusion on/off or -ub 16 vs 512)
-        // diverges at margins up to 0.56 on the short prompts and 1.755 on long_8k, so only a swap between its top-2
-        // below that noise bound is accepted. Every divergence we see is exactly such a swap (ours = llama's #2).
-        const nlohmann::json& top = j["steps"][i]["top"];
-        const double margin = top[0][1].get<double>() - top[1][1].get<double>();
-        const double bound = prompt.size() <= 1024 ? 0.6 : 2.0;
-        const int32_t got_tok = i < got.tokens.size() ? got.tokens[i] : -1;
-        const bool swap = margin < bound && got_tok == top[1][0].get<int>();
-        std::printf("[gemma4_greedy] %-14s prompt %5zu: first divergence at token %zu/%zu (ours %d, llama.cpp %d, "
-                    "llama.cpp top-2 %d/%d, margin %.3e)%s\n",
-                    f.stem().string().c_str(), prompt.size(), i, ref.size(), got_tok, ref[i], top[0][0].get<int>(),
-                    top[1][0].get<int>(), margin, swap ? " top-2 swap within noise" : "");
-        if (swap)
-            ++within_noise;
-        else
-            ++failed;
-        CHECK_MESSAGE(swap, "divergence at a top-2 margin of ", margin, " (ours ", got_tok, ")");
-    }
-    std::printf("[gemma4_greedy] %d/%zu identical, %d diverged by a top-2 swap within llama noise, %d elsewhere\n",
-                identical, files.size(), within_noise, failed);
-    engine.stop();
-    runner.join();
-}
-
-// B2: with one-page prefill chunks a cache hit computes the same suffix chunk as the cache-off run, so the greedy
-// tokens must be bit-identical. (With the default 32k chunk the prefix-cache hit changes the suffix chunk length,
-// and Gemma's q8_1 activations make that a different-but-valid numerical path; the exact schedule is the gate.)
-TEST_CASE("gemma4 prefix cache resumes at the turn edge and reproduces the uncached tokens") {
+// Share one engine across greedy generation and the B2 prefix-cache check. With one-page (64-token) prefill chunks a
+// cache hit computes the same suffix chunk as the cache-off run, so the greedy tokens must be bit-identical (Gemma's
+// q8_1 activations make a changed suffix chunk length a different-but-valid numerical path).
+TEST_CASE("gemma4 greedy generation and prefix cache through a shared engine") {
     const std::optional<std::string> path = test::gemma4_model_path();
     if (!path) {
         test::skip("AUTOMOE_TEST_GEMMA4_DIR is required");
         return;
     }
+    const auto greedy_dir = test::gemma4_fixture("greedy");
+
     const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
     Engine engine = must(Engine::create(model, gemma4_loader(),
                                         {.keep_free_vram_bytes = uint64_t(1024) << 20,
                                          .keep_free_ram_bytes = uint64_t(2048) << 20,
-                                         .max_context = 512,
+                                         .max_context = 8448,
                                          .max_chunk = 64,
                                          .autotune = false}));
     std::thread runner([&] { engine.run(); });
+
+    if (greedy_dir) {
+        std::vector<std::filesystem::path> files;
+        for (const auto& e : std::filesystem::directory_iterator(*greedy_dir))
+            if (e.path().extension() == ".json")
+                files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        REQUIRE(files.size() == 21);
+
+        int identical = 0;
+        int within_noise = 0;
+        int failed = 0;
+        for (const std::filesystem::path& f : files) {
+            CAPTURE(f.filename().string());
+            std::ifstream in(f);
+            const nlohmann::json j = nlohmann::json::parse(in);
+            const std::vector<int32_t> prompt = j["prompt"].get<std::vector<int32_t>>();
+            const std::vector<int32_t> ref = j["tokens"].get<std::vector<int32_t>>();
+            const Generated got = generate(engine, prompt, int(ref.size()));
+            size_t i = 0;
+            while (i < ref.size() && i < got.tokens.size() && got.tokens[i] == ref[i])
+                ++i;
+            if (i == ref.size()) {
+                ++identical;
+                std::printf("[gemma4_greedy] %-14s prompt %5zu: %zu/%zu tokens identical\n", f.stem().string().c_str(),
+                            prompt.size(), ref.size(), ref.size());
+                continue;
+            }
+            // At a divergence, llama.cpp's top-2 log-probabilities at that step differ by its top-2 logit margin. The
+            // quantized model is sensitive to op order: llama.cpp against itself (fusion on/off or -ub 16 vs 512)
+            // diverges at margins up to 0.56 on the short prompts and 1.755 on long_8k, so only a swap between its
+            // top-2 below that noise bound is accepted. Every divergence we see is exactly such a swap (ours =
+            // llama's #2).
+            const nlohmann::json& top = j["steps"][i]["top"];
+            const double margin = top[0][1].get<double>() - top[1][1].get<double>();
+            const double bound = prompt.size() <= 1024 ? 0.6 : 2.0;
+            const int32_t got_tok = i < got.tokens.size() ? got.tokens[i] : -1;
+            const bool swap = margin < bound && got_tok == top[1][0].get<int>();
+            std::printf("[gemma4_greedy] %-14s prompt %5zu: first divergence at token %zu/%zu (ours %d, llama.cpp %d, "
+                        "llama.cpp top-2 %d/%d, margin %.3e)%s\n",
+                        f.stem().string().c_str(), prompt.size(), i, ref.size(), got_tok, ref[i],
+                        top[0][0].get<int>(), top[1][0].get<int>(), margin, swap ? " top-2 swap within noise" : "");
+            if (swap)
+                ++within_noise;
+            else
+                ++failed;
+            CHECK_MESSAGE(swap, "divergence at a top-2 margin of ", margin, " (ours ", got_tok, ")");
+        }
+        std::printf("[gemma4_greedy] %d/%zu identical, %d diverged by a top-2 swap within llama noise, %d elsewhere\n",
+                    identical, files.size(), within_noise, failed);
+    } else {
+        test::skip("gemma4 greedy references under AUTOMOE_TEST_DATA are not present");
+    }
+
+    // Prefix cache resumes at the turn edge and reproduces the uncached tokens.
     std::vector<int32_t> prompt(200);
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t(1000 + (i * 37) % 5000);

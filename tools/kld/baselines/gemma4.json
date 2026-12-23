@@ -1,0 +1,37 @@
+{
+  "family": "gemma4",
+  "gate": 1.02,
+  "note": "Gemma 4 UD-Q4_K_XL fused (llama.cpp default) from `tools/kld/kld.py --model gemma4 table q4-fused`.",
+  "parts": {
+    "wiki": {
+      "n": 49140,
+      "llama": {
+        "kld_mean": 0.582403
+      }
+    },
+    "code": {
+      "n": 98280,
+      "llama": {
+        "kld_mean": 0.511136
+      }
+    },
+    "text": {
+      "n": 102375,
+      "llama": {
+        "kld_mean": 0.71999
+      }
+    },
+    "chat": {
+      "n": 84616,
+      "llama": {
+        "kld_mean": 0.028471
+      }
+    },
+    "long": {
+      "n": 262142,
+      "llama": {
+        "kld_mean": 0.664903
+      }
+    }
+  }
+}

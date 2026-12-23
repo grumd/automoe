@@ -584,6 +584,332 @@ void Engine::Impl::prefill_step(Sequence& s) {
         take_token(s, ids.value()[0]);
 }
 
+Status Engine::Impl::ensure_prefill_logits_capacity(int logit_rows) {
+    if (logit_rows <= 0 || logit_rows <= prefill_logits_cap)
+        return {};
+    sync_all_streams();
+    for (Rank& rk : ranks) {
+        AM_CHECK(rk.model->resize_prefill(0));
+        if (rk.moe)
+            AM_CHECK(rk.moe->resize_prefill(0, false));
+    }
+    cur_prefill_tokens = 0;
+    cur_prefill_streamed = false;
+    cur_prefill_split = false;
+    if (tp_logits_buf)
+        AM_CHECK(tp_logits_buf->resize(0));
+
+    const int decode_max_tok = std::max(plan.max_seqs, verify_max_w);
+    const StepLimits dec_lim = decode_limits(plan.max_seqs, plan.max_context);
+    const StepLimits pf_lim = {.max_tokens = std::max(prefill_max_tokens, decode_max_tok),
+                               .max_seqs = 1,
+                               .max_context = plan.max_context,
+                               .max_logit_rows = std::min(logit_rows, std::max(prefill_max_tokens, decode_max_tok)),
+                               .page_tokens = kPageTokens};
+    for (Rank& rk : ranks) {
+        AM_CHECK(rk.model->reserve_elastic(*rk.chunk_pool, dec_lim, pf_lim));
+        rk.decode_graphs.clear();
+        rk.decode_split_graphs.clear();
+        rk.verify_graphs.clear();
+        rk.verify_split_graphs.clear();
+    }
+    if (ranks.size() == 2) {
+        const size_t bytes = size_t(pf_lim.max_logit_rows) * size_t(n_vocab) * sizeof(float);
+        AM_TRY(gpu::VirtualBuffer vb,
+               gpu::VirtualBuffer::reserve(*r0().chunk_pool, bytes, {ranks[0].device, ranks[1].device}));
+        tp_logits_buf.emplace(std::move(vb));
+    }
+    if (tp)
+        tp->set_rank0_logits(r0().model->logits_ptr());
+    if (tp_b)
+        tp_b->set_rank0_logits(r0().model->logits_ptr());
+    prefill_logits_cap = pf_lim.max_logit_rows;
+    return {};
+}
+
+Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_logit_tok,
+                                          const LogitCallback& on_chunk) {
+    if (running_loop.load(std::memory_order_acquire))
+        return make_error("Engine::prefill_logits cannot be called while run() is active");
+    if (!running.empty())
+        return make_error("Engine::prefill_logits cannot be called while sequences are active");
+    if (!on_chunk)
+        return make_error("Engine::prefill_logits requires a non-empty callback");
+    if (request.prompt.empty())
+        return make_error("the prompt is empty");
+    if (request.prompt.size() > size_t(plan.max_context))
+        return make_error("the prompt has {} tokens, more than the {}-token context", request.prompt.size(),
+                          plan.max_context);
+    for (int32_t t : request.prompt)
+        if (t < 0 || t >= n_vocab)
+            return make_error("prompt token {} is outside the vocabulary [0, {})", t, n_vocab);
+    if (request.next_pos < -1)
+        return make_error("next_pos is {}, must be -1 or non-negative", request.next_pos);
+    if (!request.prompt_positions.empty()) {
+        if (request.prompt_positions.size() != request.prompt.size())
+            return make_error("{} prompt positions for {} prompt cells", request.prompt_positions.size(),
+                              request.prompt.size());
+        for (size_t i = 0; i < request.prompt_positions.size(); ++i)
+            for (int32_t v : request.prompt_positions[i])
+                if (v < 0)
+                    return make_error("prompt position {} at cell {} is negative", v, i);
+    }
+    if (request.images.size() != request.image_spans.size())
+        return make_error("{} images but {} image spans", request.images.size(), request.image_spans.size());
+    if (!request.images.empty()) {
+        if (r0().model->vision() == nullptr)
+            return make_error("the model does not support image input");
+        int64_t previous_last = -1;
+        for (size_t i = 0; i < request.images.size(); ++i) {
+            const ImageSpan& span = request.image_spans[i];
+            const int tokens = request.images[i].image_tokens();
+            if (tokens <= 0)
+                return make_error("image {} has an empty {}x{} token grid", i, request.images[i].grid.nx,
+                                  request.images[i].grid.ny);
+            if (int64_t(span.cells.size()) != tokens)
+                return make_error("image {} span has {} cells, the {}x{} grid has {}", i, span.cells.size(),
+                                  request.images[i].grid.nx, request.images[i].grid.ny, tokens);
+            int64_t previous = -1;
+            for (size_t row = 0; row < span.cells.size(); ++row) {
+                const int32_t cell = span.cells[row];
+                if (cell < 0 || size_t(cell) >= request.prompt.size())
+                    return make_error("image {} cell {} (row {}) is outside the {}-token prompt", i, cell, row,
+                                      request.prompt.size());
+                if (int64_t(cell) <= previous)
+                    return make_error("image {} cells are not strictly increasing: cell {} (row {}) follows {}", i,
+                                      cell, row, previous);
+                previous = cell;
+            }
+            if (i > 0 && span.cells.front() <= previous_last)
+                return make_error("image spans {} and {} overlap", i - 1, i);
+            previous_last = span.cells.back();
+        }
+    }
+
+    gpu::set_device(device);
+    const int64_t n_prompt = int64_t(request.prompt.size());
+    const int64_t first_tok = std::clamp<int64_t>(first_logit_tok, 0, n_prompt);
+
+    const bool need_logits = first_tok < n_prompt;
+    int logit_cap = 0;
+    if (need_logits) {
+        const int decode_max_tok = std::max(plan.max_seqs, verify_max_w);
+        const int max_pf_tok = std::max(prefill_max_tokens, decode_max_tok);
+        // Cap all_logits chunks at 2048 tokens: keeps the [n_tokens, n_vocab] logit buffer <= 2 GiB on 262k-vocab
+        // models and stays below span-prefill thresholds that do not support all_logits.
+        logit_cap = int(std::min<int64_t>({n_prompt - first_tok, int64_t(max_pf_tok), 2048}));
+        logit_cap = std::max(1, logit_cap);
+        if (logit_cap > prefill_logits_cap)
+            AM_CHECK(ensure_prefill_logits_capacity(logit_cap));
+    }
+
+    const PrefixCache::Match empty_hit{};
+    if (!reserve_for_admission(n_prompt, empty_hit))
+        return make_error("prompt does not fit in elastic VRAM");
+
+    EncodedImages images;
+    AM_CHECK(encode_images(request, images));
+
+    Sequence s;
+    s.id = ++next_seq_id;
+    s.tokens = request.prompt;
+    s.n_prompt = int(n_prompt);
+    s.image_buffers = std::move(images.buffers);
+    s.image_cells = std::move(images.cells);
+    s.image_slices = std::move(images.slices);
+    for (size_t i = 0; i < s.image_slices.size(); ++i)
+        s.image_slices[i].cells = s.image_cells[i];
+    s.image_rows = images.rows;
+    s.image_encode_start = std::move(images.encode_start);
+    s.image_encode_end = std::move(images.encode_end);
+    image_rows_in_use += s.image_rows;
+    s.prompt_positions = request.prompt_positions;
+    if (!s.prompt_positions.empty())
+        s.gen_pos0 = request.next_pos >= 0 ? request.next_pos : int64_t(s.prompt_positions.back()[0]) + 1;
+    else
+        s.gen_pos0 = request.next_pos >= 0 ? request.next_pos : n_prompt;
+    s.cache_this_request = false;
+    s.slot = alloc_state_slot();
+    if (has_state() && s.slot < 0) {
+        release_images(s);
+        return make_error("no free state slot for prefill_logits");
+    }
+    if (has_state())
+        reset_state_slot(s.slot);
+    s.pages.reset(kv_layout.size());
+    s.n_done = 0;
+    s.next_pos = s.pos4_of_cell(0)[0];
+
+    struct Cleanup {
+        Engine::Impl& m;
+        Sequence& s;
+        ~Cleanup() {
+            m.sync_all_streams();
+            if (m.tp)
+                m.tp->set_rank0_logits(m.r0().model->logits_ptr());
+            if (m.tp_b)
+                m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
+            s.pages.release_own_from(m.kv_layout.size(), 0,
+                                     [&](size_t t, int32_t page) { m.release_kv_page(t, page); });
+            if (s.slot >= 0) {
+                m.release_state_slot(s.slot);
+                s.slot = -1;
+            }
+            m.release_images(s);
+            m.return_prefill_workspace();
+            if (m.tp_logits_buf && m.tp_logits_buf->mapped_bytes() > 0)
+                (void)m.tp_logits_buf->resize(0);
+            m.record_snapshot();
+        }
+    } cleanup{*this, s};
+
+    // Reserve TP=2 gather buffer inside ChunkPool when all_logits chunks are needed.
+    const bool use_tp_gather = need_logits && ranks.size() == 2 && tp_logits_buf.has_value();
+    int tp_gather_cap = prefill_logits_cap;
+    if (use_tp_gather) {
+        const size_t chunk = r0().chunk_pool->chunk_bytes();
+        sync_all_streams();
+        for (Rank& rk : ranks) {
+            AM_CHECK(rk.model->resize_prefill(0));
+            if (rk.moe)
+                AM_CHECK(rk.moe->resize_prefill(0, false));
+        }
+        cur_prefill_tokens = 0;
+        cur_prefill_streamed = false;
+        cur_prefill_split = false;
+
+        // Pick the largest gather capacity whose gather buffer + prefill workspace fit in elastic VRAM.
+        const size_t avail = prefill_avail_chunks();
+        const auto fits_gather = [&](int rows) {
+            const size_t g_chunks = ceil_div(size_t(rows) * size_t(n_vocab) * sizeof(float), chunk);
+            const size_t p_chunks = prefill_workspace_chunks(rows, false, false);
+            return p_chunks != SIZE_MAX && g_chunks + p_chunks <= avail;
+        };
+        int chosen = 0;
+        if (fits_gather(prefill_logits_cap)) {
+            chosen = prefill_logits_cap;
+        } else {
+            constexpr int kCandidates[] = {1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1};
+            for (int cand : kCandidates) {
+                if (cand < prefill_logits_cap && fits_gather(cand)) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        if (chosen <= 0)
+            return make_error("elastic: not enough VRAM for TP=2 prefill_logits gather buffer ({} chunks available)",
+                              avail);
+        tp_gather_cap = chosen;
+        const size_t want_bytes = size_t(tp_gather_cap) * size_t(n_vocab) * sizeof(float);
+        const size_t need_chunks = ceil_div(want_bytes, chunk);
+        const size_t free = r0().chunk_pool->free_chunks();
+        if (need_chunks > free && has_moe()) {
+            const size_t cur_cache = r0().moe->mapped_cache_bytes() / chunk;
+            const size_t shortfall = need_chunks - free;
+            const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
+            const size_t cache_target = cache_target_for_chunks(target_chunks);
+            if (cache_target == 0)
+                return make_error("elastic: cannot borrow {} chunks for TP=2 prefill_logits gather buffer", shortfall);
+            for (Rank& rk : ranks) {
+                gpu::set_device(rk.device);
+                AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
+            }
+        }
+        AM_CHECK(tp_logits_buf->resize(want_bytes));
+    }
+
+    const bool table = !s.prompt_positions.empty();
+    const ModelSpec& mspec = r0().model->spec();
+    int max_cap = std::min(plan.max_chunk, prefill_max_tokens);
+    if (mspec.prefill_span_tokens > 0)
+        max_cap = std::min(max_cap, mspec.prefill_span_tokens);
+    max_cap = std::max(1, max_cap);
+
+    while (s.n_done < n_prompt) {
+        const int64_t start = s.n_done;
+        const bool all_logits = start >= first_tok;
+        const int64_t limit_end = all_logits ? n_prompt : first_tok;
+        int cap = max_cap;
+        if (all_logits)
+            cap = std::min({cap, tp_gather_cap, 2048});
+        const int64_t end_cap = std::min<int64_t>(limit_end, start + cap);
+        if (!grow_pages(s, end_cap))
+            return make_error("prompt chunk [{}, {}) does not fit in KV context", start, end_cap);
+
+        int n = 0;
+        if (!all_logits) {
+            const PrefillChoice c =
+                choose_prefill_chunk(start, end_cap, /*others_decoding=*/false, /*allow_split=*/false);
+            AM_CHECK(prepare_prefill_workspace(c.tokens, c.streamed, c.split));
+            n = c.tokens;
+        } else {
+            const int64_t want = end_cap - start;
+            const size_t avail = prefill_avail_chunks();
+            int chosen = 0;
+            if (prefill_workspace_chunks(int(want), false, false) <= avail) {
+                chosen = int(want);
+            } else {
+                constexpr int kCandidates[] = {2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1};
+                for (int cand : kCandidates) {
+                    if (cand >= want)
+                        continue;
+                    if (prefill_workspace_chunks(cand, false, false) <= avail) {
+                        chosen = cand;
+                        break;
+                    }
+                }
+            }
+            if (chosen <= 0)
+                return make_error("prefill_logits: no chunk size fits elastic VRAM at pos {}", start);
+            AM_CHECK(prepare_prefill_workspace(chosen, false, false));
+            n = chosen;
+        }
+
+        if (all_logits && use_tp_gather && tp)
+            tp->set_rank0_logits(static_cast<float*>(tp_logits_buf->data()));
+        else if (tp)
+            tp->set_rank0_logits(r0().model->logits_ptr());
+
+        std::span<const int32_t> positions;
+        if (table)
+            positions = {reinterpret_cast<const int32_t*>(s.prompt_positions.data()) + 4 * start, size_t(4 * n)};
+        step_views.assign(1, s.view());
+        step_plan.all_logits = all_logits;
+        step_plan.tokens = std::span(s.tokens).subspan(size_t(start), size_t(n));
+        step_plan.seqs = {{.state_slot = s.slot,
+                           .first_token = 0,
+                           .n_tokens = n,
+                           .start_pos = s.next_pos,
+                           .start_tok = start,
+                           .positions = positions,
+                           .kv_pages = s.pages.spans(),
+                           .seq = &step_views[0],
+                           .snapshot_slot = -1,
+                           .snapshot_tok = -1,
+                           .images = s.image_slices}};
+        step_params.clear();
+        auto r = run_step(step_plan, step_params, /*decode=*/false, plan.max_context, /*served=*/true, nullptr);
+        if (!r)
+            return r.error();
+
+        if (all_logits) {
+            const float* d_logits =
+                use_tp_gather ? static_cast<const float*>(tp_logits_buf->data()) : last_logits;
+            if (d_logits == nullptr)
+                return make_error("prefill_logits: model returned null logits pointer at pos {}", start);
+            AM_CHECK(on_chunk(d_logits, n, start, r0().stream->get()));
+        }
+
+        s.n_done += n;
+        s.next_pos = s.pos4_of_cell(s.n_done)[0];
+        reclaim_kv_pages(s);
+        if (s.n_done == s.n_prompt && !s.image_buffers.empty())
+            release_images(s);
+    }
+    return {};
+}
+
 
 void Engine::Impl::decode_step() {
     // Return 100% of elastic prefill workspace to the expert cache before decode step 1.

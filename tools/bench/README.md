@@ -4,7 +4,13 @@ The three measures that define "faster than Strata": decode vs context depth, 16
 
 ## Running
 
-Start the server, check `nvidia-smi` that nothing else uses the GPUs, then run the scripts under the GPU lock:
+The preferred entry point is `run.py`, which manages the server lifecycle and GPU lock via `tools/server_harness.py` and optionally diffs against a baseline JSONL (exiting 1 on any >3% regression):
+
+```
+python3 -I tools/bench/run.py --model <family> [--profile quick|full] [--benches decode,prefill,agent] [--gpus 0,1] [--out FILE.jsonl] [--compare BASELINE.jsonl]
+```
+
+To run the scripts directly against an already-running server, check `nvidia-smi` that nothing else uses the GPUs, then run under the GPU lock:
 
 ```
 flock /tmp/automoe-gpu.lock python3 -I tools/bench/decode_depth.py <common args>
@@ -30,7 +36,7 @@ Every request is a streamed chat completion at temperature 0 with `chat_template
 
 | script | what it does | extra arguments |
 |---|---|---|
-| `decode_depth.py` | For each depth (0, 4k, 16k, 32k, 64k, 128k, 256k): a prompt of depth - 512 corpus tokens, so the context ends at the depth and a server whose context is exactly that long can run it. One untimed request with the full generation fills the prefix cache and warms the decode path, then `--repeat` timed requests with the same prompt. Each generates 1024 tokens with `ignore_eos`. The rate is `(tokens - 1) / (last arrival - first arrival)`. A depth the server refuses is recorded with the error and the deeper ones are skipped. | `--depths`, `--tokens` |
+| `decode_depth.py` | For each depth (0, 4k, 16k, 32k, 64k, 128k, 256k): a prompt of depth - 512 corpus tokens, so the context ends at the depth and a server whose context is exactly that long can run it. One untimed request warms the prefix cache and decode path (`--warmup-tokens 16` by default), then `--repeat` timed requests with the same prompt. Each generates 1024 tokens with `ignore_eos`. The rate is `(tokens - 1) / (last arrival - first arrival)`. A depth the server refuses is recorded with the error and the deeper ones are skipped. | `--depths`, `--tokens`, `--warmup-tokens` |
 | `prefill.py` | Prompts of 1k, 4k and 16k corpus tokens, each starting with a unique line so no prefix cache can serve them, one generated token. TTFT and prompt tokens / TTFT. One untimed request per size first. | `--sizes` |
 | `agent_turns.py` | A 20-turn agent session: system prompt (`prompts/agent_system.txt`), a user task, then per turn a scripted assistant message with a `read_file` tool call, the tool result (50-2,000 corpus tokens, lengths and positions from `--seed`), and a reply of up to 128 tokens with `ignore_eos`. The history holds the scripted messages, not the replies, so every server reads the same prompts whatever it generates; each turn re-reads from the end of the previous prompt, as when an agent client re-renders a tool call. TTFT and decode rate per turn, wall time per session. Each session has a unique first line, so sessions share no cached prefix; one untimed session runs first. | `--turns`, `--seed`, `--reply-tokens` |
 

@@ -534,6 +534,9 @@ struct Engine::Impl {
     int pipeline_min_tokens = 0;        // plan-derived floor for the two-chunk pipeline
     std::string logit_dump;             // --debug logit-dump=FILE
     const float* last_logits = nullptr; // rank 0's logits row from the last eager step
+    std::atomic<bool> running_loop{false}; // true while Engine::run() is active
+    int prefill_logits_cap = 0;            // max_logit_rows currently reserved in model prefill buffers (0 = default 1)
+    std::optional<gpu::VirtualBuffer> tp_logits_buf; // rank 0 TP=2 gather buffer for prefill_logits all_logits chunks
     std::vector<engine_detail::Sequence*> step_batch;
     std::vector<int32_t> step_tokens;
     std::vector<SequenceView> step_views; // step_plan.seqs[i].seq; resized before any address is taken
@@ -656,6 +659,7 @@ struct Engine::Impl {
                                               const StepLookahead* next = nullptr);
     Status warm_up(int max_context, int warm_prefill, bool warm_stream);
     void prefill_step(engine_detail::Sequence& s);
+    Result<void> prefill_logits(const Request& request, int64_t first_logit_tok, const LogitCallback& on_chunk);
     void decode_step();
     void step();
 
@@ -691,6 +695,7 @@ struct Engine::Impl {
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split);
     Result<PrefillStepPlan> prepare_prefill_step(engine_detail::Sequence& s, bool others_decoding);
     void return_prefill_workspace();
+    Status ensure_prefill_logits_capacity(int logit_rows);
     void record_snapshot();
     bool ensure_elastic_capacity(const engine_detail::TablePages& needed_pages, int needed_slots);
     bool make_room(const engine_detail::TablePages& pages, int slots);

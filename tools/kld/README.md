@@ -77,9 +77,7 @@ python3 -I tools/kld/kld.py --model gemma4 score q4-fused
 python3 -I tools/kld/kld.py --model gemma4 table q4-fused
 ```
 
-`--model` is accepted before or after the step. Fill the `GEMMA4_LLAMA_CPP` table in `tools/dev/kld_gate.py` from the
-`table q4-fused` output; `kld_gate.py` infers the family from the score JSON's `model`/`reference_model` paths or
-takes `--model gemma4`.
+`--model` is accepted before or after the step. Gate scores against `tools/kld/baselines/gemma4.json` with `python3 -I tools/kld/kld.py --model gemma4 gate` (or pass `--record` / `--update-baseline` to update it from `table q4-fused` output).
 
 ## NemoChonk
 
@@ -98,36 +96,26 @@ converted from the native checkpoint with llama.cpp's `convert_hf_to_gguf.py`) i
   `vision*` and `record vision` steps exit with a clear error for `nemochonk`; its tower and prompt expansion are
   covered by `tools/fixtures/nemochonk_vision_fixtures.py`, `nemochonk_vision_parity` and `nemochonk_server_e2e`.
   `kcheck` is Qwen4-only.
-- `tools/dev/kld_gate.py --model nemochonk` uses `NEMOCHONK_LLAMA_CPP` filled from
-  `table native-fused`; because native-vs-native llama.cpp KLD can be near zero, an absolute 0.010 KLD floor replaces
-  the ill-conditioned ratio when llama.cpp's mean is below that floor.
-- `tests/kld/automoe_kld.cpp` has an `arch == "nemochonk"` branch and uses `--chunk 512` (2048 on larger GPUs) so
-  `chunk * 262144 * 4` logits plus the dense arena and 128k sparse KV fit on one 20 GB RTX 3080.
+- `python3 -I tools/kld/kld.py --model nemochonk gate` checks scores against `tools/kld/baselines/nemochonk.json`; because native-vs-native llama.cpp KLD can be near zero, an absolute 0.010 KLD floor replaces the ill-conditioned ratio when llama.cpp's mean is below that floor.
+- `tests/kld/automoe_kld.cpp` runs through `Engine::prefill_logits` (real production engine path: TP=1 and TP=2 via `--gpus`, elastic `ChunkPool`, KV `f16`/`q8_0`, vision splicing) with GPU-accelerated fp64 KLD scoring (`kld_score.cu`).
 
-## Fast stratified tier
+## Unified CLI & fast stratified tier
 
-The full corpus is 604,707 tokens (including two 131,072-token `long` sequences); running it on the native 95B-A7B
-NemoChonk model takes hours per pass, so daily/kernel iteration uses the `fast` part instead. It is built from the
-same sources and chat prompts and has about 15k tokens: 2x2048 wiki, 2x2048 code (C++ and Python), 2x1024 text
-(math and Chinese prose), 8 chat prompts (<=512 tokens each; rendered by the model's template without BF16 answer
-generation) and 4096 long (past NemoChonk's `index_topk=2048`). Its reference is recorded with `k=512` (the
-coarsening is negligible; the files are 4x smaller), and both llama.cpp's baseline and automoe score the same
-tokens.
+The full corpus is 604,707 tokens (including two 131,072-token `long` sequences); running it on the native 95B-A7B NemoChonk model takes hours per pass, so daily/kernel iteration uses the `fast` part instead. It is built from the same sources and chat prompts and has about 15k tokens: 2x2048 wiki, 2x2048 code (C++ and Python), 2x1024 text (math and Chinese prose), 8 chat prompts (<=512 tokens each; rendered by the model's template without BF16 answer generation) and 4096 long (past NemoChonk's `index_topk=2048`). Its reference is recorded with `k=512` (the coarsening is negligible; the files are 4x smaller), and both llama.cpp's baseline and automoe score the same tokens.
 
 ```
-python3 -I tools/kld/kld.py --model nemochonk fast              # corpus fast + record fast + llama baseline + automoe
-python3 -I tools/dev/kld_gate.py .temp-data/kld-nemochonk/scores/automoe --parts fast --model nemochonk --record
+python3 -I tools/kld/kld.py --model <family> fast [--gpus 0,1] [--kv-cache-type f16|q8_0]
+python3 -I tools/kld/kld.py --model <family> automoe [parts...]
+python3 -I tools/kld/kld.py --model <family> gate [SCORES_DIR] [--parts ...] [--record] [--update-baseline]
+python3 -I tools/kld/kld.py --model <family> compare --gguf PATH [--ple PATH] [--parts ...] [--gpus ...]
 ```
 
-`fast` runs `corpus fast`, `record fast`, `score <baseline run> fast` and `automoe fast` in order and skips
-finished outputs. The baseline run is `q4-fused` for qwen4/gemma4 and `native-fused` for nemochonk. `automoe`
-defaults to the fast part and accepts explicit parts (`wiki`, `vision`, ...); it uses a 512-token chunk for
-nemochonk and `AUTOMOE_KLD_CACHE_MIB` maps to `--cache-mib` (by default `automoe_kld` sizes the expert cache to all
-VRAM left after the dense arena, KV/state and step workspace). `tools/dev/baselines/<family>.json` stores the recorded
-llama.cpp and automoe means, p99, same-top and PPL for the fast part; `kld_gate.py --parts fast` applies the native
-absolute bounds and the automoe ratchet from that file. Full parts remain the release/nightly gate (`--model
-nemochonk` with `--parts wiki,code,...` still uses the `NEMOCHONK_LLAMA_CPP` table and prompts for a full
-`table native-fused` run).
+- `fast`: builds/reuses the reference and llama.cpp baseline (`q4-fused` for qwen4/gemma4, `native-fused` for nemochonk), re-scores automoe (always overwrites unless `--resume`), and gates automatically against `tools/kld/baselines/<family>.json`.
+- `automoe`: single-process multi-part scoring through `automoe_kld` (`Engine::prefill_logits` + `kld_score.cu`). Supports `--gpus` (TP=1/TP=2), `--kv-cache-type f16|q8_0`, vision splicing, and `AUTOMOE_KLD_CACHE_MIB`.
+- `gate`: validates per-part mean/p99/same-top/PPL bounds and ratchets against `tools/kld/baselines/{qwen4,gemma4,nemochonk}.json`; exits 1 on failure. Pass `--record` or `--update-baseline` to refresh the baseline file.
+- `compare`: scores an alternate GGUF (with optional `--ple`) against the reference over the selected parts and GPUs.
+
+Full parts remain the release/nightly gate.
 
 ## Format
 
@@ -207,8 +195,8 @@ python3 -I tools/kld/kld.py score q4-vision-q8_0
 \`\`\`
 
 The reference is one file (the token ids do not depend on the projector), so llama.cpp is scored on UD-Q4_K_XL +
-the engram PLE + each mmproj, and automoe on the same three combinations; \`tools/dev/kld_gate.py\` reads the
-\`mmproj\` path from the score JSON to pick the same-quant llama.cpp mean.
+the engram PLE + each mmproj, and automoe on the same three combinations; `tools/kld/kld.py gate` reads the
+`mmproj` path from the score JSON to pick the same-quant llama.cpp mean from `tools/kld/baselines/<family>.json`.
 ## Score
 
 `kld score --ref <prefix> --out <file.json> [--k K] -- <llama.cpp args>` decodes every sequence from an empty memory, teacher-forced, in slices of `n_batch` tokens, and compares the candidate's full distribution `q` at each recorded position with the record `p`:

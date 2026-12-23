@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -110,6 +111,7 @@ struct EngineOptions {
     std::optional<int> stream_cutoff = std::nullopt;        // --debug stream-cutoff=N: nullopt = auto
     int cpu_threads = 0;                                    // --debug cpu-threads=N: 0 = auto (physical cores - 1)
     double probe_min_h2d_s = 0.4; // H2D probe minimum duration (tests may pass 0.0 for fast startup)
+    bool probe_vram = true;       // bisect max allocatable VRAM via cudaMalloc (tests may set false to skip ~1.4s probe)
     bool prefix_cache = true;            // --debug prefix-cache=off: no prefix matching or inserting, for A/B
     // --prefix-cache-ram-mib N|auto: cap for cached session history in pinned RAM (default 8192 MiB; nullopt = auto,
     // uses all remaining RAM within keep_free_ram_bytes; 0 = VRAM-only). Always clamped by keep_free_ram_bytes.
@@ -208,6 +210,13 @@ public:
     const MemoryPlan& memory_plan() const;
     // Architecture name advertised by the loaded model (e.g. "qwen4exp").
     std::string_view arch() const;
+    // Vocabulary size of the loaded model.
+    int n_vocab() const;
+    // Synchronous teacher-forced prefill invoking `on_chunk` on rank 0's device logits for every chunk with
+    // `chunk_end > first_logit_tok`. Must not be called while run() is active.
+    using LogitCallback =
+        std::function<Result<void>(const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream)>;
+    Result<void> prefill_logits(const Request& request, int64_t first_logit_tok, const LogitCallback& on_chunk);
     // Default sampling parameters advertised by the loaded model.
     const SamplingDefaults& sampling_defaults() const;
     // Whether rank 0 loaded a vision projector (an image request without one is rejected by the server).

@@ -24,6 +24,14 @@ std::string_view Engine::arch() const {
     return impl_->r0().model ? std::string_view(impl_->r0().model->spec().arch) : std::string_view{};
 }
 
+int Engine::n_vocab() const {
+    return int(impl_->n_vocab);
+}
+
+Result<void> Engine::prefill_logits(const Request& request, int64_t first_logit_tok, const LogitCallback& on_chunk) {
+    return impl_->prefill_logits(request, first_logit_tok, on_chunk);
+}
+
 const SamplingDefaults& Engine::sampling_defaults() const {
     return impl_->sampling_defaults;
 }
@@ -151,6 +159,11 @@ void Engine::stop() {
 
 void Engine::run() {
     Impl& m = *impl_;
+    m.running_loop.store(true, std::memory_order_release);
+    struct RunGuard {
+        std::atomic<bool>& flag;
+        ~RunGuard() { flag.store(false, std::memory_order_release); }
+    } guard{m.running_loop};
     gpu::set_device(m.device);
     for (;;) {
         // 1. Wait when idle; shrink elastic KV/states back to hysteresis floors before sleeping.

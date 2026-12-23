@@ -161,24 +161,19 @@ TEST_CASE("NemoChonk end-to-end logits vs llama.cpp: short, chunked decode, code
     }
 }
 
-TEST_CASE("NemoChonk greedy generation through the engine vs llama-server") {
+TEST_CASE("NemoChonk greedy generation and prefix cache through a shared engine") {
     const std::optional<std::string> path = test::nemochonk_model_path();
-    const auto greedy_dir = test::nemochonk_fixture("greedy");
-    if (!path || !greedy_dir) {
-        test::skip(
-            "AUTOMOE_TEST_NEMOCHONK_DIR and the NemoChonk greedy references under AUTOMOE_TEST_DATA are required");
+    if (!path) {
+        test::skip("AUTOMOE_TEST_NEMOCHONK_DIR is required");
         return;
     }
-    std::vector<std::filesystem::path> files;
-    for (const auto& e : std::filesystem::directory_iterator(*greedy_dir))
-        if (e.path().extension() == ".json")
-            files.push_back(e.path());
-    std::sort(files.begin(), files.end());
-    REQUIRE(files.size() == 21);
+    const auto greedy_dir = test::nemochonk_fixture("greedy");
 
+    // Share one 55 GiB engine load across greedy generation and prefix-cache checks.
     const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
     Engine engine = must(Engine::create(model, nemochonk_loader(),
-                                        {.keep_free_ram_bytes = uint64_t(2048) << 20,
+                                        {.keep_free_vram_bytes = uint64_t(1024) << 20,
+                                         .keep_free_ram_bytes = uint64_t(2048) << 20,
                                          .max_seqs = 1,
                                          .max_context = 8448,
                                          .max_chunk = 2048,
@@ -186,65 +181,59 @@ TEST_CASE("NemoChonk greedy generation through the engine vs llama-server") {
                                          .probe_min_h2d_s = 0.0}));
     std::thread runner([&] { engine.run(); });
 
-    int identical = 0;
-    int within_noise = 0;
-    int failed = 0;
-    for (const std::filesystem::path& f : files) {
-        CAPTURE(f.filename().string());
-        std::ifstream in(f);
-        const nlohmann::json j = nlohmann::json::parse(in);
-        const std::vector<int32_t> prompt = j["prompt"].get<std::vector<int32_t>>();
-        const std::vector<int32_t> ref = j["tokens"].get<std::vector<int32_t>>();
-        const Generated got = generate(engine, prompt, int(ref.size()));
-        size_t i = 0;
-        while (i < ref.size() && i < got.tokens.size() && got.tokens[i] == ref[i])
-            ++i;
-        if (i == ref.size()) {
-            ++identical;
-            std::printf("[nemochonk_greedy] %-14s prompt %5zu: %zu/%zu tokens identical\n", f.stem().string().c_str(),
-                        prompt.size(), ref.size(), ref.size());
-            continue;
-        }
-        const nlohmann::json& top = j["steps"][i]["top"];
-        const double margin = top[0][1].get<double>() - top[1][1].get<double>();
-        // Llama's top-2 margin is a logit gap; round-trip to the CPU expert split gives end-to-end logits up to
-        // ~3 max-abs from llama.cpp on the native MXFP4 model, so a top-2 swap below 2 logits or any near-tie below
-        // 0.25 is within the measured numerical noise (the offloaded experts use the CPU MXFP4 path).
-        const double bound = 2.0;
-        const int32_t got_tok = i < got.tokens.size() ? got.tokens[i] : -1;
-        const bool swap = (margin < bound && got_tok == top[1][0].get<int>()) || margin < 0.25;
-        std::printf("[nemochonk_greedy] %-14s prompt %5zu: first divergence at token %zu/%zu (ours %d, llama.cpp "
-                    "%d, llama.cpp top-2 %d/%d, margin %.3e)%s\n",
-                    f.stem().string().c_str(), prompt.size(), i, ref.size(), got_tok, ref[i], top[0][0].get<int>(),
-                    top[1][0].get<int>(), margin, swap ? " top-2 swap within noise" : "");
-        if (swap)
-            ++within_noise;
-        else
-            ++failed;
-        CHECK_MESSAGE(swap, "divergence at a top-2 margin of ", margin, " (ours ", got_tok, ")");
-    }
-    std::printf("[nemochonk_greedy] %d/%zu identical, %d diverged by a top-2 swap within llama noise, %d elsewhere\n",
-                identical, files.size(), within_noise, failed);
-    engine.stop();
-    runner.join();
-}
+    if (greedy_dir) {
+        std::vector<std::filesystem::path> files;
+        for (const auto& e : std::filesystem::directory_iterator(*greedy_dir))
+            if (e.path().extension() == ".json")
+                files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        REQUIRE(files.size() == 21);
 
-TEST_CASE("NemoChonk prefix cache resumes at the turn edge and reproduces the uncached tokens") {
-    const std::optional<std::string> path = test::nemochonk_model_path();
-    if (!path) {
-        test::skip("AUTOMOE_TEST_NEMOCHONK_DIR is required");
-        return;
+        int identical = 0;
+        int within_noise = 0;
+        int failed = 0;
+        for (const std::filesystem::path& f : files) {
+            CAPTURE(f.filename().string());
+            std::ifstream in(f);
+            const nlohmann::json j = nlohmann::json::parse(in);
+            const std::vector<int32_t> prompt = j["prompt"].get<std::vector<int32_t>>();
+            const std::vector<int32_t> ref = j["tokens"].get<std::vector<int32_t>>();
+            const Generated got = generate(engine, prompt, int(ref.size()));
+            size_t i = 0;
+            while (i < ref.size() && i < got.tokens.size() && got.tokens[i] == ref[i])
+                ++i;
+            if (i == ref.size()) {
+                ++identical;
+                std::printf("[nemochonk_greedy] %-14s prompt %5zu: %zu/%zu tokens identical\n",
+                            f.stem().string().c_str(), prompt.size(), ref.size(), ref.size());
+                continue;
+            }
+            const nlohmann::json& top = j["steps"][i]["top"];
+            const double margin = top[0][1].get<double>() - top[1][1].get<double>();
+            // Llama's top-2 margin is a logit gap; round-trip to the CPU expert split gives end-to-end logits up to
+            // ~3 max-abs from llama.cpp on the native MXFP4 model, so a top-2 swap below 2 logits or any near-tie
+            // below 0.25 is within the measured numerical noise (the offloaded experts use the CPU MXFP4 path).
+            const double bound = 2.0;
+            const int32_t got_tok = i < got.tokens.size() ? got.tokens[i] : -1;
+            const bool swap = (margin < bound && got_tok == top[1][0].get<int>()) || margin < 0.25;
+            std::printf("[nemochonk_greedy] %-14s prompt %5zu: first divergence at token %zu/%zu (ours %d, llama.cpp "
+                        "%d, llama.cpp top-2 %d/%d, margin %.3e)%s\n",
+                        f.stem().string().c_str(), prompt.size(), i, ref.size(), got_tok, ref[i],
+                        top[0][0].get<int>(), top[1][0].get<int>(), margin, swap ? " top-2 swap within noise" : "");
+            if (swap)
+                ++within_noise;
+            else
+                ++failed;
+            CHECK_MESSAGE(swap, "divergence at a top-2 margin of ", margin, " (ours ", got_tok, ")");
+        }
+        std::printf("[nemochonk_greedy] %d/%zu identical, %d diverged by a top-2 swap within llama noise, %d "
+                    "elsewhere\n",
+                    identical, files.size(), within_noise, failed);
+    } else {
+        test::skip("NemoChonk greedy references under AUTOMOE_TEST_DATA are not present");
     }
-    const GgufModel model = must(GgufModel::open(std::vector<std::string>{*path}));
-    Engine engine = must(Engine::create(model, nemochonk_loader(),
-                                        {.keep_free_vram_bytes = uint64_t(1024) << 20,
-                                         .keep_free_ram_bytes = uint64_t(2048) << 20,
-                                         .max_seqs = 1,
-                                         .max_context = 512,
-                                         .max_chunk = 64,
-                                         .autotune = false,
-                                         .probe_min_h2d_s = 0.0}));
-    std::thread runner([&] { engine.run(); });
+
+    // Prefix cache resumes at the turn edge and reproduces the uncached tokens.
     std::vector<int32_t> prompt(200);
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = int32_t(1000 + (i * 37) % 5000);
