@@ -41,7 +41,7 @@ public:
     size_t max_bytes() const;       // worst-case pinned host RAM at max_pages
     void* const* slab_ptrs() const; // fixed-VA mapped-pinned pointer array (max_slabs entries)
     std::byte* page_host_ptr(int page) const;
-    kernels::KvHostSlabs view(int64_t k_off_bytes, int64_t v_off_bytes) const;
+    kernels::KvHostSlabs view(int64_t k_off_bytes, int64_t v_off_bytes, bool v_aliases_k = false) const;
 
 private:
     struct Impl;

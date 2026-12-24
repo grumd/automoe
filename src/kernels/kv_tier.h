@@ -15,6 +15,8 @@ namespace am::kernels {
 //   slab_ptrs[p >> slab_shift] + (p & slab_mask) * page_stride_bytes + k_off_bytes (or v_off_bytes).
 // `slab_ptrs` lives at a fixed mapped-pinned VA for the table's lifetime so captured CUDA graphs stay valid as slabs
 // are added lazily.
+// When `v_aliases_k` is set, V reads the leading value dims of each K row (a logical prefix, not a separate slab):
+// v_off_bytes is ignored, v_vram/stage_v alias K, and fetch/stage copy only the K blocks.
 struct KvHostSlabs {
     void* const* slab_ptrs = nullptr;
     int64_t page_stride_bytes = 0;
@@ -22,11 +24,13 @@ struct KvHostSlabs {
     int64_t v_off_bytes = 0;
     int slab_shift = 0;
     int slab_mask = 0;
+    bool v_aliases_k = false;
 };
 
 // Resolves selected KV cells into the per-layer VRAM block cache using a parallel CLOCK policy, fetches only
 // missed `block_tokens`-token blocks from mapped pinned host K/V slabs across all SMs, and writes `sel_pos_cache`
-// (flat token indices into k_vram/v_vram). CUDA-graph capturable.
+// (flat token indices into k_vram/v_vram). When `host.v_aliases_k` is set, only K blocks are fetched.
+// CUDA-graph capturable.
 // `ctl` must hold at least 4 int32_t entries ([0]=epoch, [1]=hand, [2]=nmiss, [3]=reserved).
 void kv_tier_resolve(KvHostSlabs host, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                      int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
@@ -37,6 +41,7 @@ void kv_tier_resolve(KvHostSlabs host, const int32_t* sel_pos, const int32_t* se
 
 // Stages `n_pages` of one attention layer from pinned host K/V slabs into a contiguous VRAM staging buffer
 // (`stage_page_stride_bytes` bytes between pages, K at offset 0 and V at `stage_v`) for fast prefill attention.
+// When `host.v_aliases_k` is set, only K is staged and V is left untouched (callers alias stage_v to stage_k).
 void kv_tier_stage_layer(KvHostSlabs host, void* stage_k, void* stage_v, int64_t stage_page_stride_bytes,
                          int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads, int64_t kv_row_bytes,
                          cudaStream_t stream);

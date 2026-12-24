@@ -1728,3 +1728,358 @@ TEST_CASE("KvSlabTable grows lazily across slabs, preserves fixed slab_ptrs VA, 
     CHECK(guarded_ht.acquire() == -1);
     CHECK(guarded_ht.pinned_bytes() == 0);
 }
+
+TEST_CASE("KvPool V-aliases-K VRAM layout: single K slab, aliased V, and reduced page strides") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const auto check_type = [&](KvType type, size_t expected_row_bytes) {
+        CAPTURE(int(type));
+        const KvGeometry geom{
+            .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 576, .v_head_dim = 512, .k_only_mla = true}},
+            .page_tokens = 64,
+            .kv_type = type};
+        KvGeometry normal = geom;
+        normal.groups[0].k_only_mla = false;
+        normal.groups[0].v_head_dim = 0;
+
+        CHECK(kv_row_bytes(type, 576) == expected_row_bytes);
+        const int64_t k_bytes = (int64_t(64) * expected_row_bytes + 255) / 256 * 256;
+        const size_t alias_page = size_t(2 * k_bytes);
+        CHECK(KvPool::kv_page_stride_bytes(geom) == alias_page);
+        CHECK(KvPool::page_stride_bytes(geom) == alias_page);
+        CHECK(KvPool::side_page_stride_bytes(geom) == 0);
+        CHECK((alias_page & 255) == 0);
+        // Non-alias groups still allocate both K and V slabs of the same size.
+        CHECK(KvPool::kv_page_stride_bytes(normal) == 2 * alias_page);
+        CHECK(KvPool::page_stride_bytes(normal) == 2 * alias_page);
+
+        KvPool pool = must(KvPool::create(0, geom, 3));
+        CHECK(pool.geometry() == geom);
+        CHECK(pool.page_stride_bytes() == alias_page);
+        CHECK(pool.k_page_stride_bytes() == int64_t(alias_page));
+        CHECK(pool.v_page_stride_bytes() == pool.k_page_stride_bytes());
+
+        const int p0 = pool.allocate();
+        REQUIRE(p0 == 0);
+        for (int l = 0; l < 2; ++l) {
+            CAPTURE(l);
+            CHECK(pool.v_base(l) == pool.k_base(l));
+            CHECK((reinterpret_cast<uintptr_t>(pool.k_base(l)) & 255u) == 0);
+            CHECK((reinterpret_cast<uintptr_t>(pool.v_base(l)) & 255u) == 0);
+        }
+        CHECK(size_t(static_cast<const std::byte*>(pool.k_base(1)) - static_cast<const std::byte*>(pool.k_base(0))) ==
+              size_t(k_bytes));
+
+        // Writing K is readable through the V alias, and the write stays inside the single K slab.
+        const size_t pat_len = size_t(64) * expected_row_bytes;
+        std::vector<uint8_t> pat(pat_len);
+        for (size_t i = 0; i < pat.size(); ++i)
+            pat[i] = uint8_t((i * 37 + 11) & 0xFFu);
+        auto* k0 = static_cast<std::byte*>(pool.k_base(0)) + int64_t(p0) * pool.k_page_stride_bytes();
+        auto* v0 = static_cast<std::byte*>(pool.v_base(0)) + int64_t(p0) * pool.v_page_stride_bytes();
+        CHECK(k0 == v0);
+        gpu::copy_async(k0, pat.data(), pat.size(), stream);
+        std::vector<uint8_t> got_v(pat.size());
+        gpu::copy_async(got_v.data(), v0, got_v.size(), stream);
+        stream.sync();
+        CHECK(got_v == pat);
+        pool.release(p0);
+    };
+
+    check_type(KvType::F16, 576 * 2);
+    check_type(KvType::Q8_0, 624); // align16(576 + 18 * 2)
+}
+
+TEST_CASE("KvPool V-aliases-K validation rejects invalid geometry") {
+    gpu::set_device(0);
+    const KvGeometry good{
+        .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 576, .v_head_dim = 512, .k_only_mla = true}},
+        .page_tokens = 64};
+    CHECK(KvPool::create(0, good, 1).ok());
+
+    KvGeometry bad = good;
+    bad.groups[0].v_head_dim = 0;
+    CHECK(!KvPool::create(0, bad, 1).ok());
+    bad = good;
+    bad.groups[0].v_head_dim = -1;
+    CHECK(!KvPool::create(0, bad, 1).ok());
+    bad = good;
+    bad.groups[0].v_head_dim = 577;
+    CHECK(!KvPool::create(0, bad, 1).ok());
+    bad = good;
+    bad.groups[0].k_only_mla = false;
+    CHECK(!KvPool::create(0, bad, 1).ok()); // v_head_dim must be 0 without k_only_mla
+    bad = good;
+    bad.groups[0].k_only_mla = false;
+    bad.groups[0].v_head_dim = 0;
+    CHECK(KvPool::create(0, bad, 1).ok());
+
+    bad = good;
+    bad.kv_type = KvType::Q8_0;
+    CHECK(KvPool::create(0, bad, 1).ok());
+    bad.groups[0].v_head_dim = 500; // not a multiple of kKvQ8GroupSize
+    CHECK(!KvPool::create(0, bad, 1).ok());
+    bad = good;
+    bad.kv_type = KvType::Q8_0;
+    bad.groups[0].head_dim = 570; // head_dim itself not a multiple of 32
+    CHECK(!KvPool::create(0, bad, 1).ok());
+
+    // Overflow checks still reject oversized aliased geometries.
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    const KvGeometry huge{.groups = {{.n_layers = kMaxInt,
+                                      .n_kv_heads = kMaxInt,
+                                      .head_dim = kMaxInt,
+                                      .v_head_dim = kMaxInt,
+                                      .k_only_mla = true}},
+                          .page_tokens = kMaxInt};
+    CHECK(!KvPool::create(0, huge, 4).ok());
+
+    // Alias geometry becomes tier-capable when it has side rows and positive block_tokens.
+    KvGeometry tiered = good;
+    CHECK(!KvPool::tier_capable(tiered));
+    tiered.groups[0].side_raw_dim = 128;
+    tiered.block_tokens = 4;
+    CHECK(KvPool::tier_capable(tiered));
+}
+
+TEST_CASE("KvPool V-aliases-K tiered host KV resolves and stages only K") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const auto check_type = [&](KvType type) {
+        CAPTURE(int(type));
+        const KvGeometry geom{.groups = {{.n_layers = 2,
+                                          .n_kv_heads = 1,
+                                          .head_dim = 576,
+                                          .v_head_dim = 512,
+                                          .k_only_mla = true,
+                                          .side_raw_dim = 128,
+                                          .side_pool_dim = 0}},
+                              .page_tokens = 64,
+                              .kv_type = type,
+                              .block_tokens = 4};
+        KvGeometry normal = geom;
+        normal.groups[0].k_only_mla = false;
+        normal.groups[0].v_head_dim = 0;
+        REQUIRE(KvPool::tier_capable(geom));
+
+        const int64_t row_b = int64_t(kv_row_bytes(type, 576));
+        const int64_t k_layer_bytes = (int64_t(64) * row_b + 255) / 256 * 256;
+        const int64_t host_page_bytes = 2 * k_layer_bytes;
+        const int64_t side_layer_bytes = int64_t(64) * 128 * sizeof(uint16_t);
+        const size_t cache_blocks = 8;
+        const size_t cache_block_bytes = cache_blocks * size_t(geom.block_tokens) * row_b;
+        const size_t cache_k_bytes = (cache_block_bytes + 255) / 256 * 256;
+        const size_t alias_vram = KvPool::tier_vram_bytes_for(geom, 4, int(cache_blocks));
+        const size_t normal_vram = KvPool::tier_vram_bytes_for(normal, 4, int(cache_blocks));
+        REQUIRE(alias_vram > 0);
+        CHECK(alias_vram < normal_vram);
+        CHECK(normal_vram - alias_vram == size_t(2) * cache_k_bytes);
+        CHECK(KvPool::kv_page_stride_bytes(geom) == size_t(host_page_bytes));
+        CHECK(KvPool::kv_page_stride_bytes(normal) == size_t(2 * host_page_bytes));
+        CHECK(KvPool::tier_host_bytes_for(geom, 4, 1) == size_t(4) * size_t(host_page_bytes));
+        CHECK(KvPool::tier_host_bytes_for(normal, 4, 1) == size_t(4) * size_t(2 * host_page_bytes));
+
+        gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(64) << 20));
+        KvPool tiered = must(KvPool::create_tiered(chunks, geom, /*max_pages=*/4, /*initial_pages=*/2,
+                                                   /*cache_blocks_per_layer=*/int(cache_blocks)));
+        CHECK(tiered.is_tiered());
+        CHECK(tiered.tier_vram_bytes() == alias_vram);
+        CHECK(tiered.page_stride_bytes() == size_t(2 * side_layer_bytes)); // VRAM holds side rows only
+        CHECK(tiered.k_page_stride_bytes() == host_page_bytes);
+        CHECK(tiered.k_base(0) == nullptr);
+        CHECK(tiered.v_base(0) == nullptr);
+        CHECK(tiered.tier_stage_page_stride_bytes() == k_layer_bytes);
+        for (int l = 0; l < 2; ++l) {
+            CAPTURE(l);
+            const kernels::KvHostSlabs slabs = tiered.tier_host_slabs(l);
+            CHECK(slabs.page_stride_bytes == host_page_bytes);
+            CHECK(slabs.k_off_bytes == int64_t(l) * k_layer_bytes);
+            CHECK(slabs.v_off_bytes == slabs.k_off_bytes);
+            CHECK(slabs.v_aliases_k);
+            CHECK(tiered.tier_k_vram(l) != nullptr);
+            CHECK(tiered.tier_k_vram(l) == tiered.tier_v_vram(l));
+        }
+
+        const int page = tiered.allocate();
+        REQUIRE(page == 0);
+        std::vector<uint8_t> host_page(static_cast<size_t>(host_page_bytes));
+        for (size_t i = 0; i < host_page.size(); ++i)
+            host_page[i] = uint8_t((i * 37 + 11) & 0xFFu);
+        std::memcpy(tiered.tier_host_page_ptr(page), host_page.data(), host_page.size());
+
+        // Fill the whole cache slab with a sentinel to verify fetch writes only the missed K blocks.
+        std::vector<uint8_t> sentinel(static_cast<size_t>(2) * cache_k_bytes, 0xAA);
+        gpu::copy_async(tiered.tier_k_vram(0), sentinel.data(), sentinel.size(), stream);
+        stream.sync();
+
+        const std::vector<int32_t> pt{0};
+        const std::vector<int32_t> sel{0, 1, 2, 3, 16, 17, 18, 19};
+        auto d_pt = upload(pt, stream);
+        auto d_sel = upload(sel, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, sel.size() * sizeof(int32_t)));
+        tiered.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                            as<int32_t>(d_out.data()), 1, int64_t(sel.size()), stream.get());
+        std::vector<int32_t> mapped(sel.size());
+        gpu::copy_async(mapped.data(), d_out.data(), mapped.size() * sizeof(int32_t), stream);
+        stream.sync();
+        REQUIRE(mapped[0] >= 0);
+        REQUIRE(mapped[4] >= 0);
+        CHECK(mapped[0] / 4 == mapped[1] / 4);
+        CHECK(mapped[4] / 4 != mapped[0] / 4);
+        const int32_t slot0 = mapped[0] / 4;
+        const int32_t slot4 = mapped[4] / 4;
+
+        const size_t block_bytes = size_t(geom.block_tokens) * size_t(row_b);
+        std::vector<uint8_t> got_slab(static_cast<size_t>(2) * cache_k_bytes);
+        gpu::copy_async(got_slab.data(), tiered.tier_k_vram(0), got_slab.size(), stream);
+        stream.sync();
+        for (int32_t s = 0; s < int32_t(cache_blocks); ++s) {
+            CAPTURE(s);
+            const uint8_t* got = got_slab.data() + size_t(s) * block_bytes;
+            if (s == slot0)
+                CHECK(std::memcmp(got, host_page.data(), block_bytes) == 0);
+            else if (s == slot4)
+                CHECK(std::memcmp(got, host_page.data() + 4 * block_bytes, block_bytes) == 0);
+            else
+                CHECK(std::all_of(got, got + block_bytes, [](uint8_t b) { return b == 0xAA; }));
+        }
+        CHECK(std::all_of(got_slab.begin() + int64_t(cache_k_bytes), got_slab.end(),
+                          [](uint8_t b) { return b == 0xAA; }));
+
+        // Staging copies only K; the aliased V pointer reads the same staged bytes and layer 1 is separate.
+        CHECK(tiered.prefill_stage_chunks_for(1, 1) >= 1);
+        must(tiered.resize_prefill_stage(1, 1));
+        CHECK(tiered.tier_stage_k(0, 1) == tiered.tier_stage_v(0, 1));
+        for (int l = 0; l < 2; ++l) {
+            CAPTURE(l);
+            tiered.tier_stage_layer(l, 1, stream.get());
+            std::vector<uint8_t> staged(static_cast<size_t>(k_layer_bytes));
+            gpu::copy_async(staged.data(), tiered.tier_stage_k(), staged.size(), stream);
+            std::vector<uint8_t> staged_v(static_cast<size_t>(k_layer_bytes));
+            gpu::copy_async(staged_v.data(), tiered.tier_stage_v(), staged_v.size(), stream);
+            stream.sync();
+            CHECK(staged == std::vector<uint8_t>(host_page.begin() + l * k_layer_bytes,
+                                                 host_page.begin() + (l + 1) * k_layer_bytes));
+            CHECK(staged_v == staged);
+        }
+        must(tiered.resize_prefill_stage(0));
+        tiered.release(page);
+    };
+
+    check_type(KvType::F16);
+    check_type(KvType::Q8_0);
+}
+
+TEST_CASE("KvSlabTable::view carries the V-alias flag and defaults to separate K/V") {
+    gpu::set_device(0);
+    must(kernels::init());
+    auto table = must(KvSlabTable::create(/*page_stride_bytes=*/4096, /*max_pages=*/4, /*initial_pages=*/1));
+    const kernels::KvHostSlabs plain = table->view(64, 128);
+    CHECK(!plain.v_aliases_k);
+    CHECK(plain.k_off_bytes == 64);
+    CHECK(plain.v_off_bytes == 128);
+    CHECK(plain.page_stride_bytes == 4096);
+    const kernels::KvHostSlabs alias = table->view(64, 64, /*v_aliases_k=*/true);
+    CHECK(alias.v_aliases_k);
+    CHECK(alias.k_off_bytes == 64);
+    CHECK(alias.v_off_bytes == 64);
+    CHECK(alias.page_stride_bytes == 4096);
+}
+
+TEST_CASE("Kv tier kernels skip V copy when V aliases K") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t block_tokens = 4;
+    constexpr int64_t n_kv_heads = 1;
+    constexpr int64_t head_dim = 512; // F16 row 1024 B -> 4-token block 4096 B (same size as non-alias fast path)
+    const int64_t row_bytes = int64_t(kv_row_bytes(KvType::F16, head_dim));
+    const int64_t block_bytes = block_tokens * n_kv_heads * row_bytes;
+    const int64_t page_bytes = page_tokens * n_kv_heads * row_bytes;
+    constexpr int64_t n_slots = 8;
+    const int64_t blocks_per_page = page_tokens / block_tokens;
+
+    auto h_slab = must(gpu::PinnedBuffer::create(size_t(2) * size_t(page_bytes)));
+    auto* slab = static_cast<std::byte*>(h_slab.host());
+    std::vector<uint8_t> host_k(static_cast<size_t>(page_bytes));
+    for (size_t i = 0; i < host_k.size(); ++i)
+        host_k[i] = uint8_t((i * 37 + 11) & 0xFFu);
+    std::memcpy(slab, host_k.data(), host_k.size());
+    std::memset(slab + page_bytes, 0x55, static_cast<size_t>(page_bytes)); // distinct host V plane
+    auto h_ptrs = must(gpu::PinnedBuffer::create(sizeof(void*)));
+    *static_cast<void**>(h_ptrs.host()) = h_slab.device_ptr();
+    const kernels::KvHostSlabs host_slabs{.slab_ptrs = static_cast<void* const*>(h_ptrs.device_ptr()),
+                                          .page_stride_bytes = 2 * page_bytes,
+                                          .k_off_bytes = 0,
+                                          .v_off_bytes = page_bytes,
+                                          .slab_shift = 0,
+                                          .slab_mask = 0,
+                                          .v_aliases_k = true};
+
+    const size_t cache_bytes = size_t(n_slots) * size_t(block_bytes);
+    const std::vector<uint8_t> k_fill(cache_bytes, 0xAA);
+    const std::vector<uint8_t> v_fill(cache_bytes, 0xCC);
+    const std::vector<uint8_t> stage_k_fill(static_cast<size_t>(page_bytes), 0xBB);
+    const std::vector<uint8_t> stage_v_fill(static_cast<size_t>(page_bytes), 0xDD);
+    auto d_k_vram = upload(k_fill, stream);
+    auto d_v_vram = upload(v_fill, stream);
+    auto d_stage_k = upload(stage_k_fill, stream);
+    auto d_stage_v = upload(stage_v_fill, stream);
+
+    std::vector<int32_t> b2s(static_cast<size_t>(blocks_per_page), -1);
+    const std::vector<int32_t> neg_slots(static_cast<size_t>(n_slots), -1);
+    const std::vector<int32_t> zeros(static_cast<size_t>(n_slots), 0);
+    const std::vector<int32_t> ctl(4, 0);
+    const std::vector<int32_t> sel{0, 1, 2, 3};
+    const std::vector<int32_t> pt{0};
+    const std::vector<int32_t> sel_cache(4, -1);
+    auto d_b2s = upload(b2s, stream);
+    auto d_slot_block = upload(neg_slots, stream);
+    auto d_slot_stamp = upload(zeros, stream);
+    auto d_slot_ref = upload(zeros, stream);
+    auto d_ctl = upload(ctl, stream);
+    auto d_miss_block = upload(neg_slots, stream);
+    auto d_miss_slot = upload(neg_slots, stream);
+    auto d_sel = upload(sel, stream);
+    auto d_pt = upload(pt, stream);
+    auto d_sel_cache = upload(sel_cache, stream);
+
+    kernels::kv_tier_resolve(
+        host_slabs, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1, as<int32_t>(d_b2s.data()),
+        as<int32_t>(d_slot_block.data()), as<int32_t>(d_slot_stamp.data()), as<int32_t>(d_slot_ref.data()),
+        as<int32_t>(d_ctl.data()), as<int32_t>(d_miss_block.data()), as<int32_t>(d_miss_slot.data()), d_k_vram.data(),
+        d_v_vram.data(), as<int32_t>(d_sel_cache.data()), 1, 4, page_tokens, block_tokens, n_slots, n_kv_heads,
+        row_bytes, stream.get());
+    stream.sync();
+    gpu::copy_async(b2s.data(), d_b2s.data(), b2s.size() * sizeof(int32_t), stream);
+    std::vector<uint8_t> got_k(cache_bytes), got_v(cache_bytes);
+    gpu::copy_async(got_k.data(), d_k_vram.data(), got_k.size(), stream);
+    gpu::copy_async(got_v.data(), d_v_vram.data(), got_v.size(), stream);
+    stream.sync();
+    REQUIRE(b2s[0] >= 0);
+    const size_t slot = size_t(b2s[0]);
+    CHECK(std::memcmp(got_k.data() + slot * size_t(block_bytes), host_k.data(), size_t(block_bytes)) == 0);
+    for (size_t s = 0; s < size_t(n_slots); ++s) {
+        if (s == slot)
+            continue;
+        CHECK(std::all_of(got_k.begin() + int64_t(s * size_t(block_bytes)),
+                          got_k.begin() + int64_t((s + 1) * size_t(block_bytes)), [](uint8_t b) { return b == 0xAA; }));
+    }
+    CHECK(std::all_of(got_v.begin(), got_v.end(), [](uint8_t b) { return b == 0xCC; }));
+
+    kernels::kv_tier_stage_layer(host_slabs, d_stage_k.data(), d_stage_v.data(), page_bytes, 1, page_tokens, n_kv_heads,
+                                 row_bytes, stream.get());
+    stream.sync();
+    std::vector<uint8_t> got_stage_k(static_cast<size_t>(page_bytes)), got_stage_v(static_cast<size_t>(page_bytes));
+    gpu::copy_async(got_stage_k.data(), d_stage_k.data(), got_stage_k.size(), stream);
+    gpu::copy_async(got_stage_v.data(), d_stage_v.data(), got_stage_v.size(), stream);
+    stream.sync();
+    CHECK(got_stage_k == host_k);
+    CHECK(std::all_of(got_stage_v.begin(), got_stage_v.end(), [](uint8_t b) { return b == 0xDD; }));
+}

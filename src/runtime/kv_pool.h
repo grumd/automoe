@@ -26,6 +26,9 @@ struct KvGroup {
     int n_layers = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
+    // V-aliases-K mode: no V slab is allocated; V reads the first v_head_dim dims of each K row.
+    int v_head_dim = 0;      // required 0 < v_head_dim <= head_dim when k_only_mla; 0 otherwise
+    bool k_only_mla = false; // true = V aliases K; false = separate V slab of head_dim
     int side_raw_dim = 0;  // F16 raw side row width per cell; 0 = none
     int side_pool_dim = 0; // F16 pooled side row width per block_tokens block; requires side_raw_dim > 0
 
@@ -131,6 +134,7 @@ public:
     // Side-row slabs are always F16 (uint16_t* with F16-element strides); the base is nullptr for a layer whose group
     // has no such rows (raw-only layers have no pooled base), and the stride is 0 when no group has them. Raw rows
     // hold side_raw_dim values per cell; pooled rows hold side_pool_dim values per block_tokens block.
+    // For a k_only_mla group, v_base returns k_base for a VRAM pool and the V page stride equals the K page stride.
     void* k_base(int attn_layer) const;
     int64_t k_page_stride_bytes() const;
     void* v_base(int attn_layer) const;

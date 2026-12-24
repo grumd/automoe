@@ -40,6 +40,7 @@ struct KvGroupOffsets {
     // K/V-only layout: the pinned host buffer when tiered (also the tier's stage page stride).
     int64_t kv_base_bytes = 0;
     int64_t kv_layer_stride_bytes = 0;
+    bool k_only_mla = false; // V aliases K: v_off_bytes is 0 and no V bytes are allocated
 };
 
 struct KvOffsets {
@@ -71,6 +72,13 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
     for (const KvGroup& grp : g.groups) {
         if (grp.n_layers <= 0 || grp.n_kv_heads <= 0 || grp.head_dim <= 0)
             return make_error("KvPool: group dimensions must all be positive");
+        if (grp.k_only_mla) {
+            if (grp.v_head_dim <= 0 || grp.v_head_dim > grp.head_dim)
+                return make_error("KvPool: k_only_mla requires 0 < v_head_dim ({}) <= head_dim ({})", grp.v_head_dim,
+                                  grp.head_dim);
+        } else if (grp.v_head_dim != 0) {
+            return make_error("KvPool: v_head_dim ({}) must be 0 unless k_only_mla is set", grp.v_head_dim);
+        }
         if (grp.side_raw_dim < 0)
             return make_error("KvPool: side_raw_dim ({}) must be non-negative", grp.side_raw_dim);
         if (grp.side_pool_dim < 0)
@@ -79,6 +87,9 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
             return make_error("KvPool: side_pool_dim ({}) requires positive side_raw_dim", grp.side_pool_dim);
         if (g.kv_type == KvType::Q8_0 && grp.head_dim % kKvQ8GroupSize != 0)
             return make_error("KvPool: Q8_0 requires head_dim ({}) to be a multiple of {}", grp.head_dim,
+                              kKvQ8GroupSize);
+        if (g.kv_type == KvType::Q8_0 && grp.k_only_mla && grp.v_head_dim % kKvQ8GroupSize != 0)
+            return make_error("KvPool: Q8_0 requires v_head_dim ({}) to be a multiple of {}", grp.v_head_dim,
                               kKvQ8GroupSize);
     }
     if (g.has_side_rows()) {
@@ -114,7 +125,6 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         int64_t side_raw_page_raw = 0;
         int64_t side_pool_page_raw = 0;
         int64_t k_bytes = 0;
-        int64_t v_bytes = 0;
         int64_t side_raw_bytes = 0;
         int64_t side_pool_bytes = 0;
         int64_t kv_bytes = 0;
@@ -124,11 +134,13 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
             !checked_mul_i64(blocks_per_page, int64_t(grp.side_pool_dim), side_pool_elems) ||
             !checked_mul_i64(side_raw_elems, int64_t(sizeof(uint16_t)), side_raw_page_raw) ||
             !checked_mul_i64(side_pool_elems, int64_t(sizeof(uint16_t)), side_pool_page_raw) ||
-            !checked_align_bytes(kv_page_raw, k_bytes) || !checked_align_bytes(kv_page_raw, v_bytes) ||
-            !checked_align_bytes(side_raw_page_raw, side_raw_bytes) ||
-            !checked_align_bytes(side_pool_page_raw, side_pool_bytes) || !checked_add_i64(k_bytes, v_bytes, kv_bytes)) {
+            !checked_align_bytes(kv_page_raw, k_bytes) || !checked_align_bytes(side_raw_page_raw, side_raw_bytes) ||
+            !checked_align_bytes(side_pool_page_raw, side_pool_bytes)) {
             return make_error("KvPool: allocation size overflow");
         }
+        const int64_t v_bytes = grp.k_only_mla ? 0 : k_bytes;
+        if (!checked_add_i64(k_bytes, v_bytes, kv_bytes))
+            return make_error("KvPool: allocation size overflow");
         int64_t side_bytes = 0;
         int64_t full_bytes = 0;
         if (!checked_add_i64(side_raw_bytes, side_pool_bytes, side_bytes) ||
@@ -140,11 +152,12 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         go.n_layers = grp.n_layers;
         go.base_bytes = tiered ? side_page_stride_i64 : page_stride_i64;
         go.layer_stride_bytes = tiered ? side_bytes : full_bytes;
-        go.v_off_bytes = k_bytes;
+        go.v_off_bytes = grp.k_only_mla ? 0 : k_bytes;
         go.side_raw_off_bytes = !side ? -1 : tiered ? 0 : kv_bytes;
         go.side_pool_off_bytes = !side || grp.side_pool_dim <= 0 ? -1 : go.side_raw_off_bytes + side_raw_bytes;
         go.kv_base_bytes = kv_page_stride_i64;
         go.kv_layer_stride_bytes = kv_bytes;
+        go.k_only_mla = grp.k_only_mla;
         int64_t group_bytes = 0;
         int64_t group_side_bytes = 0;
         int64_t group_kv_bytes = 0;
@@ -208,8 +221,9 @@ TierCacheLayout compute_tier_layout(const KvGeometry& g, int max_pages, int cach
     const size_t slot_bytes = align256(size_t(cache_blocks) * sizeof(int32_t));
     const size_t ctl_bytes = align256(4 * sizeof(int32_t));
 
-    l.v_vram_off = kv_bytes;
-    l.kv_layer_bytes = 2 * kv_bytes;
+    // V-aliases-K keeps one K-sized cache slab per layer; V points at K (offset 0) instead of a second slab.
+    l.v_vram_off = grp.k_only_mla ? 0 : kv_bytes;
+    l.kv_layer_bytes = grp.k_only_mla ? kv_bytes : 2 * kv_bytes;
     l.kv_slab_bytes = size_t(g.n_layers()) * l.kv_layer_bytes;
     l.meta_base_off = l.kv_slab_bytes;
 
@@ -794,9 +808,10 @@ kernels::KvHostSlabs KvPool::tier_host_slabs(int attn_layer) const {
     impl_->check_layer(attn_layer, "tier_host_slabs");
     if (!impl_->off.tiered || !impl_->kv_host)
         return {};
+    const KvGroupOffsets& g = impl_->off.group_of(attn_layer);
     const int64_t k_off = impl_->host_kv_layer_off(attn_layer);
-    const int64_t v_off = k_off + impl_->off.group_of(attn_layer).v_off_bytes;
-    return impl_->kv_host->view(k_off, v_off);
+    const int64_t v_off = k_off + g.v_off_bytes;
+    return impl_->kv_host->view(k_off, v_off, g.k_only_mla);
 }
 
 std::byte* KvPool::tier_host_page_ptr(int page) const {

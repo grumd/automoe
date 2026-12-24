@@ -196,13 +196,14 @@ std::byte* KvSlabTable::page_host_ptr(int page) const {
            size_t(page & impl_->slab_mask) * impl_->page_stride_bytes;
 }
 
-kernels::KvHostSlabs KvSlabTable::view(int64_t k_off_bytes, int64_t v_off_bytes) const {
+kernels::KvHostSlabs KvSlabTable::view(int64_t k_off_bytes, int64_t v_off_bytes, bool v_aliases_k) const {
     return {.slab_ptrs = slab_ptrs(),
             .page_stride_bytes = int64_t(impl_->page_stride_bytes),
             .k_off_bytes = k_off_bytes,
             .v_off_bytes = v_off_bytes,
             .slab_shift = impl_->slab_shift,
-            .slab_mask = impl_->slab_mask};
+            .slab_mask = impl_->slab_mask,
+            .v_aliases_k = v_aliases_k};
 }
 
 } // namespace am

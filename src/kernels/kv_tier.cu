@@ -191,6 +191,20 @@ __global__ void __launch_bounds__(kFetchBlockThreads)
     if (nmiss <= 0)
         return;
     const int64_t block_u4 = block_bytes / 16;
+    if (host.v_aliases_k) {
+        for (int32_t m = int32_t(blockIdx.x); m < nmiss; m += int32_t(gridDim.x)) {
+            const int64_t b = int64_t(miss_block[m]);
+            const int64_t s = int64_t(miss_slot[m]);
+            const int64_t pp = b / blocks_per_page;
+            const int64_t bi = b % blocks_per_page;
+            const auto* ks4 =
+                reinterpret_cast<const uint4*>(slab_page_ptr(host, pp, host.k_off_bytes) + bi * block_bytes);
+            auto* kd4 = reinterpret_cast<uint4*>(k_vram + s * block_bytes);
+            for (int64_t off = int64_t(threadIdx.x); off < block_u4; off += kFetchBlockThreads)
+                kd4[off] = ks4[off];
+        }
+        return;
+    }
     for (int32_t m = int32_t(blockIdx.x); m < nmiss; m += int32_t(gridDim.x)) {
         const int64_t b = int64_t(miss_block[m]);
         const int64_t s = int64_t(miss_slot[m]);
@@ -228,6 +242,22 @@ __global__ void __launch_bounds__(kFetchThreads)
     k_kv_tier_stage_layer(KvHostSlabs host, uint8_t* __restrict__ stage_k, uint8_t* __restrict__ stage_v,
                           int64_t stage_page_stride_bytes, int64_t n_pages, int64_t page_u4, int64_t chunks_per_page) {
     const int64_t total_chunks = n_pages * chunks_per_page;
+    if (host.v_aliases_k) {
+        for (int64_t c = int64_t(blockIdx.x); c < total_chunks; c += int64_t(gridDim.x)) {
+            const int64_t p = c / chunks_per_page;
+            const int64_t chunk = c % chunks_per_page;
+            const auto* ks4 = reinterpret_cast<const uint4*>(slab_page_ptr(host, p, host.k_off_bytes));
+            auto* kd4 = reinterpret_cast<uint4*>(stage_k + p * stage_page_stride_bytes);
+            const int64_t w0 = chunk * kStageChunkWords + int64_t(threadIdx.x);
+#pragma unroll
+            for (int k = 0; k < kStageUnroll; ++k) {
+                const int64_t w = w0 + int64_t(k) * kFetchThreads;
+                if (w < page_u4)
+                    kd4[w] = ks4[w];
+            }
+        }
+        return;
+    }
     for (int64_t c = int64_t(blockIdx.x); c < total_chunks; c += int64_t(gridDim.x)) {
         const int64_t p = c / chunks_per_page;
         const int64_t chunk = c % chunks_per_page;
