@@ -757,7 +757,11 @@ TEST_CASE("QSA indexer, pooling, and sparse attention parity on Qwen4-35B-A3B sh
     const int64_t n_complete = T / compress_ratio; // 13
 
     const KvGeometry geom{
-        .groups = {{.n_layers = 1, .n_kv_heads = int(n_kv_heads), .head_dim = int(head_dim), .side_dim = int(idx_dim)}},
+        .groups = {{.n_layers = 1,
+                    .n_kv_heads = int(n_kv_heads),
+                    .head_dim = int(head_dim),
+                    .side_raw_dim = int(idx_dim),
+                    .side_pool_dim = int(idx_dim)}},
         .page_tokens = int(page_tokens),
         .block_tokens = int(compress_ratio),
     };

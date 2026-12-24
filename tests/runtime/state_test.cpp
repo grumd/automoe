@@ -92,9 +92,12 @@ constexpr int kRegPle = 2;
 
 // One-group geometry (every layer the same shape), the shape every pool had before groups.
 KvGeometry geom1(int n_layers, int page_tokens, int n_kv_heads, int head_dim, KvType kv_type = KvType::F16,
-                 int side_dim = 0, int block_tokens = 0) {
-    return KvGeometry{.groups = {{.n_layers = n_layers, .n_kv_heads = n_kv_heads, .head_dim = head_dim,
-                                  .side_dim = side_dim}},
+                 int side_raw_dim = 0, int side_pool_dim = 0, int block_tokens = 0) {
+    return KvGeometry{.groups = {{.n_layers = n_layers,
+                                  .n_kv_heads = n_kv_heads,
+                                  .head_dim = head_dim,
+                                  .side_raw_dim = side_raw_dim,
+                                  .side_pool_dim = side_pool_dim}},
                       .page_tokens = page_tokens,
                       .kv_type = kv_type,
                       .block_tokens = block_tokens};
@@ -425,17 +428,18 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
 
     // Invalid creation arguments return errors.
     CHECK(!KvPool::create(0, KvGeometry{}, 4).ok());
-    CHECK(!KvPool::create(0, geom1(2, 64, 2, 256, KvType::F16, 128, 4), 0).ok());
-    CHECK(!KvPool::create(0, geom1(2, 65, 2, 256, KvType::F16, 128, 4), 4).ok()); // page_tokens % block_tokens != 0
-    CHECK(!KvPool::create(0, geom1(0, 64, 2, 256, KvType::F16, 128, 4), 4).ok());
-    CHECK(!KvPool::create(0, geom1(2, 64, 0, 256, KvType::F16, 128, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 256, KvType::F16, 128, 128, 4), 0).ok());
+    // page_tokens % block_tokens != 0
+    CHECK(!KvPool::create(0, geom1(2, 65, 2, 256, KvType::F16, 128, 128, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(0, 64, 2, 256, KvType::F16, 128, 128, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 0, 256, KvType::F16, 128, 128, 4), 4).ok());
 
     // Overflowing dimensions return errors rather than wrapping.
     constexpr int kMaxInt = std::numeric_limits<int>::max();
-    CHECK(!KvPool::create(0, geom1(kMaxInt, kMaxInt, kMaxInt, kMaxInt, KvType::F16, 128, 1), 4).ok());
-    CHECK(!KvPool::create(0, geom1(1000000, 64, 1000000, 1000000, KvType::F16, 128, 4), 1000000).ok());
+    CHECK(!KvPool::create(0, geom1(kMaxInt, kMaxInt, kMaxInt, kMaxInt, KvType::F16, 128, 128, 1), 4).ok());
+    CHECK(!KvPool::create(0, geom1(1000000, 64, 1000000, 1000000, KvType::F16, 128, 128, 4), 1000000).ok());
 
-    const KvGeometry geom = geom1(2, 16, 2, 64, KvType::F16, 32, 4);
+    const KvGeometry geom = geom1(2, 16, 2, 64, KvType::F16, 32, 32, 4);
     const KvGroup& grp = geom.groups[0];
     KvPool pool = must(KvPool::create(0, geom, 6));
     CHECK(pool.n_pages() == 6);
@@ -498,9 +502,9 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
     const int64_t T = int64_t(positions.size());
     const auto k_in = random_range(size_t(T * grp.n_kv_heads * grp.head_dim), 301, -1.0f, 1.0f);
     const auto v_in = random_range(size_t(T * grp.n_kv_heads * grp.head_dim), 302, -1.0f, 1.0f);
-    const auto idx_k = random_range(size_t(T * grp.side_dim), 303, -1.0f, 1.0f);
+    const auto idx_k = random_range(size_t(T * grp.side_raw_dim), 303, -1.0f, 1.0f);
     const auto q_in = random_range(size_t(T * 4 * grp.head_dim), 304, -1.0f, 1.0f);
-    const auto idx_q = random_range(size_t(T * 2 * grp.side_dim), 305, -1.0f, 1.0f);
+    const auto idx_q = random_range(size_t(T * 2 * grp.side_raw_dim), 305, -1.0f, 1.0f);
 
     auto d_pos = upload(positions, stream);
     auto d_seq = upload(seq_ids, stream);
@@ -524,15 +528,15 @@ TEST_CASE("KvPool validation, allocate/release/exhaustion, alignment, and multi-
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                            max_pages_per_seq, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
                            pool.v_page_stride_bytes(), pool.side_raw_base(1), pool.side_raw_page_stride(), T,
-                           geom.page_tokens, grp.n_kv_heads, grp.head_dim, grp.side_dim, stream.get());
+                           geom.page_tokens, grp.n_kv_heads, grp.head_dim, grp.side_raw_dim, stream.get());
     kernels::qsa_pool_keys(pool.side_raw_base(1), pool.side_raw_page_stride(), nullptr, 1e-6f, 16, 1e7f,
                            as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                            max_pages_per_seq, pool.side_pool_base(1), pool.side_pool_page_stride(), T, geom.page_tokens,
-                           grp.side_dim, geom.block_tokens, nullptr, 0, nullptr, stream.get());
+                           grp.side_raw_dim, geom.block_tokens, nullptr, 0, nullptr, stream.get());
     kernels::qsa_indexer_select(as<float>(d_iq.data()), pool.side_pool_base(1), pool.side_pool_page_stride(),
                                 as<int32_t>(d_pos.data()), as<int32_t>(d_seq.data()), as<int32_t>(d_pt.data()),
                                 max_pages_per_seq, as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()), T, 32,
-                                geom.page_tokens, 2, grp.side_dim, geom.block_tokens, top_k,
+                                geom.page_tokens, 2, grp.side_raw_dim, geom.block_tokens, top_k,
                                 {d_ws.data(), idx_ws_bytes}, stream.get());
     kernels::qsa_attend_sparse(as<float>(d_q.data()), 0, 0, pool.k_base(1), pool.k_page_stride_bytes(), pool.v_base(1),
                                pool.v_page_stride_bytes(), as<int32_t>(d_sel_pos.data()), as<int32_t>(d_sel_cnt.data()),
@@ -647,7 +651,7 @@ TEST_CASE("elastic KvPool and StateSlots grow, shrink, preserve data, and guard 
 
     SUBCASE("KvPool") {
         // Large enough that 64 pages span multiple 2 MiB chunks (~4.1 MiB for 64 pages).
-        const KvGeometry geom = geom1(2, 64, 2, 128, KvType::F16, 64, 4);
+        const KvGeometry geom = geom1(2, 64, 2, 128, KvType::F16, 64, 64, 4);
         KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/128, /*initial_pages=*/4));
         CHECK(kv.n_pages() == 4);
         CHECK(kv.max_pages() == 128);
@@ -755,7 +759,7 @@ TEST_CASE("KvPool and StateSlots allocate the lowest free id, so held ids pack l
           "the highest one") {
     gpu::set_device(0);
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
-    const KvGeometry geom = geom1(1, 64, 1, 64, KvType::F16, 16, 4);
+    const KvGeometry geom = geom1(1, 64, 1, 64, KvType::F16, 16, 16, 4);
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/64, /*initial_pages=*/8));
     const StateLayout layout = make_layout(1, 4096, 64, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/16, /*initial_slots=*/8));
@@ -798,7 +802,7 @@ TEST_CASE("the RAM tier: KV pages and state slots round-trip bit-exactly, within
     gpu::set_device(0);
     const gpu::Stream stream = must(gpu::Stream::create(0));
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
-    const KvGeometry geom = geom1(2, 64, 1, 64, KvType::F16, 16, 4);
+    const KvGeometry geom = geom1(2, 64, 1, 64, KvType::F16, 16, 16, 4);
     KvPool kv = must(KvPool::create(chunks, geom, /*max_pages=*/32, /*initial_pages=*/16));
     const StateLayout layout = make_layout(2, 16384, 192, 1, 64);
     StateSlots st = must(StateSlots::create(chunks, layout, /*max_slots=*/8, /*initial_slots=*/4));
@@ -977,11 +981,11 @@ TEST_CASE("KvPool without side rows allocates only K and V slabs") {
     gpu::set_device(0);
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // Invalid kv_type, head_dim not multiple of 32 for Q8_0, or mismatched block_tokens/side_dim fail.
-    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, static_cast<KvType>(99), 0, 0), 4).ok());
-    CHECK(!KvPool::create(0, geom1(2, 64, 2, 48, KvType::Q8_0, 0, 0), 4).ok());
-    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 0, 4), 4).ok());
-    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 64, 0), 4).ok());
+    // Invalid kv_type, head_dim not multiple of 32 for Q8_0, or mismatched block_tokens/side rows fail.
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, static_cast<KvType>(99), 0, 0, 0), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 48, KvType::Q8_0, 0, 0, 0), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 0, 0, 4), 4).ok());
+    CHECK(!KvPool::create(0, geom1(2, 64, 2, 128, KvType::F16, 64, 64, 0), 4).ok());
 
     const KvGeometry geom = geom1(2, 64, 2, 128);
     CHECK(!geom.has_side_rows());
@@ -1024,7 +1028,7 @@ TEST_CASE("KvPool without side rows allocates only K and V slabs") {
 
 TEST_CASE("KvPool with one group keeps the page-major layout: [K | V | side raw | side pooled] per layer") {
     gpu::set_device(0);
-    const KvGeometry geom = geom1(3, 64, 2, 128, KvType::F16, 64, 4);
+    const KvGeometry geom = geom1(3, 64, 2, 128, KvType::F16, 64, 64, 4);
     KvPool kv = must(KvPool::create(0, geom, 2));
     const auto* base = static_cast<const std::byte*>(kv.k_base(0));
     const int64_t k_bytes = 64 * 2 * 128 * 2;   // 256-aligned already
@@ -1124,10 +1128,11 @@ TEST_CASE("KvPool with two groups of different shapes: bases, strides, resize, a
 TEST_CASE("KvPool groups: side rows on some groups only, and validation") {
     gpu::set_device(0);
     // Side rows on the first group only: the second group's side bases are null, the stride is shared.
-    const KvGeometry geom{.groups = {{.n_layers = 1, .n_kv_heads = 2, .head_dim = 64, .side_dim = 32},
-                                     {.n_layers = 2, .n_kv_heads = 1, .head_dim = 128}},
-                          .page_tokens = 64,
-                          .block_tokens = 4};
+    const KvGeometry geom{
+        .groups = {{.n_layers = 1, .n_kv_heads = 2, .head_dim = 64, .side_raw_dim = 32, .side_pool_dim = 32},
+                   {.n_layers = 2, .n_kv_heads = 1, .head_dim = 128}},
+        .page_tokens = 64,
+        .block_tokens = 4};
     CHECK(geom.has_side_rows());
     CHECK(!KvPool::tier_capable(geom)); // the tier is keyed by one group's blocks
     KvPool kv = must(KvPool::create(0, geom, 2));
@@ -1157,6 +1162,154 @@ TEST_CASE("KvPool groups: side rows on some groups only, and validation") {
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(16) << 20));
     CHECK(!KvPool::create_tiered(chunks, geom, 4, 2, 4).ok());
     CHECK(KvPool::tier_vram_bytes_for(geom, 4, 4) == 0);
+}
+
+TEST_CASE("KvPool asymmetric side rows: validation, layer offsets, and tier capability") {
+    gpu::set_device(0);
+    const KvGeometry geom{
+        .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 256, .side_pool_dim = 128}},
+        .page_tokens = 64,
+        .block_tokens = 4,
+    };
+    CHECK(geom.has_side_rows());
+    CHECK(geom.has_pooled_side_rows());
+    const int64_t k_bytes = 64 * 1 * 256 * 2;
+    const int64_t raw_bytes = 64 * 256 * 2;
+    const int64_t pool_bytes = (64 / 4) * 128 * 2;
+    const int64_t side_bytes = raw_bytes + pool_bytes;
+    const int64_t layer_bytes = 2 * k_bytes + side_bytes;
+    CHECK(KvPool::kv_page_stride_bytes(geom) == size_t(2 * 2 * k_bytes));
+    CHECK(KvPool::side_page_stride_bytes(geom) == size_t(2 * side_bytes));
+    CHECK(KvPool::page_stride_bytes(geom) == size_t(2 * layer_bytes));
+    CHECK(KvPool::tier_capable(geom));
+
+    // Invalid dims and block geometry are rejected.
+    KvGeometry bad = geom;
+    bad.groups[0].side_raw_dim = -1;
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.groups[0].side_pool_dim = -1;
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.groups[0].side_raw_dim = 0; // pooled width requires raw rows
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.block_tokens = 0; // pooled rows require block_tokens
+    CHECK(!KvPool::create(0, bad, 2).ok());
+    bad = geom;
+    bad.page_tokens = 65; // not a multiple of block_tokens
+    CHECK(!KvPool::create(0, bad, 2).ok());
+
+    // Raw-only side rows stay valid without blocks and are tier-capable only with block_tokens > 0.
+    KvGeometry raw_only = geom;
+    raw_only.groups[0].side_pool_dim = 0;
+    raw_only.block_tokens = 0;
+    CHECK(raw_only.has_side_rows());
+    CHECK(!raw_only.has_pooled_side_rows());
+    CHECK(!KvPool::tier_capable(raw_only));
+    CHECK(KvPool::page_stride_bytes(raw_only) == size_t(2 * (2 * k_bytes + raw_bytes)));
+
+    // Mixed groups: pooled rows on group B only, while group A stays raw-only with the same raw width.
+    const KvGeometry mixed{
+        .groups = {{.n_layers = 1, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 256, .side_pool_dim = 0},
+                   {.n_layers = 1, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 256, .side_pool_dim = 128}},
+        .page_tokens = 64,
+        .block_tokens = 4,
+    };
+    CHECK(mixed.has_side_rows());
+    CHECK(mixed.has_pooled_side_rows());
+    CHECK(!KvPool::tier_capable(mixed));
+    const int64_t raw_only_layer_bytes = 2 * k_bytes + raw_bytes;
+    CHECK(KvPool::page_stride_bytes(mixed) == size_t(raw_only_layer_bytes + layer_bytes));
+    CHECK(KvPool::side_page_stride_bytes(mixed) == size_t(raw_bytes + side_bytes));
+    KvPool kv_mixed = must(KvPool::create(0, mixed, 1));
+    const auto* mixed_base = static_cast<const std::byte*>(kv_mixed.k_base(0));
+    CHECK(kv_mixed.side_raw_base(0) != nullptr);
+    CHECK(kv_mixed.side_pool_base(0) == nullptr);
+    CHECK(reinterpret_cast<const std::byte*>(kv_mixed.side_raw_base(0)) - mixed_base == 2 * k_bytes);
+    CHECK(static_cast<const std::byte*>(kv_mixed.k_base(1)) - mixed_base == raw_only_layer_bytes);
+    CHECK(reinterpret_cast<const std::byte*>(kv_mixed.side_raw_base(1)) - mixed_base ==
+          raw_only_layer_bytes + 2 * k_bytes);
+    CHECK(kv_mixed.side_pool_base(1) != nullptr);
+    CHECK(reinterpret_cast<const std::byte*>(kv_mixed.side_pool_base(1)) - mixed_base ==
+          raw_only_layer_bytes + 2 * k_bytes + raw_bytes);
+
+    KvPool kv = must(KvPool::create(0, geom, 2));
+    CHECK(kv.page_stride_bytes() == size_t(2 * layer_bytes));
+    const auto* base = static_cast<const std::byte*>(kv.k_base(0));
+    for (int l = 0; l < 2; ++l) {
+        CAPTURE(l);
+        CHECK(static_cast<const std::byte*>(kv.k_base(l)) - base == l * layer_bytes);
+        CHECK(static_cast<const std::byte*>(kv.v_base(l)) - base == l * layer_bytes + k_bytes);
+        CHECK(reinterpret_cast<const std::byte*>(kv.side_raw_base(l)) - base == l * layer_bytes + 2 * k_bytes);
+        CHECK(reinterpret_cast<const std::byte*>(kv.side_pool_base(l)) - base ==
+              l * layer_bytes + 2 * k_bytes + raw_bytes);
+    }
+    CHECK(kv.side_raw_page_stride() == int64_t(kv.page_stride_bytes() / sizeof(uint16_t)));
+    CHECK(kv.side_pool_page_stride() == kv.side_raw_page_stride());
+}
+
+TEST_CASE("KvPool asymmetric side rows: tiered layout keeps raw and pooled widths separate") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    const KvGeometry geom{
+        .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 256, .side_pool_dim = 128}},
+        .page_tokens = 64,
+        .block_tokens = 4,
+    };
+    const int64_t k_bytes = 64 * 1 * 256 * 2;
+    const int64_t raw_bytes = 64 * 256 * 2;
+    const int64_t pool_bytes = (64 / 4) * 128 * 2;
+    const int64_t side_bytes = raw_bytes + pool_bytes;
+    const int64_t kv_layer_bytes = 2 * k_bytes;
+    const int64_t kv_page_bytes = 2 * kv_layer_bytes;
+    REQUIRE(KvPool::tier_capable(geom));
+    CHECK(KvPool::tier_vram_bytes_for(geom, 4, 4) > 0);
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(64) << 20));
+    KvPool tiered = must(KvPool::create_tiered(chunks, geom, /*max_pages=*/4, /*initial_pages=*/2,
+                                               /*cache_blocks_per_layer=*/4));
+    CHECK(tiered.is_tiered());
+    CHECK(tiered.page_stride_bytes() == size_t(2 * side_bytes)); // VRAM holds side rows only
+    CHECK(tiered.k_page_stride_bytes() == kv_page_bytes);
+    CHECK(tiered.k_base(0) == nullptr);
+    CHECK(tiered.v_base(0) == nullptr);
+    const auto* side_base = reinterpret_cast<const std::byte*>(tiered.side_raw_base(0));
+    CHECK(reinterpret_cast<const std::byte*>(tiered.side_raw_base(1)) - side_base == side_bytes);
+    CHECK(reinterpret_cast<const std::byte*>(tiered.side_pool_base(0)) - side_base == raw_bytes);
+    CHECK(reinterpret_cast<const std::byte*>(tiered.side_pool_base(1)) - side_base == side_bytes + raw_bytes);
+    CHECK(tiered.side_raw_page_stride() == int64_t(tiered.page_stride_bytes() / sizeof(uint16_t)));
+    CHECK(tiered.side_pool_page_stride() == tiered.side_raw_page_stride());
+    CHECK(tiered.tier_host_max_bytes() >= size_t(4) * size_t(kv_page_bytes));
+    for (int l = 0; l < 2; ++l) {
+        CAPTURE(l);
+        const kernels::KvHostSlabs slabs = tiered.tier_host_slabs(l);
+        CHECK(slabs.page_stride_bytes == kv_page_bytes);
+        CHECK(slabs.k_off_bytes == l * kv_layer_bytes);
+        CHECK(slabs.v_off_bytes == l * kv_layer_bytes + k_bytes);
+    }
+
+    // Stage layer 0 and layer 1 from pinned host K/V; each layer uses its KV layer offset.
+    const int page = tiered.allocate();
+    REQUIRE(page == 0);
+    std::vector<uint8_t> host_page(static_cast<size_t>(kv_page_bytes));
+    for (size_t i = 0; i < host_page.size(); ++i)
+        host_page[i] = uint8_t((i * 37 + 11) & 0xFFu);
+    std::memcpy(tiered.tier_host_page_ptr(page), host_page.data(), host_page.size());
+    CHECK(tiered.prefill_stage_chunks_for(1, 1) >= 1);
+    must(tiered.resize_prefill_stage(1, 1));
+    for (int l = 0; l < 2; ++l) {
+        CAPTURE(l);
+        tiered.tier_stage_layer(l, 1, stream.get());
+        std::vector<uint8_t> staged(static_cast<size_t>(tiered.tier_stage_page_stride_bytes()));
+        gpu::copy_async(staged.data(), tiered.tier_stage_k(), staged.size(), stream);
+        stream.sync();
+        CHECK(staged == std::vector<uint8_t>(host_page.begin() + l * kv_layer_bytes,
+                                             host_page.begin() + (l + 1) * kv_layer_bytes));
+    }
+    CHECK(tiered.tier_stage_page_stride_bytes() == kv_layer_bytes);
+    tiered.release(page);
 }
 
 TEST_CASE("StateSlots and VerifyScratch support empty StateLayout as a 0-byte no-op") {
@@ -1194,7 +1347,7 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const KvGeometry f16_geom = geom1(2, 64, 2, 256, KvType::F16, 128, 4);
+    const KvGeometry f16_geom = geom1(2, 64, 2, 256, KvType::F16, 128, 128, 4);
     KvGeometry q8_geom = f16_geom;
     q8_geom.kv_type = KvType::Q8_0;
 
@@ -1320,9 +1473,9 @@ TEST_CASE("KvPool raw-only F16 side rows omit the pooled slab and support tiered
     must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    KvGeometry raw_only{.groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
-                                      .side_pooled = false}},
-                        .page_tokens = 64};
+    KvGeometry raw_only{
+        .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 128, .side_pool_dim = 0}},
+        .page_tokens = 64};
     CHECK(raw_only.has_side_rows());
     CHECK(!raw_only.has_pooled_side_rows());
     CHECK(!KvPool::tier_capable(raw_only)); // tier needs positive block_tokens
@@ -1407,10 +1560,10 @@ TEST_CASE("KvPool tier cache resolves concurrent top-2048 selections without dro
     constexpr int top_k = 2048;
     constexpr int max_pages = 256; // 16,384 cells of 64 tokens with block_tokens = 1
     constexpr int cache_blocks = max_seqs * top_k; // 16,384 blocks: one per selected cell per sequence
-    const KvGeometry geom{.groups = {{.n_layers = 1, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
-                                      .side_pooled = false}},
-                          .page_tokens = 64,
-                          .block_tokens = 1};
+    const KvGeometry geom{
+        .groups = {{.n_layers = 1, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 128, .side_pool_dim = 0}},
+        .page_tokens = 64,
+        .block_tokens = 1};
     REQUIRE(KvPool::tier_capable(geom));
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
     KvPool tiered = must(KvPool::create_tiered(chunks, geom, max_pages, /*initial_pages=*/max_pages, cache_blocks));
@@ -1459,11 +1612,11 @@ TEST_CASE("KvSlabTable grows lazily across slabs, preserves fixed slab_ptrs VA, 
     must(kernels::init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
-    const KvGeometry geom{.groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
-                                      .side_pooled = false}},
-                          .page_tokens = 64,
-                          .block_tokens = 1,
-                          .sharing = KvSharing::Replicated};
+    const KvGeometry geom{
+        .groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 128, .side_pool_dim = 0}},
+        .page_tokens = 64,
+        .block_tokens = 1,
+        .sharing = KvSharing::Replicated};
     const size_t kv_page = KvPool::kv_page_stride_bytes(geom);
     REQUIRE(kv_page > 0);
     CHECK(KvPool::tier_host_bytes_for(geom, 10, 2) == 10 * kv_page); // Replicated: 1x across TP=2

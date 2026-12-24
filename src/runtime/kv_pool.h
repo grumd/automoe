@@ -26,8 +26,8 @@ struct KvGroup {
     int n_layers = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
-    int side_dim = 0;       // F16 side row per cell; 0 = none
-    bool side_pooled = true; // with side_dim > 0: also allocate a pooled row of block_tokens cells (false = raw-only)
+    int side_raw_dim = 0;  // F16 raw side row width per cell; 0 = none
+    int side_pool_dim = 0; // F16 pooled side row width per block_tokens block; requires side_raw_dim > 0
 
     bool operator==(const KvGroup&) const = default;
 };
@@ -59,13 +59,13 @@ struct KvGeometry {
     }
     bool has_side_rows() const {
         for (const KvGroup& g : groups)
-            if (g.side_dim > 0)
+            if (g.side_raw_dim > 0)
                 return true;
         return false;
     }
     bool has_pooled_side_rows() const {
         for (const KvGroup& g : groups)
-            if (g.side_dim > 0 && g.side_pooled)
+            if (g.side_raw_dim > 0 && g.side_pool_dim > 0)
                 return true;
         return false;
     }
@@ -129,7 +129,8 @@ public:
     // K/V slabs use byte pointers and byte strides (format determined by geometry().kv_type):
     //   page p of layer l starts at static_cast<std::byte*>(*_base(l)) + int64_t(p) * *_page_stride_bytes().
     // Side-row slabs are always F16 (uint16_t* with F16-element strides); the base is nullptr for a layer whose group
-    // has no side rows, and the stride is 0 when no group has them.
+    // has no such rows (raw-only layers have no pooled base), and the stride is 0 when no group has them. Raw rows
+    // hold side_raw_dim values per cell; pooled rows hold side_pool_dim values per block_tokens block.
     void* k_base(int attn_layer) const;
     int64_t k_page_stride_bytes() const;
     void* v_base(int attn_layer) const;

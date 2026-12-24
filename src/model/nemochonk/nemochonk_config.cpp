@@ -91,7 +91,7 @@ int NemochonkConfig::n_gdp_only_layers() const {
 KvGeometry NemochonkConfig::kv_geometry(int page_tokens, bool include_mtp, KvType kv_type) const {
     if (page_tokens <= 0)
         fatal("NemochonkConfig::kv_geometry: page_tokens {} must be positive", page_tokens);
-    KvGroup grp{.n_kv_heads = n_head_kv, .head_dim = head_dim, .side_dim = index_head_dim, .side_pooled = false};
+    KvGroup grp{.n_kv_heads = n_head_kv, .head_dim = head_dim, .side_raw_dim = index_head_dim, .side_pool_dim = 0};
     for (const NemochonkLayerConfig& l : layers)
         grp.n_layers += l.mixer == NemochonkMixerKind::SparseMqa ? 1 : 0;
     if (include_mtp && has_mtp)

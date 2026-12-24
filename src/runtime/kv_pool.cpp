@@ -71,8 +71,12 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
     for (const KvGroup& grp : g.groups) {
         if (grp.n_layers <= 0 || grp.n_kv_heads <= 0 || grp.head_dim <= 0)
             return make_error("KvPool: group dimensions must all be positive");
-        if (grp.side_dim < 0)
-            return make_error("KvPool: side_dim ({}) must be non-negative", grp.side_dim);
+        if (grp.side_raw_dim < 0)
+            return make_error("KvPool: side_raw_dim ({}) must be non-negative", grp.side_raw_dim);
+        if (grp.side_pool_dim < 0)
+            return make_error("KvPool: side_pool_dim ({}) must be non-negative", grp.side_pool_dim);
+        if (grp.side_pool_dim > 0 && grp.side_raw_dim == 0)
+            return make_error("KvPool: side_pool_dim ({}) requires positive side_raw_dim", grp.side_pool_dim);
         if (g.kv_type == KvType::Q8_0 && grp.head_dim % kKvQ8GroupSize != 0)
             return make_error("KvPool: Q8_0 requires head_dim ({}) to be a multiple of {}", grp.head_dim,
                               kKvQ8GroupSize);
@@ -87,7 +91,7 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         return make_error("KvPool: block_tokens ({}) must be 0 without side rows", g.block_tokens);
     }
     if (tiered) {
-        if (g.groups.size() != 1 || g.groups[0].side_dim <= 0)
+        if (g.groups.size() != 1 || g.groups[0].side_raw_dim <= 0)
             return make_error("KvPool: tiered KV mode requires one layer group with side rows");
         if (g.block_tokens <= 0)
             return make_error("KvPool: tiered KV mode requires positive block_tokens (got {})", g.block_tokens);
@@ -116,8 +120,8 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         int64_t kv_bytes = 0;
         if (!checked_mul_i64(int64_t(grp.n_kv_heads), row_b, kv_tok_bytes) ||
             !checked_mul_i64(int64_t(g.page_tokens), kv_tok_bytes, kv_page_raw) ||
-            !checked_mul_i64(int64_t(g.page_tokens), int64_t(grp.side_dim), side_raw_elems) ||
-            !checked_mul_i64(grp.side_pooled ? blocks_per_page : 0, int64_t(grp.side_dim), side_pool_elems) ||
+            !checked_mul_i64(int64_t(g.page_tokens), int64_t(grp.side_raw_dim), side_raw_elems) ||
+            !checked_mul_i64(blocks_per_page, int64_t(grp.side_pool_dim), side_pool_elems) ||
             !checked_mul_i64(side_raw_elems, int64_t(sizeof(uint16_t)), side_raw_page_raw) ||
             !checked_mul_i64(side_pool_elems, int64_t(sizeof(uint16_t)), side_pool_page_raw) ||
             !checked_align_bytes(kv_page_raw, k_bytes) || !checked_align_bytes(kv_page_raw, v_bytes) ||
@@ -130,7 +134,7 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         if (!checked_add_i64(side_raw_bytes, side_pool_bytes, side_bytes) ||
             !checked_add_i64(kv_bytes, side_bytes, full_bytes))
             return make_error("KvPool: allocation size overflow");
-        const bool side = grp.side_dim > 0;
+        const bool side = grp.side_raw_dim > 0;
         KvGroupOffsets go{};
         go.first_layer = int(n_layers);
         go.n_layers = grp.n_layers;
@@ -138,7 +142,7 @@ Result<KvOffsets> compute_kv_offsets(const KvGeometry& g, int max_pages, bool ti
         go.layer_stride_bytes = tiered ? side_bytes : full_bytes;
         go.v_off_bytes = k_bytes;
         go.side_raw_off_bytes = !side ? -1 : tiered ? 0 : kv_bytes;
-        go.side_pool_off_bytes = !side || !grp.side_pooled ? -1 : go.side_raw_off_bytes + side_raw_bytes;
+        go.side_pool_off_bytes = !side || grp.side_pool_dim <= 0 ? -1 : go.side_raw_off_bytes + side_raw_bytes;
         go.kv_base_bytes = kv_page_stride_i64;
         go.kv_layer_stride_bytes = kv_bytes;
         int64_t group_bytes = 0;

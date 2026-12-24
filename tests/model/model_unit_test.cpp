@@ -379,7 +379,8 @@ TEST_CASE("KV and state sizes") {
     const Qwen4Config c = parse(TinyModel{});
     const am::KvGeometry g = c.kv_geometry(64);
     REQUIRE(g.groups.size() == 1);
-    CHECK(g.groups[0] == am::KvGroup{.n_layers = 1, .n_kv_heads = 2, .head_dim = 32, .side_dim = 16});
+    CHECK(g.groups[0] ==
+          am::KvGroup{.n_layers = 1, .n_kv_heads = 2, .head_dim = 32, .side_raw_dim = 16, .side_pool_dim = 16});
     CHECK(g.page_tokens == 64);
     // F16: K and V are 2 KV heads x 32 each per cell; the indexer keeps a raw and a pooled 16-dim key.
     CHECK(am::KvPool::kv_page_stride_bytes(g) == 64 * 2 * (2 * 32) * 2);

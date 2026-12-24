@@ -64,7 +64,8 @@ TEST_CASE("validate_kv_layout: one full table at most, distinct windows, the eng
     negative[1].window = -1;
     CHECK(!validate_kv_layout(negative, kP).ok());
     KvLayout bad_block = two_tables();
-    bad_block[0].groups[0].side_dim = 16;
+    bad_block[0].groups[0].side_raw_dim = 16;
+    bad_block[0].groups[0].side_pool_dim = 16;
     bad_block[0].block_tokens = 48;
     CHECK(!validate_kv_layout(bad_block, kP).ok());
 }

@@ -448,8 +448,8 @@ TEST_CASE("NemoChonk Nano metadata parses the full configuration and layouts") {
     CHECK(kv.groups[0].n_layers == 8);
     CHECK(kv.groups[0].n_kv_heads == 1);
     CHECK(kv.groups[0].head_dim == 256);
-    CHECK(kv.groups[0].side_dim == 128);
-    CHECK_FALSE(kv.groups[0].side_pooled);
+    CHECK(kv.groups[0].side_raw_dim == 128);
+    CHECK(kv.groups[0].side_pool_dim == 0);
     CHECK(kv.has_side_rows());
     CHECK_FALSE(kv.has_pooled_side_rows());
     CHECK(KvPool::tier_capable(kv));
@@ -520,8 +520,8 @@ TEST_CASE("the tiny NemoChonk config covers all block kinds") {
     CHECK(kv.groups[0].n_layers == 1);
     CHECK(kv.groups[0].n_kv_heads == 1);
     CHECK(kv.groups[0].head_dim == 64);
-    CHECK(kv.groups[0].side_dim == 16);
-    CHECK_FALSE(kv.groups[0].side_pooled);
+    CHECK(kv.groups[0].side_raw_dim == 16);
+    CHECK(kv.groups[0].side_pool_dim == 0);
     CHECK(kv.block_tokens == 1);
     const StateLayout st = c.state_layout();
     REQUIRE(st.regions.size() == 2);

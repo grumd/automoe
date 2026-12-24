@@ -275,7 +275,8 @@ KvGeometry Qwen4Config::kv_geometry(int page_tokens, bool include_mtp, KvType kv
         fatal("kv_geometry: page_tokens {} is not a positive multiple of the compress ratio {}", page_tokens,
               index_compress_ratio);
     // One group: every QSA layer (and the MTP head's) shares a shape; the indexer keys are the side rows.
-    KvGroup grp{.n_kv_heads = n_head_kv, .head_dim = head_dim, .side_dim = index_head_dim};
+    KvGroup grp{
+        .n_kv_heads = n_head_kv, .head_dim = head_dim, .side_raw_dim = index_head_dim, .side_pool_dim = index_head_dim};
     for (const LayerConfig& l : layers)
         grp.n_layers += l.mixer == MixerKind::Qsa ? 1 : 0;
     if (include_mtp && has_mtp)

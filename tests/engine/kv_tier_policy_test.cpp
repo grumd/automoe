@@ -17,7 +17,11 @@ KvTierDecisionInput make_qsa_case(int tp_size, int n_qsa_layers, int max_context
                                   uint64_t full_expert_bytes, uint64_t avail_ram_bytes) {
     constexpr int kCacheBlocks = 8192;
     const KvGeometry kvg{
-        .groups = {{.n_layers = n_qsa_layers, .n_kv_heads = 2 / tp_size, .head_dim = 256, .side_dim = 128}},
+        .groups = {{.n_layers = n_qsa_layers,
+                    .n_kv_heads = 2 / tp_size,
+                    .head_dim = 256,
+                    .side_raw_dim = 128,
+                    .side_pool_dim = 128}},
         .page_tokens = kPageTokens,
         .block_tokens = 4,
     };
@@ -142,7 +146,7 @@ TEST_CASE("should_enable_kv_tier: per-token raw-only sparse KV stays in VRAM in 
     // NemoChonk-like sparse KV: 8 layers x 1 KV head x 256 dim = 8 KiB/tok (block_tokens == 1, raw-only).
     // 262K full VRAM KV = 2.0 GiB; 1M full VRAM KV = 8.0 GiB.
     const KvGeometry kvg{
-        .groups = {{.n_layers = 8, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128, .side_pooled = false}},
+        .groups = {{.n_layers = 8, .n_kv_heads = 1, .head_dim = 256, .side_raw_dim = 128, .side_pool_dim = 0}},
         .page_tokens = kPageTokens,
         .block_tokens = 1,
     };
