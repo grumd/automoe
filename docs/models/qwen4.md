@@ -1,38 +1,82 @@
 # Qwen4-35B-A3B
 
-**Measurement point:** automoe **0.1.0** (2026-12-17).
+Supports `Qwen4-35B-A3B` (`qwen4exp` architecture).
 
-## Support status
+- **Features:** 1–2 GPUs (TP), VRAM or CPU/RAM split auto-tuning, external engram PLE, vision (`mmproj`), MTP, DFlash2, n-gram speculation, F16/Q8_0 KV cache + KV RAM offload.
 
-- **Architecture:** `qwen4exp`.
-- **Status:** supported; production/default target, listed in `README.md`.
-- **Supported:** 1–2 GPUs (TP), external engram PLE, MTP, DFlash2, n-gram speculation, vision mmproj, F16/Q8_0 KV, KV RAM tier.
-- **Limitations:** none for the current target.
+## KLD vs llama.cpp
 
-## Verification
+### Release check (automoe `0.2.0`, `93a3b83` vs llama.cpp `b13527`)
 
-- Full `ctest --preset release`: 37/37 passed.
-- `boundary_lint`: 501 assertions passed.
-- Golden vs `G4m`: 15/15 configs identical (outputs, logits, spec stats, startup lines).
-- KLD gate: at most 1.02x llama.cpp per part; full multi-quant table in `README.md`.
+KL divergence against `Qwen4-35B-A3B` BF16 (with `engram-Q8_0`), using the same Unsloth GGUFs in both engines.
 
-## KLD
+| Quant | automoe KLD | llama.cpp KLD | Ratio |
+|---|---:|---:|---:|
+| `UD-Q6_K_XL` | 0.1026 | 0.1021 | 1.005x |
+| `UD-Q4_K_XL` | 0.1461 | 0.1459 | 1.002x |
 
-- Smoke subset, 511 wiki positions vs the BF16 top-2048 reference: mean `0.028693`, median `0.005629`, same top `94.52%`, PPL `4.3497`. Identical to the main build `84e755b`.
+**This uses an updated text corpus for KLD, so NOT comparable to the table below.**
 
-## Benchmarks
+### All quants (automoe `0.1.0`, `67b5494`)
 
-- Quick A/B vs main build `84e755b`, medians of 3 runs, `UD-Q4_K_XL`:
+KL divergence against `Qwen4-35B-A3B` BF16, using the same Unsloth GGUFs and BF16 engram table in both engines.
 
-| Config | Metric | 0.1.0 | main `84e755b` | Ratio |
-|---|---|---:|---:|---:|
-| base | decode 0 | 128.4 tok/s | 129.0 tok/s | 0.995x |
-| base | decode 16k | 125.5 tok/s | 123.0 tok/s | 1.020x |
-| base | prefill 4k | 4351 tok/s | 4457 tok/s | 0.976x |
-| base | prefill 16k | 4774 tok/s | 4763 tok/s | 1.002x |
-| TP=2 | decode 0 | 181.2 tok/s | 181.0 tok/s | 1.001x |
-| TP=2 | decode 16k | 168.3 tok/s | 169.2 tok/s | 0.995x |
-| TP=2 | prefill 4k | 5951 tok/s | 6019 tok/s | 0.989x |
-| TP=2 | prefill 16k | 6410 tok/s | 6441 tok/s | 0.995x |
+| Quant | automoe KLD | llama.cpp KLD | Ratio |
+|---|---:|---:|---:|
+| `UD-Q8_K_XL` | 0.0379 | 0.0380 | 0.996x |
+| `Q8_0` | 0.0536 | 0.0540 | 0.994x |
+| `UD-Q6_K_XL` | 0.0583 | 0.0581 | 1.004x |
+| `UD-Q6_K` | 0.0603 | 0.0605 | 0.998x |
+| `UD-Q5_K_XL` | 0.0685 | 0.0683 | 1.004x |
+| `UD-Q5_K_M` | 0.0722 | 0.0723 | 0.999x |
+| `UD-Q5_K_S` | 0.0765 | 0.0759 | 1.008x |
+| `UD-Q4_K_XL` | 0.0815 | 0.0814 | 1.002x |
+| `UD-Q4_K_M` | 0.1046 | 0.1046 | 0.999x |
+| `UD-IQ4_NL` | 0.1212 | 0.1215 | 0.997x |
+| `UD-Q3_K_XL` | 0.1352 | 0.1358 | 0.995x |
+| `UD-IQ4_XS` | 0.1394 | 0.1395 | 1.000x |
+| `UD-IQ3_S` | 0.1548 | 0.1548 | 1.000x |
+| `UD-IQ3_XXS` | 0.1760 | 0.1756 | 1.002x |
+| `UD-Q2_K_XL` | 0.2284 | 0.2281 | 1.002x |
+| `UD-IQ2_M` | 0.2515 | 0.2512 | 1.001x |
+| `UD-IQ2_S` | 0.2987 | 0.2986 | 1.000x |
+| `UD-IQ2_XS` | 0.3454 | 0.3453 | 1.000x |
+| `UD-IQ2_XXS` | 0.3960 | 0.3962 | 0.999x |
+| `UD-IQ1_M` | 0.4584 | 0.4584 | 1.000x |
+| `UD-IQ1_S` | 0.5356 | 0.5355 | 1.000x |
 
-Base prefill 4k had 22–24% within-run spread on both builds; all medians are within 1-GPU A/B noise (TP=2 within ~1%).
+## Speed vs Strata & Basalt-Ampere
+
+Measured at automoe `0.1.0` (`67b5494`) on 2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same `UD-Q6_K_XL`.
+
+### Decode
+
+Plain (no MTP), 1024 generated tokens per run, temperature 0, median of 3 timed runs after warm-up. Config 1 is 1 GPU + CPU split with f16 KV (automoe ~14.4 GiB expert cache, Strata ~13.8 GiB); config 2 keeps all experts in VRAM across 2 GPUs with q8_0 / int8 KV.
+
+| Depth | 1 GPU automoe | 1 GPU Strata | 1 GPU Basalt | 2 GPUs automoe | 2 GPUs Strata | 2 GPUs Basalt |
+|---:|---:|---:|---:|---:|---:|---:|
+| <1k | 123.9 | 136.6 | 121.6 | 173.6 | 152.4 | 124.7 |
+| 4k | 120.1 | 132.3 | 118.5 | 162.5 | 146.3 | 122.7 |
+| 16k | 118.8 | 130.1 | 116.6 | 161.9 | 144.6 | 121.2 |
+| 32k | 117.7 | 128.7 | 115.4 | 161.0 | 142.2 | 119.2 |
+| 64k | 114.8 | 122.4 | 111.2 | 155.0 | 135.0 | 116.3 |
+| 128k | 111.8 | 114.7 | 107.5 | 151.5 | 126.3 | 110.5 |
+| 256k | 106.4 | 103.3 | 103.3 | 145.7 | 113.9 | 101.2 |
+
+### Prefill
+
+**1 GPU + CPU split (f16 KV)**
+
+| Prompt tokens | automoe | Strata | Basalt |
+|---:|---:|---:|---:|
+| 512 | 0.44 s (1,325) | 0.60 s (957) | 0.49 s (1,180) |
+| 4k | 1.21 s (3,434) | 1.73 s (2,404) | 1.03 s (4,058) |
+| 32k | 6.96 s (4,719) | 15.51 s (2,116) | 5.81 s (5,651) |
+
+**2 GPUs, all experts in VRAM (q8_0 / int8 KV)**
+
+| Prompt tokens | automoe | Strata | Basalt |
+|---:|---:|---:|---:|
+| 512 | 0.15 s (3,958) | 0.21 s (2,680) | 0.26 s (2,234) |
+| 4k | 0.70 s (5,908) | 0.87 s (4,761) | 0.82 s (5,046) |
+| 32k | 5.19 s (6,324) | 3.96 s (8,289) | 6.20 s (5,296) |

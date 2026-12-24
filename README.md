@@ -3,7 +3,8 @@
 A C++20/CUDA inference server for GGUF models on consumer systems. It measures PCIe, RAM, and CPU speed at startup and splits weights, expert caches, and KV across the GPUs and host RAM without manual tuning.
 
 Currently supports:
-- **Qwen4-35B**: MTP, DFlash2 external engram (PLE), vision mmproj GGUF,.
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)** + MTP, DFlash2, external engram, vision.
+- **[NemoChonk Nano 95B-A7B](docs/models/nemochonk.md)** + MTP, vision.
 
 ## Build
 
@@ -34,7 +35,7 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model PATH` | *(required)* | GGUF model path. Can be used multiple times to add an engram PLE file, or a vision `mmproj`. Splits (`-0000X-of-0000Y.gguf`) are discovered automatically. |
+| `--model PATH` | *(required)* | GGUF model path. Repeat to add companion files (engram PLE, MTP, DFlash2, or vision `mmproj`). Splits (`-0000X-of-0000Y.gguf`) are discovered automatically. |
 | `--gpus LIST` | `0` | Comma-separated CUDA device ordinals (1 or 2 GPUs; 2 GPUs run tensor-parallel). |
 | `--max-context N\|auto` | `auto` | Maximum context length in tokens (`auto` picks the largest that fits). |
 | `--kv-cache-type TYPE` | `f16` | KV cache type: `f16` or `q8_0`. |
@@ -46,7 +47,6 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 | `--spec-mtp-n-max N` | `2` | MTP drafts per round (`1..8`). |
 | `--spec-mtp-p-min P` | `0.5` | Drop MTP drafts with probability below `P` (`0` = off). |
 | `--spec-ngram-n-max N` | `8` | N-gram drafts per round (`1..16`). |
-| `--draft-model PATH` | — | DFlash2 draft GGUF (required with `--spec dflash`). |
 | `--spec-dflash-n-max N` | `7` | DFlash2 drafts per round (`1..7`). |
 | `--spec-dflash-p-min P` | `0` | Drop DFlash2 drafts with probability below `P` (`0` = off). |
 | `--host HOST` | `127.0.0.1` | Listen address. |
@@ -82,69 +82,12 @@ Two GPUs (tensor-parallel) with external engram, MTP and vision:
   --spec mtp
 ```
 
-## KLD vs llama.cpp
+## Models, KLD & Speed
 
-Teacher-forced KL divergence against the `Qwen4-35B-A3B` BF16 top-2048 log-probability reference, pooled across 604,604 tokens in 5 domains (`wiki`, `code`, `text`, `chat`, and 128k `long`), using the same Unsloth GGUFs and BF16 engram table in both engines (`llama.cpp` commit `c59af87cb`).
+Per-model support details, KLD vs `llama.cpp`, and speed benchmarks:
 
-| Quant | automoe KLD | llama.cpp KLD | Ratio |
-|---|---:|---:|---:|
-| `UD-Q8_K_XL` | 0.0379 | 0.0380 | 0.996x |
-| `Q8_0` | 0.0536 | 0.0540 | 0.994x |
-| `UD-Q6_K_XL` | 0.0583 | 0.0581 | 1.004x |
-| `UD-Q6_K` | 0.0603 | 0.0605 | 0.998x |
-| `UD-Q5_K_XL` | 0.0685 | 0.0683 | 1.004x |
-| `UD-Q5_K_M` | 0.0722 | 0.0723 | 0.999x |
-| `UD-Q5_K_S` | 0.0765 | 0.0759 | 1.008x |
-| `UD-Q4_K_XL` | 0.0815 | 0.0814 | 1.002x |
-| `UD-Q4_K_M` | 0.1046 | 0.1046 | 0.999x |
-| `UD-IQ4_NL` | 0.1212 | 0.1215 | 0.997x |
-| `UD-Q3_K_XL` | 0.1352 | 0.1358 | 0.995x |
-| `UD-IQ4_XS` | 0.1394 | 0.1395 | 1.000x |
-| `UD-IQ3_S` | 0.1548 | 0.1548 | 1.000x |
-| `UD-IQ3_XXS` | 0.1760 | 0.1756 | 1.002x |
-| `UD-Q2_K_XL` | 0.2284 | 0.2281 | 1.002x |
-| `UD-IQ2_M` | 0.2515 | 0.2512 | 1.001x |
-| `UD-IQ2_S` | 0.2987 | 0.2986 | 1.000x |
-| `UD-IQ2_XS` | 0.3454 | 0.3453 | 1.000x |
-| `UD-IQ2_XXS` | 0.3960 | 0.3962 | 0.999x |
-| `UD-IQ1_M` | 0.4584 | 0.4584 | 1.000x |
-| `UD-IQ1_S` | 0.5356 | 0.5355 | 1.000x |
-
-## Speed vs Strata & Basalt-Ampere
-
-2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same UD-Q6_K_XL.
-
-### Decode
-
-Plain (no MTP), 1024 generated tokens per run, temperature 0, median of 3 timed runs after warm-up. Config 1 is 1 GPU + CPU split with f16 KV (automoe ~14.4 GiB expert cache, Strata ~13.8 GiB); config 2 keeps all experts in VRAM across 2 GPUs with q8_0 / int8 KV.
-
-| Depth | 1 GPU automoe | 1 GPU Strata | 1 GPU Basalt | 2 GPUs automoe | 2 GPUs Strata | 2 GPUs Basalt |
-|---:|---:|---:|---:|---:|---:|---:|
-| <1k | 123.9 | 136.6 | 121.6 | 173.6 | 152.4 | 124.7 |
-| 4k | 120.1 | 132.3 | 118.5 | 162.5 | 146.3 | 122.7 |
-| 16k | 118.8 | 130.1 | 116.6 | 161.9 | 144.6 | 121.2 |
-| 32k | 117.7 | 128.7 | 115.4 | 161.0 | 142.2 | 119.2 |
-| 64k | 114.8 | 122.4 | 111.2 | 155.0 | 135.0 | 116.3 |
-| 128k | 111.8 | 114.7 | 107.5 | 151.5 | 126.3 | 110.5 |
-| 256k | 106.4 | 103.3 | 103.3 | 145.7 | 113.9 | 101.2 |
-
-### Prefill
-
-**1 GPU + CPU split (f16 KV)**
-
-| Prompt tokens | automoe | Strata | Basalt |
-|---:|---:|---:|---:|
-| 512 | 0.44 s (1,325) | 0.60 s (957) | 0.49 s (1,180) |
-| 4k | 1.21 s (3,434) | 1.73 s (2,404) | 1.03 s (4,058) |
-| 32k | 6.96 s (4,719) | 15.51 s (2,116) | 5.81 s (5,651) |
-
-**2 GPUs, all experts in VRAM (q8_0 / int8 KV)**
-
-| Prompt tokens | automoe | Strata | Basalt |
-|---:|---:|---:|---:|
-| 512 | 0.15 s (3,958) | 0.21 s (2,680) | 0.26 s (2,234) |
-| 4k | 0.70 s (5,908) | 0.87 s (4,761) | 0.82 s (5,046) |
-| 32k | 5.19 s (6,324) | 3.96 s (8,289) | 6.20 s (5,296) |
+- [Qwen4-35B-A3B](docs/models/qwen4.md)
+- [NemoChonk Nano 95B-A7B](docs/models/nemochonk.md)
 
 ## Architecture
 
