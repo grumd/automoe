@@ -3,8 +3,10 @@
 #include "base/result.h"
 #include "gguf/gguf.h"
 #include "gpu/memory.h"
+#include "gpu/stream.h"
 #include "kernels/kernels.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -57,12 +59,46 @@ public:
     std::byte* at(size_t i) const;
     // Copies item i's bytes from `src` (host or device memory) and zeroes its tail.
     void upload(size_t i, const void* src, cudaStream_t stream) const;
+    // Zeroes item i's matmul tail (used by DenseUploader after chunked streaming).
+    void zero_tail(size_t i, cudaStream_t stream) const;
 
 private:
     std::vector<Item> items_;
     std::vector<uint64_t> offsets_;
     uint64_t total_ = 0;
     std::optional<gpu::DeviceBuffer> buf_;
+};
+
+// Streams tensors into a DenseArena through a small double-buffered pinned staging pair so dense uploads neither
+// build up OS page cache nor stage multi-GiB pageable buffers on the heap.
+class DenseUploader {
+public:
+    static constexpr size_t kMaxStageBytes = size_t(32) << 20;
+
+    static Result<DenseUploader> create(int device, const DenseArena& arena, cudaStream_t stream);
+
+    // Streams `arena.item_bytes(i)` bytes of `tensor` starting at `offset` directly from disk into VRAM, then drops
+    // the read range from the OS page cache when `drop_cache` is true.
+    Status upload_range(const DenseArena& arena, size_t i, const TensorInfo& tensor, uint64_t offset = 0,
+                        bool drop_cache = true);
+    // Streams `arena.item_bytes(i)` bytes from a caller host buffer through the pinned staging buffers into VRAM.
+    void upload_bytes(const DenseArena& arena, size_t i, const void* src);
+    // Waits for every in-flight staged copy to complete on the stream.
+    void finish();
+
+private:
+    DenseUploader(int device, cudaStream_t stream, size_t stage_bytes, gpu::PinnedBuffer b0, gpu::PinnedBuffer b1,
+                  gpu::Event e0, gpu::Event e1)
+        : device_(device), stream_(stream), stage_bytes_(stage_bytes), bufs_{std::move(b0), std::move(b1)},
+          done_{std::move(e0), std::move(e1)} {}
+
+    int device_ = 0;
+    cudaStream_t stream_ = nullptr;
+    size_t stage_bytes_ = 0;
+    std::array<gpu::PinnedBuffer, 2> bufs_;
+    std::array<gpu::Event, 2> done_;
+    std::array<bool, 2> in_flight_{false, false};
+    int cur_ = 0;
 };
 
 } // namespace am

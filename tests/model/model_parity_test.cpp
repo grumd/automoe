@@ -31,9 +31,11 @@ void check_ends(const am::DenseWeight& w, const am::gpu::Stream& stream) {
     const size_t n = std::min<size_t>(4096, w.tensor->bytes);
     for (size_t offset : {size_t(0), size_t(w.tensor->bytes - n)}) {
         std::vector<std::byte> got(n);
+        std::vector<std::byte> expected(n);
+        REQUIRE(am::read_tensor_range(*w.tensor, offset, expected).ok());
         am::gpu::copy_async(got.data(), static_cast<const std::byte*>(w.data) + offset, n, stream);
         stream.sync();
-        CHECK(std::memcmp(got.data(), w.tensor->data + offset, n) == 0);
+        CHECK(std::memcmp(got.data(), expected.data(), n) == 0);
     }
 }
 
@@ -147,8 +149,9 @@ TEST_CASE("the reference model loads as the inventory describes") {
         const am::TensorInfo* shared = model.tensor(std::format("blk.{}.ffn_gate_inp_shexp.weight", il));
         REQUIRE(router != nullptr);
         REQUIRE(shared != nullptr);
-        std::vector<std::byte> want(router->data, router->data + router->bytes);
-        want.insert(want.end(), shared->data, shared->data + shared->bytes);
+        std::vector<std::byte> want(size_t(router->bytes + shared->bytes));
+        REQUIRE(am::read_tensor_range(*router, 0, want.data(), size_t(router->bytes)).ok());
+        REQUIRE(am::read_tensor_range(*shared, 0, want.data() + router->bytes, size_t(shared->bytes)).ok());
         REQUIRE(want.size() == v.row_bytes * uint64_t(v.n_out));
         std::vector<std::byte> got(want.size());
         am::gpu::copy_async(got.data(), v.data, got.size(), stream);
@@ -194,8 +197,9 @@ TEST_CASE("the reference model loads as the inventory describes") {
             {&b.gate, d.gate}, {&b.up, d.up}, {&b.down, d.down}};
         for (const auto& [view, t] : parts) {
             const uint64_t offset = uint64_t(e) * view->matrix_bytes;
-            CHECK(std::memcmp(static_cast<const std::byte*>(view->data) + offset, t->data + offset,
-                              view->matrix_bytes) == 0);
+            std::vector<std::byte> want(view->matrix_bytes);
+            must(am::read_tensor_range(*t, offset, want.data(), want.size()));
+            CHECK(std::memcmp(static_cast<const std::byte*>(view->data) + offset, want.data(), want.size()) == 0);
         }
     }
     MESSAGE("dense load ", dense_ms, " ms, expert store load ", expert_ms, " ms");

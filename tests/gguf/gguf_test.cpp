@@ -197,8 +197,11 @@ TEST_CASE("tensors point into the mapped file") {
         CHECK(t.bytes == want_bytes[i]);
         CHECK(t.file_index == 0);
         CHECK(t.file_offset % 64 == 0);
+        CHECK(t.data == nullptr);
+        std::vector<std::byte> buf(size_t(t.bytes));
+        REQUIRE(am::read_tensor_range(t, 0, buf).ok());
         for (uint64_t k = 0; k < t.bytes; ++k)
-            REQUIRE(t.data[k] == GgufWriter::pattern(i, k));
+            REQUIRE(buf[size_t(k)] == GgufWriter::pattern(i, k));
     }
     const am::TensorInfo* q4k = m.tensor("q4k.weight");
     CHECK(q4k->type == QuantType::Q4_K);
@@ -207,7 +210,9 @@ TEST_CASE("tensors point into the mapped file") {
 
     // The model can be moved without invalidating anything.
     GgufModel moved = std::move(r.value());
-    CHECK(moved.tensor("norm.weight")->data[0] == GgufWriter::pattern(2, 0));
+    std::byte first{};
+    REQUIRE(am::read_tensor_range(*moved.tensor("norm.weight"), 0, &first, 1).ok());
+    CHECK(first == GgufWriter::pattern(2, 0));
     CHECK(moved.arch() == "test");
 }
 
@@ -239,7 +244,9 @@ TEST_CASE("a numbered split is opened by its first part") {
         REQUIRE(m.tensors().size() == 6);
         CHECK(m.tensor("t2.b")->file_index == 2);
         CHECK(m.tensor("t1.a")->file_index == 1);
-        CHECK(m.tensor("t2.b")->data[0] == GgufWriter::pattern(1, 0));
+        std::byte b0{};
+        REQUIRE(am::read_tensor_range(*m.tensor("t2.b"), 0, &b0, 1).ok());
+        CHECK(b0 == GgufWriter::pattern(1, 0));
         CHECK(m.arch() == "test");
         CHECK(m.u64("split.count").value() == 3);
     }
@@ -319,7 +326,9 @@ TEST_CASE("companions") {
         CHECK(t->file_index == 1);
         CHECK(t->type == QuantType::Q8_0);
         CHECK(t->bytes == 4 * 34);
-        CHECK(t->data[0] == GgufWriter::pattern(0, 0));
+        std::byte b0{};
+        REQUIRE(am::read_tensor_range(*t, 0, &b0, 1).ok());
+        CHECK(b0 == GgufWriter::pattern(0, 0));
         CHECK(m.tensor("token_embd.weight")->file_index == 0);
     }
     SUBCASE("a companion adding new tensors") {

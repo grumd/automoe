@@ -40,7 +40,9 @@ void check_dense(const am::DenseWeight& w, const am::gpu::Stream& stream) {
     CAPTURE(w.tensor->name);
     CHECK(reinterpret_cast<uintptr_t>(w.data) % 256 == 0);
     const std::vector<std::byte> got = read_device(w.data, w.tensor->bytes, stream);
-    CHECK(std::memcmp(got.data(), w.tensor->data, w.tensor->bytes) == 0);
+    std::vector<std::byte> expected(size_t(w.tensor->bytes));
+    REQUIRE(am::read_tensor_range(*w.tensor, 0, expected).ok());
+    CHECK(std::memcmp(got.data(), expected.data(), w.tensor->bytes) == 0);
 }
 
 } // namespace
@@ -108,7 +110,9 @@ TEST_CASE("dense weights upload byte for byte and experts are pinned") {
             CHECK(view->n_out == t->ne[1]);
             CHECK(view->matrix_bytes * 8 == t->bytes);
             CHECK(reinterpret_cast<uintptr_t>(view->data) % 256 == 0);
-            CHECK(std::memcmp(view->data, t->data, t->bytes) == 0);
+            std::vector<std::byte> expected(size_t(t->bytes));
+            REQUIRE(am::read_tensor_range(*t, 0, expected).ok());
+            CHECK(std::memcmp(view->data, expected.data(), t->bytes) == 0);
             // Banks start 256-aligned and carry the zero tail that matmul may read past their last matrix.
             bank_bytes = (bank_bytes + 255) / 256 * 256;
             bank_bytes += t->bytes + am::kernels::matmul_tail_bytes(view->type, view->n_in);

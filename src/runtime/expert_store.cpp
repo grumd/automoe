@@ -8,9 +8,11 @@
 #include "runtime/moe.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -40,44 +42,48 @@ struct BankCopy {
     uint64_t tail = 0; // zeroed bytes after the last matrix (kernels::matmul_tail_bytes)
 };
 
-void copy_expert_matrix(std::byte* dst, const BankCopy& c, int64_t e) {
-    const auto* src = static_cast<const std::byte*>(c.src->data);
+Status read_expert_matrix(std::byte* dst, const BankCopy& c, int64_t e, std::vector<std::byte>& mat_buf) {
     const uint64_t full_row_bytes = row_bytes(*quant_info(c.src->type), c.src->ne[0]);
     const uint64_t full_mat_bytes = full_row_bytes * uint64_t(c.src->ne[1]);
-    if (c.kind == BankSliceKind::Full) {
-        std::memcpy(dst, src + uint64_t(e) * c.view->matrix_bytes, c.view->matrix_bytes);
-        return;
-    }
+    if (c.kind == BankSliceKind::Full)
+        return read_tensor_range(*c.src, uint64_t(e) * c.view->matrix_bytes, dst, c.view->matrix_bytes);
     if (c.kind == BankSliceKind::RowShard) {
         const uint64_t shard_bytes = c.view->matrix_bytes;
         const uint64_t row_off = uint64_t(c.tp_rank) * shard_bytes;
-        std::memcpy(dst, src + uint64_t(e) * full_mat_bytes + row_off, shard_bytes);
-    } else if (c.kind == BankSliceKind::GateUpShard) {
+        return read_tensor_range(*c.src, uint64_t(e) * full_mat_bytes + row_off, dst, shard_bytes);
+    }
+    if (c.kind == BankSliceKind::GateUpShard) {
         const uint64_t half_full = full_mat_bytes / 2;
         const uint64_t half_shard = c.view->matrix_bytes / 2;
         const uint64_t off = uint64_t(c.tp_rank) * half_shard;
-        const std::byte* s = src + uint64_t(e) * full_mat_bytes;
-        std::memcpy(dst, s + off, half_shard);
-        std::memcpy(dst + half_shard, s + half_full + off, half_shard);
-    } else { // ColShard
-        const int64_t n_out = c.view->n_out;
-        const uint64_t local_row = c.view->row_bytes;
-        const uint64_t col_off = uint64_t(c.tp_rank) * local_row;
-        const std::byte* s_mat = src + uint64_t(e) * full_mat_bytes;
-        for (int64_t r = 0; r < n_out; ++r)
-            std::memcpy(dst + uint64_t(r) * local_row, s_mat + uint64_t(r) * full_row_bytes + col_off, local_row);
+        const uint64_t base = uint64_t(e) * full_mat_bytes;
+        AM_CHECK(read_tensor_range(*c.src, base + off, dst, half_shard));
+        return read_tensor_range(*c.src, base + half_full + off, dst + half_shard, half_shard);
     }
+    // ColShard: read the whole expert matrix in one sequential pread, then extract this rank's columns.
+    mat_buf.resize(size_t(full_mat_bytes));
+    AM_CHECK(read_tensor_range(*c.src, uint64_t(e) * full_mat_bytes, mat_buf.data(), size_t(full_mat_bytes)));
+    const int64_t n_out = c.view->n_out;
+    const uint64_t local_row = c.view->row_bytes;
+    const uint64_t col_off = uint64_t(c.tp_rank) * local_row;
+    const std::byte* s_mat = mat_buf.data();
+    for (int64_t r = 0; r < n_out; ++r)
+        std::memcpy(dst + uint64_t(r) * local_row, s_mat + uint64_t(r) * full_row_bytes + col_off, local_row);
+    return {};
 }
 
-void copy_bank_slice(std::byte* dst, const BankCopy& c) {
+Status read_bank_slice(std::byte* dst, const BankCopy& c) {
     const int64_t n_exp = c.view->n_matrices;
     if (c.kind == BankSliceKind::Full) {
-        std::memcpy(dst, c.src->data, c.src->bytes);
+        AM_CHECK(read_tensor_range(*c.src, 0, dst, size_t(c.src->bytes)));
     } else {
+        std::vector<std::byte> mat_buf;
         for (int64_t e = 0; e < n_exp; ++e)
-            copy_expert_matrix(dst + uint64_t(e) * c.view->matrix_bytes, c, e);
+            AM_CHECK(read_expert_matrix(dst + uint64_t(e) * c.view->matrix_bytes, c, e, mat_buf));
     }
     std::memset(dst + uint64_t(n_exp) * c.view->matrix_bytes, 0, c.tail);
+    drop_tensor_cache(*c.src);
+    return {};
 }
 
 } // namespace
@@ -203,8 +209,23 @@ Status ExpertStore::pin(const CpuInfo& cpu, uint64_t ram_budget_bytes) {
     const Stopwatch copy;
     auto* base = static_cast<std::byte*>(impl_->buffer->host());
     const int threads = std::max(1, int(cpu.physical_core_cpus.size()));
-    parallel_for(threads, impl_->copies.size(),
-                 [&](size_t i) { copy_bank_slice(base + impl_->copies[i].offset, impl_->copies[i]); });
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    Status first_err;
+    parallel_for(threads, impl_->copies.size(), [&](size_t i) {
+        if (failed.load(std::memory_order_relaxed))
+            return;
+        if (Status st = read_bank_slice(base + impl_->copies[i].offset, impl_->copies[i]); !st) {
+            std::lock_guard lk(err_mu);
+            if (first_err.ok())
+                first_err = std::move(st);
+            failed.store(true, std::memory_order_relaxed);
+        }
+    });
+    if (!first_err) {
+        impl_->buffer.reset();
+        return first_err;
+    }
     for (const BankCopy& c : impl_->copies)
         c.view->data = base + c.offset;
     const double copy_ms = copy.elapsed_ms();
@@ -283,12 +304,29 @@ Status ExpertStore::upload_to_vram(int device, std::span<const std::pair<int, st
             std::byte* cur_stage = stage[size_t(buf)];
             // Partition into contiguous per-thread slices to preserve sequential OS readahead.
             const size_t n_parts = std::min<size_t>(size_t(threads), size_t(cnt));
+            std::atomic<bool> failed{false};
+            std::mutex err_mu;
+            Status first_err;
             parallel_for(int(n_parts), n_parts, [&](size_t p) {
+                std::vector<std::byte> mat_buf;
                 const int64_t a = (cnt * int64_t(p)) / int64_t(n_parts);
                 const int64_t b = (cnt * int64_t(p + 1)) / int64_t(n_parts);
-                for (int64_t j = a; j < b; ++j)
-                    copy_expert_matrix(cur_stage + uint64_t(j) * mat_b, c, e0 + j);
+                for (int64_t j = a; j < b; ++j) {
+                    if (failed.load(std::memory_order_relaxed))
+                        return;
+                    if (Status st = read_expert_matrix(cur_stage + uint64_t(j) * mat_b, c, e0 + j, mat_buf); !st) {
+                        std::lock_guard lk(err_mu);
+                        if (first_err.ok())
+                            first_err = std::move(st);
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
             });
+            if (!first_err) {
+                gpu::sync_stream(stream);
+                return first_err;
+            }
             const size_t bytes = size_t(cnt) * size_t(mat_b);
             gpu::copy_async(dst + uint64_t(e0) * mat_b, cur_stage, bytes, stream);
             done[size_t(buf)]->record(stream);
@@ -296,6 +334,7 @@ Status ExpertStore::upload_to_vram(int device, std::span<const std::pair<int, st
             buf ^= 1;
             uploaded += bytes;
         }
+        drop_tensor_cache(*c.src);
     }
     gpu::sync_stream(stream);
     const double ms = sw.elapsed_ms();

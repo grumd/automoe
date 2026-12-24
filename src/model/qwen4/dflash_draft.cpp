@@ -200,11 +200,12 @@ Status DflashModel::Impl::upload_weights(cudaStream_t stream) {
         items.push_back(DenseArena::whole(*d));
     arena = DenseArena::plan(items);
     AM_CHECK(arena.allocate(device));
+    AM_TRY(DenseUploader uploader, DenseUploader::create(device, arena, stream));
     for (size_t i = 0; i < dense.size(); ++i) {
-        arena.upload(i, dense[i]->tensor->data, stream);
+        AM_CHECK(uploader.upload_range(arena, i, *dense[i]->tensor, 0));
         dense[i]->data = arena.at(i);
     }
-    gpu::sync_stream(stream);
+    uploader.finish();
     return {};
 }
 

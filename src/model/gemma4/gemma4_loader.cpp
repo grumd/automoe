@@ -44,11 +44,12 @@ Result<Gemma4> Gemma4::load(const GgufModel& model, int device, int page_tokens,
                           st.error().message);
     const Stopwatch upload;
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
+    AM_TRY(DenseUploader uploader, DenseUploader::create(device, arena, stream.get()));
     for (size_t i = 0; i < dense.size(); ++i) {
-        arena.upload(i, dense[i]->tensor->data, stream.get());
+        AM_CHECK(uploader.upload_range(arena, i, *dense[i]->tensor, 0));
         dense[i]->data = arena.at(i);
     }
-    stream.sync();
+    uploader.finish();
     impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();
 

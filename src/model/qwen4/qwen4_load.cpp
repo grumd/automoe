@@ -215,25 +215,30 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         return make_error("dense weights need {:.2f} GiB of VRAM on device {}: {}", gib(arena.total_bytes()), device,
                           st.error().message);
 
-    // Straight from the mmap for full/contiguous row shards; strided/tiled shards stage through a host buffer.
+    // Stream directly via pread + double-buffered pinned staging (no bulk mmap page cache or heap staging bloat).
     const Stopwatch upload;
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
-    std::vector<std::vector<std::byte>> staged;
+    AM_TRY(DenseUploader uploader, DenseUploader::create(device, arena, stream.get()));
+    std::vector<std::byte> src_buf;
+    std::vector<std::byte> dst_buf;
     for (size_t i = 0; i < dense.size(); ++i) {
         DenseWeight* w = dense[i];
         const auto it = shards.find(w);
         const TpShard sh = it != shards.end() ? it->second : TpShard{};
-        const auto* src = static_cast<const std::byte*>(w->tensor->data);
         const uint64_t full_rb = row_bytes(*quant_info(w->tensor->type), w->tensor->ne[0]);
         const uint64_t local_rb = row_bytes(*quant_info(w->tensor->type), w->n_in);
 
         if (sh.kind == TpShardKind::Full) {
-            arena.upload(i, src, stream.get());
+            AM_CHECK(uploader.upload_range(arena, i, *w->tensor, 0));
         } else if (sh.kind == TpShardKind::RowRange) {
-            arena.upload(i, src + uint64_t(sh.start) * full_rb, stream.get());
+            AM_CHECK(uploader.upload_range(arena, i, *w->tensor, uint64_t(sh.start) * full_rb));
         } else {
-            auto& buf = staged.emplace_back(arena.item_bytes(i));
-            std::byte* dst = buf.data();
+            src_buf.resize(size_t(w->tensor->bytes));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
+            drop_tensor_cache(*w->tensor);
+            dst_buf.resize(size_t(arena.item_bytes(i)));
+            const std::byte* src = src_buf.data();
+            std::byte* dst = dst_buf.data();
             if (sh.kind == TpShardKind::ColRange) {
                 const uint64_t col_off = row_bytes(*quant_info(w->tensor->type), sh.start);
                 for (int64_t r = 0; r < w->n_out; ++r)
@@ -266,11 +271,11 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                     }
                 }
             }
-            arena.upload(i, dst, stream.get());
+            uploader.upload_bytes(arena, i, dst);
         }
         w->data = arena.at(i);
     }
-    stream.sync();
+    uploader.finish();
     impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();
 

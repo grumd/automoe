@@ -51,7 +51,7 @@ Status bind_layer(WeightBinder& b, const GgufModel& m, Gemma4LayerWeights& w, st
         AM_TRY(const TensorInfo* s, b.take(name("layer_output_scale.weight"), {1}));
         if (s->type != QuantType::F32)
             return make_error("tensor '{}' has type {}, expected F32", s->name, quant_info(s->type)->name);
-        std::memcpy(&w.out_scale, s->data, sizeof(float));
+        AM_CHECK(read_tensor_range(*s, 0, &w.out_scale, sizeof(float)));
     }
 
     MoeLayerDesc d;

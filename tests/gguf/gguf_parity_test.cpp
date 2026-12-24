@@ -66,7 +66,8 @@ std::vector<std::string> summary(const GgufModel& m, const std::string& paths_li
         std::string ne;
         for (int j = 0; j < t.n_dims; ++j)
             ne += std::format("{}{}", j > 0 ? "," : "", t.ne[size_t(j)]);
-        const std::span<const std::byte> head(t.data, std::min<uint64_t>(t.bytes, 4096));
+        std::vector<std::byte> head(size_t(std::min<uint64_t>(t.bytes, 4096)));
+        REQUIRE(am::read_tensor_range(t, 0, head).ok());
         lines.push_back(std::format("tensor {} {} {} {} {} {} {}", t.name, am::quant_info(t.type)->name, ne,
                                     t.file_index, t.file_offset, t.bytes, am::test::sha256_hex(head)));
     }

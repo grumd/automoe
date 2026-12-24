@@ -258,8 +258,9 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
 
     const Stopwatch upload;
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
-    std::vector<std::vector<std::byte>> staged;
-    staged.reserve(dense.size());
+    AM_TRY(DenseUploader uploader, DenseUploader::create(device, arena, stream.get()));
+    std::vector<std::byte> src_buf;
+    std::vector<std::byte> dst_buf;
     const uint64_t ch_bytes = uint64_t(full.ssm_conv_kernel) * sizeof(float);
     const int64_t full_q_dim = full.gdp_q_dim();
     const int64_t full_k_dim = full.gdp_k_dim();
@@ -267,49 +268,57 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
         DenseWeight* w = dense[i];
         const auto it = shards.find(w);
         const TpShard sh = it != shards.end() ? it->second : TpShard{};
-        const auto* src = static_cast<const std::byte*>(w->tensor->data);
         const QuantInfo* qi = quant_info(w->tensor->type);
         const uint64_t full_rb = row_bytes(*qi, w->tensor->ne[0]);
         const uint64_t local_rb = row_bytes(*qi, w->n_in);
         switch (sh.kind) {
         case TpShardKind::Full:
-            arena.upload(i, src, stream.get());
+            AM_CHECK(uploader.upload_range(arena, i, *w->tensor, 0));
             break;
         case TpShardKind::RowRange:
-            arena.upload(i, src + uint64_t(sh.start) * full_rb, stream.get());
+            AM_CHECK(uploader.upload_range(arena, i, *w->tensor, uint64_t(sh.start) * full_rb));
+            break;
+        case TpShardKind::VecRange:
+            AM_CHECK(uploader.upload_range(arena, i, *w->tensor, uint64_t(sh.start) * sizeof(float)));
             break;
         case TpShardKind::ColRange: {
-            auto& buf = staged.emplace_back(arena.item_bytes(i));
+            src_buf.resize(size_t(w->tensor->bytes));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
+            drop_tensor_cache(*w->tensor);
+            dst_buf.resize(size_t(arena.item_bytes(i)));
+            const std::byte* src = src_buf.data();
             const uint64_t col_off = row_bytes(*qi, sh.start);
             for (int64_t r = 0; r < w->n_out; ++r)
-                std::memcpy(buf.data() + uint64_t(r) * local_rb, src + uint64_t(r) * full_rb + col_off, local_rb);
-            arena.upload(i, buf.data(), stream.get());
+                std::memcpy(dst_buf.data() + uint64_t(r) * local_rb, src + uint64_t(r) * full_rb + col_off, local_rb);
+            uploader.upload_bytes(arena, i, dst_buf.data());
             break;
         }
         case TpShardKind::TiledHeads: {
-            auto& buf = staged.emplace_back(arena.item_bytes(i));
+            src_buf.resize(size_t(w->tensor->bytes));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
+            drop_tensor_cache(*w->tensor);
+            dst_buf.resize(size_t(arena.item_bytes(i)));
+            const std::byte* src = src_buf.data();
             const int64_t rows_per_tile = sh.local_heads * sh.rows_per_head;
             for (int64_t t = 0; t < sh.tiles; ++t) {
                 const int64_t src_row = (t * sh.full_heads + int64_t(tp_rank) * sh.local_heads) * sh.rows_per_head;
                 const int64_t dst_row = t * rows_per_tile;
-                std::memcpy(buf.data() + uint64_t(dst_row) * local_rb,
+                std::memcpy(dst_buf.data() + uint64_t(dst_row) * local_rb,
                             src + uint64_t(src_row) * full_rb, size_t(rows_per_tile) * local_rb);
             }
-            arena.upload(i, buf.data(), stream.get());
-            break;
-        }
-        case TpShardKind::VecRange: {
-            auto& buf = staged.emplace_back(arena.item_bytes(i));
-            std::memcpy(buf.data(), src + uint64_t(sh.start) * sizeof(float), arena.item_bytes(i));
-            arena.upload(i, buf.data(), stream.get());
+            uploader.upload_bytes(arena, i, dst_buf.data());
             break;
         }
         case TpShardKind::GdpConv: {
             if (w->tensor->type != QuantType::F32)
                 return make_error("Nemochonk::load: '{}' has type {}, expected F32 for sharded GDP conv1d",
                                   w->tensor->name, qi->name);
-            auto& buf = staged.emplace_back(arena.item_bytes(i));
-            std::byte* dst = buf.data();
+            src_buf.resize(size_t(w->tensor->bytes));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
+            drop_tensor_cache(*w->tensor);
+            dst_buf.resize(size_t(arena.item_bytes(i)));
+            const std::byte* src = src_buf.data();
+            std::byte* dst = dst_buf.data();
             int64_t dst_ch = 0;
             const auto copy_channels = [&](int64_t src_ch, int64_t n_ch) {
                 std::memcpy(dst + uint64_t(dst_ch) * ch_bytes, src + uint64_t(src_ch) * ch_bytes,
@@ -325,7 +334,7 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
             if (dst_ch != local_conv_dim)
                 return make_error("Nemochonk::load: '{}' GDP conv1d shard width {} != expected {}", w->tensor->name,
                                   dst_ch, local_conv_dim);
-            arena.upload(i, dst, stream.get());
+            uploader.upload_bytes(arena, i, dst);
             break;
         }
         }
@@ -335,24 +344,32 @@ Result<Nemochonk> Nemochonk::load(const GgufModel& model, int device, int tp_ran
     if (full.n_layer > 0) {
         const size_t width = size_t(full.n_stream);
         diag.resize(size_t(full.n_layer) * 2 * width);
+        std::vector<float> mix_buf(width * width);
         for (int il = 0; il < full.n_layer; ++il) {
             const NemochonkLayerWeights& lw = impl->weights.layers[size_t(il)];
-            const auto* attn = lw.hc_attn_mix.tensor != nullptr
-                                   ? reinterpret_cast<const float*>(lw.hc_attn_mix.tensor->data)
-                                   : nullptr;
-            const auto* ffn =
-                lw.hc_ffn_mix.tensor != nullptr ? reinterpret_cast<const float*>(lw.hc_ffn_mix.tensor->data) : nullptr;
             float* dst = diag.data() + size_t(il) * 2 * width;
-            for (size_t s = 0; s < width; ++s) {
-                dst[s] = attn != nullptr ? attn[s * width + s] : 0.0f;
-                dst[width + s] = ffn != nullptr ? ffn[s * width + s] : 0.0f;
+            if (lw.hc_attn_mix.tensor != nullptr) {
+                AM_CHECK(read_tensor_range(*lw.hc_attn_mix.tensor, 0, mix_buf.data(), width * width * sizeof(float)));
+                for (size_t s = 0; s < width; ++s)
+                    dst[s] = mix_buf[s * width + s];
+            } else {
+                for (size_t s = 0; s < width; ++s)
+                    dst[s] = 0.0f;
+            }
+            if (lw.hc_ffn_mix.tensor != nullptr) {
+                AM_CHECK(read_tensor_range(*lw.hc_ffn_mix.tensor, 0, mix_buf.data(), width * width * sizeof(float)));
+                for (size_t s = 0; s < width; ++s)
+                    dst[width + s] = mix_buf[s * width + s];
+            } else {
+                for (size_t s = 0; s < width; ++s)
+                    dst[width + s] = 0.0f;
             }
         }
         AM_TRY(gpu::DeviceBuffer buf, gpu::DeviceBuffer::create(device, diag.size() * sizeof(float)));
         gpu::copy_async(buf.data(), diag.data(), diag.size() * sizeof(float), stream.get());
         impl->hc_diag.emplace(std::move(buf));
     }
-    stream.sync();
+    uploader.finish();
     impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();
 

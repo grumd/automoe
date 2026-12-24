@@ -405,9 +405,11 @@ TEST_CASE("the reference model loads its vision projector and counts it in dense
         REQUIRE(w.data != nullptr);
         const size_t n = std::min<size_t>(4096, w.tensor->bytes);
         std::vector<std::byte> got(n);
+        std::vector<std::byte> expected(n);
+        REQUIRE(am::read_tensor_range(*w.tensor, 0, expected).ok());
         am::gpu::copy_async(got.data(), w.data, n, stream);
         stream.sync();
-        CHECK(std::memcmp(got.data(), w.tensor->data, n) == 0);
+        CHECK(std::memcmp(got.data(), expected.data(), n) == 0);
     };
     check_weight(v->weights().patch_embd[0]);
     check_weight(v->weights().blocks[26].ffn_down_weight);

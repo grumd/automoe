@@ -203,33 +203,36 @@ std::unordered_map<const Weight*, Shard> make_tp_shards(const Config& c, const W
     return shards;
 }
 
-void upload_one(const Weight& w, const Shard& sh, const DenseArena& arena, size_t i, std::vector<std::byte>& stage,
-                gpu::Stream& stream) {
-    const auto* src = static_cast<const std::byte*>(w.tensor->data);
+Status upload_one(const Weight& w, const Shard& sh, const DenseArena& arena, size_t i, DenseUploader& uploader,
+                  std::vector<std::byte>& src_buf, std::vector<std::byte>& dst_buf) {
     const bool is_1d = w.tensor->n_dims == 1;
     const size_t dst_bytes = storage_bytes(w);
     const uint64_t src_rb = is_1d ? sizeof(float) : row_bytes(*quant_info(w.tensor->type), w.tensor->ne[0]);
 
     if (sh.kind == ShardKind::None || sh.kind == ShardKind::RowRange) {
-        const std::byte* band = sh.kind == ShardKind::None ? src : src + uint64_t(sh.start) * src_rb;
-        arena.upload(i, band, stream.get());
-        return;
+        const uint64_t off = sh.kind == ShardKind::None ? 0 : uint64_t(sh.start) * src_rb;
+        return uploader.upload_range(arena, i, *w.tensor, off);
     }
 
-    stage.resize(dst_bytes);
+    src_buf.resize(size_t(w.tensor->bytes));
+    AM_CHECK(read_tensor_range(*w.tensor, 0, src_buf));
+    drop_tensor_cache(*w.tensor);
+    dst_buf.resize(dst_bytes);
+    const std::byte* src = src_buf.data();
     if (sh.kind == ShardKind::QkvBands) {
         const size_t band_dst_bytes = dst_bytes / 3;
         for (int64_t b = 0; b < 3; ++b) {
             const std::byte* band = src + uint64_t(b * sh.stride + sh.start) * src_rb;
-            std::memcpy(stage.data() + size_t(b) * band_dst_bytes, band, band_dst_bytes);
+            std::memcpy(dst_buf.data() + size_t(b) * band_dst_bytes, band, band_dst_bytes);
         }
     } else { // ColRange
         const uint64_t col_off = row_bytes(*quant_info(w.tensor->type), sh.start);
         const uint64_t local_rb = row_bytes(*quant_info(w.tensor->type), sh.count);
         for (int64_t r = 0; r < w.n_out; ++r)
-            std::memcpy(stage.data() + uint64_t(r) * local_rb, src + uint64_t(r) * src_rb + col_off, local_rb);
+            std::memcpy(dst_buf.data() + uint64_t(r) * local_rb, src + uint64_t(r) * src_rb + col_off, local_rb);
     }
-    arena.upload(i, stage.data(), stream.get());
+    uploader.upload_bytes(arena, i, dst_buf.data());
+    return {};
 }
 
 } // namespace
@@ -275,14 +278,16 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
     DenseArena arena = DenseArena::plan(items);
     AM_CHECK(arena.allocate(device));
     AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
-    std::vector<std::byte> stage;
+    AM_TRY(DenseUploader uploader, DenseUploader::create(device, arena, stream.get()));
+    std::vector<std::byte> src_buf;
+    std::vector<std::byte> dst_buf;
     for (size_t i = 0; i < order.size(); ++i) {
         const auto it = shards.find(order[i]);
         const Shard sh = it != shards.end() ? it->second : Shard{};
-        upload_one(*order[i], sh, arena, i, stage, stream);
+        AM_CHECK(upload_one(*order[i], sh, arena, i, uploader, src_buf, dst_buf));
         order[i]->data = arena.at(i);
     }
-    stream.sync();
+    uploader.finish();
 
     return UploadedWeights{.weights = std::move(weights),
                            .arena = std::move(arena),

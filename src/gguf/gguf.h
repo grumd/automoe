@@ -19,10 +19,18 @@ struct TensorInfo {
     int n_dims = 0;
     std::array<int64_t, 4> ne{1, 1, 1, 1}; // ggml order: ne[0] is the innermost (contiguous) dimension
     uint64_t bytes = 0;
-    const std::byte* data = nullptr; // into the read-only mmap of its file
+    const std::byte* data = nullptr; // non-null only for synthetic in-memory tensors (unit tests)
     int file_index = 0;              // into GgufModel::files()
-    uint64_t file_offset = 0;        // absolute, for pread and O_DIRECT readers
+    uint64_t file_offset = 0;        // absolute byte offset in its file
+    int read_fd = -1;                // borrowed fd owned by GgufModel (-1 for in-memory tensors)
 };
+
+// Reads `bytes` of `tensor` starting at byte `offset` into `dst` (memcpy when `tensor.data` is set, else pread).
+Status read_tensor_range(const TensorInfo& tensor, uint64_t offset, void* dst, size_t bytes);
+Status read_tensor_range(const TensorInfo& tensor, uint64_t offset, std::span<std::byte> dst);
+// Advises the OS to drop clean page-cache pages covering `[offset, offset + bytes)` of `tensor`.
+void drop_tensor_cache(const TensorInfo& tensor, uint64_t offset, uint64_t bytes);
+void drop_tensor_cache(const TensorInfo& tensor);
 
 // GGUF metadata value types, with their ids in the file (ggml's gguf.h).
 enum class GgufType : uint32_t { U8, I8, U16, I16, U32, I32, F32, Bool, Str, Array, U64, I64, F64 };
@@ -109,6 +117,8 @@ public:
 
     const TensorInfo* tensor(std::string_view name) const; // nullptr when absent
     std::span<const TensorInfo> tensors() const;
+    // Advises the OS to drop clean page-cache pages for the tensor data section of every opened file.
+    void drop_page_cache() const;
 
 private:
     struct Impl;

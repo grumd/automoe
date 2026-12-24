@@ -266,7 +266,7 @@ Result<TensorInfo> read_tensor_info(Cursor& c, std::string_view name) {
     return t;
 }
 
-Result<gguf_detail::ParsedFile> parse_file_impl(std::span<const std::byte> file, int file_index) {
+Result<gguf_detail::ParsedFile> parse_file_impl(std::span<const std::byte> file, int file_index, int read_fd) {
     Cursor c(file);
     AM_TRY(auto magic, c.bytes(4, "magic"));
     if (as_chars(magic) != "GGUF")
@@ -318,8 +318,10 @@ Result<gguf_detail::ParsedFile> parse_file_impl(std::span<const std::byte> file,
             return make_error("tensor '{}' ({} bytes at data offset {}) is outside the file ({} bytes, data at {})",
                               t.name, t.bytes, t.file_offset, size, data_start);
         t.file_offset += data_start;
-        t.data = file.data() + t.file_offset;
+        t.data = nullptr;
+        t.read_fd = read_fd;
     }
+    f.data_start = std::min(data_start, size);
     return f;
 }
 
@@ -327,7 +329,7 @@ Result<gguf_detail::ParsedFile> parse_file_impl(std::span<const std::byte> file,
 
 namespace gguf_detail {
 
-Result<MappedFile> MappedFile::open(const std::string& path) {
+Result<OpenedFile> OpenedFile::open(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return make_error("cannot open {}: {}", path, std::strerror(errno));
@@ -338,16 +340,40 @@ Result<MappedFile> MappedFile::open(const std::string& path) {
     }
     const size_t size = size_t(st.st_size);
     void* p = size > 0 ? mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0) : nullptr;
-    const int err = errno;
-    ::close(fd);
-    if (p == MAP_FAILED)
+    if (p == MAP_FAILED) {
+        const int err = errno;
+        ::close(fd);
         return make_error("cannot mmap {}: {}", path, std::strerror(err));
-    return MappedFile({static_cast<const std::byte*>(p), size});
+    }
+    return OpenedFile({static_cast<const std::byte*>(p), size}, uint64_t(size), fd);
 }
 
-MappedFile::~MappedFile() {
+void OpenedFile::trim_to_header(uint64_t data_start) {
+    data_start_ = std::min(data_start, file_size_);
+    if (!bytes_.empty()) {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        const size_t page = ps > 0 ? size_t(ps) : 4096;
+        const size_t keep = std::min(bytes_.size(), (size_t(data_start_) + page - 1) / page * page);
+        if (keep < bytes_.size()) {
+            auto* base = const_cast<std::byte*>(bytes_.data());
+            ::munmap(base + keep, bytes_.size() - keep);
+            bytes_ = bytes_.first(keep);
+        }
+    }
+    if (fd_ >= 0 && file_size_ > data_start_)
+        (void)::posix_fadvise(fd_, off_t(data_start_), off_t(file_size_ - data_start_), POSIX_FADV_SEQUENTIAL);
+}
+
+void OpenedFile::drop_data_cache() const {
+    if (fd_ >= 0 && file_size_ > data_start_)
+        (void)::posix_fadvise(fd_, off_t(data_start_), off_t(file_size_ - data_start_), POSIX_FADV_DONTNEED);
+}
+
+OpenedFile::~OpenedFile() {
     if (!bytes_.empty())
         munmap(const_cast<std::byte*>(bytes_.data()), bytes_.size());
+    if (fd_ >= 0)
+        ::close(fd_);
 }
 
 std::string_view as_chars(std::span<const std::byte> s) {
@@ -371,11 +397,58 @@ Result<uint64_t> get_u64(std::span<const MetaValue> meta, std::string_view key) 
 Result<std::string_view> get_str(std::span<const MetaValue> meta, std::string_view key) {
     return ::am::get_str(meta, key);
 }
-Result<ParsedFile> parse_file(std::span<const std::byte> file, int file_index) {
-    return ::am::parse_file_impl(file, file_index);
+Result<ParsedFile> parse_file(std::span<const std::byte> file, int file_index, int read_fd) {
+    return ::am::parse_file_impl(file, file_index, read_fd);
 }
 
 } // namespace gguf_detail
+
+Status read_tensor_range(const TensorInfo& tensor, uint64_t offset, void* dst, size_t bytes) {
+    if (offset > tensor.bytes || bytes > tensor.bytes - offset)
+        return make_error("read_tensor_range('{}'): [{}, {}) exceeds tensor size {}", tensor.name, offset,
+                          offset + uint64_t(bytes), tensor.bytes);
+    if (bytes == 0)
+        return {};
+    if (dst == nullptr)
+        return make_error("read_tensor_range('{}'): null destination for {} bytes", tensor.name, bytes);
+    if (tensor.data != nullptr) {
+        std::memcpy(dst, tensor.data + offset, bytes);
+        return {};
+    }
+    if (tensor.read_fd < 0)
+        return make_error("read_tensor_range('{}'): tensor has no backing data or file descriptor", tensor.name);
+    auto* out = static_cast<std::byte*>(dst);
+    uint64_t pos = tensor.file_offset + offset;
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t got = ::pread(tensor.read_fd, out + done, bytes - done, off_t(pos + done));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return make_error("read_tensor_range('{}'): pread failed at offset {}: {}", tensor.name, pos + done,
+                              std::strerror(errno));
+        }
+        if (got == 0)
+            return make_error("read_tensor_range('{}'): unexpected EOF at offset {}", tensor.name, pos + done);
+        done += size_t(got);
+    }
+    return {};
+}
+
+Status read_tensor_range(const TensorInfo& tensor, uint64_t offset, std::span<std::byte> dst) {
+    return read_tensor_range(tensor, offset, dst.data(), dst.size());
+}
+
+void drop_tensor_cache(const TensorInfo& tensor, uint64_t offset, uint64_t bytes) {
+    if (tensor.read_fd < 0 || bytes == 0 || offset >= tensor.bytes)
+        return;
+    const uint64_t len = std::min(bytes, tensor.bytes - offset);
+    (void)::posix_fadvise(tensor.read_fd, off_t(tensor.file_offset + offset), off_t(len), POSIX_FADV_DONTNEED);
+}
+
+void drop_tensor_cache(const TensorInfo& tensor) {
+    drop_tensor_cache(tensor, 0, tensor.bytes);
+}
 
 std::string_view gguf_type_name(GgufType type) {
     static constexpr std::string_view names[] = {"u8",   "i8",  "u16", "i16", "u32", "i32", "f32",
@@ -556,6 +629,11 @@ const TensorInfo* GgufModel::tensor(std::string_view name) const {
 
 std::span<const TensorInfo> GgufModel::tensors() const {
     return impl_->tensors;
+}
+
+void GgufModel::drop_page_cache() const {
+    for (const gguf_detail::OpenedFile& f : impl_->files)
+        f.drop_data_cache();
 }
 
 } // namespace am

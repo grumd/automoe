@@ -86,7 +86,7 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     std::vector<std::string> missing;
     std::vector<ParsedFile> parsed;
     for (size_t i = 0; i < main.size(); ++i) {
-        auto file = MappedFile::open(main[i]);
+        auto file = OpenedFile::open(main[i]);
         if (!file) {
             struct stat st{};
             const bool absent = ::stat(main[i].c_str(), &st) != 0 && errno == ENOENT;
@@ -97,21 +97,25 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         }
         shard.push_back(int(i));
         impl->paths.push_back(main[i]);
-        impl->maps.push_back(std::move(file).value());
-        auto p = parse_file(impl->maps.back().bytes(), int(impl->paths.size() - 1));
+        impl->files.push_back(std::move(file).value());
+        OpenedFile& cur = impl->files.back();
+        auto p = parse_file(cur.bytes(), int(impl->paths.size() - 1), cur.fd());
         if (!p)
             return make_error("{}: {}", impl->paths.back(), p.error().message);
+        cur.trim_to_header(p.value().data_start);
         parsed.push_back(std::move(p).value());
     }
     const size_t n_main = impl->paths.size();
     impl->paths.insert(impl->paths.end(), paths.begin() + 1, paths.end());
 
     for (size_t i = n_main; i < impl->paths.size(); ++i) {
-        AM_TRY(MappedFile file, MappedFile::open(impl->paths[i]));
-        impl->maps.push_back(std::move(file));
-        auto p = parse_file(impl->maps.back().bytes(), int(i));
+        AM_TRY(OpenedFile file, OpenedFile::open(impl->paths[i]));
+        impl->files.push_back(std::move(file));
+        OpenedFile& cur = impl->files.back();
+        auto p = parse_file(cur.bytes(), int(i), cur.fd());
         if (!p)
             return make_error("{}: {}", impl->paths[i], p.error().message);
+        cur.trim_to_header(p.value().data_start);
         parsed.push_back(std::move(p).value());
     }
 

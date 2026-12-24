@@ -84,8 +84,11 @@ gpu::DeviceBuffer upload_tensor_f32(const GgufModel& model, std::string_view nam
     const TensorInfo* t = model.tensor(name);
     REQUIRE(t != nullptr);
     REQUIRE(t->type == QuantType::F32);
+    std::vector<std::byte> host(t->bytes);
+    must(read_tensor_range(*t, 0, host.data(), host.size()));
     auto buf = must(gpu::DeviceBuffer::create(0, t->bytes));
-    gpu::copy_async(buf.data(), t->data, t->bytes, stream);
+    gpu::copy_async(buf.data(), host.data(), host.size(), stream);
+    stream.sync();
     return buf;
 }
 
@@ -284,7 +287,8 @@ void check_qsa_layer(const DumpReader& dump, const GgufModel& model, int il, con
         auto iq_norm = dump.read_f32(std::format("norm-{}#3", il));
         const TensorInfo* qn = model.tensor(std::format("blk.{}.indexer.q_norm.weight", il));
         REQUIRE(qn != nullptr);
-        const auto* qn_w = reinterpret_cast<const float*>(qn->data);
+        std::vector<float> qn_w(size_t(qn->bytes / sizeof(float)));
+        REQUIRE(am::read_tensor_range(*qn, 0, qn_w.data(), size_t(qn->bytes)).ok());
         for (size_t i = 0; i < iq_norm.size(); ++i)
             iq_norm[i] *= qn_w[i % 128];
         const auto iq_rope_ref = dump.read_f32(std::format("indexer_q-{}", il));
@@ -937,12 +941,13 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     auto pinned = must(gpu::PinnedBuffer::create(size_t(T * n_heads) * size_t(rb)));
     REQUIRE(store.gather(row_ids, pinned.host()).ok());
 
-    // Verify RowStore bytes match GgufModel mmap byte-for-byte.
+    // Verify RowStore bytes match GgufModel file bytes byte-for-byte.
     size_t byte_mismatches = 0;
     const auto* gathered_bytes = static_cast<const std::byte*>(pinned.host());
+    std::vector<std::byte> file_row(static_cast<size_t>(rb));
     for (size_t i = 0; i < row_ids.size(); ++i) {
-        const std::byte* mmap_row = ple_table->data + uint64_t(row_ids[i]) * rb;
-        if (std::memcmp(gathered_bytes + i * size_t(rb), mmap_row, size_t(rb)) != 0)
+        REQUIRE(am::read_tensor_range(*ple_table, uint64_t(row_ids[i]) * rb, file_row).ok());
+        if (std::memcmp(gathered_bytes + i * size_t(rb), file_row.data(), size_t(rb)) != 0)
             ++byte_mismatches;
     }
     CHECK(byte_mismatches == 0);
@@ -967,8 +972,11 @@ TEST_CASE("PLE ops parity on Qwen4-35B-A3B dump/short layer 1") {
     auto upload_raw = [&](std::string_view name) {
         const TensorInfo* t = model.tensor(name);
         REQUIRE(t != nullptr);
+        std::vector<std::byte> host(t->bytes);
+        must(read_tensor_range(*t, 0, host.data(), host.size()));
         auto buf = must(gpu::DeviceBuffer::create(0, t->bytes));
-        gpu::copy_async(buf.data(), t->data, t->bytes, stream);
+        gpu::copy_async(buf.data(), host.data(), host.size(), stream);
+        stream.sync();
         return std::pair{std::move(buf), t};
     };
 
