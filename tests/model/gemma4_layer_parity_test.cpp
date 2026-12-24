@@ -91,7 +91,9 @@ TEST_CASE("gemma4 per-layer isolation and head parity vs llama.cpp") {
     const int64_t T_code = code_dump.n_tokens();
     REQUIRE(T_code > 2048);
 
-    auto rig = test::Gemma4Rig::create(*path, int(T_code), (T_code + 63) / 64 * 64, 64);
+    // Keep both pools below 100% residency (evictions still run) while giving L29's Q5_K/Q8_0 pool > 64 slots so
+    // T=44 stays above the 8-token mmvq cutoff and runs the same MMQ q8_1 rounding as llama.cpp's dump/short.
+    auto rig = test::Gemma4Rig::create(*path, int(T_code), (T_code + 63) / 64 * 64, 64, size_t(4) << 30);
     const Gemma4Config& c = rig->model->config();
     REQUIRE(c.n_layer == 30);
     const gpu::Stream stream = must(gpu::Stream::create(0));

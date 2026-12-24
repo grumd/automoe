@@ -107,6 +107,7 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::Q3_K    ? Layout{256, 110, {108}}
                      : type == QuantType::Q4_K    ? Layout{256, 144, {0, 2}}
                      : type == QuantType::Q5_K    ? Layout{256, 176, {0, 2}}
+                     : type == QuantType::Q5_1    ? Layout{32, 24, {0, 2}}
                      : type == QuantType::IQ4_XS  ? Layout{256, 136, {0}}
                      : type == QuantType::IQ3_XXS ? Layout{256, 98, {0}}
                      : type == QuantType::IQ3_S   ? Layout{256, 110, {0}}
@@ -1142,8 +1143,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
     };
 
     for (const QuantType type :
-         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q8_0,
-          QuantType::MXFP4, QuantType::BF16}) {
+         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q5_1,
+          QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
         // Monotonic workspace size across the mmvq -> flat transition.
         size_t prev_ws = 0;
         for (int64_t nt = 1; nt <= 64; ++nt) {

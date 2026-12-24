@@ -94,8 +94,14 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
             const size_t init_mat_bytes = matrix_array_bytes(size_t(pool.n_slots), shape_of(*m[i]));
             AM_TRY(auto vb, gpu::VirtualBuffer::reserve(*impl->chunk_pool, max_mat_bytes, {device}));
             AM_CHECK(vb.resize(init_mat_bytes));
-            if (vram_resident && !populate_vram)
+            if (vram_resident && !populate_vram) {
                 gpu::memset_async(vb.data(), 0, init_mat_bytes, init);
+            } else if (vram_resident && populate_vram) {
+                const size_t data_bytes = size_t(pool.n_slots) * m[i]->matrix_bytes;
+                if (init_mat_bytes > data_bytes)
+                    gpu::memset_async(static_cast<std::byte*>(vb.data()) + data_bytes, 0, init_mat_bytes - data_bytes,
+                                      init);
+            }
             slot_data[i] = vb.data();
             pool.vbufs[i].emplace(std::move(vb));
             pool.slots[i] = *m[i];
