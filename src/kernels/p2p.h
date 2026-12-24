@@ -37,4 +37,8 @@ void p2p_copy_rows_f32(float* dst, int64_t dst_stride, const float* src, int64_t
 void p2p_signal(uint64_t* seq_dev, uint2* peer_flag, cudaStream_t stream);
 void p2p_wait(uint64_t* seq_dev, const uint2* my_flag, cudaStream_t stream);
 
+// Symmetric two-rank system-memory barrier (2-slot LL flag, graph-capturable): fences system memory on entry and
+// exit so mapped-pinned host writes on one rank are visible to the peer's subsequent reads.
+void p2p_barrier_dev(uint64_t* seq_dev, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream);
+
 } // namespace am::kernels

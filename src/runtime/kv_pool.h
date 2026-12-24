@@ -4,7 +4,9 @@
 #include "gguf/quant.h"
 #include "gpu/memory.h"
 #include "gpu/stream.h"
+#include "kernels/kv_tier.h"
 #include "runtime/host_tier.h"
+#include "runtime/kv_slab_table.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +32,13 @@ struct KvGroup {
     bool operator==(const KvGroup&) const = default;
 };
 
+// Whether a KV table's K/V heads are sharded across TP ranks (each rank has its own heads) or replicated across ranks
+// (every rank sees identical K/V, so tiered host KV can share one KvSlabTable written by rank 0).
+enum class KvSharing : uint8_t {
+    Sharded,
+    Replicated,
+};
+
 struct KvGeometry {
     std::vector<KvGroup> groups; // layer l of the pool is the running index over groups
     // 0 = every cell kept; > 0 = a query at cell p reads cells (p - window, p], so pages wholly older than that are
@@ -40,6 +49,7 @@ struct KvGeometry {
     // Tier block granularity in cells. Required (and page_tokens a multiple of it) when a group has pooled side rows;
     // optional for raw-only side rows, where 0 disables the KV RAM tier. When > 0 it also sizes the tier cache.
     int block_tokens = 0;
+    KvSharing sharing = KvSharing::Sharded;
 
     int n_layers() const {
         int n = 0;
@@ -74,16 +84,23 @@ public:
     static Result<KvPool> create(int device, const KvGeometry& geometry, int n_pages);
     // Elastic pool backed by `pool`: reserves VA for `max_pages` and maps `initial_pages`. `pool` must outlive KvPool.
     static Result<KvPool> create(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages);
-    // Tiered KV RAM pool: side rows live in elastic VRAM (`pool`), K/V live in mapped pinned host RAM
-    // (`max_pages`), and a fixed VRAM block cache of `cache_blocks_per_layer` blocks per layer serves decode/verify.
-    // Requires one group, with side rows, and a positive `block_tokens` (the cache is keyed by block).
+    // Tiered KV RAM pool: side rows live in elastic VRAM (`pool`), K/V live in lazily-grown mapped pinned host RAM
+    // slabs (`KvSlabTable`), and a fixed VRAM block cache of `cache_blocks_per_layer` blocks per layer serves
+    // decode/verify. Requires one group, with side rows, and a positive `block_tokens` (the cache is keyed by block).
+    // When `shared_host` is non-null (replicated TP), the pool shares that slab table; `is_writer` marks which rank
+    // writes into it.
     static Result<KvPool> create_tiered(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages,
-                                        int initial_pages, int cache_blocks_per_layer);
+                                        int initial_pages, int cache_blocks_per_layer,
+                                        std::shared_ptr<KvSlabTable> shared_host = nullptr, bool is_writer = true,
+                                        uint64_t keep_free_ram_bytes = 0,
+                                        size_t target_slab_bytes = KvSlabTable::kTargetSlabBytes);
     // Bytes per page across all layers for `geometry`: everything in VRAM, or (tiered) the VRAM side rows and the
     // pinned host K/V.
     static size_t page_stride_bytes(const KvGeometry& geometry);
     static size_t side_page_stride_bytes(const KvGeometry& geometry);
     static size_t kv_page_stride_bytes(const KvGeometry& geometry);
+    // Total host KV bytes across all `tp_size` ranks for `pages` pages (1x when Replicated, tp_size x when Sharded).
+    static size_t tier_host_bytes_for(const KvGeometry& geometry, int pages, int tp_size);
     // Whether create_tiered accepts `geometry`.
     static bool tier_capable(const KvGeometry& geometry);
     static size_t tier_vram_bytes_for(const KvGeometry& geometry, int max_pages, int cache_blocks_per_layer);
@@ -121,7 +138,9 @@ public:
     void release(int page);
 
     // RAM tier (PageLocation::Host): pages in `tier`'s blocks, with ids of their own. Attach once before use.
-    void attach_host(HostTier& tier);
+    // For a replicated tiered pool, pass `shared_kv_tier` on the writer rank so VRAM side rows live in `tier`
+    // (lockstep across ranks) while the single copy of host K/V lives in `shared_kv_tier` (no 2x duplication).
+    void attach_host(HostTier& tier, HostTier* shared_kv_tier = nullptr);
     int allocate_host(); // -1 when the tier is full
     void release_host(int host_page);
     int used_host_pages() const;
@@ -133,11 +152,18 @@ public:
 
     // KV RAM tier accessors; is_tiered() is false for plain VRAM pools.
     bool is_tiered() const;
+    bool is_replicated() const;
+    bool is_host_writer() const;
     int tier_cache_blocks() const;
     int tier_stage_capacity_pages(int n_slots = 1) const;
     int active_page_limit() const;
     size_t tier_vram_bytes() const;
-    size_t tier_host_bytes() const;
+    size_t tier_host_bytes() const;     // currently pinned host KV bytes in the slab table
+    size_t tier_host_max_bytes() const; // worst-case host KV bytes at max_pages
+    const void* tier_host_id() const;   // fixed pointer identity of the host slab table (for graph keys)
+    const std::shared_ptr<KvSlabTable>& tier_host_table() const;
+    kernels::KvHostSlabs tier_host_slabs(int attn_layer) const;
+    std::byte* tier_host_page_ptr(int page) const;
     const int32_t* tier_block_to_slot(int attn_layer) const;
     void* tier_k_vram(int attn_layer) const;
     void* tier_v_vram(int attn_layer) const;

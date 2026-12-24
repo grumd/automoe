@@ -192,7 +192,7 @@ void MtpDraft::sync_graph_key(std::span<const ModelRuntime> rts) {
     key.n_ranks = ranks_.size();
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const KvPool& kv = rts[r].kv[0];
-        key.k_base[r] = kv.k_base(0);
+        key.k_base[r] = kv.is_tiered() ? kv.tier_host_id() : kv.k_base(0);
         key.tier_k_base[r] = kv.is_tiered() ? kv.tier_k_vram(0) : nullptr;
         key.side_raw_base[r] = kv.side_raw_base(0);
         key.moe[r] = rts[r].moe;

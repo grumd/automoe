@@ -14,6 +14,7 @@
 
 #include "gguf/quant.h"
 #include "kernels/kernels.h"
+#include "kernels/kv_tier.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +38,8 @@ void dsa_append_kv(const float* k, const float* v, const float* idx_k, const flo
                    void* v_cache, int64_t v_page_stride_bytes, uint16_t* idx_raw_cache, int64_t idx_raw_page_stride,
                    int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim, int64_t idx_dim,
                    cudaStream_t stream, const int32_t* tier_block_to_slot = nullptr, void* tier_k_vram = nullptr,
-                   void* tier_v_vram = nullptr, int64_t block_tokens = 0, KvType kv_type = KvType::F16);
+                   void* tier_v_vram = nullptr, int64_t block_tokens = 0, KvType kv_type = KvType::F16,
+                   KvHostSlabs host_kv = {});
 
 // Computes indexer scores [n_tokens, max_cells] fp32 for visible cells b < min(cells[t]+1, max_cells):
 //   scores[t,b] = (sum_h weights[t,h] * relu(dot(idx_q[t,h], idx_raw[b]))) / sqrt(idx_dim * n_heads).

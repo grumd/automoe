@@ -32,8 +32,9 @@ automoe_module(kernels_arch
   DEPS base gguf gpu kernels CUDA)
 target_compile_options(automoe_kernels_arch PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/host_tier.cpp
-    runtime/kv_pool.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp runtime/moe_planner.cpp runtime/moe_stream.cpp
-    runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp runtime/tuner.cpp
+    runtime/kv_pool.cpp runtime/kv_slab_table.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp
+    runtime/moe_planner.cpp runtime/moe_stream.cpp runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp
+    runtime/tuner.cpp
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/activation_dump.cpp model/dense_arena.cpp model/vision_image.cpp
     model/weight_binder.cpp DEPS base gguf gpu kernels runtime)

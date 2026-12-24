@@ -1,5 +1,6 @@
 #include "runtime/host_tier.h"
 
+#include "base/host_memory.h"
 #include "base/log.h"
 #include "gpu/device.h"
 #include "gpu/memory.h"
@@ -110,16 +111,19 @@ using runtime_detail::push_free;
 struct HostTier::Impl {
     uint64_t budget = 0;
     size_t block = 0;
+    uint64_t keep_free_ram = 0;
     std::vector<gpu::PinnedBuffer> blocks;
     std::vector<uint8_t> in_use;
     int n_used = 0;
 };
 
-HostTier::HostTier(uint64_t budget_bytes, size_t block_bytes) : impl_(std::make_unique<Impl>()) {
+HostTier::HostTier(uint64_t budget_bytes, size_t block_bytes, uint64_t keep_free_ram_bytes)
+    : impl_(std::make_unique<Impl>()) {
     if (block_bytes == 0)
         fatal("HostTier: zero block size");
     impl_->budget = budget_bytes;
     impl_->block = block_bytes;
+    impl_->keep_free_ram = keep_free_ram_bytes;
 }
 HostTier::HostTier(HostTier&&) noexcept = default;
 HostTier& HostTier::operator=(HostTier&&) noexcept = default;
@@ -150,6 +154,11 @@ int HostTier::acquire() {
     if (id < 0) {
         if (pinned_bytes() + m.block > m.budget)
             return -1;
+        if (m.keep_free_ram > 0) {
+            const Result<uint64_t> avail = available_ram_bytes();
+            if (!avail || avail.value() < m.keep_free_ram || m.block > avail.value() - m.keep_free_ram)
+                return -1;
+        }
         Result<gpu::PinnedBuffer> b = gpu::PinnedBuffer::create(m.block);
         if (!b) {
             log_warn("RAM tier: pinning a {} MiB block failed: {}", m.block >> 20, b.error().message);

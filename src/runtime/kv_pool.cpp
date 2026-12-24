@@ -249,8 +249,12 @@ struct KvPool::Impl {
     std::vector<int> free_list;
     std::vector<uint8_t> in_use;
     HostUnits host;
+    HostUnits host_kv;              // optional separate HostTier units for replicated host KV (writer rank only)
+    std::vector<int32_t> host_kv_id; // maps side host_page id -> host_kv unit id
+    bool host_split_kv = false;     // true when `host` holds VRAM side rows only (replicated tiered pool)
     // Tiered KV RAM mode.
-    std::optional<gpu::PinnedBuffer> kv_host;
+    std::shared_ptr<KvSlabTable> kv_host;
+    bool is_host_writer = true;
     std::optional<gpu::DeviceBuffer> tier_vram;
     TierCacheLayout tier_layout{};
     int tier_cache_blocks = 0;
@@ -280,14 +284,13 @@ struct KvPool::Impl {
                int64_t(layer - g.first_layer) * g.layer_stride_bytes;
     }
 
-    std::byte* host_kv_layer_ptr(int layer) const {
+    int64_t host_kv_layer_off(int layer) const {
         const KvGroupOffsets& g = off.group_of(layer);
-        return static_cast<std::byte*>(kv_host->device_ptr()) + g.kv_base_bytes +
-               int64_t(layer - g.first_layer) * g.kv_layer_stride_bytes;
+        return g.kv_base_bytes + int64_t(layer - g.first_layer) * g.kv_layer_stride_bytes;
     }
 
-    // K/V slab start of `layer` (VRAM, or pinned host when tiered).
-    std::byte* kv_layer_ptr(int layer) const { return off.tiered ? host_kv_layer_ptr(layer) : layer_ptr(layer); }
+    // K/V slab start of `layer` (VRAM only; tiered pools use slab-addressed tier_host_slabs()).
+    std::byte* kv_layer_ptr(int layer) const { return off.tiered ? nullptr : layer_ptr(layer); }
 
     uint16_t* side_ptr(int layer, bool pooled) const {
         const KvGroupOffsets& g = off.group_of(layer);
@@ -333,16 +336,29 @@ Result<KvPool> KvPool::create(gpu::ChunkPool& pool, const KvGeometry& geometry, 
 }
 
 Result<KvPool> KvPool::create_tiered(gpu::ChunkPool& pool, const KvGeometry& geometry, int max_pages, int initial_pages,
-                                     int cache_blocks_per_layer) {
+                                     int cache_blocks_per_layer, std::shared_ptr<KvSlabTable> shared_host,
+                                     bool is_writer, uint64_t keep_free_ram_bytes, size_t target_slab_bytes) {
     if (initial_pages < 0 || initial_pages > max_pages)
         return make_error("KvPool: initial_pages ({}) out of range [0, {}]", initial_pages, max_pages);
     if (cache_blocks_per_layer < 1)
         return make_error("KvPool: cache_blocks_per_layer ({}) must be positive", cache_blocks_per_layer);
     AM_TRY(const KvOffsets off, compute_kv_offsets(geometry, max_pages, /*tiered=*/true));
+
+    std::shared_ptr<KvSlabTable> kv_host = std::move(shared_host);
+    if (kv_host) {
+        if (kv_host->page_stride_bytes() != off.kv_page_stride_bytes || kv_host->max_pages() < max_pages)
+            return make_error("KvPool: shared KvSlabTable mismatch (stride {} vs {}, max_pages {} vs {})",
+                              kv_host->page_stride_bytes(), off.kv_page_stride_bytes, kv_host->max_pages(), max_pages);
+        if (initial_pages > 0)
+            AM_CHECK(kv_host->ensure_pages(initial_pages));
+    } else {
+        AM_TRY(kv_host, KvSlabTable::create(off.kv_page_stride_bytes, max_pages, initial_pages, keep_free_ram_bytes,
+                                            target_slab_bytes));
+    }
+
     AM_TRY(auto buf, gpu::VirtualBuffer::reserve(pool, off.max_bytes, {pool.device()}));
     if (initial_pages > 0)
         AM_CHECK(buf.resize(size_t(initial_pages) * off.page_stride_bytes));
-    AM_TRY(gpu::PinnedBuffer kv_host, gpu::PinnedBuffer::create(off.kv_max_bytes));
     const TierCacheLayout tl = compute_tier_layout(geometry, max_pages, cache_blocks_per_layer);
     AM_TRY(gpu::DeviceBuffer tier_vram, gpu::DeviceBuffer::create(pool.device(), tl.total_bytes));
 
@@ -358,7 +374,8 @@ Result<KvPool> KvPool::create_tiered(gpu::ChunkPool& pool, const KvGeometry& geo
     init_stream.sync();
 
     auto impl = std::make_unique<Impl>(geometry, off, max_pages, initial_pages, std::nullopt, std::move(buf));
-    impl->kv_host.emplace(std::move(kv_host));
+    impl->kv_host = std::move(kv_host);
+    impl->is_host_writer = is_writer;
     impl->tier_vram.emplace(std::move(tier_vram));
     impl->tier_layout = tl;
     impl->tier_cache_blocks = cache_blocks_per_layer;
@@ -416,6 +433,14 @@ size_t KvPool::kv_page_stride_bytes(const KvGeometry& geometry) {
     return off ? off.value().kv_page_stride_bytes : 0;
 }
 
+size_t KvPool::tier_host_bytes_for(const KvGeometry& geometry, int pages, int tp_size) {
+    if (pages <= 0 || tp_size <= 0)
+        return 0;
+    const size_t per_page = kv_page_stride_bytes(geometry);
+    const size_t copies = geometry.sharing == KvSharing::Replicated ? 1 : size_t(tp_size);
+    return size_t(pages) * per_page * copies;
+}
+
 bool KvPool::tier_capable(const KvGeometry& geometry) {
     return compute_kv_offsets(geometry, 1, /*tiered=*/true).ok();
 }
@@ -440,6 +465,8 @@ Status KvPool::resize(int n_pages, cudaStream_t stream) {
     if (n_pages == impl_->n_pages)
         return {};
     if (n_pages > impl_->n_pages) {
+        if (impl_->off.tiered)
+            AM_CHECK(impl_->kv_host->ensure_pages(n_pages));
         AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
         for (int p = impl_->n_pages; p < n_pages; ++p)
             impl_->free_list.push_back(p);
@@ -458,6 +485,8 @@ Status KvPool::resize(int n_pages, cudaStream_t stream) {
         invalidate_pages(dropped, stream);
     }
     AM_CHECK(impl_->buf.resize(size_t(n_pages) * impl_->off.page_stride_bytes));
+    if (impl_->off.tiered && impl_->is_host_writer)
+        impl_->kv_host->shrink_to(n_pages, n_pages > 0 ? 1 : 0);
     std::erase_if(impl_->free_list, [n_pages](int p) { return p >= n_pages; });
     std::ranges::make_heap(impl_->free_list, std::greater<>());
     impl_->n_pages = n_pages;
@@ -475,6 +504,8 @@ int64_t KvPool::k_page_stride_bytes() const {
 
 void* KvPool::v_base(int attn_layer) const {
     impl_->check_layer(attn_layer, "v_base");
+    if (impl_->off.tiered)
+        return nullptr;
     return impl_->kv_layer_ptr(attn_layer) + impl_->off.group_of(attn_layer).v_off_bytes;
 }
 
@@ -518,17 +549,46 @@ void KvPool::release(int page) {
     push_free(impl_->free_list, page);
 }
 
-void KvPool::attach_host(HostTier& tier) {
+void KvPool::attach_host(HostTier& tier, HostTier* shared_kv_tier) {
+    if (impl_->off.tiered && impl_->geometry.sharing == KvSharing::Replicated &&
+        (shared_kv_tier != nullptr || !impl_->is_host_writer)) {
+        // Replicated tiered KV: VRAM side rows live in each rank's lockstep HostTier; the single copy of host K/V
+        // lives in `shared_kv_tier` on the writer rank only (no 2x duplication).
+        impl_->host_split_kv = true;
+        impl_->host.attach(tier, impl_->off.page_stride_bytes, "KvPool");
+        if (impl_->is_host_writer && shared_kv_tier != nullptr)
+            impl_->host_kv.attach(*shared_kv_tier, impl_->off.kv_page_stride_bytes, "KvPool::kv");
+        return;
+    }
     const size_t unit =
         impl_->off.tiered ? (impl_->off.page_stride_bytes + impl_->off.kv_page_stride_bytes) : impl_->off.page_stride_bytes;
     impl_->host.attach(tier, unit, "KvPool");
 }
 
 int KvPool::allocate_host() {
-    return impl_->host.allocate("KvPool");
+    const int id = impl_->host.allocate("KvPool");
+    if (id < 0)
+        return -1;
+    if (impl_->host_split_kv && impl_->host_kv.tier != nullptr) {
+        const int kv_id = impl_->host_kv.allocate("KvPool::kv");
+        if (kv_id < 0) {
+            impl_->host.release(id, "KvPool");
+            return -1;
+        }
+        if (size_t(id) >= impl_->host_kv_id.size())
+            impl_->host_kv_id.resize(size_t(id) + 1, -1);
+        impl_->host_kv_id[size_t(id)] = kv_id;
+    }
+    return id;
 }
 
 void KvPool::release_host(int host_page) {
+    if (impl_->host_split_kv && impl_->host_kv.tier != nullptr) {
+        if (host_page < 0 || size_t(host_page) >= impl_->host_kv_id.size() || impl_->host_kv_id[size_t(host_page)] < 0)
+            fatal("KvPool::release_host: {} has no shared KV host slot", host_page);
+        impl_->host_kv.release(impl_->host_kv_id[size_t(host_page)], "KvPool::kv");
+        impl_->host_kv_id[size_t(host_page)] = -1;
+    }
     impl_->host.release(host_page, "KvPool");
 }
 
@@ -548,11 +608,16 @@ void KvPool::copy_to_host(std::span<const int32_t> pages, std::span<const int32_
     const size_t side_b = impl_->off.page_stride_bytes;
     const size_t kv_b = impl_->off.kv_page_stride_bytes;
     auto* vram_side = static_cast<char*>(impl_->buf.data());
-    auto* pinned_kv = static_cast<char*>(impl_->kv_host->host());
     for (size_t i = 0; i < pages.size(); ++i) {
         char* h = impl_->host.ptr(host_pages[i], "KvPool::copy_to_host");
         gpu::copy_async(h, vram_side + size_t(pages[i]) * side_b, side_b, stream);
-        gpu::copy_async(h + side_b, pinned_kv + size_t(pages[i]) * kv_b, kv_b, stream);
+        if (!impl_->is_host_writer)
+            continue;
+        std::byte* kv_src = impl_->kv_host->page_host_ptr(pages[i]);
+        char* kv_dst = impl_->host_split_kv
+                           ? impl_->host_kv.ptr(impl_->host_kv_id[size_t(host_pages[i])], "KvPool::copy_to_host")
+                           : (h + side_b);
+        gpu::copy_async(kv_dst, kv_src, kv_b, stream);
     }
 }
 
@@ -568,11 +633,17 @@ void KvPool::copy_to_vram(std::span<const int32_t> host_pages, std::span<const i
     const size_t side_b = impl_->off.page_stride_bytes;
     const size_t kv_b = impl_->off.kv_page_stride_bytes;
     auto* vram_side = static_cast<char*>(impl_->buf.data());
-    auto* pinned_kv = static_cast<char*>(impl_->kv_host->host());
     for (size_t i = 0; i < pages.size(); ++i) {
         const char* h = impl_->host.ptr(host_pages[i], "KvPool::copy_to_vram");
         gpu::copy_async(vram_side + size_t(pages[i]) * side_b, h, side_b, stream);
-        gpu::copy_async(pinned_kv + size_t(pages[i]) * kv_b, h + side_b, kv_b, stream);
+        if (impl_->is_host_writer) {
+            std::byte* kv_dst = impl_->kv_host->page_host_ptr(pages[i]);
+            const char* kv_src =
+                impl_->host_split_kv
+                    ? impl_->host_kv.ptr(impl_->host_kv_id[size_t(host_pages[i])], "KvPool::copy_to_vram")
+                    : (h + side_b);
+            gpu::copy_async(kv_dst, kv_src, kv_b, stream);
+        }
     }
     // Drop the restored pages' block cache entries so they are fetched fresh from host K/V.
     invalidate_pages(pages, stream.get());
@@ -595,6 +666,14 @@ void KvPool::invalidate_pages(std::span<const int32_t> pages, cudaStream_t strea
 
 bool KvPool::is_tiered() const {
     return impl_->off.tiered;
+}
+
+bool KvPool::is_replicated() const {
+    return impl_->geometry.sharing == KvSharing::Replicated;
+}
+
+bool KvPool::is_host_writer() const {
+    return impl_->is_host_writer;
 }
 
 int KvPool::tier_cache_blocks() const {
@@ -621,7 +700,34 @@ size_t KvPool::tier_vram_bytes() const {
 }
 
 size_t KvPool::tier_host_bytes() const {
-    return impl_->kv_host ? impl_->kv_host->bytes() : 0;
+    return impl_->kv_host ? impl_->kv_host->pinned_bytes() : 0;
+}
+
+size_t KvPool::tier_host_max_bytes() const {
+    return impl_->kv_host ? impl_->kv_host->max_bytes() : 0;
+}
+
+const void* KvPool::tier_host_id() const {
+    return impl_->kv_host ? static_cast<const void*>(impl_->kv_host->slab_ptrs()) : nullptr;
+}
+
+const std::shared_ptr<KvSlabTable>& KvPool::tier_host_table() const {
+    return impl_->kv_host;
+}
+
+kernels::KvHostSlabs KvPool::tier_host_slabs(int attn_layer) const {
+    impl_->check_layer(attn_layer, "tier_host_slabs");
+    if (!impl_->off.tiered || !impl_->kv_host)
+        return {};
+    const int64_t k_off = impl_->host_kv_layer_off(attn_layer);
+    const int64_t v_off = k_off + impl_->off.group_of(attn_layer).v_off_bytes;
+    return impl_->kv_host->view(k_off, v_off);
+}
+
+std::byte* KvPool::tier_host_page_ptr(int page) const {
+    if (!impl_->off.tiered || !impl_->kv_host)
+        fatal("KvPool::tier_host_page_ptr: not a tiered pool");
+    return impl_->kv_host->page_host_ptr(page);
 }
 
 const int32_t* KvPool::tier_block_to_slot(int attn_layer) const {
@@ -665,14 +771,13 @@ void KvPool::tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t*
     const TierCacheLayout& tl = impl_->tier_layout;
     const KvGeometry& g = impl_->geometry;
     kernels::kv_tier_resolve(
-        k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer), v_page_stride_bytes(), sel_pos, seq_ids,
-        page_table, page_table_stride, reinterpret_cast<int32_t*>(mb + tl.b2s_off),
-        reinterpret_cast<int32_t*>(mb + tl.slot_block_off), reinterpret_cast<int32_t*>(mb + tl.slot_stamp_off),
-        reinterpret_cast<int32_t*>(mb + tl.slot_ref_off), reinterpret_cast<int32_t*>(mb + tl.ctl_off),
-        reinterpret_cast<int32_t*>(mb + tl.miss_block_off), reinterpret_cast<int32_t*>(mb + tl.miss_slot_off), kb,
-        kb + tl.v_vram_off, sel_pos_cache, n_tokens, n_sel_max, g.page_tokens, g.block_tokens,
-        impl_->tier_cache_blocks, g.groups[0].n_kv_heads, int64_t(kv_row_bytes(g.kv_type, g.groups[0].head_dim)),
-        stream);
+        tier_host_slabs(attn_layer), sel_pos, seq_ids, page_table, page_table_stride,
+        reinterpret_cast<int32_t*>(mb + tl.b2s_off), reinterpret_cast<int32_t*>(mb + tl.slot_block_off),
+        reinterpret_cast<int32_t*>(mb + tl.slot_stamp_off), reinterpret_cast<int32_t*>(mb + tl.slot_ref_off),
+        reinterpret_cast<int32_t*>(mb + tl.ctl_off), reinterpret_cast<int32_t*>(mb + tl.miss_block_off),
+        reinterpret_cast<int32_t*>(mb + tl.miss_slot_off), kb, kb + tl.v_vram_off, sel_pos_cache, n_tokens, n_sel_max,
+        g.page_tokens, g.block_tokens, impl_->tier_cache_blocks, g.groups[0].n_kv_heads,
+        int64_t(kv_row_bytes(g.kv_type, g.groups[0].head_dim)), stream);
 }
 
 void KvPool::tier_reset_cache(cudaStream_t stream) const {
@@ -697,10 +802,9 @@ void KvPool::tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream, 
     const KvGroupOffsets& go = impl_->off.groups[0];
     std::byte* stage_v = stage_k + go.v_off_bytes;
     const KvGeometry& g = impl_->geometry;
-    kernels::kv_tier_stage_layer(k_base(attn_layer), k_page_stride_bytes(), v_base(attn_layer), v_page_stride_bytes(),
-                                 stage_k, stage_v, go.kv_layer_stride_bytes, n_pages, g.page_tokens,
-                                 g.groups[0].n_kv_heads, int64_t(kv_row_bytes(g.kv_type, g.groups[0].head_dim)),
-                                 stream);
+    kernels::kv_tier_stage_layer(tier_host_slabs(attn_layer), stage_k, stage_v, go.kv_layer_stride_bytes, n_pages,
+                                 g.page_tokens, g.groups[0].n_kv_heads,
+                                 int64_t(kv_row_bytes(g.kv_type, g.groups[0].head_dim)), stream);
 }
 
 } // namespace am

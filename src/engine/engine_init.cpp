@@ -267,7 +267,10 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         tier_capable ? KvPool::tier_vram_bytes_for(sp.kv[0], est_max_pages, tier_cache_blocks) : 0;
     const uint64_t tier_kv_vram_bytes = uint64_t(est_max_pages) * side_kv_page_bytes + tier_slab_est;
     const uint64_t fixed_vram_reserve = uint64_t(2) * state_bytes + (1024ull << 20);
-    const uint64_t min_tier_ram = uint64_t(est_max_pages) * host_kv_page_bytes * uint64_t(tp_size);
+    const uint64_t host_kv_copies =
+        (tier_capable && sp.kv[0].sharing == KvSharing::Replicated) ? 1 : uint64_t(tp_size);
+    const uint64_t min_tier_ram =
+        tier_capable ? uint64_t(KvPool::tier_host_bytes_for(sp.kv[0], est_max_pages, tp_size)) : 0;
     const uint64_t auto_ram_headroom = 4ull << 30;
     const int min_pf_tok = std::min({plan.max_chunk, est_max_context, 1024});
     const size_t min_pf_model_chunks =
@@ -293,7 +296,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             const uint64_t used_vram = fixed_vram_reserve + expert_floor_vram + min_prefill_vram;
             if (uint64_t(left_after_dense) > used_vram) {
                 const uint64_t vram_only_pages = (uint64_t(left_after_dense) - used_vram) / full_kv_page_bytes;
-                min_ram_to_beat_vram = vram_only_pages * host_kv_page_bytes * uint64_t(tp_size);
+                min_ram_to_beat_vram = vram_only_pages * host_kv_page_bytes * host_kv_copies;
             }
         }
         return KvTierDecisionInput{
@@ -766,7 +769,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                     ? (ram_for_kv_and_prefix - auto_ram_headroom)
                     : ram_for_kv_and_prefix;
             const int max_kv_pages_by_ram = int(std::min<uint64_t>(
-                kv_ram_cap / (uint64_t(host_kv_page_bytes) * uint64_t(tp_size)), uint64_t(model_max_pages)));
+                kv_ram_cap / (uint64_t(host_kv_page_bytes) * host_kv_copies), uint64_t(model_max_pages)));
             max_pages = std::min(max_pages, max_kv_pages_by_ram);
             if (max_pages < 1)
                 return make_error("too little RAM for --kv-ram-offload: available RAM after pinning experts ({:.2f} "
@@ -775,7 +778,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         }
     }
     if (use_kv_tier && o.max_context > 0) {
-        const uint64_t need_ram = uint64_t(max_pages) * uint64_t(host_kv_page_bytes) * uint64_t(tp_size);
+        const uint64_t need_ram = uint64_t(max_pages) * uint64_t(host_kv_page_bytes) * host_kv_copies;
         if (need_ram > ram_for_kv_and_prefix)
             return make_error("--max-context {} with --kv-ram-offload needs {:.2f} GiB of pinned RAM, but only {:.2f} "
                               "GiB is available after experts; lower --max-context or --keep-free-ram-mib",
@@ -794,14 +797,34 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             : (use_prefix_cache
                    ? std::max(cap * seq_slots, int(std::min<size_t>(pool_chunks * unit / state_bytes, 1 << 20)))
                    : cap);
-    for (Rank& rk : m.ranks) {
+    // Live MemAvailable floor for lazy host pinning (KvSlabTable / HostTier). Honors keep_free_ram_bytes directly
+    // unless a test set keep_free_ram_bytes near MemTotal (above current MemAvailable) just to cap ram_budget.
+    const uint64_t live_ram_floor = o.keep_free_ram_bytes <= avail_ram_now / 2 ? o.keep_free_ram_bytes : 0;
+    const bool replicated_kv_tier = use_kv_tier && sp.kv[0].sharing == KvSharing::Replicated && tp_size > 1;
+    std::shared_ptr<KvSlabTable> shared_kv_host;
+    if (replicated_kv_tier) {
+        AM_TRY(shared_kv_host,
+               KvSlabTable::create(host_kv_page_bytes, max_pages, m.initial_kv_pages, live_ram_floor));
+    }
+    std::vector<const KvSlabTable*> seen_tables;
+    uint64_t kv_host_pinned_now = 0;
+    uint64_t kv_host_max_reserve = 0;
+    for (size_t r = 0; r < m.ranks.size(); ++r) {
+        Rank& rk = m.ranks[r];
         AM_CHECK(rk.model->reserve_elastic(
             *rk.chunk_pool, m.decode_limits(cap, plan.max_context),
             m.prefill_limits(std::max(m.prefill_max_tokens, decode_max_tok), plan.max_context)));
         if (use_kv_tier) {
-            AM_TRY(KvPool kv, KvPool::create_tiered(*rk.chunk_pool, sp.kv[0], max_pages, m.initial_kv_pages,
-                                                    tier_cache_blocks));
-            plan.ram_pinned += kv.tier_host_bytes();
+            const bool is_writer = !replicated_kv_tier || r == 0;
+            AM_TRY(KvPool kv,
+                   KvPool::create_tiered(*rk.chunk_pool, sp.kv[0], max_pages, m.initial_kv_pages, tier_cache_blocks,
+                                         shared_kv_host, is_writer, live_ram_floor));
+            const KvSlabTable* tbl = kv.tier_host_table().get();
+            if (tbl != nullptr && std::ranges::find(seen_tables, tbl) == seen_tables.end()) {
+                seen_tables.push_back(tbl);
+                kv_host_pinned_now += tbl->pinned_bytes();
+                kv_host_max_reserve += tbl->max_bytes();
+            }
             rk.kv.push_back(std::move(kv));
         } else {
             for (const KvGeometry& g : sp.kv) {
@@ -814,14 +837,20 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             rk.states.emplace(std::move(states));
         }
     }
+    plan.ram_pinned += kv_host_pinned_now;
     if (m.tp)
         m.tp->set_rank0_logits(m.r0().model->logits_ptr());
     if (m.tp_b)
         m.tp_b->set_rank0_logits(m.r0().model->logits_ptr());
     if (use_prefix_cache) {
         AM_TRY(const uint64_t available, available_ram_bytes());
-        const uint64_t ram_left_for_tier =
-            std::min(plan.ram_budget > plan.ram_pinned ? plan.ram_budget - plan.ram_pinned : 0, available);
+        // Reserve worst-case lazy KvSlabTable growth ahead of the prefix cache so HostTier cannot starve active KV.
+        const uint64_t kv_future_growth =
+            kv_host_max_reserve > kv_host_pinned_now ? kv_host_max_reserve - kv_host_pinned_now : 0;
+        const uint64_t reserved_pinned = plan.ram_pinned + kv_future_growth;
+        const uint64_t budget_left = plan.ram_budget > reserved_pinned ? plan.ram_budget - reserved_pinned : 0;
+        const uint64_t avail_left = available > kv_future_growth ? available - kv_future_growth : 0;
+        const uint64_t ram_left_for_tier = std::min(budget_left, avail_left);
         plan.ram_tier =
             o.prefix_cache_ram_bytes ? std::min(ram_left_for_tier, *o.prefix_cache_ram_bytes) : ram_left_for_tier;
         // The cache's blocks must hold whole units of every table's pages and at least one state slot. Make the
@@ -829,7 +858,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         // is not a multiple of a smaller table's page wastes its tail in per-block allocation.
         size_t page_lcm = 1;
         for (size_t t = 0; t < n_kv_tables; ++t) {
-            const size_t bytes = use_kv_tier ? (side_kv_page_bytes + host_kv_page_bytes) : table_page_bytes[t];
+            const size_t bytes = use_kv_tier
+                                     ? (replicated_kv_tier ? side_kv_page_bytes : side_kv_page_bytes + host_kv_page_bytes)
+                                     : table_page_bytes[t];
             if (bytes == 0)
                 continue;
             const size_t g = std::gcd(page_lcm, bytes);
@@ -842,13 +873,30 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         if (slots_per_block > 0 && page_lcm > std::numeric_limits<size_t>::max() / slots_per_block)
             return make_error("Engine::create: RAM-tier block size overflows");
         const size_t block = std::max(page_lcm, slots_per_block * page_lcm);
-        const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
-        for (Rank& rk : m.ranks) {
-            rk.host_tier.emplace(per_rank_ram, block);
-            for (KvPool& kv : rk.kv)
-                kv.attach_host(*rk.host_tier);
-            if (rk.states)
-                rk.states->attach_host(*rk.host_tier);
+        if (replicated_kv_tier) {
+            const uint64_t page_total = uint64_t(tp_size) * side_kv_page_bytes + host_kv_page_bytes;
+            const uint64_t shared_kv_ram =
+                page_total > 0 ? uint64_t((__uint128_t(plan.ram_tier) * host_kv_page_bytes) / page_total) : 0;
+            const uint64_t per_rank_ram = (plan.ram_tier - shared_kv_ram) / uint64_t(tp_size);
+            const size_t kv_pages_per_blk = std::max<size_t>(1, (size_t(8) << 20) / host_kv_page_bytes);
+            const size_t shared_kv_block = kv_pages_per_blk * host_kv_page_bytes;
+            m.shared_kv_host_tier.emplace(shared_kv_ram, shared_kv_block, live_ram_floor);
+            for (size_t r = 0; r < m.ranks.size(); ++r) {
+                Rank& rk = m.ranks[r];
+                rk.host_tier.emplace(per_rank_ram, block, live_ram_floor);
+                rk.kv[0].attach_host(*rk.host_tier, r == 0 ? &*m.shared_kv_host_tier : nullptr);
+                if (rk.states)
+                    rk.states->attach_host(*rk.host_tier);
+            }
+        } else {
+            const uint64_t per_rank_ram = plan.ram_tier / uint64_t(tp_size);
+            for (Rank& rk : m.ranks) {
+                rk.host_tier.emplace(per_rank_ram, block, live_ram_floor);
+                for (KvPool& kv : rk.kv)
+                    kv.attach_host(*rk.host_tier);
+                if (rk.states)
+                    rk.states->attach_host(*rk.host_tier);
+            }
         }
         std::vector<int> windows;
         windows.reserve(n_kv_tables);
@@ -891,6 +939,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                 AM_CHECK(rk.moe->attach_cpu_pool(&*m.cpu_pools[r]));
         }
     }
+    // Every weight tensor has been read into VRAM or pinned RAM; drop any remaining OS page-cache tail.
+    model.drop_page_cache();
+    for (const DraftConfig& d : o.drafts)
+        if (d.model != nullptr)
+            d.model->drop_page_cache();
 
     // One line per rank: store, cache bound at the target context, residency, pool and why, cores.
     for (size_t r = 0; r < m.ranks.size() && has_moe; ++r) {
@@ -1092,11 +1145,12 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         log_info("speculative decoding: off (--spec not set)");
     }
     if (use_kv_tier) {
-        log_info(
-            "KV RAM tier: on ({}), {:.2f} GiB pinned host K/V/GPU, {:.0f} MiB VRAM cache ({} blocks x {} tok/layer)",
-            o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
-            gib(int64_t(m.r0().kv[0].tier_host_bytes())), mib(int64_t(m.r0().kv[0].tier_vram_bytes())),
-            tier_cache_blocks, sp.kv[0].block_tokens);
+        log_info("KV RAM tier: on ({}), {:.2f}/{:.2f} GiB pinned host K/V ({}), {:.0f} MiB VRAM cache ({} blocks x {} "
+                 "tok/layer)",
+                 o.kv_ram_offload == KvRamOffload::On ? "--kv-ram-offload on" : "auto",
+                 gib(int64_t(m.r0().kv[0].tier_host_bytes())), gib(int64_t(m.r0().kv[0].tier_host_max_bytes())),
+                 replicated_kv_tier ? std::format("shared across {} GPUs", tp_size) : std::string("per GPU"),
+                 mib(int64_t(m.r0().kv[0].tier_vram_bytes())), tier_cache_blocks, sp.kv[0].block_tokens);
     } else {
         log_info("KV RAM tier: off ({})", o.kv_ram_offload == KvRamOffload::Off ? "--kv-ram-offload off" : "auto");
     }

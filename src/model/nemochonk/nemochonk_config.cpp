@@ -96,7 +96,11 @@ KvGeometry NemochonkConfig::kv_geometry(int page_tokens, bool include_mtp, KvTyp
         grp.n_layers += l.mixer == NemochonkMixerKind::SparseMqa ? 1 : 0;
     if (include_mtp && has_mtp)
         grp.n_layers += 1;
-    return KvGeometry{.groups = {grp}, .page_tokens = page_tokens, .kv_type = kv_type, .block_tokens = 1};
+    return KvGeometry{.groups = {grp},
+                      .page_tokens = page_tokens,
+                      .kv_type = kv_type,
+                      .block_tokens = 1,
+                      .sharing = KvSharing::Replicated};
 }
 
 StateLayout NemochonkConfig::state_layout() const {

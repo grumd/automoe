@@ -1603,7 +1603,7 @@ void dsa_append_kv(const float* k, const float* v, const float* idx_k, const flo
                    void* v_cache, int64_t v_page_stride_bytes, uint16_t* idx_raw_cache, int64_t idx_raw_page_stride,
                    int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim, int64_t idx_dim,
                    cudaStream_t stream, const int32_t* tier_block_to_slot, void* tier_k_vram, void* tier_v_vram,
-                   int64_t block_tokens, KvType kv_type) {
+                   int64_t block_tokens, KvType kv_type, KvHostSlabs host_kv) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || n_kv_heads <= 0 || head_dim <= 0)
@@ -1611,7 +1611,7 @@ void dsa_append_kv(const float* k, const float* v, const float* idx_k, const flo
               n_kv_heads, head_dim);
     qsa_append_kv(k, v, nullptr, cells, seq_ids, page_table, page_table_stride, k_cache, k_page_stride_bytes, v_cache,
                   v_page_stride_bytes, nullptr, 0, n_tokens, page_tokens, n_kv_heads, head_dim, 0, stream,
-                  tier_block_to_slot, tier_k_vram, tier_v_vram, block_tokens, kv_type);
+                  tier_block_to_slot, tier_k_vram, tier_v_vram, block_tokens, kv_type, host_kv);
     if (idx_k == nullptr || idx_raw_cache == nullptr)
         return;
     if (idx_dim <= 0)

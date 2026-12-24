@@ -30,8 +30,10 @@ __device__ __forceinline__ void token_f16(const float* __restrict__ k_src, const
     for (int64_t i = int64_t(threadIdx.x); i < kv_elems; i += int64_t(blockDim.x)) {
         const __half kh = __float2half(k_src[i]);
         const __half vh = __float2half(v_src[i]);
-        k_dst[i] = kh;
-        v_dst[i] = vh;
+        if (k_dst != nullptr) {
+            k_dst[i] = kh;
+            v_dst[i] = vh;
+        }
         if (k_mirror != nullptr) {
             k_mirror[i] = kh;
             v_mirror[i] = vh;
@@ -77,12 +79,14 @@ __device__ __forceinline__ void token_q8_0(const float* __restrict__ k_src, cons
         const int64_t gh = g % groups_per_head;
 
         const Q8Group kq = q8_0_group(k_src[g * kKvQ8GroupSize + lane]);
-        store_q8_0(k_tok_dst + h * row_bytes, head_dim, gh, lane, kq);
+        if (k_tok_dst != nullptr)
+            store_q8_0(k_tok_dst + h * row_bytes, head_dim, gh, lane, kq);
         if (k_tok_mirror != nullptr)
             store_q8_0(k_tok_mirror + h * row_bytes, head_dim, gh, lane, kq);
 
         const Q8Group vq = q8_0_group(v_src[g * kKvQ8GroupSize + lane]);
-        store_q8_0(v_tok_dst + h * row_bytes, head_dim, gh, lane, vq);
+        if (v_tok_dst != nullptr)
+            store_q8_0(v_tok_dst + h * row_bytes, head_dim, gh, lane, vq);
         if (v_tok_mirror != nullptr)
             store_q8_0(v_tok_mirror + h * row_bytes, head_dim, gh, lane, vq);
     }

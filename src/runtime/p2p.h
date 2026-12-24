@@ -72,6 +72,10 @@ public:
     void gather_logits_f32(int rank, const float* local_logits, int64_t n_rows, int64_t local_vocab,
                            int64_t vocab_offset, int64_t full_vocab, cudaStream_t stream) const;
 
+    // Graph-capturable two-rank barrier with system-scope memory fences on entry and exit (orders mapped-pinned host
+    // writes on one rank before reads on the peer).
+    void barrier(int rank, cudaStream_t stream) const;
+
     // Rank 0 peer-copies `bytes` of `src` into rank 1's fixed slot and records an event; rank 1 waits and reads its
     // slot (its `src` is ignored). Returns rank 0's `src`, or rank 1's slot. Rank 0's call must be enqueued first, and
     // successive broadcasts must be ordered after rank 1's consumer (e.g. by the gather_logits signal). Uses a

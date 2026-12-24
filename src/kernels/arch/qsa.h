@@ -14,6 +14,7 @@
 
 #include "gguf/quant.h"
 #include "kernels/kernels.h"
+#include "kernels/kv_tier.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +38,8 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
                    int64_t head_dim, int64_t idx_dim, cudaStream_t stream,
                    const int32_t* tier_block_to_slot = nullptr, void* tier_k_vram = nullptr,
-                   void* tier_v_vram = nullptr, int64_t compress_ratio = 0, KvType kv_type = KvType::F16);
+                   void* tier_v_vram = nullptr, int64_t compress_ratio = 0, KvType kv_type = KvType::F16,
+                   KvHostSlabs host_kv = {});
 
 // For every token t with (cells[t] + 1) % compress_ratio == 0, averages the `compress_ratio` raw F16 keys of
 // logical block b = cells[t] / compress_ratio in fp32, applies RMS norm (k_norm_gamma, eps), applies partial IMROPE

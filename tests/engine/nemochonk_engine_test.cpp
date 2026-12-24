@@ -239,3 +239,47 @@ TEST_CASE("NemoChonk engine: TP=2 greedy output and prefix cache match 1-GPU") {
     CHECK(b2.finish.cached_tokens == a2.finish.cached_tokens);
     CHECK(b2.finish.cached_tokens > 0);
 }
+
+TEST_CASE("NemoChonk engine: TP=2 replicated tiered KV matches VRAM baseline with graphs and prefix cache") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    // Exercise both max_context > top_k (indexer all-reduce path) and max_context <= top_k (no indexer all-reduce,
+    // relying on TpComm::barrier for rank 0 -> rank 1 host-KV visibility).
+    for (int top_k : {4, 256}) {
+        CAPTURE(top_k);
+        am::test::TempDir dir;
+        const std::string path =
+            am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
+                                                   /*index_top_k=*/top_k);
+        const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
+        const std::vector<int32_t> prompt = prompt_of(100, 11 + top_k);
+
+        for (am::KvType kv_type : {am::KvType::F16, am::KvType::Q8_0}) {
+            CAPTURE(int(kv_type));
+            am::EngineOptions vram_opts{.devices = {0, 1},
+                                        .max_seqs = 2,
+                                        .max_context = 256,
+                                        .kv_step_tokens = 64,
+                                        .max_chunk = 32,
+                                        .decode_graphs = true,
+                                        .autotune = false,
+                                        .probe_min_h2d_s = 0.0,
+                                        .probe_vram = false,
+                                        .prefix_cache = true,
+                                        .kv_ram_offload = am::KvRamOffload::Off,
+                                        .kv_type = kv_type};
+            am::EngineOptions tier_opts = vram_opts;
+            tier_opts.kv_ram_offload = am::KvRamOffload::On;
+
+            const std::vector<int32_t> ref = run_once(model, vram_opts, greedy(prompt, 6));
+            Running r(must(am::Engine::create(model, am::nemochonk_loader(), tier_opts)));
+            const Output first = collect(*r.submit(greedy(prompt, 6)));
+            const Output second = collect(*r.submit(greedy(prompt, 6)));
+            CHECK(first.finish.reason == am::FinishReason::Length);
+            CHECK(first.tokens == ref);
+            CHECK(second.tokens == ref);
+            CHECK(second.finish.cached_tokens == 64);
+        }
+    }
+}

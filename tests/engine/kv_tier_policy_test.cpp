@@ -195,6 +195,12 @@ TEST_CASE("should_enable_kv_tier: per-token raw-only sparse KV stays in VRAM in 
     auto tight_vram = in;
     tight_vram.expert_floor_bytes = uint64_t(8.5 * double(kGiB));
     CHECK(should_enable_kv_tier(tight_vram));
+
+    // Replicated KV (NemoChonk MQA) uses 1x host RAM across TP=2; Sharded KV (Qwen4 QSA) uses 2x.
+    auto rep_kvg = kvg;
+    rep_kvg.sharing = KvSharing::Replicated;
+    CHECK(KvPool::tier_host_bytes_for(rep_kvg, pages_1m, 2) == host_1m);
+    CHECK(KvPool::tier_host_bytes_for(kvg, pages_1m, 2) == 2 * host_1m);
 }
 
 TEST_CASE("should_use_vram_resident_experts: full-fit saves RAM, tight-RAM falls back instead of crashing") {

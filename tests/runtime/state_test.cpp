@@ -1251,8 +1251,7 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     CHECK(tiered.tier_stage_capacity_pages() >= 1);
     const int tp = tiered.allocate();
     REQUIRE(tp == 0);
-    gpu::copy_async(tiered.k_base(0), pat.data(), pat.size(), stream);
-    stream.sync();
+    std::memcpy(tiered.tier_host_page_ptr(tp), pat.data(), pat.size());
 
     const std::vector<int32_t> pt{0};
     const std::vector<int32_t> sel{0, 1, 2, 3};
@@ -1338,10 +1337,10 @@ TEST_CASE("KvPool raw-only F16 side rows omit the pooled slab and support tiered
     const int page = tiered.allocate();
     REQUIRE(page == 0);
     const int64_t kv_page_bytes = tiered.k_page_stride_bytes();
-    std::vector<uint8_t> host_data(size_t(2 * kv_page_bytes));
+    std::vector<uint8_t> host_data(static_cast<size_t>(kv_page_bytes));
     for (size_t i = 0; i < host_data.size(); ++i)
         host_data[i] = uint8_t((i * 37 + 11) & 0xFFu);
-    std::memcpy(tiered.k_base(0), host_data.data(), host_data.size());
+    std::memcpy(tiered.tier_host_page_ptr(page), host_data.data(), host_data.size());
     const std::vector<int32_t> pt{0};
     const std::vector<int32_t> sel{0, 3, 4, 63};
     auto d_pt = upload(pt, stream);
@@ -1383,7 +1382,7 @@ TEST_CASE("KvPool tier cache resolves concurrent top-2048 selections without dro
                           .block_tokens = 1};
     REQUIRE(KvPool::tier_capable(geom));
     gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
-    KvPool tiered = must(KvPool::create_tiered(chunks, geom, max_pages, /*initial_pages=*/1, cache_blocks));
+    KvPool tiered = must(KvPool::create_tiered(chunks, geom, max_pages, /*initial_pages=*/max_pages, cache_blocks));
     const int page = tiered.allocate();
     REQUIRE(page == 0);
 
@@ -1422,4 +1421,126 @@ TEST_CASE("KvPool tier cache resolves concurrent top-2048 selections without dro
     // All 16,384 uniquely selected cells occupy distinct cache slots (none dropped or aliased).
     CHECK(std::count(seen.begin(), seen.end(), uint8_t(1)) == cache_blocks);
     tiered.release(page);
+}
+
+TEST_CASE("KvSlabTable grows lazily across slabs, preserves fixed slab_ptrs VA, shrinks, and respects RAM guard") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    const KvGeometry geom{.groups = {{.n_layers = 2, .n_kv_heads = 1, .head_dim = 256, .side_dim = 128,
+                                      .side_pooled = false}},
+                          .page_tokens = 64,
+                          .block_tokens = 1,
+                          .sharing = KvSharing::Replicated};
+    const size_t kv_page = KvPool::kv_page_stride_bytes(geom);
+    REQUIRE(kv_page > 0);
+    CHECK(KvPool::tier_host_bytes_for(geom, 10, 2) == 10 * kv_page); // Replicated: 1x across TP=2
+    KvGeometry sharded = geom;
+    sharded.sharing = KvSharing::Sharded;
+    CHECK(KvPool::tier_host_bytes_for(sharded, 10, 2) == 20 * kv_page); // Sharded: 2x across TP=2
+
+    // Force 2 pages per slab so 8 max pages spans 4 distinct slabs.
+    auto shared = must(KvSlabTable::create(kv_page, /*max_pages=*/8, /*initial_pages=*/2,
+                                           /*keep_free_ram_bytes=*/0, /*target_slab_bytes=*/2 * kv_page));
+    CHECK(shared->pages_per_slab() == 2);
+    CHECK(shared->capacity_pages() == 2);
+    const size_t pinned_1 = shared->pinned_bytes();
+    CHECK(pinned_1 < shared->max_bytes());
+    void* const* ptrs_va = shared->slab_ptrs();
+
+    gpu::ChunkPool chunks = must(gpu::ChunkPool::create(0, size_t(32) << 20));
+    KvPool r0 = must(KvPool::create_tiered(chunks, geom, 8, 2, 16, shared, /*is_writer=*/true));
+    KvPool r1 = must(KvPool::create_tiered(chunks, geom, 8, 2, 16, shared, /*is_writer=*/false));
+    CHECK(r0.is_replicated());
+    CHECK(r0.is_host_writer());
+    CHECK(!r1.is_host_writer());
+    CHECK(r0.tier_host_id() == r1.tier_host_id());
+    CHECK(r0.k_base(0) == nullptr);
+
+    // Grow past slab 0 -> slab 2 (6 pages): VA of slab_ptrs stays fixed so captured graphs remain valid.
+    must(r0.resize(6));
+    must(r1.resize(6));
+    CHECK(shared->slab_ptrs() == ptrs_va);
+    CHECK(shared->capacity_pages() == 6);
+    CHECK(shared->pinned_bytes() > pinned_1);
+
+    // Write distinct patterns on page 5 (slab 2), resolve from rank 1, and verify rank 1 fetches rank 0's bytes.
+    std::vector<int> pages;
+    for (int i = 0; i < 6; ++i) {
+        pages.push_back(r0.allocate());
+        REQUIRE(r1.allocate() == pages.back());
+    }
+    const int p5 = pages[5];
+    REQUIRE(p5 == 5);
+    std::vector<uint8_t> pat(kv_page);
+    for (size_t i = 0; i < pat.size(); ++i)
+        pat[i] = uint8_t((i * 19 + 7) & 0xFFu);
+    std::memcpy(r0.tier_host_page_ptr(p5), pat.data(), pat.size());
+
+    const std::vector<int32_t> pt{0, 1, 2, 3, 4, 5};
+    const std::vector<int32_t> sel{5 * 64 + 3}; // page 5, token 3
+    auto d_pt = upload(pt, stream);
+    auto d_sel = upload(sel, stream);
+    auto d_out = must(gpu::DeviceBuffer::create(0, sizeof(int32_t)));
+    r1.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 6, as<int32_t>(d_out.data()), 1, 1,
+                    stream.get());
+    int32_t slot_pos = -1;
+    gpu::copy_async(&slot_pos, d_out.data(), sizeof(slot_pos), stream);
+    stream.sync();
+    REQUIRE(slot_pos >= 0);
+    const size_t tok_b = 256 * 2;
+    std::vector<uint8_t> got_k(tok_b);
+    gpu::copy_async(got_k.data(), static_cast<const std::byte*>(r1.tier_k_vram(0)) + size_t(slot_pos) * tok_b, tok_b,
+                    stream);
+    stream.sync();
+    CHECK(std::memcmp(got_k.data(), pat.data() + 3 * tok_b, tok_b) == 0);
+
+    // Replicated prefix-cache HostTier split: rank 0 saves side + shared KV; rank 1 saves side only (same host id).
+    const size_t side_b = KvPool::side_page_stride_bytes(geom);
+    HostTier ht0(size_t(8) << 20, side_b * 4);
+    HostTier ht1(size_t(8) << 20, side_b * 4);
+    HostTier shared_kv_ht(size_t(8) << 20, kv_page * 4);
+    r0.attach_host(ht0, &shared_kv_ht);
+    r1.attach_host(ht1, nullptr);
+    const int hp0 = r0.allocate_host();
+    const int hp1 = r1.allocate_host();
+    REQUIRE(hp0 >= 0);
+    CHECK(hp0 == hp1);
+    const int32_t vp[1] = {p5};
+    const int32_t hp[1] = {hp0};
+    r0.copy_to_host(vp, hp, stream);
+    r1.copy_to_host(vp, hp, stream);
+    stream.sync();
+    // Overwrite host page 5 with zeros, then restore via copy_to_vram and check bytes come back.
+    std::memset(r0.tier_host_page_ptr(p5), 0, kv_page);
+    r0.copy_to_vram(hp, vp, stream);
+    r1.copy_to_vram(hp, vp, stream);
+    stream.sync();
+    CHECK(std::memcmp(r0.tier_host_page_ptr(p5), pat.data(), kv_page) == 0);
+    CHECK(ht0.pinned_bytes() == side_b * 4);
+    CHECK(ht1.pinned_bytes() == side_b * 4);
+    CHECK(shared_kv_ht.pinned_bytes() == kv_page * 4);
+    r0.release_host(hp0);
+    r1.release_host(hp1);
+
+    // Shrink releases trailing slabs cleanly.
+    for (int p : pages) {
+        r0.release(p);
+        r1.release(p);
+    }
+    must(r0.resize(2, stream.get()));
+    must(r1.resize(2, stream.get()));
+    stream.sync();
+    CHECK(shared->capacity_pages() == 2);
+    CHECK(shared->pinned_bytes() == pinned_1);
+
+    // Live keep_free_ram_bytes guard rejects allocations that would breach the free-RAM reserve.
+    auto guarded = must(KvSlabTable::create(kv_page, 8, 0, /*keep_free_ram_bytes=*/uint64_t(1) << 60, 2 * kv_page));
+    CHECK(!guarded->ensure_pages(2).ok());
+    CHECK(guarded->capacity_pages() == 0);
+
+    HostTier guarded_ht(size_t(16) << 20, size_t(1) << 20, /*keep_free_ram_bytes=*/uint64_t(1) << 60);
+    CHECK(guarded_ht.acquire() == -1);
+    CHECK(guarded_ht.pinned_bytes() == 0);
 }

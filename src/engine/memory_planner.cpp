@@ -289,7 +289,7 @@ void Engine::Impl::return_prefill_workspace() {
 }
 
 void Engine::Impl::record_snapshot() {
-    uint64_t total_ram_pinned = 0;
+    uint64_t total_ram_pinned = shared_kv_host_tier ? shared_kv_host_tier->pinned_bytes() : 0;
     for (const Rank& rk : ranks)
         if (rk.host_tier)
             total_ram_pinned += rk.host_tier->pinned_bytes();
@@ -391,6 +391,21 @@ bool Engine::Impl::ensure_elastic_capacity(const TablePages& needed_pages, int n
 
     // Host-side fence before any VMM remap (ARCHITECTURE.md 4).
     sync_all_streams();
+    // Grow lazy tiered host KV slabs BEFORE mutating VRAM (expert cache / VirtualBuffer), so a host-RAM failure
+    // leaves VRAM untouched. Distinct shared tables are ensured once.
+    for (size_t t = 0; t < n_tables; ++t) {
+        if (target[t] <= old_pages[t])
+            continue;
+        for (Rank& rk : ranks) {
+            if (!rk.kv[t].is_tiered() || !rk.kv[t].is_host_writer())
+                continue;
+            if (Status st = rk.kv[t].tier_host_table()->ensure_pages(target[t]); !st) {
+                log_error("elastic: KV table {} host slab grow to {} pages failed: {}", t, target[t],
+                          st.error().message);
+                return false;
+            }
+        }
+    }
     if (need_shrink) {
         for (Rank& rk : ranks) {
             gpu::set_device(rk.device);
@@ -717,6 +732,9 @@ void Engine::Impl::restore_cached_prefix(PrefixCache::Match& hit, int live_slot)
             gpu::set_device(rk.device);
             rk.kv[size_t(full)].copy_to_vram(hit.host_pages, pages, *rk.stream);
         }
+        // Replicated tiered KV: rank 0 restored host K/V on its stream; sync before rank 1's next step reads it.
+        if (ranks.size() > 1 && r0().kv[size_t(full)].is_tiered() && r0().kv[size_t(full)].is_replicated())
+            r0().stream->sync();
         give_back(cache->restored(hit.lock, pages)); // stream order fences the RAM pages' reuse
         hit.pages.insert(hit.pages.end(), pages.begin(), pages.end());
     }

@@ -242,12 +242,14 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
     const int32_t* tier_b2s = (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(sparse_idx) : nullptr;
     void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(sparse_idx) : nullptr;
     void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(sparse_idx) : nullptr;
+    const kernels::KvHostSlabs host_kv =
+        (kv.is_tiered() && kv.is_host_writer()) ? kv.tier_host_slabs(sparse_idx) : kernels::KvHostSlabs{};
     kernels::dsa_append_kv(b.mqa_k, b.mqa_v, b.idx_k_raw, qw.index_k_norm.f32(), qw.index_k_norm_bias.f32(),
                            c.index_norm_eps, meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                            kv.k_base(sparse_idx), kv.k_page_stride_bytes(), kv.v_base(sparse_idx),
                            kv.v_page_stride_bytes(), kv.side_raw_base(sparse_idx), kv.side_raw_page_stride(), T,
                            page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim, stream, tier_b2s, tier_k, tier_v,
-                           kv.geometry().block_tokens, kv_type);
+                           kv.geometry().block_tokens, kv_type, host_kv);
     const auto* raw_base = kv.side_raw_base(sparse_idx);
     const int64_t raw_stride = kv.side_raw_page_stride();
     const int64_t top_k = c.index_top_k;
@@ -303,6 +305,14 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
     }
 
     if (kv.is_tiered()) {
+        if (kv.is_replicated() && tp_size > 1) {
+            if (rt.tp == nullptr)
+                return make_error("Nemochonk::forward: replicated tiered KV with TP={} needs ModelRuntime::tp",
+                                  tp_size);
+            // System-fenced barrier: rank 0's host K/V writes from dsa_append_kv must be globally visible before
+            // rank 1 reads the current step's tokens via tier_stage_layer or tier_resolve.
+            rt.tp->barrier(tp_rank, stream);
+        }
         if (tier_stage_prefill) {
             if (reset_tier_cache)
                 kv.tier_reset_cache(stream);

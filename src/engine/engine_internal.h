@@ -398,6 +398,8 @@ struct Engine::Impl {
     std::vector<std::optional<CpuMoePool>> cpu_pools;
     std::optional<TpComm> tp;
     std::optional<TpComm> tp_b; // the second stream's communicator (two-chunk prefill)
+    // Shared prefix-cache HostTier for replicated tiered KV (rank 0 attaches to it; outlives ranks).
+    std::optional<HostTier> shared_kv_host_tier;
     std::vector<Rank> ranks;
     std::optional<PrefixCache> cache;              // nullopt with --debug prefix-cache=off
     std::optional<gpu::DeviceBuffer> sampler_dev;  // [max_seqs] params, then the sampler workspace (rank 0)

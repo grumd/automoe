@@ -773,16 +773,31 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
 
     const int64_t k_page_stride_bytes = k_page_stride * int64_t(sizeof(uint16_t));
     const int64_t row_bytes = int64_t(kv_row_bytes(KvType::F16, head_dim));
+    // Pack K and V page-major into one pinned slab to exercise KvHostSlabs addressing.
+    const int64_t slab_page_stride = 2 * k_page_stride_bytes;
+    auto h_slab = must(gpu::PinnedBuffer::create(size_t(n_pages * slab_page_stride)));
+    for (int64_t p = 0; p < n_pages; ++p) {
+        auto* page = static_cast<std::byte*>(h_slab.host()) + p * slab_page_stride;
+        std::memcpy(page, host_k.data() + p * k_page_stride, size_t(k_page_stride_bytes));
+        std::memcpy(page + k_page_stride_bytes, host_v.data() + p * k_page_stride, size_t(k_page_stride_bytes));
+    }
+    auto h_ptrs = must(gpu::PinnedBuffer::create(sizeof(void*)));
+    *static_cast<void**>(h_ptrs.host()) = h_slab.device_ptr();
+    const kernels::KvHostSlabs host_slabs{.slab_ptrs = static_cast<void* const*>(h_ptrs.device_ptr()),
+                                          .page_stride_bytes = slab_page_stride,
+                                          .k_off_bytes = 0,
+                                          .v_off_bytes = k_page_stride_bytes,
+                                          .slab_shift = 1,
+                                          .slab_mask = 1};
     const auto resolve = [&] {
         kernels::kv_tier_resolve(
-            d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
-            static_cast<const int32_t*>(d_sel_pos.data()), nullptr, static_cast<const int32_t*>(d_page_table.data()), 2,
-            static_cast<int32_t*>(d_b2s.data()), static_cast<int32_t*>(d_slot_block.data()),
-            static_cast<int32_t*>(d_slot_stamp.data()), static_cast<int32_t*>(d_slot_ref.data()),
-            static_cast<int32_t*>(d_ctl.data()), static_cast<int32_t*>(d_miss_block.data()),
-            static_cast<int32_t*>(d_miss_slot.data()), d_k_vram.data(), d_v_vram.data(),
-            static_cast<int32_t*>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots, n_kv_heads, row_bytes,
-            stream.get());
+            host_slabs, static_cast<const int32_t*>(d_sel_pos.data()), nullptr,
+            static_cast<const int32_t*>(d_page_table.data()), 2, static_cast<int32_t*>(d_b2s.data()),
+            static_cast<int32_t*>(d_slot_block.data()), static_cast<int32_t*>(d_slot_stamp.data()),
+            static_cast<int32_t*>(d_slot_ref.data()), static_cast<int32_t*>(d_ctl.data()),
+            static_cast<int32_t*>(d_miss_block.data()), static_cast<int32_t*>(d_miss_slot.data()), d_k_vram.data(),
+            d_v_vram.data(), static_cast<int32_t*>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots,
+            n_kv_heads, row_bytes, stream.get());
     };
 
     resolve(); // claims a slot, fetches block 0, rewrites the selection
@@ -807,10 +822,10 @@ TEST_CASE("KV RAM tier: mirror fills resident blocks, resolve fetches misses, in
     // Stage all pages into a contiguous staging buffer and verify exact copy.
     const int64_t stage_stride = 2 * k_page_stride;
     auto d_stage = must(gpu::DeviceBuffer::create(0, size_t(n_pages * stage_stride) * sizeof(uint16_t)));
-    kernels::kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
-                                     d_stage.data(), static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes,
-                                     stage_stride * int64_t(sizeof(uint16_t)), n_pages, page_tokens, n_kv_heads,
-                                     row_bytes, stream.get());
+    kernels::kv_tier_stage_layer(host_slabs, d_stage.data(),
+                                 static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes,
+                                 stage_stride * int64_t(sizeof(uint16_t)), n_pages, page_tokens, n_kv_heads, row_bytes,
+                                 stream.get());
     const auto staged = download<uint16_t>(d_stage, size_t(n_pages * stage_stride), stream);
     for (int64_t p = 0; p < n_pages; ++p)
         for (int64_t i = 0; i < k_page_stride; ++i) {
@@ -1155,8 +1170,16 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         const int64_t block_bytes = compress * tok_bytes;
         const int64_t k_page_stride_bytes = ((page_tokens * tok_bytes + 255) / 256) * 256;
 
-        auto d_k_host = must(gpu::DeviceBuffer::create(0, size_t(n_pages * k_page_stride_bytes)));
-        auto d_v_host = must(gpu::DeviceBuffer::create(0, size_t(n_pages * k_page_stride_bytes)));
+        const int64_t slab_page_stride = 2 * k_page_stride_bytes;
+        auto h_slab = must(gpu::PinnedBuffer::create(size_t(n_pages * slab_page_stride)));
+        auto h_ptrs = must(gpu::PinnedBuffer::create(sizeof(void*)));
+        *static_cast<void**>(h_ptrs.host()) = h_slab.device_ptr();
+        const kernels::KvHostSlabs host_slabs{.slab_ptrs = static_cast<void* const*>(h_ptrs.device_ptr()),
+                                              .page_stride_bytes = slab_page_stride,
+                                              .k_off_bytes = 0,
+                                              .v_off_bytes = k_page_stride_bytes,
+                                              .slab_shift = 1,
+                                              .slab_mask = 1};
         auto d_k_vram = must(gpu::DeviceBuffer::create(0, size_t(n_slots * block_bytes)));
         auto d_v_vram = must(gpu::DeviceBuffer::create(0, size_t(n_slots * block_bytes)));
 
@@ -1184,13 +1207,14 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         auto d_v = upload(random_floats(size_t(page_tokens * n_kv_heads * head_dim), 4002), stream);
 
         kernels::qsa_append_kv(as<float>(d_k.data()), as<float>(d_v.data()), nullptr, as<int32_t>(d_cells.data()),
-                               nullptr, as<int32_t>(d_pt.data()), n_pages, d_k_host.data(), k_page_stride_bytes,
-                               d_v_host.data(), k_page_stride_bytes, nullptr, 0, page_tokens, page_tokens, n_kv_heads,
-                               head_dim, 0, stream.get(), as<int32_t>(d_b2s.data()), d_k_vram.data(), d_v_vram.data(),
-                               compress, KvType::Q8_0);
+                               nullptr, as<int32_t>(d_pt.data()), n_pages, nullptr, 0, nullptr, 0, nullptr, 0,
+                               page_tokens, page_tokens, n_kv_heads, head_dim, 0, stream.get(),
+                               as<int32_t>(d_b2s.data()), d_k_vram.data(), d_v_vram.data(), compress, KvType::Q8_0,
+                               host_slabs);
+        stream.sync();
 
         // Mirrored block 0 in slot 2 must match host block 0 byte-for-byte.
-        const auto host_k_bytes = download<uint8_t>(d_k_host, size_t(n_pages * k_page_stride_bytes), stream);
+        const auto* host_k_bytes = static_cast<const uint8_t*>(h_slab.host());
         const auto vram_k_bytes = download<uint8_t>(d_k_vram, size_t(n_slots * block_bytes), stream);
         for (int64_t i = 0; i < block_bytes; ++i)
             CHECK(vram_k_bytes[size_t(2 * block_bytes + i)] == host_k_bytes[size_t(i)]);
@@ -1199,14 +1223,13 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         const std::vector<int32_t> sel_pos{4, 5, 6, 7};
         auto d_sel = upload(sel_pos, stream);
         auto d_sel_cache = upload(sel_pos, stream);
-        kernels::kv_tier_resolve(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
-                                     as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
-                                     as<int32_t>(d_b2s.data()), as<int32_t>(d_slot_block.data()),
-                                     as<int32_t>(d_slot_stamp.data()), as<int32_t>(d_slot_ref.data()),
-                                     as<int32_t>(d_ctl.data()), as<int32_t>(d_miss_block.data()),
-                                     as<int32_t>(d_miss_slot.data()), d_k_vram.data(), d_v_vram.data(),
-                                     as<int32_t>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots, n_kv_heads,
-                                     row_bytes, stream.get());
+        kernels::kv_tier_resolve(host_slabs, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                 as<int32_t>(d_b2s.data()), as<int32_t>(d_slot_block.data()),
+                                 as<int32_t>(d_slot_stamp.data()), as<int32_t>(d_slot_ref.data()),
+                                 as<int32_t>(d_ctl.data()), as<int32_t>(d_miss_block.data()),
+                                 as<int32_t>(d_miss_slot.data()), d_k_vram.data(), d_v_vram.data(),
+                                 as<int32_t>(d_sel_cache.data()), 1, 4, page_tokens, compress, n_slots, n_kv_heads,
+                                 row_bytes, stream.get());
         const auto b2s_after = download<int32_t>(d_b2s, b2s.size(), stream);
         REQUIRE(b2s_after[1] >= 0);
         const auto vram_k_after = download<uint8_t>(d_k_vram, size_t(n_slots * block_bytes), stream);
@@ -1216,10 +1239,9 @@ TEST_CASE("QSA Q8_0 KV cache: append, SIMT & TC attend (head_dim 64/128/256, spl
         // Stage layer with Q8_0 row_bytes and verify exact byte copy.
         const int64_t stage_stride_bytes = 2 * k_page_stride_bytes;
         auto d_stage = must(gpu::DeviceBuffer::create(0, size_t(n_pages * stage_stride_bytes)));
-        kernels::kv_tier_stage_layer(d_k_host.data(), k_page_stride_bytes, d_v_host.data(), k_page_stride_bytes,
-                                         d_stage.data(),
-                                         static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes,
-                                         stage_stride_bytes, n_pages, page_tokens, n_kv_heads, row_bytes, stream.get());
+        kernels::kv_tier_stage_layer(host_slabs, d_stage.data(),
+                                     static_cast<std::byte*>(d_stage.data()) + k_page_stride_bytes, stage_stride_bytes,
+                                     n_pages, page_tokens, n_kv_heads, row_bytes, stream.get());
         const auto staged = download<uint8_t>(d_stage, size_t(n_pages * stage_stride_bytes), stream);
         for (int64_t i = 0; i < page_tokens * tok_bytes; ++i)
             CHECK(staged[size_t(i)] == host_k_bytes[size_t(i)]);

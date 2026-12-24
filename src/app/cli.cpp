@@ -18,7 +18,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --port N                   port to listen on (default 8080)
   --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 512)
-  --keep-free-ram-mib N      RAM to leave free (default 2048)
+  --keep-free-ram-mib N      RAM to leave free (default 4096)
   --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-cache-type TYPE       KV cache storage type: f16 or q8_0 (default f16)

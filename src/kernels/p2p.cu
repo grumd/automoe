@@ -178,6 +178,21 @@ __global__ void k_p2p_wait(uint64_t* seq_dev, const uint2* my_flag) {
     *seq_dev = seq;
 }
 
+__global__ void k_p2p_barrier_dev(uint64_t* seq_dev, const uint2* my_flag, uint2* peer_flag) {
+    const uint64_t seq = *seq_dev + 1;
+    const uint32_t flag = seq_to_flag(seq);
+    const int64_t slot = static_cast<int64_t>(seq & 1u);
+    __threadfence_system();
+    const uint32_t zero = 0u;
+    asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" ::"l"(peer_flag + slot), "r"(zero), "r"(flag) : "memory");
+    uint32_t f;
+    do {
+        asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(f) : "l"(&(my_flag + slot)->y) : "memory");
+    } while (f != flag);
+    __threadfence_system();
+    *seq_dev = seq;
+}
+
 } // namespace
 
 void p2p_allreduce_f32_ll(float* x, int64_t n_elems, uint64_t* seq_dev, const uint2* my_lines, uint2* peer_lines,
@@ -255,6 +270,11 @@ void p2p_signal(uint64_t* seq_dev, uint2* peer_flag, cudaStream_t stream) {
 void p2p_wait(uint64_t* seq_dev, const uint2* my_flag, cudaStream_t stream) {
     k_p2p_wait<<<1, 1, 0, stream>>>(seq_dev, my_flag);
     gpu::check_last_error("p2p_wait");
+}
+
+void p2p_barrier_dev(uint64_t* seq_dev, const uint2* my_flag, uint2* peer_flag, cudaStream_t stream) {
+    k_p2p_barrier_dev<<<1, 1, 0, stream>>>(seq_dev, my_flag, peer_flag);
+    gpu::check_last_error("p2p_barrier_dev");
 }
 
 } // namespace am::kernels

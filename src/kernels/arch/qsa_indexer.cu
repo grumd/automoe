@@ -17,7 +17,7 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
                                 __half* k_cache, int64_t k_page_stride, __half* v_cache, int64_t v_page_stride,
                                 __half* idx_raw_cache, int64_t idx_raw_page_stride, int64_t page_tokens,
                                 int64_t kv_elems, int64_t idx_dim, const int32_t* tier_block_to_slot,
-                                __half* tier_k_vram, __half* tier_v_vram, int64_t compress_ratio) {
+                                __half* tier_k_vram, __half* tier_v_vram, int64_t compress_ratio, KvHostSlabs host_kv) {
     const int64_t tok = int64_t(blockIdx.x);
     const int32_t cell = cells[tok];
     if (cell < 0)
@@ -29,8 +29,17 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
 
     const float* k_src = k + tok * kv_elems;
     const float* v_src = v + tok * kv_elems;
-    __half* k_dst = k_cache + pp * k_page_stride + off * kv_elems;
-    __half* v_dst = v_cache + pp * v_page_stride + off * kv_elems;
+    __half* k_dst = nullptr;
+    __half* v_dst = nullptr;
+    if (host_kv.slab_ptrs != nullptr) {
+        auto* slab = static_cast<uint8_t*>(host_kv.slab_ptrs[pp >> host_kv.slab_shift]);
+        uint8_t* page_base = slab + (pp & host_kv.slab_mask) * host_kv.page_stride_bytes;
+        k_dst = reinterpret_cast<__half*>(page_base + host_kv.k_off_bytes) + off * kv_elems;
+        v_dst = reinterpret_cast<__half*>(page_base + host_kv.v_off_bytes) + off * kv_elems;
+    } else if (k_cache != nullptr) {
+        k_dst = k_cache + pp * k_page_stride + off * kv_elems;
+        v_dst = v_cache + pp * v_page_stride + off * kv_elems;
+    }
 
     __half* km_dst = nullptr;
     __half* vm_dst = nullptr;
@@ -44,7 +53,8 @@ __global__ void k_qsa_append_kv(const float* k, const float* v, const float* idx
         }
     }
 
-    kv_encode::token_f16(k_src, v_src, k_dst, v_dst, km_dst, vm_dst, kv_elems);
+    if (k_dst != nullptr || km_dst != nullptr)
+        kv_encode::token_f16(k_src, v_src, k_dst, v_dst, km_dst, vm_dst, kv_elems);
 
     if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
         const float* idx_src = idx_k_raw + tok * idx_dim;
@@ -60,7 +70,7 @@ __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float
                                      int64_t v_page_stride_bytes, __half* idx_raw_cache, int64_t idx_raw_page_stride,
                                      int64_t page_tokens, int64_t n_kv_heads, int64_t head_dim, int64_t row_bytes,
                                      int64_t idx_dim, const int32_t* tier_block_to_slot, uint8_t* tier_k_vram,
-                                     uint8_t* tier_v_vram, int64_t compress_ratio) {
+                                     uint8_t* tier_v_vram, int64_t compress_ratio, KvHostSlabs host_kv) {
     const int64_t tok = int64_t(blockIdx.x);
     const int32_t cell = cells[tok];
     if (cell < 0)
@@ -74,8 +84,17 @@ __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float
     const int64_t tok_bytes = n_kv_heads * row_bytes;
     const float* k_src = k + tok * kv_elems;
     const float* v_src = v + tok * kv_elems;
-    uint8_t* k_tok_dst = k_cache + pp * k_page_stride_bytes + off * tok_bytes;
-    uint8_t* v_tok_dst = v_cache + pp * v_page_stride_bytes + off * tok_bytes;
+    uint8_t* k_tok_dst = nullptr;
+    uint8_t* v_tok_dst = nullptr;
+    if (host_kv.slab_ptrs != nullptr) {
+        auto* slab = static_cast<uint8_t*>(host_kv.slab_ptrs[pp >> host_kv.slab_shift]);
+        uint8_t* page_base = slab + (pp & host_kv.slab_mask) * host_kv.page_stride_bytes;
+        k_tok_dst = page_base + host_kv.k_off_bytes + off * tok_bytes;
+        v_tok_dst = page_base + host_kv.v_off_bytes + off * tok_bytes;
+    } else if (k_cache != nullptr) {
+        k_tok_dst = k_cache + pp * k_page_stride_bytes + off * tok_bytes;
+        v_tok_dst = v_cache + pp * v_page_stride_bytes + off * tok_bytes;
+    }
 
     uint8_t* km_tok_dst = nullptr;
     uint8_t* vm_tok_dst = nullptr;
@@ -89,8 +108,10 @@ __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float
         }
     }
 
-    kv_encode::token_q8_0(k_src, v_src, k_tok_dst, v_tok_dst, km_tok_dst, vm_tok_dst, n_kv_heads, head_dim,
-                          row_bytes);
+    if (k_tok_dst != nullptr || km_tok_dst != nullptr) {
+        kv_encode::token_q8_0(k_src, v_src, k_tok_dst, v_tok_dst, km_tok_dst, vm_tok_dst, n_kv_heads, head_dim,
+                              row_bytes);
+    }
 
     if (idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0) {
         const float* idx_src = idx_k_raw + tok * idx_dim;
@@ -1380,15 +1401,19 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
                    int64_t k_page_stride_bytes, void* v_cache, int64_t v_page_stride_bytes, uint16_t* idx_raw_cache,
                    int64_t idx_raw_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t n_kv_heads,
                    int64_t head_dim, int64_t idx_dim, cudaStream_t stream, const int32_t* tier_block_to_slot,
-                   void* tier_k_vram, void* tier_v_vram, int64_t compress_ratio, KvType kv_type) {
+                   void* tier_k_vram, void* tier_v_vram, int64_t compress_ratio, KvType kv_type, KvHostSlabs host_kv) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || n_kv_heads <= 0 || head_dim <= 0)
         fatal("qsa_append_kv: invalid geometry (page_tokens={}, n_kv_heads={}, head_dim={})", page_tokens, n_kv_heads,
               head_dim);
+    const bool has_kv_dst = host_kv.slab_ptrs != nullptr || k_cache != nullptr || tier_block_to_slot != nullptr;
+    const bool has_idx_dst = idx_k_raw != nullptr && idx_raw_cache != nullptr && idx_dim > 0;
+    if (!has_kv_dst && !has_idx_dst)
+        return;
 
     if (kv_type == KvType::F16) {
-        if ((k_page_stride_bytes & 1) != 0 || (v_page_stride_bytes & 1) != 0)
+        if (host_kv.slab_ptrs == nullptr && ((k_page_stride_bytes & 1) != 0 || (v_page_stride_bytes & 1) != 0))
             fatal("qsa_append_kv: F16 page strides must be 2-byte aligned");
         const int64_t kv_elems = n_kv_heads * head_dim;
         k_qsa_append_kv<<<unsigned(n_tokens), kAppendBlockSize, 0, stream>>>(
@@ -1396,7 +1421,7 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
             k_page_stride_bytes / int64_t(sizeof(__half)), static_cast<__half*>(v_cache),
             v_page_stride_bytes / int64_t(sizeof(__half)), reinterpret_cast<__half*>(idx_raw_cache),
             idx_raw_page_stride, page_tokens, kv_elems, idx_dim, tier_block_to_slot, static_cast<__half*>(tier_k_vram),
-            static_cast<__half*>(tier_v_vram), compress_ratio);
+            static_cast<__half*>(tier_v_vram), compress_ratio, host_kv);
     } else if (kv_type == KvType::Q8_0) {
         if (head_dim % kKvQ8GroupSize != 0)
             fatal("qsa_append_kv: Q8_0 requires head_dim ({}) to be a multiple of {}", head_dim, kKvQ8GroupSize);
@@ -1406,7 +1431,7 @@ void qsa_append_kv(const float* k, const float* v, const float* idx_k_raw, const
             k_page_stride_bytes, static_cast<uint8_t*>(v_cache), v_page_stride_bytes,
             reinterpret_cast<__half*>(idx_raw_cache), idx_raw_page_stride, page_tokens, n_kv_heads, head_dim, row_bytes,
             idx_dim, tier_block_to_slot, static_cast<uint8_t*>(tier_k_vram), static_cast<uint8_t*>(tier_v_vram),
-            compress_ratio);
+            compress_ratio, host_kv);
     } else {
         fatal("qsa_append_kv: unsupported kv_type {}", int(kv_type));
     }

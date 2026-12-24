@@ -12,7 +12,7 @@ namespace am {
 // asynchronous on the stream. It must outlive the pools attached to it.
 class HostTier {
 public:
-    HostTier(uint64_t budget_bytes, size_t block_bytes);
+    HostTier(uint64_t budget_bytes, size_t block_bytes, uint64_t keep_free_ram_bytes = 0);
     HostTier(HostTier&&) noexcept;
     HostTier& operator=(HostTier&&) noexcept;
     ~HostTier();

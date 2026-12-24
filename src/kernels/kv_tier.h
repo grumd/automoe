@@ -10,22 +10,34 @@
 
 namespace am::kernels {
 
+// Slab-addressed mapped-pinned host K/V backing for the KV RAM tier.
+// Page `p` of a layer lives at:
+//   slab_ptrs[p >> slab_shift] + (p & slab_mask) * page_stride_bytes + k_off_bytes (or v_off_bytes).
+// `slab_ptrs` lives at a fixed mapped-pinned VA for the table's lifetime so captured CUDA graphs stay valid as slabs
+// are added lazily.
+struct KvHostSlabs {
+    void* const* slab_ptrs = nullptr;
+    int64_t page_stride_bytes = 0;
+    int64_t k_off_bytes = 0;
+    int64_t v_off_bytes = 0;
+    int slab_shift = 0;
+    int slab_mask = 0;
+};
+
 // Resolves selected KV cells into the per-layer VRAM block cache using a parallel CLOCK policy, fetches only
-// missed `block_tokens`-token blocks from mapped pinned host K/V across all SMs, and writes `sel_pos_cache` (flat
-// token indices into k_vram/v_vram). CUDA-graph capturable.
+// missed `block_tokens`-token blocks from mapped pinned host K/V slabs across all SMs, and writes `sel_pos_cache`
+// (flat token indices into k_vram/v_vram). CUDA-graph capturable.
 // `ctl` must hold at least 4 int32_t entries ([0]=epoch, [1]=hand, [2]=nmiss, [3]=reserved).
-void kv_tier_resolve(const void* k_host, int64_t k_page_stride_bytes, const void* v_host, int64_t v_page_stride_bytes,
-                     const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
+void kv_tier_resolve(KvHostSlabs host, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                      int64_t page_table_stride, int32_t* block_to_slot, int32_t* slot_block, int32_t* slot_stamp,
                      int32_t* slot_ref, int32_t* ctl, int32_t* miss_block, int32_t* miss_slot, void* k_vram,
                      void* v_vram, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max, int64_t page_tokens,
                      int64_t block_tokens, int64_t n_cache_slots, int64_t n_kv_heads, int64_t kv_row_bytes,
                      cudaStream_t stream);
 
-// Stages `n_pages` of one attention layer from pinned host K/V into a contiguous VRAM staging buffer
+// Stages `n_pages` of one attention layer from pinned host K/V slabs into a contiguous VRAM staging buffer
 // (`stage_page_stride_bytes` bytes between pages, K at offset 0 and V at `stage_v`) for fast prefill attention.
-void kv_tier_stage_layer(const void* k_host, int64_t k_page_stride_bytes, const void* v_host,
-                         int64_t v_page_stride_bytes, void* stage_k, void* stage_v, int64_t stage_page_stride_bytes,
+void kv_tier_stage_layer(KvHostSlabs host, void* stage_k, void* stage_v, int64_t stage_page_stride_bytes,
                          int64_t n_pages, int64_t page_tokens, int64_t n_kv_heads, int64_t kv_row_bytes,
                          cudaStream_t stream);
 

@@ -240,11 +240,13 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
             (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(qsa_idx) : nullptr;
         void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(qsa_idx) : nullptr;
         void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(qsa_idx) : nullptr;
+        const kernels::KvHostSlabs host_kv =
+            (kv.is_tiered() && kv.is_host_writer()) ? kv.tier_host_slabs(qsa_idx) : kernels::KvHostSlabs{};
         kernels::qsa_append_kv(b.qsa_k, b.qsa_v, b.qsa_idx_k_raw, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, kv.k_base(qsa_idx), kv.k_page_stride_bytes(),
                                kv.v_base(qsa_idx), kv.v_page_stride_bytes(), kv.side_raw_base(qsa_idx),
                                kv.side_raw_page_stride(), T, page_tokens, c.n_head_kv, c.head_dim, c.index_head_dim,
-                               stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio, kv_type);
+                               stream, tier_b2s, tier_k, tier_v, c.index_compress_ratio, kv_type, host_kv);
         kernels::qsa_pool_keys(kv.side_raw_base(qsa_idx), kv.side_raw_page_stride(), qw.index_k_norm.f32(),
                                c.rms_eps, c.rope_dims, c.rope_base, meta.d_cells, seq_ids_arg, meta.d_page_table,
                                meta.page_table_stride, kv.side_pool_base(qsa_idx), kv.side_pool_page_stride(), T,

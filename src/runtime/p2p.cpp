@@ -23,9 +23,11 @@ struct TpComm::Impl {
         std::optional<gpu::DeviceBuffer> stage;       // 2 * stage_slot_stride uint16_t (FP16 recv parity slots)
         std::optional<gpu::DeviceBuffer> send_stage;  // stage_slot_stride uint16_t (local FP16 send buffer)
         std::optional<gpu::DeviceBuffer> stage_flag;  // 2 uint2s
-        std::optional<gpu::DeviceBuffer> logits_flag; // 2 uint2s
-        std::optional<gpu::DeviceBuffer> logits_seq;  // 1 uint64_t
-        std::optional<gpu::DeviceBuffer> broadcast;   // rank 0 -> rank 1 slot (rank 0's unused)
+        std::optional<gpu::DeviceBuffer> logits_flag;  // 2 uint2s
+        std::optional<gpu::DeviceBuffer> logits_seq;   // 1 uint64_t
+        std::optional<gpu::DeviceBuffer> barrier_flag; // 2 uint2s
+        std::optional<gpu::DeviceBuffer> barrier_seq;  // 1 uint64_t
+        std::optional<gpu::DeviceBuffer> broadcast;    // rank 0 -> rank 1 slot (rank 0's unused)
     };
     std::array<RankBufs, 2> bufs;
     size_t broadcast_bytes = 0;
@@ -61,7 +63,7 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
     const size_t send_stage_bytes = size_t(impl->stage_slot_stride) * sizeof(uint16_t);
     const size_t flag_bytes = 2 * sizeof(uint2);
     const size_t seq_bytes = sizeof(uint64_t);
-    impl->per_gpu_bytes = ll_bytes + stage_bytes + send_stage_bytes + 2 * flag_bytes + 2 * seq_bytes + broadcast_bytes;
+    impl->per_gpu_bytes = ll_bytes + stage_bytes + send_stage_bytes + 3 * flag_bytes + 3 * seq_bytes + broadcast_bytes;
 
     for (int r = 0; r < 2; ++r) {
         const int dev = devices[size_t(r)];
@@ -73,6 +75,8 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
         AM_TRY(b.stage_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
         AM_TRY(b.logits_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
         AM_TRY(b.logits_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
+        AM_TRY(b.barrier_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
+        AM_TRY(b.barrier_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
         if (broadcast_bytes > 0) {
             AM_TRY(b.broadcast, gpu::DeviceBuffer::create(dev, broadcast_bytes));
         }
@@ -83,6 +87,8 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
         gpu::memset_async(b.stage_flag->data(), 0, flag_bytes, s);
         gpu::memset_async(b.logits_flag->data(), 0, flag_bytes, s);
         gpu::memset_async(b.logits_seq->data(), 0, seq_bytes, s);
+        gpu::memset_async(b.barrier_flag->data(), 0, flag_bytes, s);
+        gpu::memset_async(b.barrier_seq->data(), 0, seq_bytes, s);
         s.sync();
     }
     if (broadcast_bytes > 0) {
@@ -219,6 +225,16 @@ void TpComm::gather_logits_f32(int rank, const float* local_logits, int64_t n_ro
         kernels::p2p_signal(static_cast<uint64_t*>(me.logits_seq->data()),
                             static_cast<uint2*>(r0.logits_flag->data()), stream);
     }
+}
+
+void TpComm::barrier(int rank, cudaStream_t stream) const {
+    if (rank < 0 || rank > 1)
+        fatal("TpComm::barrier: rank {} is outside 0..1", rank);
+    const auto& me = impl_->bufs[size_t(rank)];
+    const auto& peer = impl_->bufs[size_t(1 - rank)];
+    kernels::p2p_barrier_dev(static_cast<uint64_t*>(me.barrier_seq->data()),
+                             static_cast<const uint2*>(me.barrier_flag->data()),
+                             static_cast<uint2*>(peer.barrier_flag->data()), stream);
 }
 
 Result<const void*> TpComm::broadcast(int rank, const void* src, size_t bytes, cudaStream_t stream) const {
