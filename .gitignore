@@ -19,3 +19,4 @@ CMakeUserPresets.json
 .agents
 lat.config.json
 .idlc
+opencode.json

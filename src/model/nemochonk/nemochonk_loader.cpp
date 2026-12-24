@@ -20,7 +20,7 @@ Status validate_mtp_draft(const GgufModel& target, const NemochonkConfig& tc, co
     AM_CHECK(validate_nemochonk_mtp_config(tc, dc));
 
     // The draft shares the target's embedding table, LM head and tokenizer. The MTP-only file may omit the
-    // embedding/head tensors or carry copies; when present they must match the target's shape and type.
+    // embedding/head tensors or carry copies (possibly in a different quant); when present their shapes must match.
     for (std::string_view name : {"token_embd.weight", "output.weight"}) {
         const TensorInfo* dt = draft.tensor(name);
         if (dt == nullptr)
@@ -34,7 +34,7 @@ Status validate_mtp_draft(const GgufModel& target, const NemochonkConfig& tc, co
                 s += std::format("{}{}", i ? ", " : "", t.ne[size_t(i)]);
             return s + "]";
         };
-        if (dt->ne != tt->ne || (name != "output.weight" && dt->type != tt->type))
+        if (dt->ne != tt->ne)
             return make_error("--draft-model: the draft's '{}' ({}, {}) differs from the target's ({}, {})", name,
                               quant_info(dt->type)->name, shape(*dt), quant_info(tt->type)->name, shape(*tt));
     }

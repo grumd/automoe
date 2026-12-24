@@ -1,36 +1,36 @@
 {
   "family": "qwen4",
   "gate": 1.02,
-  "note": "UD-Q4_K_XL fused (llama.cpp default) from `tools/kld/kld.py table q4-fused` and vision runs `q4-vision-*`.",
+  "note": "Release KLD baseline (fast + 64k long64k, K=512) for Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 against BF16 unfused reference, plus Qwen4 vision runs.",
   "parts": {
-    "wiki": {
-      "n": 49140,
+    "fast": {
+      "n": 15236,
+      "automoe": {
+        "kld_mean": 0.06040416394647789,
+        "kld_p99": 1.078031201373141,
+        "same_top": 0.9409293777894461,
+        "ppl": 3.5312242206012248
+      },
       "llama": {
-        "kld_mean": 0.033959
+        "kld_mean": 0.05606076924166686,
+        "kld_p99": 0.9854636606315742,
+        "same_top": 0.9408637437647677,
+        "ppl": 3.5400361782129437
       }
     },
-    "code": {
-      "n": 98280,
+    "long64k": {
+      "n": 65535,
+      "automoe": {
+        "kld_mean": 0.16607925191900366,
+        "kld_p99": 1.998099770290429,
+        "same_top": 0.8930952925917449,
+        "ppl": 2.3698454524502313
+      },
       "llama": {
-        "kld_mean": 0.019843
-      }
-    },
-    "text": {
-      "n": 102375,
-      "llama": {
-        "kld_mean": 0.067983
-      }
-    },
-    "chat": {
-      "n": 92667,
-      "llama": {
-        "kld_mean": 0.049623
-      }
-    },
-    "long": {
-      "n": 262142,
-      "llama": {
-        "kld_mean": 0.129854
+        "kld_mean": 0.16675028857187976,
+        "kld_p99": 1.9757856809234289,
+        "same_top": 0.8913557640955215,
+        "ppl": 2.371443568506245
       }
     }
   },

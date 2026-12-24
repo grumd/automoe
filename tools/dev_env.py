@@ -38,13 +38,12 @@ MODELS = {
     },
     'nemochonk': {
         'env': 'AUTOMOE_TEST_NEMOCHONK_DIR',
-        'what': 'the NemoChonk Nano GGUF directory',
-        # Built by llama.cpp's convert_hf_to_gguf.py from the native checkpoint: BF16/F16 dense trunk + packed MXFP4
-        # routed experts. The optional vision projector and separate MTP draft are found by their prefixes when the
-        # exact names below are not present.
-        'native': 'NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
-        'mmproj': 'mmproj-NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
-        'mtp': 'mtp-NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL.gguf',
+        'what': 'the unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF snapshot directory',
+        # Split UD-Q8_K_XL GGUF (native BF16/F16/Q8 dense trunk + packed MXFP4 routed experts). The optional vision
+        # projector and separate MTP draft are found by their prefixes when the exact names below are not present.
+        'native': 'UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf',
+        'mmproj': 'mmproj-BF16.gguf',
+        'mtp': 'mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf',
         'fixture': 'nemochonk-nano',
         'kld': 'kld-nemochonk',
         'offsets': 'offsets_nemochonk.json',

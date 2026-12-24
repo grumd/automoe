@@ -29,7 +29,8 @@ def main():
         rates = []
         for rep in ['warmup', *range(args.repeat)]:
             messages = [{'role': 'user', 'content': f'Request {uuid.uuid4().hex}.\n\n{text}\n\nSummarize the text.'}]
-            r = client.chat(messages, 1)
+            # NemoChonk's template always opens [THINK], so token 1 emits no visible text to stream.
+            r = client.chat(messages, 2 if args.model == 'nemochonk' else 1)
             r['prefill_tps'] = r['prompt_tokens'] / r['ttft_s'] if r['prompt_tokens'] else None
             client.record('prefill', size=size, run=rep, **r)
             if rep != 'warmup':
