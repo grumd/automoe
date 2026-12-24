@@ -424,7 +424,7 @@ Result<const float*> Nemochonk::enqueue(const StepShape& shape, const ModelRunti
     int gdp_idx = 0;
     int sparse_idx = 0;
     for (int il = 0; il < m.config.n_layer; ++il) {
-        AM_CHECK(m.run_layer(b, il, gdp_idx, sparse_idx, sparse_idx == 0, rt, meta, stream, dump));
+        AM_CHECK(m.run_layer(b, il, gdp_idx, sparse_idx, rt, meta, stream, dump));
         if (m.config.layers[size_t(il)].mixer == NemochonkMixerKind::Gdp)
             ++gdp_idx;
         else
@@ -505,7 +505,7 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                 StepBuffers bs = b;
                 bs.residual = b.residual + part.t0 * S * E;
                 const StepMeta ms = part_meta(full, part);
-                AM_CHECK(run_layer(bs, il, gdp_idx, sparse_idx, sparse_idx == 0 && pi == 0, rt, ms, stream, nullptr));
+                AM_CHECK(run_layer(bs, il, gdp_idx, sparse_idx, rt, ms, stream, nullptr));
             }
         } else {
             const NemochonkLayerWeights& lw = weights.layers[size_t(il)];
@@ -586,8 +586,7 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
                 StepBuffers bs = b;
                 bs.residual = b.residual + part.t0 * S * E;
                 const StepMeta ms = part_meta(full, part);
-                AM_CHECK(run_layer_span_mixer(bs, il, gdp_idx, sparse_idx, sparse_idx == 0 && pi == 0, rt, ms,
-                                              stream));
+                AM_CHECK(run_layer_span_mixer(bs, il, gdp_idx, sparse_idx, rt, ms, stream));
                 AM_CHECK(run_layer_span_shared(bs, il, ms, part.t0, stream));
             }
             // Phase C2: routed MoE and the residual write once the layer's experts are staged.
@@ -688,8 +687,7 @@ Result<const float*> Nemochonk::enqueue_mtp(const StepShape& shape, const float*
         }
     }
     kernels::rms_norm(b.x, lw.attn_norm.f32(), b.xn, T, E, 1, c.rms_eps, stream);
-    AM_CHECK(
-        m.run_mqa(lw.mqa, b, rt, meta, c.n_sparse_layers(), /*reset_tier_cache=*/true, stream));
+    AM_CHECK(m.run_mqa(lw.mqa, b, rt, meta, c.n_sparse_layers(), stream));
     if (m.tp_size > 1) {
         if (rt.tp == nullptr)
             return make_error("Nemochonk::enqueue_mtp: TP={} needs ModelRuntime::tp", m.tp_size);
@@ -770,8 +768,8 @@ Status Nemochonk::forward_layer_for_test(int layer, const StepPlan& plan, const 
         else
             ++sparse_idx;
     }
-    AM_CHECK(m.run_layer(b, layer, gdp_idx, sparse_idx, /*reset_tier_cache=*/true, rt, meta, stream,
-                         dumper ? &*dumper : nullptr, router_ids_out, router_weights_out));
+    AM_CHECK(m.run_layer(b, layer, gdp_idx, sparse_idx, rt, meta, stream, dumper ? &*dumper : nullptr,
+                         router_ids_out, router_weights_out));
     gpu::copy_async(residual_dev, b.residual, bytes, stream);
     fence_staging(stream);
     gpu::sync_stream(stream);

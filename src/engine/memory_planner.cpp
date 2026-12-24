@@ -38,8 +38,7 @@ std::optional<size_t> Engine::Impl::available_cache_chunks(size_t kv_chunks, siz
     const size_t chunk = r0().chunk_pool->chunk_bytes();
     const size_t total = r0().chunk_pool->total_chunks();
     const size_t logits_chunks = tp_logits_buf ? tp_logits_buf->mapped_bytes() / chunk : 0;
-    const size_t pf_chunks =
-        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
+    const size_t pf_chunks = mapped_prefill_bytes() / chunk;
     if (kv_chunks > total)
         return std::nullopt;
     size_t rem = total - kv_chunks;
@@ -86,15 +85,36 @@ size_t Engine::Impl::prefill_workspace_chunks(int chunk_tokens, bool streamed, b
     return mc + ec;
 }
 
-size_t Engine::Impl::prefill_avail_chunks() const {
+int Engine::Impl::want_kv_stage_pages(int chunk_tokens) const {
+    if (r0().kv.size() != 1 || !r0().kv[0].is_tiered() || chunk_tokens <= kKvTierStageMinTokens)
+        return 0;
+    return r0().kv[0].active_page_limit();
+}
+
+size_t Engine::Impl::kv_stage_chunks(int chunk_tokens, bool split) const {
+    const int pages = want_kv_stage_pages(chunk_tokens);
+    return pages > 0 ? r0().kv[0].prefill_stage_chunks_for(pages, split ? 2 : 1) : 0;
+}
+
+size_t Engine::Impl::prefill_avail_chunks(int chunk_tokens) const {
     const size_t chunk = r0().chunk_pool->chunk_bytes();
-    const size_t cur_pf =
-        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk;
+    const size_t cur_pf = mapped_prefill_bytes() / chunk;
+    const size_t free = r0().chunk_pool->free_chunks();
     const size_t cur_cache = has_moe() ? r0().moe->mapped_cache_bytes() / chunk : 0;
     const size_t floor_chunks = has_moe() ? r0().moe->chunks_needed_for(plan.cache_floor) : 0;
     const bool locked_in_vram = has_moe() && r0().store && !r0().store->is_pinned();
     const size_t borrowable = (!locked_in_vram && cur_cache > floor_chunks) ? cur_cache - floor_chunks : 0;
-    return cur_pf + r0().chunk_pool->free_chunks() + borrowable;
+    const size_t avail = cur_pf + free + borrowable;
+    if (chunk_tokens <= 16384)
+        return avail;
+    // Chunks above 16k double model activation scratch; only pick >16384 when it fits without borrowing more than
+    // half of a pinned-offload expert cache so a single prefill chunk never evicts most of decode's hot experts.
+    // A model with span prefill keeps intra-layer activations sized to its sub-chunk, so a >16k span does not double
+    // workspace the way a single chunk's activations would; it may borrow the normal prefill availability.
+    const ModelSpec& mspec = r0().model->spec();
+    const bool span_model = mspec.prefill_span_tokens > 0 && mspec.prefill_subchunk_tokens > 0;
+    const bool pinned_offload = has_moe() && r0().store && r0().store->is_pinned();
+    return (pinned_offload && !span_model) ? std::min(avail, cur_pf + free + cur_cache / 2) : avail;
 }
 
 // The pipeline needs both ranks, the next-chunk schedule, and an eager run (activation dumps run unpipelined).
@@ -118,7 +138,6 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
                                                                bool allow_split, bool allow_probe) {
     const int64_t remaining = end - start;
     const ModelSpec& mspec = r0().model->spec();
-    const bool span_model = mspec.prefill_span_tokens > 0 && mspec.prefill_subchunk_tokens > 0;
     int cap = std::min(others_decoding ? concurrent_max_chunk : plan.max_chunk, prefill_max_tokens);
     if (mspec.prefill_span_tokens > 0)
         cap = std::min(cap, mspec.prefill_span_tokens);
@@ -130,28 +149,22 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
         --want;
 
     const size_t avail = prefill_avail_chunks();
-    // Chunks above 16k double model activation scratch; only pick >16384 when it fits without borrowing more than
-    // half of a pinned-offload expert cache so a single prefill chunk never evicts most of decode's hot experts.
-    const size_t chunk_sz = r0().chunk_pool->chunk_bytes();
-    const size_t cur_pf_chunks =
-        (r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0)) / chunk_sz;
-    const size_t cur_cache_chunks = has_moe() ? r0().moe->mapped_cache_bytes() / chunk_sz : 0;
-    const bool pinned_offload = has_moe() && r0().store && r0().store->is_pinned();
-    // A model with span prefill keeps intra-layer activations sized to its sub-chunk, so a >16k span does not double
-    // workspace the way a single chunk's activations would; it may borrow the normal prefill availability.
-    const size_t avail_above_16k =
-        (pinned_offload && !span_model)
-            ? std::min(avail, cur_pf_chunks + r0().chunk_pool->free_chunks() + cur_cache_chunks / 2)
-            : avail;
+    const size_t avail_above_16k = prefill_avail_chunks(16385);
     const auto make_choice = [&](int t, bool streamed) -> PrefillChoice {
         const bool split = allow_split && want_prefill_split(t);
         // The pipeline takes the routed MoE path (one executor call at a time), never the streaming double buffer:
         // mapping it would only waste chunks and would mislabel the timed path as streamed.
         return {.tokens = t, .streamed = streamed && !split, .split = split};
     };
-    const auto fits = [&](const PrefillChoice& c) {
+    const auto fits = [&](const PrefillChoice& c, bool with_kv_stage) {
         const size_t limit = c.tokens > 16384 ? avail_above_16k : avail;
-        return prefill_workspace_chunks(c.tokens, c.streamed, c.split) <= limit;
+        const size_t base = prefill_workspace_chunks(c.tokens, c.streamed, c.split);
+        if (base == SIZE_MAX || base > limit)
+            return false;
+        if (!with_kv_stage)
+            return true;
+        const size_t stage = kv_stage_chunks(c.tokens, c.split);
+        return stage != SIZE_MAX && base + stage <= limit;
     };
 
     // When every routed expert fits in the VRAM cache (and autotune owns the cutoff), routed prefill avoids
@@ -161,28 +174,34 @@ Engine::Impl::PrefillChoice Engine::Impl::choose_prefill_chunk(int64_t start, in
     const bool want_routed =
         full_cache ? true
                    : ((allow_probe && tune_cutoff && cutoff_tuner) ? cutoff_tuner->use_routed(want) : (want <= cutoff));
-    // Exact remaining tokens (or cap) first.
-    if (!want_routed) {
-        if (const PrefillChoice c = make_choice(want, true); fits(c))
-            return c;
-    } else {
-        if (const PrefillChoice c = make_choice(want, false); fits(c))
-            return c;
-    }
-
-    // Step down through power-of-two candidates: streamed above cutoff, routed at/below cutoff.
+    // Try to fit with the elastic KV stage buffer first; only if even a stepped-down chunk cannot fit the stage buffer
+    // (extreme VRAM pressure), retry without it so prefill gracefully falls back to tier_resolve.
     constexpr int kCandidates[] = {32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32};
-    for (int c : kCandidates) {
-        if (c >= want)
-            continue;
-        const bool streamed = !full_cache && c > cutoff;
-        if (const PrefillChoice ch = make_choice(c, streamed); fits(ch))
-            return ch;
-    }
-    // If double-buffered streaming didn't fit, try routed without double buffer up to want.
-    if (want > cutoff) {
-        if (const PrefillChoice c = make_choice(want, false); fits(c))
-            return c;
+    const bool has_tiered_kv = r0().kv.size() == 1 && r0().kv[0].is_tiered();
+    for (int pass = 0; pass < (has_tiered_kv ? 2 : 1); ++pass) {
+        const bool with_stage = pass == 0;
+        // Exact remaining tokens (or cap) first.
+        if (!want_routed) {
+            if (const PrefillChoice c = make_choice(want, true); fits(c, with_stage))
+                return c;
+        } else {
+            if (const PrefillChoice c = make_choice(want, false); fits(c, with_stage))
+                return c;
+        }
+
+        // Step down through power-of-two candidates: streamed above cutoff, routed at/below cutoff.
+        for (int c : kCandidates) {
+            if (c >= want)
+                continue;
+            const bool streamed = !full_cache && c > cutoff;
+            if (const PrefillChoice ch = make_choice(c, streamed); fits(ch, with_stage))
+                return ch;
+        }
+        // If double-buffered streaming didn't fit, try routed without double buffer up to want.
+        if (want > cutoff) {
+            if (const PrefillChoice c = make_choice(want, false); fits(c, with_stage))
+                return c;
+        }
     }
     // Fallback: fixed decode buffers (0 elastic chunks).
     return make_choice(std::min(want, plan.max_seqs), false);
@@ -217,72 +236,119 @@ Result<Engine::Impl::PrefillStepPlan> Engine::Impl::prepare_prefill_step(Sequenc
     return PrefillStepPlan{.tokens = c.tokens, .hook_tip = hook};
 }
 
-// Maps elastic prefill workspace for (chunk_tokens, streamed), borrowing from expert cache (down to floor) if needed.
+// Unmaps all elastic prefill buffers across ranks. Caller must sync_all_streams() first so no in-flight kernels
+// still reference these VMM mappings.
+Status Engine::Impl::release_prefill_buffers() {
+    for (Rank& rk : ranks) {
+        AM_CHECK(rk.model->resize_prefill(0));
+        if (rk.moe)
+            AM_CHECK(rk.moe->resize_prefill(0, false));
+        for (KvPool& kv : rk.kv)
+            AM_CHECK(kv.resize_prefill_stage(0));
+    }
+    cur_prefill_tokens = 0;
+    cur_prefill_streamed = false;
+    cur_prefill_split = false;
+    cur_prefill_kv_stage_pages = 0;
+    cur_prefill_kv_stage_slots = 0;
+    return {};
+}
+
+Status Engine::Impl::borrow_cache_chunks(size_t shortfall, int chunk_tokens) {
+    if (!has_moe())
+        return make_error("elastic: cannot borrow {} chunks for {}-token prefill (no expert cache)", shortfall,
+                          chunk_tokens);
+    const size_t chunk = r0().chunk_pool->chunk_bytes();
+    const size_t cur_cache = r0().moe->mapped_cache_bytes() / chunk;
+    const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
+    const size_t cache_target = cache_target_for_chunks(target_chunks);
+    if (cache_target == 0)
+        return make_error("elastic: cannot borrow {} chunks for {}-token prefill without breaching cache floor",
+                          shortfall, chunk_tokens);
+    for (Rank& rk : ranks) {
+        gpu::set_device(rk.device);
+        AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
+    }
+    return {};
+}
+
+// Maps elastic prefill workspace for (chunk_tokens, streamed, split) plus the tiered KV stage buffer when it fits,
+// borrowing from expert cache (down to floor) if needed.
 Status Engine::Impl::prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split) {
-    if (chunk_tokens == cur_prefill_tokens && streamed == cur_prefill_streamed && split == cur_prefill_split)
+    const int want_stage_pages = want_kv_stage_pages(chunk_tokens);
+    const int want_stage_slots = split ? 2 : 1;
+    const size_t stage_need =
+        want_stage_pages > 0 ? r0().kv[0].prefill_stage_chunks_for(want_stage_pages, want_stage_slots) : 0;
+
+    if (chunk_tokens == cur_prefill_tokens && streamed == cur_prefill_streamed && split == cur_prefill_split) {
+        if (want_stage_pages <= cur_prefill_kv_stage_pages &&
+            (want_stage_pages == 0 || want_stage_slots <= cur_prefill_kv_stage_slots))
+            return {};
+        // Active pages grew across chunks of the same prefill: grow only the KV stage buffer without remapping
+        // model/MoE prefill scratch.
+        const size_t chunk = r0().chunk_pool->chunk_bytes();
+        const size_t cur_pf = mapped_prefill_bytes() / chunk;
+        const size_t cur_stage = mapped_kv_prefill_bytes() / chunk;
+        const size_t delta = stage_need != SIZE_MAX && stage_need > cur_stage ? stage_need - cur_stage : 0;
+        const size_t avail = prefill_avail_chunks(chunk_tokens);
+        const size_t free = r0().chunk_pool->free_chunks();
+        sync_all_streams();
+        if (stage_need != SIZE_MAX && delta <= avail - cur_pf) {
+            if (delta > free)
+                AM_CHECK(borrow_cache_chunks(delta - free, chunk_tokens));
+            for (Rank& rk : ranks)
+                AM_CHECK(rk.kv[0].resize_prefill_stage(want_stage_pages, want_stage_slots));
+            cur_prefill_kv_stage_pages = want_stage_pages;
+            cur_prefill_kv_stage_slots = want_stage_slots;
+        } else {
+            for (Rank& rk : ranks)
+                AM_CHECK(rk.kv[0].resize_prefill_stage(0));
+            cur_prefill_kv_stage_pages = 0;
+            cur_prefill_kv_stage_slots = 0;
+        }
+        record_snapshot();
         return {};
+    }
+
     const size_t need = prefill_workspace_chunks(chunk_tokens, streamed, split);
     if (need == SIZE_MAX)
         return make_error("elastic: prefill workspace size for {} tokens is invalid", chunk_tokens);
 
     sync_all_streams();
     // Release any previous prefill mapping first so old and new sizes never coexist.
-    for (Rank& rk : ranks) {
-        AM_CHECK(rk.model->resize_prefill(0));
-        if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(0, false));
-    }
-    cur_prefill_tokens = 0;
-    cur_prefill_streamed = false;
-    cur_prefill_split = false;
+    AM_CHECK(release_prefill_buffers());
 
+    const size_t avail = prefill_avail_chunks(chunk_tokens);
+    const bool map_stage = want_stage_pages > 0 && stage_need != SIZE_MAX && need + stage_need <= avail;
+    const size_t total_need = map_stage ? need + stage_need : need;
     const size_t free = r0().chunk_pool->free_chunks();
-    if (need > free) {
-        if (!has_moe())
-            return make_error("elastic: cannot map {} chunks for {}-token prefill ({} chunks free)", need, chunk_tokens,
-                              free);
-        const size_t chunk = r0().chunk_pool->chunk_bytes();
-        const size_t cur_cache = r0().moe->mapped_cache_bytes() / chunk;
-        const size_t shortfall = need - free;
-        const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
-        const size_t cache_target = cache_target_for_chunks(target_chunks);
-        if (cache_target == 0)
-            return make_error("elastic: cannot borrow {} chunks for {}-token prefill without breaching cache floor",
-                              shortfall, chunk_tokens);
-        for (Rank& rk : ranks) {
-            gpu::set_device(rk.device);
-            AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
-        }
-    }
+    if (total_need > free)
+        AM_CHECK(borrow_cache_chunks(total_need - free, chunk_tokens));
+
     const int moe_tokens = r0().model->prefill_moe_tokens(chunk_tokens);
     for (Rank& rk : ranks) {
         AM_CHECK(rk.model->resize_prefill(chunk_tokens, split));
         if (rk.moe)
             AM_CHECK(rk.moe->resize_prefill(moe_tokens, streamed));
+        if (map_stage)
+            AM_CHECK(rk.kv[0].resize_prefill_stage(want_stage_pages, want_stage_slots));
     }
     cur_prefill_tokens = chunk_tokens;
     cur_prefill_streamed = streamed;
     cur_prefill_split = split;
+    cur_prefill_kv_stage_pages = map_stage ? want_stage_pages : 0;
+    cur_prefill_kv_stage_slots = map_stage ? want_stage_slots : 0;
     record_snapshot();
     return {};
 }
 
 // Releases all elastic prefill chunks and returns 100% of them to the expert cache (before decode step 1 or at idle).
 void Engine::Impl::return_prefill_workspace() {
-    if (r0().model->mapped_prefill_bytes() == 0 && (!has_moe() || r0().moe->mapped_prefill_bytes() == 0))
+    if (mapped_prefill_bytes() == 0)
         return;
     sync_all_streams();
-    for (Rank& rk : ranks) {
-        if (Status st = rk.model->resize_prefill(0); !st)
-            fatal("elastic: release model prefill workspace failed: {}", st.error().message);
-        if (rk.moe) {
-            if (Status st = rk.moe->resize_prefill(0, false); !st)
-                fatal("elastic: release MoE prefill workspace failed: {}", st.error().message);
-        }
-    }
-    cur_prefill_tokens = 0;
-    cur_prefill_streamed = false;
-    cur_prefill_split = false;
+    if (Status st = release_prefill_buffers(); !st)
+        fatal("elastic: release prefill workspace failed: {}", st.error().message);
 
     regrow_expert_cache("return prefill workspace");
     record_snapshot();
@@ -303,7 +369,7 @@ void Engine::Impl::record_snapshot() {
         .mapped_kv_bytes = mapped_kv_bytes(),
         .mapped_state_bytes = has_state() ? r0().states->mapped_bytes() : 0,
         .mapped_cache_bytes = has_moe() ? r0().moe->mapped_cache_bytes() : 0,
-        .mapped_prefill_bytes = r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0),
+        .mapped_prefill_bytes = mapped_prefill_bytes(),
         .free_chunks = r0().chunk_pool->free_chunks(),
         .cached_pages = cache ? cache->pages(PageLocation::Vram) : 0,
         .cached_snapshots = cache ? cache->snapshots(PageLocation::Vram) : 0,

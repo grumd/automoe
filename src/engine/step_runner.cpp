@@ -395,11 +395,7 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                             draft_runtimes()));
     // Release elastic prefill buffers before decode graph capture and replay.
     sync_all_streams();
-    for (Rank& rk : ranks) {
-        AM_CHECK(rk.model->resize_prefill(0));
-        if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(0, false));
-    }
+    AM_CHECK(release_prefill_buffers());
 
     if (use_graphs)
         AM_CHECK(capture_decode_graphs(max_context));
@@ -588,14 +584,7 @@ Status Engine::Impl::ensure_prefill_logits_capacity(int logit_rows) {
     if (logit_rows <= 0 || logit_rows <= prefill_logits_cap)
         return {};
     sync_all_streams();
-    for (Rank& rk : ranks) {
-        AM_CHECK(rk.model->resize_prefill(0));
-        if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(0, false));
-    }
-    cur_prefill_tokens = 0;
-    cur_prefill_streamed = false;
-    cur_prefill_split = false;
+    AM_CHECK(release_prefill_buffers());
     if (tp_logits_buf)
         AM_CHECK(tp_logits_buf->resize(0));
 
@@ -778,14 +767,7 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
     if (use_tp_gather) {
         const size_t chunk = r0().chunk_pool->chunk_bytes();
         sync_all_streams();
-        for (Rank& rk : ranks) {
-            AM_CHECK(rk.model->resize_prefill(0));
-            if (rk.moe)
-                AM_CHECK(rk.moe->resize_prefill(0, false));
-        }
-        cur_prefill_tokens = 0;
-        cur_prefill_streamed = false;
-        cur_prefill_split = false;
+        AM_CHECK(release_prefill_buffers());
 
         // Pick the largest gather capacity whose gather buffer + prefill workspace fit in elastic VRAM.
         const size_t avail = prefill_avail_chunks();

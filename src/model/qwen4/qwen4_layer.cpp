@@ -236,8 +236,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
         const bool tier_stage_prefill = kv.is_tiered() && T > kKvTierStageMinTokens &&
                                         active_pages <= kv.tier_stage_capacity_pages(tier_stage_slots);
-        const int32_t* tier_b2s =
-            (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(qsa_idx) : nullptr;
+        const int32_t* tier_b2s = kv.is_tiered() ? kv.tier_block_to_slot(qsa_idx) : nullptr;
         void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(qsa_idx) : nullptr;
         void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(qsa_idx) : nullptr;
         const kernels::KvHostSlabs host_kv =
@@ -259,8 +258,6 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                     c.index_head_dim, c.index_compress_ratio, c.index_top_k, ws, stream);
         if (kv.is_tiered()) {
             if (tier_stage_prefill) {
-                if (qsa_idx == 0 && tier_stage_slot == 0)
-                    kv.tier_reset_cache(stream);
                 kv.tier_stage_layer(qsa_idx, active_pages, stream, tier_stage_slot, tier_stage_slots);
                 kernels::qsa_attend_sparse(b.qsa_q, 0, 0, kv.tier_stage_k(tier_stage_slot, tier_stage_slots),
                                            kv.tier_stage_page_stride_bytes(),

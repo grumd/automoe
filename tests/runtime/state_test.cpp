@@ -1244,11 +1244,12 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     kv.release(p0);
     must(kv.resize(0));
 
-    // Tiered Q8_0 KvPool: resolve & stage work end-to-end with Q8_0 row bytes.
+    // Tiered Q8_0 KvPool: resolve & elastic prefill staging work end-to-end with Q8_0 row bytes.
     KvPool tiered = must(KvPool::create_tiered(chunks, q8_geom, /*max_pages=*/8, /*initial_pages=*/2,
                                                /*cache_blocks_per_layer=*/16));
     CHECK(tiered.is_tiered());
-    CHECK(tiered.tier_stage_capacity_pages() >= 1);
+    CHECK(tiered.mapped_prefill_bytes() == 0);
+    CHECK(tiered.tier_stage_capacity_pages() == 0);
     const int tp = tiered.allocate();
     REQUIRE(tp == 0);
     std::memcpy(tiered.tier_host_page_ptr(tp), pat.data(), pat.size());
@@ -1260,6 +1261,17 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     auto d_sel_out = must(gpu::DeviceBuffer::create(0, sel.size() * sizeof(int32_t)));
     tiered.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1,
                         as<int32_t>(d_sel_out.data()), 1, 4, stream.get());
+    int32_t b2s_before = -1;
+    gpu::copy_async(&b2s_before, tiered.tier_block_to_slot(0), sizeof(b2s_before), stream);
+    stream.sync();
+    REQUIRE(b2s_before >= 0);
+
+    // Map 1-slot elastic staging buffer for 2 pages, stage layer 0, verify contents.
+    CHECK(tiered.prefill_stage_chunks_for(2, 1) >= 1);
+    must(tiered.resize_prefill_stage(2, 1));
+    CHECK(tiered.mapped_prefill_bytes() > 0);
+    CHECK(tiered.tier_stage_capacity_pages(1) == 2);
+    CHECK(tiered.tier_stage_capacity_pages(2) == 0);
     tiered.tier_stage_layer(0, 1, stream.get());
     std::vector<uint8_t> staged_k(pat.size());
     gpu::copy_async(staged_k.data(), tiered.tier_stage_k(), staged_k.size(), stream);
@@ -1267,19 +1279,38 @@ TEST_CASE("KvPool Q8_0 layout, alignment, resize, host tier copy, and tiered VRA
     CHECK(staged_k == pat);
 
     // Two-slot staging (used by the TP=2 prefill pipeline): disjoint, 256-byte aligned regions.
-    const int cap2 = tiered.tier_stage_capacity_pages(2);
-    CHECK(cap2 >= 1);
-    CHECK(cap2 <= tiered.tier_stage_capacity_pages(1));
+    must(tiered.resize_prefill_stage(2, 2));
+    CHECK(tiered.tier_stage_capacity_pages(2) == 2);
     const auto k0 = reinterpret_cast<uintptr_t>(tiered.tier_stage_k(0, 2));
     const auto k1 = reinterpret_cast<uintptr_t>(tiered.tier_stage_k(1, 2));
     CHECK(k0 % 256 == 0);
     CHECK(k1 % 256 == 0);
-    CHECK(k1 >= k0 + size_t(cap2) * size_t(tiered.tier_stage_page_stride_bytes()));
+    CHECK(k1 >= k0 + size_t(2) * size_t(tiered.tier_stage_page_stride_bytes()));
     tiered.tier_stage_layer(0, 1, stream.get(), /*slot=*/1, /*n_slots=*/2);
     std::vector<uint8_t> staged_k1(pat.size(), 0);
     gpu::copy_async(staged_k1.data(), tiered.tier_stage_k(1, 2), staged_k1.size(), stream);
     stream.sync();
     CHECK(staged_k1 == pat);
+    must(tiered.resize_prefill_stage(0));
+    CHECK(tiered.mapped_prefill_bytes() == 0);
+    CHECK(tiered.tier_stage_capacity_pages(1) == 0);
+
+    // Prefill staging uses its own elastic VirtualBuffer, so the prior tier block-cache mapping and cached bytes
+    // remain intact and a subsequent decode tier_resolve() hits without re-fetching from host.
+    std::memset(tiered.tier_host_page_ptr(tp), 0, pat.size());
+    int32_t b2s_after = -1;
+    gpu::copy_async(&b2s_after, tiered.tier_block_to_slot(0), sizeof(b2s_after), stream);
+    tiered.tier_resolve(0, as<int32_t>(d_sel.data()), nullptr, as<int32_t>(d_pt.data()), 1,
+                        as<int32_t>(d_sel_out.data()), 1, 4, stream.get());
+    const size_t block_k_bytes = size_t(q8_geom.block_tokens) * size_t(q8_geom.groups[0].n_kv_heads) *
+                                 kv_row_bytes(q8_geom.kv_type, q8_geom.groups[0].head_dim);
+    std::vector<uint8_t> cached_k(pat.size());
+    gpu::copy_async(cached_k.data(),
+                    static_cast<const std::byte*>(tiered.tier_k_vram(0)) + size_t(b2s_before) * block_k_bytes,
+                    cached_k.size(), stream);
+    stream.sync();
+    CHECK(b2s_after == b2s_before);
+    CHECK(cached_k == pat);
     tiered.release(tp);
 }
 
@@ -1331,7 +1362,7 @@ TEST_CASE("KvPool raw-only F16 side rows omit the pooled slab and support tiered
         CHECK(tiered.side_pool_base(l) == nullptr);
     }
     CHECK(tiered.side_pool_page_stride() == 0);
-    CHECK(tiered.tier_stage_capacity_pages() >= 1);
+    CHECK(tiered.prefill_stage_chunks_for(2, 1) >= 1);
 
     // Fill one page of pinned host K/V and resolve two blocks, checking the mapped cells and fetch contents.
     const int page = tiered.allocate();

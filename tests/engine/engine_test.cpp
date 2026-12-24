@@ -1365,6 +1365,46 @@ TEST_CASE("engine: n-gram speculation and KV RAM tier match plain decode bit-exa
     CHECK(kt2.finish.cached_tokens == ref2.finish.cached_tokens);
 }
 
+TEST_CASE("engine: tiered KV prefill falls back cleanly to tier_resolve when elastic stage buffer does not fit") {
+    TinyFixture& fx = TinyFixture::get();
+    const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
+    const uint64_t floor = cached_cache_floor(fx, 1);
+    const size_t floor_chunks = cached_floor_chunks(fx, 1);
+
+    // Pin expert cache at floor (0 borrowable chunks) and size the elastic pool with 0 free chunks above
+    // floor + 1 KV side chunk + 1 state chunk, so a >kKvTierStageMinTokens prefill cannot map the KV stage buffer
+    // and must fall back to tier_resolve without failing.
+    am::EngineOptions tight;
+    tight.max_seqs = 1;
+    tight.max_context = 512;
+    tight.kv_step_tokens = 512;
+    tight.max_chunk = 256;
+    tight.cache_bytes = floor;
+    tight.max_pool_bytes = uint64_t(floor_chunks + 1 + 1) * unit;
+    tight.decode_graphs = false;
+    tight.autotune = false;
+    tight.probe_min_h2d_s = 0.0;
+    tight.prefix_cache = false;
+    tight.kv_ram_offload = am::KvRamOffload::On;
+    Running r(fx.create(tight));
+    REQUIRE(r.engine.elastic_snapshot().free_chunks == 0);
+
+    am::EngineOptions ref_opts = tight;
+    ref_opts.max_pool_bytes = 0;
+    Running ref(fx.create(ref_opts));
+    REQUIRE(ref.engine.elastic_snapshot().free_chunks >= 2);
+
+    const std::vector<int32_t> prompt = prompt_of(256, 91);
+    const Output out = collect(*r.submit(greedy(prompt, 16)));
+    const Output expected = collect(*ref.submit(greedy(prompt, 16)));
+    CHECK(out.finish.reason == am::FinishReason::Length);
+    CHECK(out.finish.error.empty());
+    CHECK(out.tokens == expected.tokens);
+    const am::ElasticSnapshot after =
+        wait_snapshot(r.engine, [](const am::ElasticSnapshot& e) { return e.mapped_prefill_bytes == 0; });
+    CHECK(after.mapped_prefill_bytes == 0);
+}
+
 TEST_CASE("engine: MTP speculation matches plain decode bit-exactly") {
     TinyFixture& fx = TinyFixture::get(/*with_mtp=*/true);
 

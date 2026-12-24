@@ -17,8 +17,6 @@ namespace nemochonk_detail {
 
 // Sub-chunk cap for KV RAM tier block-cache resolution (decode/verify and short prefills).
 constexpr int64_t kKvTierCachedStepMaxTokens = 16;
-// Prefills longer than this stage one full layer's active pages into the contiguous KV slab.
-constexpr int64_t kKvTierStageMinTokens = 128;
 // Layer-major span prefill: steps at or above kSpanMinTokens use the span path (so an exact 4096-token prompt does
 // not bypass it); intra-layer activations are sized for at most kSpanSubchunkTokens, while the wide residuals span
 // the whole step. 4128 keeps a 16k span in four balanced sub-chunks.
@@ -189,13 +187,13 @@ struct Nemochonk::Impl {
                                       cudaStream_t stream);
     const float* run_head_span(const nemochonk_detail::StepBuffers& b, const nemochonk_detail::StepMeta& meta,
                                const ModelRuntime* rt, cudaStream_t stream);
-    Status run_layer(const nemochonk_detail::StepBuffers& b, int il, int gdp_idx, int sparse_idx, bool reset_tier_cache,
+    Status run_layer(const nemochonk_detail::StepBuffers& b, int il, int gdp_idx, int sparse_idx,
                      const ModelRuntime& rt, const nemochonk_detail::StepMeta& meta, cudaStream_t stream,
                      ActivationDumper* dumper, int32_t* router_ids_out = nullptr,
                      float* router_weights_out = nullptr) const;
     Status run_layer_span_mixer(const nemochonk_detail::StepBuffers& b, int il, int gdp_idx, int sparse_idx,
-                                bool reset_tier_cache, const ModelRuntime& rt,
-                                const nemochonk_detail::StepMeta& meta, cudaStream_t stream) const;
+                                const ModelRuntime& rt, const nemochonk_detail::StepMeta& meta,
+                                cudaStream_t stream) const;
     Status run_layer_span_shared(const nemochonk_detail::StepBuffers& b, int il,
                                  const nemochonk_detail::StepMeta& meta, int64_t token_offset,
                                  cudaStream_t stream) const;
@@ -207,8 +205,7 @@ struct Nemochonk::Impl {
                    const nemochonk_detail::StepMeta& meta, int gdp_idx, int il, cudaStream_t stream,
                    ActivationDumper* dumper) const;
     Status run_mqa(const NemochonkSparseMqaWeights& qw, const nemochonk_detail::StepBuffers& b, const ModelRuntime& rt,
-                   const nemochonk_detail::StepMeta& meta, int sparse_idx, bool reset_tier_cache,
-                   cudaStream_t stream) const;
+                   const nemochonk_detail::StepMeta& meta, int sparse_idx, cudaStream_t stream) const;
     Status run_moe(const NemochonkMoeWeights& mw, int layer, const nemochonk_detail::StepBuffers& b, int64_t T,
                    const float* ffn_input, const float* routed_input, const ModelRuntime& rt, cudaStream_t stream,
                    ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out,

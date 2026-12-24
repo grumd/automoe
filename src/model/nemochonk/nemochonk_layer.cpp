@@ -215,8 +215,7 @@ Status Nemochonk::Impl::run_gdp(const NemochonkGdpWeights& gw, const StepBuffers
 }
 
 Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepBuffers& b, const ModelRuntime& rt,
-                                const StepMeta& meta, int sparse_idx, bool reset_tier_cache,
-                                cudaStream_t stream) const {
+                                const StepMeta& meta, int sparse_idx, cudaStream_t stream) const {
     const NemochonkConfig& c = config;
     const int64_t T = meta.T;
     const kernels::Workspace ws{b.ws, b.ws_bytes};
@@ -239,7 +238,7 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
     const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
     const bool tier_stage_prefill =
         kv.is_tiered() && T > kKvTierStageMinTokens && active_pages <= kv.tier_stage_capacity_pages(1);
-    const int32_t* tier_b2s = (kv.is_tiered() && !tier_stage_prefill) ? kv.tier_block_to_slot(sparse_idx) : nullptr;
+    const int32_t* tier_b2s = kv.is_tiered() ? kv.tier_block_to_slot(sparse_idx) : nullptr;
     void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(sparse_idx) : nullptr;
     void* tier_v = tier_b2s != nullptr ? kv.tier_v_vram(sparse_idx) : nullptr;
     const kernels::KvHostSlabs host_kv =
@@ -314,8 +313,6 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
             rt.tp->barrier(tp_rank, stream);
         }
         if (tier_stage_prefill) {
-            if (reset_tier_cache)
-                kv.tier_reset_cache(stream);
             kv.tier_stage_layer(sparse_idx, active_pages, stream, 0, 1);
             kernels::dsa_attend_sparse(b.mqa_q, kv.tier_stage_k(0, 1), kv.tier_stage_page_stride_bytes(),
                                        kv.tier_stage_v(0, 1), kv.tier_stage_page_stride_bytes(), b.sel_pos, b.sel_cnt,
@@ -394,7 +391,7 @@ Status Nemochonk::Impl::run_moe(const NemochonkMoeWeights& mw, int layer, const 
     return {};
 }
 
-Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int sparse_idx, bool reset_tier_cache,
+Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int sparse_idx,
                                   const ModelRuntime& rt, const StepMeta& meta, cudaStream_t stream,
                                   ActivationDumper* dumper, int32_t* router_ids_out, float* router_weights_out) const {
     const NemochonkConfig& c = config;
@@ -431,7 +428,7 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
     if (lc.mixer == NemochonkMixerKind::Gdp)
         AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, dumper));
     else
-        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, reset_tier_cache, stream));
+        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, stream));
     if (lc.ffn != NemochonkFfnKind::None) {
         // The mixer write is immediately followed by the FFN read of the same residual: fuse both into one launch.
         AM_CHECK(reduce_full_wide_write_read_norm(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
@@ -464,7 +461,7 @@ Status Nemochonk::Impl::run_layer(const StepBuffers& b, int il, int gdp_idx, int
 }
 
 Status Nemochonk::Impl::run_layer_span_mixer(const StepBuffers& b, int il, int gdp_idx, int sparse_idx,
-                                             bool reset_tier_cache, const ModelRuntime& rt, const StepMeta& meta,
+                                             const ModelRuntime& rt, const StepMeta& meta,
                                              cudaStream_t stream) const {
     const NemochonkConfig& c = config;
     const NemochonkLayerConfig& lc = c.layers[size_t(il)];
@@ -476,7 +473,7 @@ Status Nemochonk::Impl::run_layer_span_mixer(const StepBuffers& b, int il, int g
     if (lc.mixer == NemochonkMixerKind::Gdp)
         AM_CHECK(run_gdp(lw.gdp, b, rt, meta, gdp_idx, il, stream, nullptr));
     else
-        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, reset_tier_cache, stream));
+        AM_CHECK(run_mqa(lw.mqa, b, rt, meta, sparse_idx, stream));
     // Span MoE layers always have a shared FFN phase next: fuse the mixer write with its FFN norm read into b.xn.
     AM_CHECK(reduce_full_wide_write_read_norm(rt, tp_rank, tp_size, b.blk_out, nullptr, b.residual,
                                               lw.hc_attn_write.f32(), hc_retention(il, true), lw.hc_ffn_read.f32(),

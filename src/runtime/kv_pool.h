@@ -78,6 +78,10 @@ using KvLayout = std::vector<KvGeometry>;
 
 enum class PageLocation : uint8_t { Vram, Host };
 
+// Prefill chunks above this width stage one layer's active pages into the elastic VRAM staging buffer instead of
+// running decode's per-block CLOCK cache (tier_resolve).
+inline constexpr int64_t kKvTierStageMinTokens = 128;
+
 class KvPool {
 public:
     // Fixed-size standalone pool (owns a private ChunkPool); for unit tests and standalone callers.
@@ -114,6 +118,7 @@ public:
     int used_pages() const;           // currently allocated pages
     size_t page_stride_bytes() const; // bytes per page across all layers
     size_t mapped_bytes() const;      // physical bytes mapped in the underlying VirtualBuffer
+    size_t mapped_prefill_bytes() const; // physical bytes mapped in the elastic prefill staging buffer
 
     // Grows or shrinks the mapped prefix within [0, max_pages()]. Shrinking fails without mutating if any page
     // >= n_pages is currently allocated.
@@ -155,6 +160,8 @@ public:
     bool is_replicated() const;
     bool is_host_writer() const;
     int tier_cache_blocks() const;
+    size_t prefill_stage_chunks_for(int n_pages, int n_slots = 1) const;
+    Status resize_prefill_stage(int n_pages, int n_slots = 1);
     int tier_stage_capacity_pages(int n_slots = 1) const;
     int active_page_limit() const;
     size_t tier_vram_bytes() const;
@@ -174,9 +181,8 @@ public:
     void tier_resolve(int attn_layer, const int32_t* sel_pos, const int32_t* seq_ids, const int32_t* page_table,
                       int64_t page_table_stride, int32_t* sel_pos_cache, int64_t n_tokens, int64_t n_sel_max,
                       cudaStream_t stream) const;
-    // Clears all layers' block-cache metadata before prefill reuses the KV data slab for staging.
-    void tier_reset_cache(cudaStream_t stream) const;
-    // Stages pages [0, n_pages) of `attn_layer` from pinned host K/V into slot `slot` of `n_slots` in the VRAM slab.
+    // Stages pages [0, n_pages) of `attn_layer` from pinned host K/V into slot `slot` of `n_slots` in the elastic
+    // prefill staging buffer (mapped via resize_prefill_stage).
     void tier_stage_layer(int attn_layer, int n_pages, cudaStream_t stream, int slot = 0, int n_slots = 1) const;
     // Drops the VRAM cache entries of `pages` (their host K/V content no longer matches a cached block).
     void invalidate_pages(std::span<const int32_t> pages, cudaStream_t stream) const;

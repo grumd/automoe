@@ -494,6 +494,16 @@ struct Engine::Impl {
             bytes += kv.mapped_bytes();
         return bytes;
     }
+    size_t mapped_kv_prefill_bytes() const {
+        size_t bytes = 0;
+        for (const KvPool& kv : r0().kv)
+            bytes += kv.mapped_prefill_bytes();
+        return bytes;
+    }
+    size_t mapped_prefill_bytes() const {
+        return r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0) +
+               mapped_kv_prefill_bytes();
+    }
     int alloc_state_slot() {
         if (!has_state())
             return -1;
@@ -547,6 +557,8 @@ struct Engine::Impl {
     int cur_prefill_tokens = 0;
     bool cur_prefill_streamed = false;
     bool cur_prefill_split = false;
+    int cur_prefill_kv_stage_pages = 0;
+    int cur_prefill_kv_stage_slots = 0;
     bool pipeline_enabled = true;       // --debug pipeline=off
     int pipeline_min_tokens = 0;        // plan-derived floor for the two-chunk pipeline
     std::string logit_dump;             // --debug logit-dump=FILE
@@ -706,11 +718,15 @@ struct Engine::Impl {
     std::optional<size_t> available_cache_chunks(size_t kv_chunks, size_t st_chunks) const;
     void regrow_expert_cache(const char* what);
     size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
-    size_t prefill_avail_chunks() const;
+    int want_kv_stage_pages(int chunk_tokens) const;
+    size_t kv_stage_chunks(int chunk_tokens, bool split) const;
+    size_t prefill_avail_chunks(int chunk_tokens = 0) const;
     bool prefill_pipeline_available() const;
     bool want_prefill_split(int chunk_tokens) const;
     PrefillChoice choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool allow_split,
                                        bool allow_probe = false);
+    Status release_prefill_buffers();
+    Status borrow_cache_chunks(size_t shortfall, int chunk_tokens);
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split);
     Result<PrefillStepPlan> prepare_prefill_step(engine_detail::Sequence& s, bool others_decoding);
     void return_prefill_workspace();
