@@ -714,6 +714,7 @@ TEST_CASE("the tiny NemoChonk weights bind every role") {
     CHECK(w.moe[0].layer == 2);
     CHECK(w.moe[0].n_expert == 4);
     CHECK(w.moe[0].top_k == 2);
+    CHECK(w.moe[0].glu_clamp == 0.0f);
     CHECK(w.moe[0].ungated);
     CHECK(w.moe[0].unary_act == kernels::UnaryAct::ClampedSqrRelu);
     CHECK(w.moe[0].gate == nullptr);

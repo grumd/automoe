@@ -110,7 +110,7 @@ void Gemma4::Impl::run_layer(const StepBuffers& b, int il, const ModelRuntime& r
     // 2. The dense GeGLU MLP
     kernels::Q8_1Activations xq_ffn = q8.make(b.xn, b.q8_1_xn, b.q8_1_xn_bytes, E);
     kernels::matmul_pair(lw.ffn_gate.view(), lw.ffn_up.view(), xq_ffn, b.mlp_gate, b.mlp_up, T, ws, stream);
-    kernels::glu(kernels::GluAct::GeluTanh, b.mlp_gate, b.mlp_up, b.mlp_up, T, c.dense_ffn, stream,
+    kernels::glu(kernels::GluAct::GeluTanh, b.mlp_gate, b.mlp_up, b.mlp_up, T, c.dense_ffn, stream, 0.0f,
                  q8.out(b.q8_1_tmp, c.dense_ffn));
     kernels::Q8_1Activations xq_act = q8.make(b.mlp_up, b.q8_1_tmp, b.q8_1_tmp_bytes, c.dense_ffn);
     kernels::matmul(lw.ffn_down.view(), xq_act, b.mlp, T, ws, stream);

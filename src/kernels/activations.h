@@ -20,12 +20,15 @@ enum class GluAct : uint8_t { Silu, GeluTanh };
 enum class UnaryAct : uint8_t { ClampedSqrRelu };
 
 // out[r, c] = act(gate[r, c]) * up[r, c].
+// A positive `clamp` (SwiGLU only) applies upstream ggml_swiglu_clamp: gate = min(gate, clamp),
+// up = clamp(up, -clamp, clamp), then act(gate) * up. 0 disables it; negative/non-finite limits and a positive
+// clamp with GeluTanh are fatal.
 // Separate contiguous [n_rows, row_size] inputs (out may alias up: each element is read before it is written):
 void glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
-         cudaStream_t stream, const Q8_1Out& q8_1 = {});
+         cudaStream_t stream, float clamp = 0.0f, const Q8_1Out& q8_1 = {});
 // Merged [n_rows, 2 * row_size] input laid out as [gate | up] per row:
 void glu(GluAct act, const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
-         const Q8_1Out& q8_1 = {});
+         float clamp = 0.0f, const Q8_1Out& q8_1 = {});
 
 // out[i] = act(x[i]) over n contiguous elements (out may alias x).
 void unary_act(UnaryAct act, const float* x, float* out, int64_t n, cudaStream_t stream, const Q8_1Out& q8_1 = {});

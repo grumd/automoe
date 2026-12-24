@@ -8,6 +8,7 @@
 #include "kernels/activations.h"
 #include "kernels/quant/quantize.cuh"
 
+#include <cmath>
 #include <cstdint>
 
 namespace am::kernels {
@@ -24,11 +25,22 @@ void check_q8_1(const Q8_1Out& q8_1, int64_t n_total, const char* what) {
         fatal("{}: q8_1 row width {} does not tile {} values", what, q8_1.n_in, n_total);
 }
 
-// ggml_cuda_op_silu_single and ggml_cuda_op_gelu_single (unary.cuh); the result is act(gate) * up as in ggml's
-// unary_gated_op_kernel.
+void check_glu_clamp(GluAct act, float clamp) {
+    if (!(clamp >= 0.0f) || !std::isfinite(clamp))
+        fatal("glu: invalid clamp {} (must be finite and >= 0)", clamp);
+    if (clamp > 0.0f && act != GluAct::Silu)
+        fatal("glu: positive clamp {} requires GluAct::Silu", clamp);
+}
+
+// ggml_cuda_op_silu_single, ggml_cuda_op_gelu_single and ggml_cuda_op_swiglu_clamp_single (unary.cuh); the result
+// is act(gate) * up as in ggml's unary_gated_op_kernel.
 template <GluAct act>
-__device__ __forceinline__ float glu_value(float g, float u) {
+__device__ __forceinline__ float glu_value(float g, float u, float clamp) {
     if constexpr (act == GluAct::Silu) {
+        if (clamp > 0.0f) {
+            g = fminf(g, clamp);
+            u = fmaxf(fminf(u, clamp), -clamp);
+        }
         return (g / (1.0f + expf(-g))) * u;
     } else {
         constexpr float kGeluCoefA = 0.044715f;
@@ -39,14 +51,14 @@ __device__ __forceinline__ float glu_value(float g, float u) {
 
 template <GluAct act>
 __global__ void k_glu(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
-                      int64_t n_total, int64_t row_size, int64_t gate_stride, int64_t up_stride, void* q8_1,
-                      int64_t q8_1_n_in) {
+                      int64_t n_total, int64_t row_size, int64_t gate_stride, int64_t up_stride, float clamp,
+                      void* q8_1, int64_t q8_1_n_in) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_total)
         return;
     const int64_t row = i / row_size;
     const int64_t col = i - row * row_size;
-    const float v = glu_value<act>(gate[row * gate_stride + col], up[row * up_stride + col]);
+    const float v = glu_value<act>(gate[row * gate_stride + col], up[row * up_stride + col], clamp);
     out[i] = v;
     if (q8_1 != nullptr)
         q8_1_store_flat(v, i, q8_1_n_in, q8_1);
@@ -117,7 +129,7 @@ __global__ void k_softcap(const float* x, float* out, int64_t n, float inv_cap, 
 }
 
 void launch_glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
-                int64_t gate_stride, int64_t up_stride, cudaStream_t stream, const Q8_1Out& q8_1) {
+                int64_t gate_stride, int64_t up_stride, cudaStream_t stream, float clamp, const Q8_1Out& q8_1) {
     if (n_rows <= 0)
         return;
     if (row_size <= 0)
@@ -128,11 +140,11 @@ void launch_glu(GluAct act, const float* gate, const float* up, float* out, int6
     switch (act) {
     case GluAct::Silu:
         k_glu<GluAct::Silu><<<blocks, kActBlockSize, 0, stream>>>(gate, up, out, n_total, row_size, gate_stride,
-                                                                  up_stride, q8_1.data, q8_1.n_in);
+                                                                  up_stride, clamp, q8_1.data, q8_1.n_in);
         break;
     case GluAct::GeluTanh:
         k_glu<GluAct::GeluTanh><<<blocks, kActBlockSize, 0, stream>>>(gate, up, out, n_total, row_size, gate_stride,
-                                                                      up_stride, q8_1.data, q8_1.n_in);
+                                                                      up_stride, clamp, q8_1.data, q8_1.n_in);
         break;
     default:
         fatal("glu: unknown activation {}", int(act));
@@ -143,15 +155,18 @@ void launch_glu(GluAct act, const float* gate, const float* up, float* out, int6
 } // namespace
 
 void glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
-         cudaStream_t stream, const Q8_1Out& q8_1) {
-    launch_glu(act, gate, up, out, n_rows, row_size, row_size, row_size, stream, q8_1);
+         cudaStream_t stream, float clamp, const Q8_1Out& q8_1) {
+    check_glu_clamp(act, clamp);
+    launch_glu(act, gate, up, out, n_rows, row_size, row_size, row_size, stream, clamp, q8_1);
 }
 
 void glu(GluAct act, const float* gate_up, float* out, int64_t n_rows, int64_t row_size, cudaStream_t stream,
-         const Q8_1Out& q8_1) {
+         float clamp, const Q8_1Out& q8_1) {
+    check_glu_clamp(act, clamp);
     if (n_rows <= 0)
         return;
-    launch_glu(act, gate_up, gate_up + row_size, out, n_rows, row_size, 2 * row_size, 2 * row_size, stream, q8_1);
+    launch_glu(act, gate_up, gate_up + row_size, out, n_rows, row_size, 2 * row_size, 2 * row_size, stream, clamp,
+               q8_1);
 }
 
 void unary_act(UnaryAct act, const float* x, float* out, int64_t n, cudaStream_t stream, const Q8_1Out& q8_1) {

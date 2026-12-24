@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <doctest.h>
+#include <limits>
 #include <numbers>
 #include <numeric>
 #include <random>
@@ -145,13 +146,19 @@ struct Banks {
     }
     // A layer with separate gate/up of type gu and down of type dn.
     void separate(int layer, int n_expert, int top_k, int64_t n_embd, int64_t n_ff, QuantType gu, QuantType dn,
-                  uint64_t seed) {
+                  uint64_t seed, float glu_clamp = 0.0f) {
         const TensorInfo* g = add(make_random_quant_bank(gu, n_embd, n_ff, n_expert, seed), gu, n_embd, n_ff, n_expert);
         const TensorInfo* u =
             add(make_random_quant_bank(gu, n_embd, n_ff, n_expert, seed + 1), gu, n_embd, n_ff, n_expert);
         const TensorInfo* d =
             add(make_random_quant_bank(dn, n_ff, n_embd, n_expert, seed + 2), dn, n_ff, n_embd, n_expert);
-        descs.push_back({.layer = layer, .n_expert = n_expert, .top_k = top_k, .gate = g, .up = u, .down = d});
+        descs.push_back({.layer = layer,
+                         .n_expert = n_expert,
+                         .top_k = top_k,
+                         .gate = g,
+                         .up = u,
+                         .down = d,
+                         .glu_clamp = glu_clamp});
     }
     // A layer with ungated up/down banks (clamped squared-ReLU).
     void ungated(int layer, int n_expert, int top_k, int64_t n_embd, int64_t n_ff, QuantType type, uint64_t seed) {
@@ -171,8 +178,13 @@ struct Banks {
     void fused_from(int layer, const MoeLayerDesc& src) {
         const TensorInfo* gu = add(pack_fused_gate_up(*find(src.gate), *find(src.up), src.n_expert), src.gate->type,
                                    src.gate->ne[0], 2 * src.gate->ne[1], src.n_expert);
-        descs.push_back(
-            {.layer = layer, .n_expert = src.n_expert, .top_k = src.top_k, .gate_up = gu, .down = src.down});
+        descs.push_back({.layer = layer,
+                         .n_expert = src.n_expert,
+                         .top_k = src.top_k,
+                         .gate_up = gu,
+                         .down = src.down,
+                         .act = src.act,
+                         .glu_clamp = src.glu_clamp});
     }
     const std::vector<std::byte>* find(const TensorInfo* t) const { return &storage[size_t(t - tensors.data())]; }
 };
@@ -244,11 +256,12 @@ std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& 
         kernels::unary_act(b.unary_act, as<float>(gate.data()), as<float>(act.data()), n_rows * n_ff, s);
     } else if (fused) {
         kernels::matmul_ids(b.gate_up, b.gate_up.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
-        kernels::glu(b.act, as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s);
+        kernels::glu(b.act, as<float>(gate.data()), as<float>(act.data()), n_rows, n_ff, s, b.glu_clamp);
     } else {
         kernels::matmul_ids(b.gate, b.gate.n_matrices, x, ids, T, top_k, as<float>(gate.data()), ws, s);
         kernels::matmul_ids(b.up, b.up.n_matrices, x, ids, T, top_k, as<float>(up.data()), ws, s);
-        kernels::glu(b.act, as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows, n_ff, s);
+        kernels::glu(b.act, as<float>(gate.data()), as<float>(up.data()), as<float>(act.data()), n_rows, n_ff, s,
+                     b.glu_clamp);
     }
     kernels::matmul_ids(b.down, b.down.n_matrices, as<float>(act.data()), ids, T, top_k, as<float>(routed.data()), ws,
                         s, true);
@@ -291,13 +304,18 @@ std::vector<float> host_reference(const ExpertStore::LayerBanks& b, const std::v
                     kernels::cpu_quant_gemm(b.up.type, u, b.up.row_bytes, n_embd, 0, n_ff, &xp, 1, up.data(), n_ff);
                 }
                 for (int64_t i = 0; i < n_ff; ++i) {
-                    const double g = gate[size_t(i)];
+                    double g = gate[size_t(i)];
+                    double u = up[size_t(i)];
+                    if (b.act == kernels::GluAct::Silu && b.glu_clamp > 0.0f) {
+                        g = std::min(g, double(b.glu_clamp));
+                        u = std::clamp(u, -double(b.glu_clamp), double(b.glu_clamp));
+                    }
                     const double a =
                         b.act == kernels::GluAct::Silu
                             ? g / (1.0 + std::exp(-g))
                             : 0.5 * g *
                                   (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) * g * (1.0 + 0.044715 * g * g)));
-                    act[size_t(i)] = float(a * double(up[size_t(i)]));
+                    act[size_t(i)] = float(a * u);
                 }
             }
             const float* ap = act.data();
@@ -959,9 +977,11 @@ TEST_CASE("MoeExecutor active span hybrid CPU offload matches the host reference
     constexpr int64_t n_embd = 256, n_ff = 256;
     constexpr int n_expert = 16, top_k = 4;
     constexpr int64_t kSpan = 64, kSub = 32;
+    constexpr float kClamp = 0.05f;
     Banks banks(3);
-    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 6700);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 6700, kClamp);
     ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CHECK(store.host_banks(0).glu_clamp == kClamp);
     CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kSub));
     const size_t floor = MoeExecutor::cache_floor_bytes(store);
     gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
@@ -1004,6 +1024,9 @@ TEST_CASE("MoeExecutor active span hybrid CPU offload matches the host reference
     const auto got = download(in.out, size_t(kSpan * n_embd), stream);
     const auto ref = host_reference(store.host_banks(0), x_host, ids, w_host, kSpan);
     CHECK(rel_rms_of(got, ref) <= 1e-4);
+    ExpertStore::LayerBanks unclamped = store.host_banks(0);
+    unclamped.glu_clamp = 0.0f;
+    CHECK(rel_rms_of(got, host_reference(unclamped, x_host, ids, w_host, kSpan)) > 1e-3);
 }
 
 TEST_CASE("MoeExecutor repeated routed prefill calls in one step do not reuse a consumed CPU mailbox") {
@@ -1132,7 +1155,6 @@ TEST_CASE("MoeExecutor and CpuMoePool apply each layer's GLU activation on the c
     banks.separate(1, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q8_0, 9700);
     banks.descs.back().act = kernels::GluAct::GeluTanh;
     banks.fused_from(2, banks.descs[1]);
-    banks.descs.back().act = kernels::GluAct::GeluTanh;
     ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
     CHECK(store.host_banks(0).act == kernels::GluAct::Silu);
     CHECK(store.host_banks(1).act == kernels::GluAct::GeluTanh);
@@ -1193,6 +1215,147 @@ TEST_CASE("MoeExecutor and CpuMoePool apply each layer's GLU activation on the c
     std::printf("[moe] glu act: GPU vs host reference worst rel_rms=%.3e, CPU pool vs host worst rel_rms=%.3e, "
                 "GeLU vs SiLU min rel diff=%.3e\n",
                 worst_gpu, worst_cpu, min_act_diff);
+}
+
+// MoeLayerDesc::glu_clamp on every path: layers 0 (separate) and 1 (fused gate_up) are clamped SwiGLU layers with
+// the same bytes as layer 2, which is unclamped. Cache/routed, streamed prefill and active-span runs match the
+// zero-copy oracle bit for bit, the CPU pool matches the host reference, and clamped layers differ from layer 2.
+TEST_CASE("MoeExecutor and CpuMoePool apply each layer's SwiGLU clamp on cache, streamed, active-span and CPU paths") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 16, top_k = 4;
+    constexpr float kClamp = 0.05f;
+    constexpr int64_t kStreamTokens = MoeExecutor::kDefaultStreamCutoff + 32;
+    constexpr int64_t kSpan = 64, kSub = 32;
+    Banks banks(9);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 15000, kClamp);
+    banks.fused_from(1, banks.descs[0]);
+    banks.separate(2, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 15000);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CHECK(store.host_banks(0).glu_clamp == kClamp);
+    CHECK(store.host_banks(1).glu_clamp == kClamp);
+    CHECK(store.host_banks(1).gate_up.data != nullptr);
+    CHECK(store.host_banks(2).glu_clamp == 0.0f);
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kStreamTokens));
+
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(128) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, floor, floor, kStreamTokens));
+    DeviceInputs in = device_inputs(kStreamTokens, top_k, n_embd);
+    double worst_cpu = 0.0;
+    const auto check_layer = [&](int l, int64_t T, const std::vector<int32_t>& ids, uint64_t seed) {
+        CAPTURE(l);
+        CAPTURE(T);
+        upload_inputs(in, ids, T, top_k, n_embd, seed, stream);
+        const auto got = run(exec, l, in, T, false, n_embd, stream);
+        const ExpertStore::LayerBanks& b = store.host_banks(l);
+        CHECK(same_bits(got, oracle(b, in, T, false, stream)));
+        if (b.glu_clamp > 0.0f)
+            CHECK_FALSE(same_bits(got, oracle(store.host_banks(2), in, T, false, stream)));
+        if (T > 64)
+            return;
+        std::vector<float> hx(size_t(T * n_embd)), hw(size_t(T * top_k)), cpu(size_t(T * n_embd));
+        gpu::copy_async(hx.data(), in.x.data(), hx.size() * sizeof(float), stream);
+        gpu::copy_async(hw.data(), in.w.data(), hw.size() * sizeof(float), stream);
+        stream.sync();
+        const auto ref = host_reference(b, hx, ids, hw, T);
+        cpu_pool.run_layer_sync(l, hx.data(), ids.data(), hw.data(), int(T), cpu.data());
+        const double e_cpu = rel_rms_of(cpu, ref);
+        worst_cpu = std::max(worst_cpu, e_cpu);
+        CHECK(e_cpu <= 1e-5);
+        if (b.glu_clamp > 0.0f)
+            CHECK(rel_rms_of(cpu, host_reference(store.host_banks(2), hx, ids, hw, T)) > 1e-3);
+    };
+
+    std::mt19937 rng(15100);
+    must(exec.resize_prefill(kStreamTokens, /*need_stream_buf=*/true));
+    // Cache/routed decode and prefill.
+    for (const int64_t T : {int64_t(1), int64_t(4), int64_t(64), int64_t(256)})
+        for (int l : {0, 1, 2})
+            check_layer(l, T, routes(T, top_k, n_expert, rng), 15200 + uint64_t(T * 4 + l));
+    // Streamed prefill.
+    exec.begin_prefill(kStreamTokens, stream.get());
+    for (int l : {0, 1, 2})
+        check_layer(l, kStreamTokens, routes(kStreamTokens, top_k, n_expert, rng), 15300 + uint64_t(l));
+    exec.end_prefill(stream.get());
+    stream.sync();
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+
+    // Active-span prefill.
+    must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
+    exec.set_stream_cutoff(32);
+    CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
+    for (int l : {0, 1, 2}) {
+        CAPTURE(l);
+        const std::vector<int32_t> ids = routes(kSpan, top_k, n_expert, rng);
+        upload_inputs(in, ids, kSpan, top_k, n_embd, 15400 + uint64_t(l), stream);
+        stream.sync();
+        std::vector<int32_t> route_counts(size_t(n_expert), 0);
+        for (int32_t e : ids)
+            if (e >= 0 && e < n_expert)
+                ++route_counts[size_t(e)];
+        std::vector<uint8_t> cpu_experts(size_t(n_expert), 0);
+        CHECK(exec.select_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data()) == 0);
+        exec.launch_active_span_layer(l, route_counts.data(), n_expert, cpu_experts.data(), stream.get());
+        for (int64_t off = 0; off < kSpan; off += kSub) {
+            exec.run(l, as<float>(in.x.data()) + off * n_embd, as<int32_t>(in.ids.data()) + off * top_k,
+                     as<float>(in.w.data()) + off * top_k, kSub, as<float>(in.out.data()) + off * n_embd, stream.get(),
+                     nullptr, nullptr, 0, nullptr, off);
+        }
+        const auto got = download(in.out, size_t(kSpan * n_embd), stream);
+        CHECK(same_bits(got, oracle(store.host_banks(l), in, kSpan, false, stream)));
+        if (store.host_banks(l).glu_clamp > 0.0f)
+            CHECK_FALSE(same_bits(got, oracle(store.host_banks(2), in, kSpan, false, stream)));
+    }
+    exec.end_active_span_prefill(stream.get());
+    stream.sync();
+    must(exec.resize_prefill(0, /*need_stream_buf=*/false));
+    std::printf("[moe] glu clamp: CPU pool vs host reference worst rel_rms=%.3e\n", worst_cpu);
+}
+
+TEST_CASE("ExpertStore::describe validates glu_clamp: 0 disables, positive requires a gated Silu layer") {
+    Banks valid(3);
+    valid.separate(0, /*n_expert=*/1, /*top_k=*/1, /*n_embd=*/64, /*n_ff=*/64, QuantType::Q8_0, QuantType::Q8_0, 1);
+    CHECK(valid.descs[0].glu_clamp == 0.0f);
+    const auto rejected = [](const MoeLayerDesc& d) {
+        const Result<ExpertStore> r = ExpertStore::describe(std::span<const MoeLayerDesc>(&d, 1));
+        return !r.ok();
+    };
+    {
+        const ExpertStore store = must(ExpertStore::describe(valid.descs));
+        CHECK(store.host_banks(0).glu_clamp == 0.0f);
+    }
+    {
+        MoeLayerDesc d = valid.descs[0];
+        d.glu_clamp = 0.5f;
+        const ExpertStore store = must(ExpertStore::describe(std::span<const MoeLayerDesc>(&d, 1)));
+        CHECK(store.host_banks(0).glu_clamp == 0.5f);
+        d.glu_clamp = -0.5f;
+        CHECK(rejected(d));
+        d.glu_clamp = std::numeric_limits<float>::quiet_NaN();
+        CHECK(rejected(d));
+        d.glu_clamp = std::numeric_limits<float>::infinity();
+        CHECK(rejected(d));
+    }
+    {
+        MoeLayerDesc d = valid.descs[0];
+        d.act = kernels::GluAct::GeluTanh;
+        d.glu_clamp = 0.5f;
+        CHECK(rejected(d));
+        d.glu_clamp = 0.0f;
+        CHECK_FALSE(rejected(d));
+    }
+    {
+        Banks ungated(3);
+        ungated.ungated(0, /*n_expert=*/1, /*top_k=*/1, /*n_embd=*/64, /*n_ff=*/64, QuantType::Q8_0, 1);
+        CHECK(ungated.descs[0].glu_clamp == 0.0f);
+        CHECK_FALSE(rejected(ungated.descs[0]));
+        ungated.descs[0].glu_clamp = 0.5f;
+        CHECK(rejected(ungated.descs[0]));
+    }
 }
 
 // Ungated (up, down) FFNs with clamped squared-ReLU on MXFP4 expert banks: the cache, routed, streamed and CPU

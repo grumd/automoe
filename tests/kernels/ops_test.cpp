@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <doctest.h>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 using namespace am;
@@ -44,6 +46,10 @@ std::vector<T> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::Strea
     return v;
 }
 
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
 } // namespace
 
 TEST_CASE("small ops handle zero tokens cleanly") {
@@ -63,6 +69,89 @@ TEST_CASE("small ops handle zero tokens cleanly") {
                                  3.16f, stream.get());
     kernels::moe_combine(nullptr, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0, 8, 2048, stream.get());
     stream.sync();
+}
+
+TEST_CASE("glu SwiGLU clamp matches reference semantics on separate and merged forms and is graph-capturable") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_rows = 4, W = 256;
+    const size_t n = size_t(n_rows * W);
+    auto gate = random_floats(n, 301);
+    auto up = random_floats(n, 302);
+    // Edge values beyond +-limit on both the gate (upper clamp only) and up (both sides).
+    const float edge_gate[] = {100.0f, -100.0f, 0.25f, -0.25f};
+    const float edge_up[] = {-100.0f, 100.0f, 100.0f, -100.0f};
+    for (size_t i = 0; i < 4; ++i) {
+        gate[i] = edge_gate[i];
+        up[i] = edge_up[i];
+    }
+    std::vector<float> merged(size_t(n_rows * 2 * W));
+    for (int64_t r = 0; r < n_rows; ++r) {
+        std::copy_n(gate.data() + r * W, W, merged.data() + r * 2 * W);
+        std::copy_n(up.data() + r * W, W, merged.data() + r * 2 * W + W);
+    }
+    auto d_gate = upload(gate, stream);
+    auto d_up = upload(up, stream);
+    auto d_merged = upload(merged, stream);
+    auto d_sep = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_merged_out = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_sep0 = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_sep0b = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_merged0 = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_merged0b = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+
+    // 0 disables the clamp and is bit-identical to the default argument on both forms.
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_sep0.data()),
+                 n_rows, W, stream.get());
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_sep0b.data()),
+                 n_rows, W, stream.get(), 0.0f);
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_merged.data()), as<float>(d_merged0.data()), n_rows, W,
+                 stream.get());
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_merged.data()), as<float>(d_merged0b.data()), n_rows, W,
+                 stream.get(), 0.0f);
+    const auto base_sep = download<float>(d_sep0, n, stream);
+    const auto base_merged = download<float>(d_merged0, n, stream);
+    CHECK(same_bits(download<float>(d_sep0b, n, stream), base_sep));
+    CHECK(same_bits(download<float>(d_merged0b, n, stream), base_merged));
+    CHECK(same_bits(base_sep, base_merged));
+
+    const auto clamp_pair = [&](float clamp) {
+        kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_sep.data()),
+                     n_rows, W, stream.get(), clamp);
+        kernels::glu(kernels::GluAct::Silu, as<float>(d_merged.data()), as<float>(d_merged_out.data()), n_rows, W,
+                     stream.get(), clamp);
+        return std::pair{download<float>(d_sep, n, stream), download<float>(d_merged_out, n, stream)};
+    };
+    const auto eager = clamp_pair(0.25f);
+    CHECK_FALSE(same_bits(eager.first, base_sep));
+    for (const float clamp : {0.25f, 2.0f}) {
+        CAPTURE(clamp);
+        const auto [got_sep, got_merged] = clamp_pair(clamp);
+        CHECK(same_bits(got_sep, got_merged));
+        for (size_t i = 0; i < n; ++i) {
+            float g = gate[i], u = up[i];
+            g = std::min(g, clamp);
+            u = std::clamp(u, -clamp, clamp);
+            const float ref = (g / (1.0f + std::exp(-g))) * u;
+            CHECK(got_sep[i] == doctest::Approx(ref).epsilon(2e-6));
+        }
+    }
+
+    // CUDA graph capture and replay of both clamped forms matches the eager run bit for bit.
+    auto d_graph_sep = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    auto d_graph_merged = must(gpu::DeviceBuffer::create(0, n * sizeof(float)));
+    gpu::Graph::begin_capture(stream);
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()), as<float>(d_graph_sep.data()),
+                 n_rows, W, stream.get(), 0.25f);
+    kernels::glu(kernels::GluAct::Silu, as<float>(d_merged.data()), as<float>(d_graph_merged.data()), n_rows, W,
+                 stream.get(), 0.25f);
+    gpu::Graph graph = must(gpu::Graph::end_capture(stream));
+    graph.launch(stream, 1);
+    stream.sync();
+    CHECK(same_bits(download<float>(d_graph_sep, n, stream), eager.first));
+    CHECK(same_bits(download<float>(d_graph_merged, n, stream), eager.second));
 }
 
 TEST_CASE("unary_act ClampedSqrRelu matches the tanh-clamped squared-ReLU reference") {

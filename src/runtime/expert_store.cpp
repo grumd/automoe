@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <map>
@@ -119,6 +120,12 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
             return make_error("ExpertStore: layer {} has invalid n_expert {}", d.layer, d.n_expert);
         if (d.top_k < 1 || d.top_k > d.n_expert)
             return make_error("ExpertStore: layer {} has invalid top_k {} (n_expert {})", d.layer, d.top_k, d.n_expert);
+        if (!(d.glu_clamp >= 0.0f) || !std::isfinite(d.glu_clamp))
+            return make_error("ExpertStore: layer {} has invalid glu_clamp {} (must be finite and >= 0)", d.layer,
+                              d.glu_clamp);
+        if (d.glu_clamp > 0.0f && (d.ungated || d.act != kernels::GluAct::Silu))
+            return make_error("ExpertStore: layer {} sets glu_clamp {}, which requires a gated Silu layer", d.layer,
+                              d.glu_clamp);
         if (d.ungated) {
             if (d.gate != nullptr || d.gate_up != nullptr || d.up == nullptr || d.down == nullptr)
                 return make_error("ExpertStore: layer {} ungated FFN must provide exactly (up, down)", d.layer);
@@ -150,6 +157,7 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
         LayerBanks& banks = impl->layers[size_t(d.layer)].emplace();
         banks.top_k = d.top_k;
         banks.act = d.act;
+        banks.glu_clamp = d.glu_clamp;
         banks.ungated = d.ungated;
         banks.unary_act = d.unary_act;
         const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {

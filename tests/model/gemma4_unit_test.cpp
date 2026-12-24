@@ -254,6 +254,7 @@ TEST_CASE("gemma4 binding: every tensor has one role, two expert layouts") {
         CHECK(d.gate_up != nullptr);
         CHECK(d.gate == nullptr);
         CHECK(d.act == kernels::GluAct::GeluTanh);
+        CHECK(d.glu_clamp == 0.0f);
         CHECK(d.n_expert == 4);
         CHECK(d.top_k == 2);
     }

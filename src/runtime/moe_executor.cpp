@@ -425,11 +425,11 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
             kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
         } else if (gate_up.data != nullptr) {
             slice_gate_up_mm(gate_up, ids, sc.gate_buf);
-            kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream);
+            kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
         } else {
             slice_gate_up_mm(gate, ids, sc.gate_buf);
             slice_gate_up_mm(up, ids, sc.up_buf);
-            kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream);
+            kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
         }
         kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nt, top_k, sc.routed_buf, ws, stream, true);
         if (use_cpu) {

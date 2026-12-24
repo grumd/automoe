@@ -33,6 +33,9 @@ struct MoeLayerDesc {
     const TensorInfo* down = nullptr;
     // The activation on the gate half: act(gate) * up feeds down (SwiGLU unless the model says otherwise).
     kernels::GluAct act = kernels::GluAct::Silu;
+    // Upstream ggml_swiglu_clamp limit for the routed experts' SwiGLU; 0.0f disables it, and a positive value is
+    // only valid on gated Silu layers.
+    float glu_clamp = 0.0f;
     bool ungated = false;
     kernels::UnaryAct unary_act = kernels::UnaryAct::ClampedSqrRelu;
 };
@@ -64,6 +67,7 @@ public:
     struct LayerBanks {
         int top_k = 0;
         kernels::GluAct act = kernels::GluAct::Silu; // MoeLayerDesc::act
+        float glu_clamp = 0.0f;                      // MoeLayerDesc::glu_clamp
         bool ungated = false;                        // MoeLayerDesc::ungated
         kernels::UnaryAct unary_act = kernels::UnaryAct::ClampedSqrRelu;
         kernels::BankView gate, up, gate_up, down; // views into pinned host memory (data == nullptr if not pinned)

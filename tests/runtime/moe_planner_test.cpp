@@ -172,6 +172,7 @@ TEST_CASE("moe_planner: plan_call_scratch covers n_expert when max_slots < n_exp
         const Result<ExpertStore> store_res = ExpertStore::describe(std::span<const MoeLayerDesc>(&desc, 1));
         REQUIRE(store_res.ok());
         const ExpertStore& store = store_res.value();
+        CHECK(store.host_banks(0).glu_clamp == 0.0f);
         const std::vector<moe_detail::PoolPlan> plans = moe_detail::plan_pools(store);
         REQUIRE(plans.size() == 1);
 

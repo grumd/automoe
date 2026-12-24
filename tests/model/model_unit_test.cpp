@@ -362,6 +362,7 @@ TEST_CASE("roles hold the right tensors") {
     CHECK(w.moe[2].layer == 2);
     CHECK(w.moe[2].n_expert == 8);
     CHECK(w.moe[2].top_k == 2);
+    CHECK(w.moe[2].glu_clamp == 0.0f);
     CHECK(w.moe[2].gate->name == "blk.2.ffn_gate_exps.weight");
     CHECK(w.moe[2].up->name == "blk.2.ffn_up_exps.weight");
     CHECK(w.moe[2].gate_up == nullptr);

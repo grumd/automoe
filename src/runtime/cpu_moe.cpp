@@ -23,13 +23,20 @@ namespace am {
 
 namespace {
 
-// The host form of kernels::glu: dst[r] = act(gate[r]) * up[r], with the device code's float expressions.
+// The host form of kernels::glu: dst[r] = act(gate[r]) * up[r], with the device code's float expressions and
+// ggml_swiglu_clamp semantics (positive clamp only on Silu). NaN clamping follows std::min/std::clamp here and
+// fminf/fmaxf on the device, as in upstream ggml's CPU and CUDA paths.
 template <kernels::GluAct act>
-void glu_rows(const float* gate, const float* up, float* dst, int64_t rows) {
+void glu_rows(const float* gate, const float* up, float* dst, int64_t rows, float clamp) {
     for (int64_t r = 0; r < rows; ++r) {
-        const float g = gate[r];
+        float g = gate[r];
         if constexpr (act == kernels::GluAct::Silu) {
-            dst[r] = (g / (1.0f + std::exp(-g))) * up[r];
+            float u = up[r];
+            if (clamp > 0.0f) {
+                g = std::min(g, clamp);
+                u = std::clamp(u, -clamp, clamp);
+            }
+            dst[r] = (g / (1.0f + std::exp(-g))) * u;
         } else {
             constexpr float kGeluCoefA = 0.044715f;
             constexpr float kSqrt2OverPi = 0.79788456080286535587989211986876f;
@@ -240,10 +247,10 @@ struct CpuMoePool::Impl {
                     const float* us = ubuf + int64_t(k) * rows;
                     switch (b.act) {
                     case kernels::GluAct::Silu:
-                        glu_rows<kernels::GluAct::Silu>(gs, us, dst, rows);
+                        glu_rows<kernels::GluAct::Silu>(gs, us, dst, rows, b.glu_clamp);
                         break;
                     case kernels::GluAct::GeluTanh:
-                        glu_rows<kernels::GluAct::GeluTanh>(gs, us, dst, rows);
+                        glu_rows<kernels::GluAct::GeluTanh>(gs, us, dst, rows, b.glu_clamp);
                         break;
                     }
                 }

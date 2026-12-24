@@ -529,6 +529,63 @@ TEST_CASE("glu (SwiGLU, GeGLU), sigmoid_mul, scale and softcap match ggml oracle
                     worst_merged.rel_rms, worst_merged.max_abs, worst_merged.exact_mismatches);
     }
 
+    // Clamped SwiGLU (ggml_swiglu_clamp): upper-clamp gate, symmetric up clamp, both separate and merged forms.
+    {
+        constexpr float kClamp = 0.25f;
+        ErrorMetrics worst_sep{};
+        ErrorMetrics worst_merged{};
+        for (int64_t T : kOpTokens) {
+            CAPTURE(T);
+            constexpr int64_t W = 512;
+            const int64_t n_rows = T * 8;
+            auto gate = random_floats(size_t(n_rows * W), uint64_t(T * 89 + 1));
+            auto up = random_floats(size_t(n_rows * W), uint64_t(T * 89 + 2));
+            const float edge_gate[] = {10.0f, -10.0f, 0.25f, -0.25f};
+            const float edge_up[] = {-10.0f, 10.0f, 10.0f, -10.0f};
+            for (size_t i = 0; i < 4; ++i) {
+                gate[i] = edge_gate[i];
+                up[i] = edge_up[i];
+            }
+            std::vector<float> merged(size_t(n_rows * 2 * W));
+            for (int64_t r = 0; r < n_rows; ++r) {
+                std::copy_n(gate.data() + r * W, W, merged.data() + r * 2 * W);
+                std::copy_n(up.data() + r * W, W, merged.data() + r * 2 * W + W);
+            }
+            auto d_gate = upload(gate, stream);
+            auto d_up = upload(up, stream);
+            auto d_merged = upload(merged, stream);
+            auto d_out_sep = must(gpu::DeviceBuffer::create(0, gate.size() * sizeof(float)));
+            auto d_out_merged = must(gpu::DeviceBuffer::create(0, gate.size() * sizeof(float)));
+            kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()),
+                         as<float>(d_out_sep.data()), n_rows, W, stream.get(), kClamp);
+            kernels::glu(kernels::GluAct::Silu, as<float>(d_merged.data()), as<float>(d_out_merged.data()), n_rows, W,
+                         stream.get(), kClamp);
+            const auto got_sep = download<float>(d_out_sep, gate.size(), stream);
+            const auto got_merged = download<float>(d_out_merged, gate.size(), stream);
+            const oracle::Input in[] = {
+                {GGML_TYPE_F32, {W, 8, T, 1}, gate.data()},
+                {GGML_TYPE_F32, {W, 8, T, 1}, up.data()},
+            };
+            const auto ref = oracle::run(in, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                return ggml_swiglu_clamp(ctx, t[0], t[1], kClamp);
+            });
+            const ErrorMetrics ms = compare_f32(got_sep, ref);
+            const ErrorMetrics mm = compare_f32(got_merged, ref);
+            worst_sep.rel_rms = std::max(worst_sep.rel_rms, ms.rel_rms);
+            worst_sep.max_abs = std::max(worst_sep.max_abs, ms.max_abs);
+            worst_sep.exact_mismatches += ms.exact_mismatches;
+            worst_merged.rel_rms = std::max(worst_merged.rel_rms, mm.rel_rms);
+            worst_merged.max_abs = std::max(worst_merged.max_abs, mm.max_abs);
+            worst_merged.exact_mismatches += mm.exact_mismatches;
+            CHECK(ms.exact_mismatches == 0);
+            CHECK(mm.exact_mismatches == 0);
+        }
+        std::printf("[oracle] swiglu_clamp %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "separate",
+                    worst_sep.rel_rms, worst_sep.max_abs, worst_sep.exact_mismatches);
+        std::printf("[oracle] swiglu_clamp %-13s worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", "merged",
+                    worst_merged.rel_rms, worst_merged.max_abs, worst_merged.exact_mismatches);
+    }
+
     SUBCASE("sigmoid_mul flat and strided") {
         ErrorMetrics worst{};
         for (int64_t T : kOpTokens) {

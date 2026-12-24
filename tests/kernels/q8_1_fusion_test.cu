@@ -224,47 +224,51 @@ TEST_CASE("swiglu, sigmoid_mul and rms_norm q8_1 copies are bit-identical to qua
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("swiglu separate and merged") {
-        for (int64_t T : {int64_t(1), int64_t(2), int64_t(4)}) {
-            CAPTURE(T);
-            constexpr int64_t row = 512;
-            auto gate = random_floats(size_t(T * row), uint64_t(800 + T));
-            auto up = random_floats(size_t(T * row), uint64_t(810 + T));
-            auto gate_up = random_floats(size_t(T * 2 * row), uint64_t(820 + T));
-            const size_t bytes = kernels::q8_1_bytes(row, T);
-            auto d_gate = upload(gate, stream);
-            auto d_up = upload(up, stream);
-            auto d_gate_up = upload(gate_up, stream);
+        for (const float clamp : {0.0f, 0.25f}) {
+            for (int64_t T : {int64_t(1), int64_t(2), int64_t(4)}) {
+                CAPTURE(clamp);
+                CAPTURE(T);
+                constexpr int64_t row = 512;
+                auto gate = random_floats(size_t(T * row), uint64_t(800 + T));
+                auto up = random_floats(size_t(T * row), uint64_t(810 + T));
+                auto gate_up = random_floats(size_t(T * 2 * row), uint64_t(820 + T));
+                const size_t bytes = kernels::q8_1_bytes(row, T);
+                auto d_gate = upload(gate, stream);
+                auto d_up = upload(up, stream);
+                auto d_gate_up = upload(gate_up, stream);
 
-            auto d_out_f = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
-            auto d_q_f = must(gpu::DeviceBuffer::create(0, bytes));
-            gpu::memset_async(d_q_f.data(), 0, bytes, stream);
-            kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()),
-                         as<float>(d_out_f.data()), T, row, stream.get(), {d_q_f.data(), row});
-            auto d_out_r = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
-            kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()),
-                         as<float>(d_out_r.data()), T, row, stream.get());
-            auto d_q_r = must(gpu::DeviceBuffer::create(0, bytes));
-            gpu::memset_async(d_q_r.data(), 0, bytes, stream);
-            kernels::quantize_row_q8_1(as<float>(d_out_r.data()), d_q_r.data(), row, row, padded(row), T, stream.get());
-            CHECK(download<float>(d_out_f, size_t(T * row), stream) ==
-                  download<float>(d_out_r, size_t(T * row), stream));
-            check_q8_1(d_q_f, d_q_r, bytes, stream);
+                auto d_out_f = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
+                auto d_q_f = must(gpu::DeviceBuffer::create(0, bytes));
+                gpu::memset_async(d_q_f.data(), 0, bytes, stream);
+                kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()),
+                             as<float>(d_out_f.data()), T, row, stream.get(), clamp, {d_q_f.data(), row});
+                auto d_out_r = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
+                kernels::glu(kernels::GluAct::Silu, as<float>(d_gate.data()), as<float>(d_up.data()),
+                             as<float>(d_out_r.data()), T, row, stream.get(), clamp);
+                auto d_q_r = must(gpu::DeviceBuffer::create(0, bytes));
+                gpu::memset_async(d_q_r.data(), 0, bytes, stream);
+                kernels::quantize_row_q8_1(as<float>(d_out_r.data()), d_q_r.data(), row, row, padded(row), T,
+                                           stream.get());
+                CHECK(download<float>(d_out_f, size_t(T * row), stream) ==
+                      download<float>(d_out_r, size_t(T * row), stream));
+                check_q8_1(d_q_f, d_q_r, bytes, stream);
 
-            auto d_out_mf = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
-            auto d_q_mf = must(gpu::DeviceBuffer::create(0, bytes));
-            gpu::memset_async(d_q_mf.data(), 0, bytes, stream);
-            kernels::glu(kernels::GluAct::Silu, as<float>(d_gate_up.data()), as<float>(d_out_mf.data()), T, row,
-                         stream.get(), {d_q_mf.data(), row});
-            auto d_out_mr = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
-            kernels::glu(kernels::GluAct::Silu, as<float>(d_gate_up.data()), as<float>(d_out_mr.data()), T, row,
-                         stream.get());
-            auto d_q_mr = must(gpu::DeviceBuffer::create(0, bytes));
-            gpu::memset_async(d_q_mr.data(), 0, bytes, stream);
-            kernels::quantize_row_q8_1(as<float>(d_out_mr.data()), d_q_mr.data(), row, row, padded(row), T,
-                                       stream.get());
-            CHECK(download<float>(d_out_mf, size_t(T * row), stream) ==
-                  download<float>(d_out_mr, size_t(T * row), stream));
-            check_q8_1(d_q_mf, d_q_mr, bytes, stream);
+                auto d_out_mf = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
+                auto d_q_mf = must(gpu::DeviceBuffer::create(0, bytes));
+                gpu::memset_async(d_q_mf.data(), 0, bytes, stream);
+                kernels::glu(kernels::GluAct::Silu, as<float>(d_gate_up.data()), as<float>(d_out_mf.data()), T, row,
+                             stream.get(), clamp, {d_q_mf.data(), row});
+                auto d_out_mr = must(gpu::DeviceBuffer::create(0, size_t(T * row) * sizeof(float)));
+                kernels::glu(kernels::GluAct::Silu, as<float>(d_gate_up.data()), as<float>(d_out_mr.data()), T, row,
+                             stream.get(), clamp);
+                auto d_q_mr = must(gpu::DeviceBuffer::create(0, bytes));
+                gpu::memset_async(d_q_mr.data(), 0, bytes, stream);
+                kernels::quantize_row_q8_1(as<float>(d_out_mr.data()), d_q_mr.data(), row, row, padded(row), T,
+                                           stream.get());
+                CHECK(download<float>(d_out_mf, size_t(T * row), stream) ==
+                      download<float>(d_out_mr, size_t(T * row), stream));
+                check_q8_1(d_q_mf, d_q_mr, bytes, stream);
+            }
         }
     }
 
