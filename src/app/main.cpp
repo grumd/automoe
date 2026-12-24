@@ -73,7 +73,36 @@ int run(int argc, char** argv) {
     am::log_info("budgets: --keep-free-vram-mib {} ({}), --keep-free-ram-mib {} ({})", cfg.keep_free_vram.mib,
                  source(cfg.keep_free_vram), cfg.keep_free_ram.mib, source(cfg.keep_free_ram));
 
-    am::Result<am::GgufModel> model = am::GgufModel::open(cfg.models);
+    // Separate any standalone draft GGUF (e.g. an external drafter architecture) from the target model's --model paths;
+    // split shards, engram PLE, mmproj, and .nextn. MTP packs all merge inside GgufModel::open.
+    std::vector<std::string> main_paths;
+    std::vector<std::string> draft_paths;
+    std::string draft_arch;
+    for (const std::string& path : cfg.models) {
+        am::Result<std::string> arch = am::GgufModel::peek_arch(path);
+        if (!arch) {
+            am::log_error("{}", arch.error().message);
+            return 1;
+        }
+        if (am::is_draft_arch(arch.value())) {
+            draft_arch = arch.value();
+            draft_paths.push_back(path);
+        } else {
+            main_paths.push_back(path);
+        }
+    }
+    if (draft_paths.size() > 1) {
+        am::log_error("more than one standalone draft GGUF passed via --model: {} and {}", draft_paths[0],
+                      draft_paths[1]);
+        return 1;
+    }
+    if (main_paths.empty()) {
+        am::log_error("{}: a standalone draft GGUF cannot be loaded on its own; pass the target model with --model",
+                      draft_paths.front());
+        return 1;
+    }
+
+    am::Result<am::GgufModel> model = am::GgufModel::open(main_paths);
     if (!model) {
         am::log_error("{}", model.error().message);
         return 1;
@@ -88,20 +117,25 @@ int run(int argc, char** argv) {
         am::log_error("{}", chat_template.error().message);
         return 1;
     }
-    // The draft is its own GGUF, opened beside the target and kept alive for the engine's lifetime.
+    // A standalone draft GGUF is opened beside the target when its matching --spec kind is enabled.
     std::optional<am::GgufModel> draft_model;
     am::EngineOptions engine_options = cfg.engine;
-    if (!cfg.draft_model.empty()) {
-        const std::vector<std::string> draft_paths{cfg.draft_model};
-        am::Result<am::GgufModel> draft = am::GgufModel::open(draft_paths);
-        if (!draft) {
-            am::log_error("{}", draft.error().message);
-            return 1;
-        }
-        draft_model.emplace(std::move(draft).value());
+    if (!draft_paths.empty()) {
+        am::DraftConfig* draft_cfg = nullptr;
         for (am::DraftConfig& d : engine_options.drafts)
-            if (d.kind == "dflash" || d.kind == "mtp")
-                d.model = &*draft_model;
+            if (d.kind == draft_arch)
+                draft_cfg = &d;
+        if (draft_cfg != nullptr) {
+            am::Result<am::GgufModel> draft = am::GgufModel::open(draft_paths);
+            if (!draft) {
+                am::log_error("{}", draft.error().message);
+                return 1;
+            }
+            draft_model.emplace(std::move(draft).value());
+            draft_cfg->model = &*draft_model;
+        } else {
+            am::log_info("draft: {} ignored (--spec {} is not set)", draft_paths.front(), draft_arch);
+        }
     }
 
     am::Result<const am::ModelLoader*> loader = am::find_model_loader(model.value());
@@ -116,7 +150,7 @@ int run(int argc, char** argv) {
     }
     am::ServeOptions options{.host = cfg.host,
                              .port = cfg.port,
-                             .model_id = std::filesystem::path(cfg.models.front()).filename().string(),
+                             .model_id = std::filesystem::path(main_paths.front()).filename().string(),
                              .sampling = am::sampling_defaults(engine.value().sampling_defaults())};
     const am::kernels::SamplingParams& s = options.sampling;
     am::log_info("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}", s.temperature, s.top_k, s.top_p,

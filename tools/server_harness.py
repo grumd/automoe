@@ -160,11 +160,11 @@ def automoe_model_args(model='qwen4', include_mmproj=False, include_draft=False,
         if 'mtp' in entry:
             mtp = dev_env.optional_model_path(model, 'mtp', 'mtp')
             if mtp is not None:
-                args += ['--spec', 'mtp', '--draft-model', str(mtp)]
+                args += ['--model', str(mtp), '--spec', 'mtp']
         else:
             args += ['--spec', 'mtp']
     if include_draft:
         matches = sorted(root.glob('**/dflash*.gguf'))
         if matches:
-            args += ['--spec', 'dflash', '--draft-model', str(matches[0])]
+            args += ['--model', str(matches[0]), '--spec', 'dflash']
     return args

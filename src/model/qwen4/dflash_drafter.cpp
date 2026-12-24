@@ -26,17 +26,17 @@ Result<std::unique_ptr<DflashDrafter>> DflashDrafter::create(const GgufModel& ta
     AM_TRY(DflashDraft loaded, DflashDraft::load(gguf));
     const DflashConfig dc = loaded.config();
     if (dc.n_embd != sp.n_embd)
-        return make_error("--draft-model: the draft's embedding width {} differs from the target's {}", dc.n_embd,
+        return make_error("dflash: the draft's embedding width {} differs from the target's {}", dc.n_embd,
                           sp.n_embd);
     if (dc.n_vocab != sp.n_vocab)
-        return make_error("--draft-model: the draft vocabulary {} differs from the target's {}", dc.n_vocab,
+        return make_error("dflash: the draft vocabulary {} differs from the target's {}", dc.n_vocab,
                           sp.n_vocab);
     const int n_layer = target.n_layers();
     for (int layer : dc.target_layers)
         if (layer >= n_layer)
-            return make_error("--draft-model: target tap {} is outside the target's {} blocks", layer, n_layer);
+            return make_error("dflash: target tap {} is outside the target's {} blocks", layer, n_layer);
     if (dc.selector_top_k > kernels::kDraftCandidates)
-        return make_error("--draft-model: selector top-k {} exceeds the {}-candidate verify staging", dc.selector_top_k,
+        return make_error("dflash: selector top-k {} exceeds the {}-candidate verify staging", dc.selector_top_k,
                           kernels::kDraftCandidates);
     AM_TRY(std::vector<std::string> target_tokens, target_gguf.strs("tokenizer.ggml.tokens"));
     AM_TRY(std::vector<std::string> draft_tokens, gguf.strs("tokenizer.ggml.tokens"));
@@ -44,7 +44,7 @@ Result<std::unique_ptr<DflashDrafter>> DflashDrafter::create(const GgufModel& ta
         size_t at = 0;
         while (at < target_tokens.size() && at < draft_tokens.size() && target_tokens[at] == draft_tokens[at])
             ++at;
-        return make_error("--draft-model: the draft tokenizer differs from the target's ({} vs {} tokens, first "
+        return make_error("dflash: the draft tokenizer differs from the target's ({} vs {} tokens, first "
                           "difference at {})",
                           draft_tokens.size(), target_tokens.size(), at);
     }

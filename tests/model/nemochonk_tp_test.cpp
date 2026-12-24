@@ -472,20 +472,16 @@ TEST_CASE("NemoChonk TP=2 shards nextn.output.weight and runs graphed MtpDraft b
     const std::string draft_path = am::test::write_forward_tiny_nemochonk(
         dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
         /*index_top_k=*/4, /*mtp_only=*/true, /*draft_shared_tensors=*/true, /*q8_output=*/true);
-    const am::GgufModel target_gguf = must(am::GgufModel::open(std::vector<std::string>{target_path}));
-    const am::GgufModel draft_gguf = must(am::GgufModel::open(std::vector<std::string>{draft_path}));
+    const am::GgufModel merged = must(am::GgufModel::open(std::vector<std::string>{target_path, draft_path}));
 
-    am::Nemochonk ref = must(am::Nemochonk::load(target_gguf, 0, 0, 1, /*load_mtp=*/true, 64, am::KvType::F16,
-                                                 &draft_gguf));
+    am::Nemochonk ref = must(am::Nemochonk::load(merged, 0, 0, 1, /*load_mtp=*/true, 64, am::KvType::F16));
     const am::NemochonkConfig rc = ref.config();
     DeviceRig rig_ref = make_rig(ref, 0, 0, 1, 16, 2, true);
 
     const std::array<int, 2> devs = {0, 1};
     am::TpComm comm = must(am::TpComm::create(devs));
-    am::Nemochonk q0 = must(am::Nemochonk::load(target_gguf, 0, 0, 2, /*load_mtp=*/true, 64, am::KvType::F16,
-                                                &draft_gguf));
-    am::Nemochonk q1 = must(am::Nemochonk::load(target_gguf, 1, 1, 2, /*load_mtp=*/true, 64, am::KvType::F16,
-                                                &draft_gguf));
+    am::Nemochonk q0 = must(am::Nemochonk::load(merged, 0, 0, 2, /*load_mtp=*/true, 64, am::KvType::F16));
+    am::Nemochonk q1 = must(am::Nemochonk::load(merged, 1, 1, 2, /*load_mtp=*/true, 64, am::KvType::F16));
     REQUIRE(q0.weights().mtp.output.tensor != nullptr);
     REQUIRE(q1.weights().mtp.output.tensor != nullptr);
     CHECK(q0.weights().mtp.output.n_out == q0.weights().global.output.n_out);

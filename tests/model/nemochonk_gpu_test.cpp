@@ -40,15 +40,14 @@ struct Rig {
     std::optional<am::KvPool> kv;
     std::optional<am::StateSlots> states;
 
-    static std::unique_ptr<Rig> create(const std::string& path, bool load_mtp = false,
+    static std::unique_ptr<Rig> create(const std::vector<std::string>& paths, bool load_mtp = false,
                                        am::KvType kv_type = am::KvType::F16, int max_tokens = 16, int max_seqs = 4,
-                                       int64_t max_context = 256, bool stream_prefill = false,
-                                       const am::GgufModel* mtp_draft = nullptr) {
+                                       int64_t max_context = 256, bool stream_prefill = false) {
         auto r = std::make_unique<Rig>();
         am::gpu::set_device(0);
         must(am::kernels::init());
-        r->gguf.emplace(must(am::GgufModel::open(std::vector<std::string>{path})));
-        r->model.emplace(must(am::Nemochonk::load(*r->gguf, 0, 0, 1, load_mtp, 64, kv_type, mtp_draft)));
+        r->gguf.emplace(must(am::GgufModel::open(paths)));
+        r->model.emplace(must(am::Nemochonk::load(*r->gguf, 0, 0, 1, load_mtp, 64, kv_type)));
         am::Nemochonk& m = *r->model;
         if (!m.moe_layers().empty()) {
             r->store.emplace(
@@ -74,6 +73,13 @@ struct Rig {
                         .max_logit_rows = max_tokens,
                         .page_tokens = 64}));
         return r;
+    }
+
+    static std::unique_ptr<Rig> create(const std::string& path, bool load_mtp = false,
+                                       am::KvType kv_type = am::KvType::F16, int max_tokens = 16, int max_seqs = 4,
+                                       int64_t max_context = 256, bool stream_prefill = false) {
+        return create(std::vector<std::string>{path}, load_mtp, kv_type, max_tokens, max_seqs, max_context,
+                      stream_prefill);
     }
 
     am::ModelRuntime rt(am::VerifyScratch* vs = nullptr) {
@@ -763,8 +769,8 @@ TEST_CASE("NemoChonk MTP uses narrower output.weight and split prepare/enqueue m
     const std::string draft_path = am::test::write_forward_tiny_nemochonk(
         dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/false, 32, /*mtp_only=*/true,
         /*draft_shared_tensors=*/true);
-    const am::GgufModel draft_gguf = must(am::GgufModel::open(std::vector<std::string>{draft_path}));
-    auto rig = Rig::create(target_path, /*load_mtp=*/true, am::KvType::F16, 16, 4, 256, false, &draft_gguf);
+    auto rig = Rig::create(std::vector<std::string>{target_path, draft_path}, /*load_mtp=*/true, am::KvType::F16, 16, 4,
+                           256, false);
     am::Nemochonk& m = *rig->model;
     REQUIRE(m.has_mtp());
     REQUIRE(m.weights().global.output.tensor->type == am::QuantType::F32);

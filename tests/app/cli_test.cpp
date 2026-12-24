@@ -1,4 +1,4 @@
-// CLI parsing for the shared --spec / --draft-model flags (MTP draft GGUF and DFlash2).
+// CLI parsing for --model and --spec flags (MTP, n-gram, DFlash2).
 #include "app/cli.h"
 
 #include <doctest.h>
@@ -17,17 +17,18 @@ am::Result<am::AppConfig> parse(std::vector<std::string> args) {
 
 } // namespace
 
-TEST_CASE("CLI accepts --draft-model with --spec mtp and keeps dflash rules") {
+TEST_CASE("CLI accepts repeated --model with --spec mtp, ngram, and dflash") {
     {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "mtp", "--draft-model", "draft.gguf"});
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--model", "mtp.gguf", "--spec", "mtp"});
         REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
-        CHECK(cfg.value().draft_model == "draft.gguf");
+        REQUIRE(cfg.value().models.size() == 2);
+        CHECK(cfg.value().models[1] == "mtp.gguf");
         REQUIRE(cfg.value().engine.drafts.size() == 1);
         CHECK(cfg.value().engine.drafts[0].kind == "mtp");
         CHECK(cfg.value().engine.drafts[0].n_max == 2);
     }
     {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "mtp,ngram", "--draft-model", "draft.gguf"});
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--model", "mtp.gguf", "--spec", "mtp,ngram"});
         REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
         REQUIRE(cfg.value().engine.drafts.size() == 2);
         CHECK(cfg.value().engine.drafts[0].kind == "mtp");
@@ -36,28 +37,18 @@ TEST_CASE("CLI accepts --draft-model with --spec mtp and keeps dflash rules") {
     {
         auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "mtp", "--spec-mtp-n-max", "3"});
         REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
-        CHECK(cfg.value().draft_model.empty());
         CHECK(cfg.value().engine.drafts[0].n_max == 3);
     }
     {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "dflash", "--draft-model", "draft.gguf"});
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--model", "dflash.gguf", "--spec", "dflash"});
         REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        REQUIRE(cfg.value().models.size() == 2);
         CHECK(cfg.value().engine.drafts[0].kind == "dflash");
     }
     {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "dflash"});
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--draft-model", "draft.gguf"});
         REQUIRE_FALSE(cfg.ok());
-        CHECK(cfg.error().message.find("needs --draft-model") != std::string::npos);
+        CHECK(cfg.error().message.find("unknown option") != std::string::npos);
     }
-    {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "ngram", "--draft-model", "draft.gguf"});
-        REQUIRE_FALSE(cfg.ok());
-        CHECK(cfg.error().message.find("--spec mtp or --spec dflash") != std::string::npos);
-    }
-    {
-        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "off", "--draft-model", "draft.gguf"});
-        REQUIRE_FALSE(cfg.ok());
-        CHECK(cfg.error().message.find("--spec mtp or --spec dflash") != std::string::npos);
-    }
-    CHECK(std::string(am::cli_usage()).find("--draft-model PATH") != std::string::npos);
+    CHECK(std::string(am::cli_usage()).find("--draft-model") == std::string::npos);
 }

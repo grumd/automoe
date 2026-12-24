@@ -318,15 +318,14 @@ NemochonkConfig parse(const TinyNemochonk& tiny) {
     return std::move(c).value();
 }
 
-std::string load_error(const TinyNemochonk& tiny, bool load_mtp = false, bool draft_only = false) {
+std::string load_error(const TinyNemochonk& tiny, bool load_mtp = false) {
     TempDir dir;
     GgufModel m = open_model(tiny, dir);
     auto c = NemochonkConfig::from_gguf(m);
     if (!c)
         return c.error().message;
     NemochonkWeights w;
-    auto b =
-        draft_only ? bind_nemochonk_mtp_weights(m, c.value(), w) : bind_nemochonk_weights(m, c.value(), w, load_mtp);
+    auto b = bind_nemochonk_weights(m, c.value(), w, load_mtp);
     return b ? std::string() : b.error().message;
 }
 
@@ -798,33 +797,6 @@ TEST_CASE("NemoChonk MTP binding covers inline, companion-pack and standalone dr
         CHECK(w.mtp.layer.mqa.q.tensor != nullptr);
         CHECK(w.moe.size() == 3);
     }
-    SUBCASE("a standalone MTP draft binds only its MTP block and nextn heads") {
-        TempDir dir;
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        GgufModel m = open_model(draft, dir, "draft.gguf");
-        const NemochonkConfig c = NemochonkConfig::from_gguf(m).value();
-        CHECK(c.has_mtp);
-        NemochonkWeights w;
-        auto r = bind_nemochonk_mtp_weights(m, c, w);
-        REQUIRE_MESSAGE(r.ok(), r.error().message);
-        CHECK(w.layers.empty());
-        CHECK(w.moe.size() == 1);
-        CHECK(w.moe[0].layer == 4);
-        CHECK(w.mtp.layer.mqa.q.tensor != nullptr);
-        CHECK(w.global.token_embd.tensor == nullptr);
-    }
-    SUBCASE("a draft with no MTP block fails") {
-        TinyNemochonk draft;
-        draft.write_trunk = false;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        CHECK(load_error(draft, true, true).find("no MTP block") != std::string::npos);
-    }
     SUBCASE("nextn.output.weight binds with load_mtp and is ignored without it") {
         TempDir dir;
         TinyNemochonk trunk;
@@ -894,42 +866,6 @@ TEST_CASE("NemoChonk MTP binding covers inline, companion-pack and standalone dr
         CHECK(w_mtp.mtp.output.tensor->type == QuantType::Q8_0);
         CHECK(w_mtp.global.output.tensor->type == QuantType::BF16);
     }
-    SUBCASE("a standalone draft binds output.weight only when strictly narrower than the target") {
-        TempDir dir;
-        TinyNemochonk trunk_bf16;
-        trunk_bf16.types["output.weight"] = QuantType::BF16;
-        GgufModel target_bf16 = open_model(trunk_bf16, dir, "target_bf16.gguf");
-        const NemochonkConfig tc_bf16 = NemochonkConfig::from_gguf(target_bf16).value();
-
-        TinyNemochonk trunk_q8;
-        trunk_q8.types["output.weight"] = QuantType::Q8_0;
-        GgufModel target_q8 = open_model(trunk_q8, dir, "target_q8.gguf");
-        const NemochonkConfig tc_q8 = NemochonkConfig::from_gguf(target_q8).value();
-
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        draft.types["output.weight"] = QuantType::Q8_0;
-        GgufModel draft_m = open_model(draft, dir, "draft_q8.gguf");
-        const NemochonkConfig dc = NemochonkConfig::from_gguf(draft_m).value();
-
-        NemochonkWeights w_narrow;
-        REQUIRE(bind_nemochonk_weights(target_bf16, tc_bf16, w_narrow, false).ok());
-        auto r_narrow = bind_nemochonk_mtp_weights(draft_m, dc, w_narrow);
-        REQUIRE_MESSAGE(r_narrow.ok(), r_narrow.error().message);
-        REQUIRE(w_narrow.mtp.output.tensor != nullptr);
-        CHECK(w_narrow.mtp.output.tensor->type == QuantType::Q8_0);
-        CHECK(w_narrow.mtp.output.tensor->file_index == 0);
-
-        NemochonkWeights w_equal;
-        REQUIRE(bind_nemochonk_weights(target_q8, tc_q8, w_equal, false).ok());
-        auto r_equal = bind_nemochonk_mtp_weights(draft_m, dc, w_equal);
-        REQUIRE_MESSAGE(r_equal.ok(), r_equal.error().message);
-        CHECK(w_equal.mtp.output.tensor == nullptr);
-    }
 }
 
 TEST_CASE("NemoChonk tensor errors name the tensor") {
@@ -972,14 +908,6 @@ TEST_CASE("NemoChonk tensor errors name the tensor") {
         TinyNemochonk t;
         t.extra.push_back({"blk.0.mystery.weight", {4}});
         check_fails(t, {"unknown tensor", "blk.0.mystery.weight"});
-    }
-    SUBCASE("an unknown tensor in a draft-only file") {
-        TinyNemochonk t;
-        t.mtp_meta = true;
-        t.write_trunk = true;
-        t.write_mtp = true;
-        CHECK(load_error(t, true).empty()); // full target loads with inline MTP
-        CHECK(load_error(t, true, true).find("unknown tensor") != std::string::npos);
     }
     SUBCASE("a missing MTP tensor when it is requested") {
         TinyNemochonk t;
@@ -1035,7 +963,7 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         CHECK(r.error().message.find("--spec-mtp-n-max") != std::string::npos);
         CHECK(r.error().message.find("4") != std::string::npos);
     }
-    SUBCASE("mtp without an MTP block or draft model") {
+    SUBCASE("mtp without an MTP block") {
         TempDir dir;
         GgufModel m = open_model(TinyNemochonk{}, dir);
         const int devs[1] = {0};
@@ -1043,89 +971,16 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         auto r = loader.load(m, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("no MTP block") != std::string::npos);
-        CHECK(r.error().message.find("--draft-model") != std::string::npos);
+        CHECK(r.error().message.find("--model") != std::string::npos);
     }
-    SUBCASE("inline MTP plus a separate draft model conflicts") {
-        TempDir dir;
-        TinyNemochonk inline_target;
-        inline_target.mtp_meta = true;
-        inline_target.write_mtp = true;
-        GgufModel target = open_model(inline_target, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[1] = {0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
-        auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
-        REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("inline MTP") != std::string::npos);
-        CHECK(r.error().message.find("--draft-model") != std::string::npos);
-    }
-    SUBCASE("a separate draft of another architecture") {
+    SUBCASE("mtp rejects a separate draft model pointer") {
         TempDir dir;
         GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.arch = "qwen4exp";
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
         const int devs[1] = {0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
+        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &target};
         auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("qwen4exp") != std::string::npos);
-    }
-    SUBCASE("a separate draft without an MTP block") {
-        TempDir dir;
-        GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.write_trunk = false;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[1] = {0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
-        auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
-        REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("no MTP block") != std::string::npos);
-    }
-    SUBCASE("a separate draft with mismatched dimensions") {
-        TempDir dir;
-        GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        draft.n_embd = 128;
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[1] = {0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
-        auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
-        REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("embedding length") != std::string::npos);
-        CHECK(r.error().message.find("128") != std::string::npos);
-        CHECK(r.error().message.find("64") != std::string::npos);
-    }
-    SUBCASE("a separate draft with a missing MTP tensor") {
-        TempDir dir;
-        GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        draft.drop.insert("blk.4.nextn.shared_head_norm.weight");
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
-        const int devs[1] = {0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
-        auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
-        REQUIRE_FALSE(r.ok());
-        CHECK(r.error().message.find("blk.4.nextn.shared_head_norm.weight") != std::string::npos);
+        CHECK(r.error().message.find("--model") != std::string::npos);
     }
     SUBCASE("an inline mtp request with non-divisible TP dimensions fails before GPU work") {
         TempDir dir;
@@ -1144,16 +999,12 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
     }
     SUBCASE("duplicate pair-rank devices are rejected before GPU work") {
         TempDir dir;
-        GgufModel target = open_model(TinyNemochonk{}, dir, "target.gguf");
-        TinyNemochonk draft;
-        draft.mtp_meta = true;
-        draft.write_trunk = false;
-        draft.write_mtp = true;
-        draft.write_output_norm = false;
-        draft.write_hc_head_read = false;
-        GgufModel draft_model = open_model(draft, dir, "draft.gguf");
+        TinyNemochonk tiny;
+        tiny.mtp_meta = true;
+        tiny.write_mtp = true;
+        GgufModel target = open_model(tiny, dir, "target.gguf");
         const int devs[2] = {0, 0};
-        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft_model};
+        const DraftConfig d{.kind = "mtp", .n_max = 2, .p_min = 0.5f};
         auto r = loader.load(target, {.devices = devs, .drafts = std::span(&d, 1)});
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("duplicate device") != std::string::npos);
@@ -1206,7 +1057,7 @@ TEST_CASE("NemoChonk loader rejects bad drafter combinations and TP before GPU w
         auto r = loader.load(m, {.devices = devs, .drafts = {}});
         REQUIRE_FALSE(r.ok());
         CHECK(r.error().message.find("MTP-only") != std::string::npos);
-        CHECK(r.error().message.find("--draft-model") != std::string::npos);
+        CHECK(r.error().message.find("--model") != std::string::npos);
     }
     SUBCASE("GPUs other than one or two") {
         TempDir dir;

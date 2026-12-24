@@ -179,20 +179,20 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
         CHECK(totals.rounds > 0);
         CHECK(totals.drafted > 0);
     }
-    // Separate MTP draft GGUF: target has no inline MTP; the drafter supplies the block.
+    // Companion MTP GGUF: target has no inline MTP; companion merge via GgufModel::open supplies the block.
     {
         Fixture fx(false);
         const std::string draft_path = am::test::write_forward_tiny_nemochonk(
             fx.dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true, 32, /*mtp_only=*/true,
             /*draft_shared_tensors=*/false);
-        const std::vector<std::string> draft_paths{draft_path};
-        am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+        const std::vector<std::string> merged_paths{fx.path, draft_path};
+        am::GgufModel merged = must(am::GgufModel::open(merged_paths));
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
-    o.probe_vram = false;
-        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f, .model = &draft}};
+        o.probe_vram = false;
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
         const std::vector<int32_t> plain = run_once(*fx.model, base, greedy(prompt, 8));
-        am::Engine engine = must(am::Engine::create(*fx.model, am::nemochonk_loader(), o));
+        am::Engine engine = must(am::Engine::create(merged, am::nemochonk_loader(), o));
         std::thread thread([&] { engine.run(); });
         const Output out = collect(*engine.submit(greedy(prompt, 8)));
         engine.stop();
@@ -203,20 +203,20 @@ TEST_CASE("NemoChonk MTP: inline and separate drafts match plain greedy decode a
         CHECK(totals.rounds > 0);
         CHECK(totals.drafted > 0);
     }
-    // A separate draft carrying copies of the shared embedding/LM head is accepted too.
+    // A companion MTP pack carrying copies of the shared embedding/LM head is accepted too.
     {
         Fixture fx(false);
         const std::string draft_path = am::test::write_forward_tiny_nemochonk(
             fx.dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true, 32, /*mtp_only=*/true,
             /*draft_shared_tensors=*/true);
-        const std::vector<std::string> draft_paths{draft_path};
-        am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+        const std::vector<std::string> merged_paths{fx.path, draft_path};
+        am::GgufModel merged = must(am::GgufModel::open(merged_paths));
         am::EngineOptions o = base;
         o.probe_min_h2d_s = 0.0;
-    o.probe_vram = false;
-        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f, .model = &draft}};
+        o.probe_vram = false;
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.5f}};
         const std::vector<int32_t> plain = run_once(*fx.model, base, greedy(prompt, 4));
-        const std::vector<int32_t> got = run_once(*fx.model, o, greedy(prompt, 4));
+        const std::vector<int32_t> got = run_once(merged, o, greedy(prompt, 4));
         CHECK(got == plain);
     }
 }
@@ -289,12 +289,12 @@ TEST_CASE("NemoChonk MTP: TP=2 inline and separate drafts match plain greedy dec
         const std::string draft_path = am::test::write_forward_tiny_nemochonk(
             fx.dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true, 32, /*mtp_only=*/true,
             /*draft_shared_tensors=*/false);
-        const std::vector<std::string> draft_paths{draft_path};
-        am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+        const std::vector<std::string> merged_paths{fx.path, draft_path};
+        am::GgufModel merged = must(am::GgufModel::open(merged_paths));
         const std::vector<int32_t> plain = run_once(*fx.model, tp, greedy(prompt, 6));
         am::EngineOptions o = tp;
-        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f, .model = &draft}};
-        am::Engine engine = must(am::Engine::create(*fx.model, am::nemochonk_loader(), o));
+        o.drafts = {{.kind = "mtp", .n_max = 2, .p_min = 0.0f}};
+        am::Engine engine = must(am::Engine::create(merged, am::nemochonk_loader(), o));
         std::thread thread([&] { engine.run(); });
         const Output out = collect(*engine.submit(greedy(prompt, 6)));
         engine.stop();

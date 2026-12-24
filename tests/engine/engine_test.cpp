@@ -1595,7 +1595,7 @@ TEST_CASE("engine 0085: DFlash2 speculation matches plain decode and rejects bad
     {
         const auto eng = am::Engine::create(target, am::qwen4_loader(), with_draft(nullptr));
         REQUIRE(!eng);
-        CHECK(eng.error().message.find("needs --draft-model") != std::string::npos);
+        CHECK(eng.error().message.find("requires a DFlash2 GGUF") != std::string::npos);
     }
     {
         am::EngineOptions o = base_opt;

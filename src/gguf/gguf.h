@@ -86,6 +86,8 @@ public:
     // with a vision encoder) only adds tensors; its metadata is kept apart and its general.architecture is
     // ignored. At most one may be given.
     static Result<GgufModel> open(std::span<const std::string> paths);
+    // Reads a single GGUF file's header and returns its general.architecture (empty string if absent).
+    static Result<std::string> peek_arch(const std::string& path);
 
     GgufModel(GgufModel&&) noexcept;
     GgufModel& operator=(GgufModel&&) noexcept;

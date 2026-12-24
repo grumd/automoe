@@ -29,9 +29,9 @@ public:
         // Misuse fails before any weight is uploaded; a misplaced draft model before the MTP block check.
         for (const DraftConfig& d : req.drafts)
             if (d.model != nullptr && &d != want_dflash)
-                return make_error("--draft-model is only valid with --spec dflash");
+                return make_error("a separate draft model is only valid with --spec dflash");
         if (want_dflash != nullptr && want_dflash->model == nullptr)
-            return make_error("--spec dflash needs --draft-model PATH");
+            return make_error("--spec dflash requires a DFlash2 GGUF passed via --model");
         if (want_dflash != nullptr && want_mtp != nullptr)
             return make_error("--spec dflash cannot be combined with mtp or ngram");
         if (want_dflash != nullptr && want_dflash->n_max > 7)

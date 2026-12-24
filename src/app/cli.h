@@ -16,7 +16,6 @@ struct Reserve {
 
 struct AppConfig {
     std::vector<std::string> models;
-    std::string draft_model;
     std::string host = "127.0.0.1";
     int port = 8080;
     std::vector<int> gpus = {0};

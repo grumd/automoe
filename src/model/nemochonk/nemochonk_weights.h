@@ -84,12 +84,4 @@ struct NemochonkWeights {
 Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model, const NemochonkConfig& config,
                                                          NemochonkWeights& w, bool load_mtp = false);
 
-// Binds a standalone MTP draft GGUF's MTP block and nextn heads onto an already bound target weight set `w`
-// (whose trunk/global weights stay from the target), returning the appended dense upload list. An optional copy of
-// token_embd is validated against `config` (shape, type and GPU role) but not bound; an optional output.weight is
-// bound to w.mtp.output when strictly smaller in bytes than w.global.output, else validated only. Unexpected draft
-// tensors fail.
-Result<std::vector<DenseWeight*>> bind_nemochonk_mtp_weights(const GgufModel& model, const NemochonkConfig& config,
-                                                             NemochonkWeights& w);
-
 } // namespace am

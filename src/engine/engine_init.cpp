@@ -46,7 +46,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     const DraftConfig* want_ngram = find_draft(o.drafts, "ngram");
     // The family's loader validates its own kinds; the engine's n-gram drafter has no weights.
     if (want_ngram && want_ngram->model != nullptr)
-        return make_error("--draft-model is not valid with --spec ngram");
+        return make_error("a separate draft model is not valid with --spec ngram");
     AM_TRY(const std::vector<gpu::DeviceInfo> devices, gpu::list_devices());
     const std::vector<int> devs = o.devices.empty() ? std::vector<int>{o.device} : o.devices;
     if (devs.empty() || devs.size() > 2)

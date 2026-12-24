@@ -17,4 +17,8 @@ Result<const ModelLoader*> find_model_loader(const GgufModel& gguf) {
     return make_error("{}: unsupported architecture '{}'", gguf.files().front(), gguf.arch());
 }
 
+bool is_draft_arch(std::string_view arch) {
+    return arch == "dflash";
+}
+
 } // namespace am

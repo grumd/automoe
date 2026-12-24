@@ -22,12 +22,10 @@ class Nemochonk : public Model {
 public:
     // Validates the config, binds every tensor to its role, uploads the dense weights to one VRAM arena on `device`
     // and describes the routed experts to the runtime (moe_layers()). When `load_mtp` is true, binds/uploads the
-    // target's inline or companion MTP block if present; otherwise, if `mtp_draft` is non-null, binds/uploads the
-    // standalone MTP draft GGUF's block and nextn heads into the same arena and reserves the MTP KV layer. `model`
-    // and `mtp_draft` must outlive the Nemochonk.
+    // target's inline or companion-pack MTP block and nextn heads into the same arena and reserves the MTP KV layer.
+    // `model` must outlive the Nemochonk.
     static Result<Nemochonk> load(const GgufModel& model, int device, int tp_rank = 0, int tp_size = 1,
-                                  bool load_mtp = false, int page_tokens = 64, KvType kv_type = KvType::F16,
-                                  const GgufModel* mtp_draft = nullptr);
+                                  bool load_mtp = false, int page_tokens = 64, KvType kv_type = KvType::F16);
     Nemochonk(Nemochonk&&) noexcept;
     Nemochonk& operator=(Nemochonk&&) noexcept;
     ~Nemochonk() override;

@@ -174,6 +174,6 @@ run_arm() {
 
 : > "$OUT.summary"
 run_arm plain --spec off
-run_arm dflash --spec dflash --draft-model "$DRAFT"
+run_arm dflash --model "$DRAFT" --spec dflash
 if [[ -n $LLAMA ]]; then run_arm llama; fi
 echo "summaries appended to $OUT.summary"

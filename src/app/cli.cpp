@@ -13,7 +13,7 @@ namespace {
 
 constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...] [options]
 
-  --model PATH               the GGUF model; more paths are its split parts or companion files (the engram PLE table)
+  --model PATH               the GGUF model; repeat for splits or companions (engram, MTP, DFlash2, mmproj)
   --host HOST                address to listen on (default 127.0.0.1)
   --port N                   port to listen on (default 8080)
   --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
@@ -27,7 +27,6 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
   --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
-  --draft-model PATH         separate draft GGUF: required with --spec dflash, or an MTP draft with --spec mtp
   --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
   --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
   --help                     this text
@@ -239,8 +238,6 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             }
             if (has_kind("dflash") && spec_kinds.size() > 1)
                 return make_error("--spec {}: dflash cannot be combined with mtp or ngram", value);
-        } else if (arg == "--draft-model") {
-            cfg.draft_model = value;
         } else if (arg == "--spec-dflash-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 7)
@@ -278,10 +275,6 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
         return make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cfg.gpus.size());
     if (cfg.gpus.size() == 2 && cfg.gpus[0] == cfg.gpus[1])
         return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
-    if (has_kind("dflash") && cfg.draft_model.empty())
-        return make_error("--spec dflash needs --draft-model PATH (see --help)");
-    if (!has_kind("dflash") && !cfg.draft_model.empty() && !has_kind("mtp"))
-        return make_error("--draft-model is only valid with --spec mtp or --spec dflash (see --help)");
     for (const std::string& k : spec_kinds)
         cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : spec_dflash);
 

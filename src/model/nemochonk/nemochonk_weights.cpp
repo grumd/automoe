@@ -137,20 +137,6 @@ Status bind_global(WeightBinder& b, NemochonkGlobalWeights& g, const NemochonkCo
     return {};
 }
 
-Status check_optional_global(WeightBinder& b, const GgufModel& model, std::string_view name, WeightRole role,
-                             std::initializer_list<int64_t> shape) {
-    const TensorInfo* t = model.tensor(name);
-    if (t == nullptr)
-        return {};
-    AM_TRY(const TensorInfo* bound, b.take(std::string(name), shape));
-    (void)bound;
-    const bool ok = role == WeightRole::Rows ? kernels::gpu_gathers(t->type) : kernels::gpu_supports(t->type);
-    if (!ok)
-        return make_error("tensor '{}' has type {}, which has no GPU {}", name, quant_info(t->type)->name,
-                          role == WeightRole::Rows ? "row gather" : "matmul");
-    return {};
-}
-
 // Binds the MTP block and its nextn attachment heads from `model` into an existing weight set. The MTP block is
 // always the layer after the trunk (`config.n_layer`).
 Status bind_mtp_block(WeightBinder& b, const GgufModel& model, const NemochonkConfig& c, NemochonkWeights& w) {
@@ -197,31 +183,6 @@ Result<std::vector<DenseWeight*>> bind_nemochonk_weights(const GgufModel& model,
     });
     if (t != nullptr)
         return make_error("unknown tensor '{}': not part of the nemochonk text layout this engine loads", t->name);
-    return dense;
-}
-
-Result<std::vector<DenseWeight*>> bind_nemochonk_mtp_weights(const GgufModel& model, const NemochonkConfig& c,
-                                                             NemochonkWeights& w) {
-    if (!c.has_mtp)
-        return make_error("the draft GGUF has no MTP block (nextn_predict_layers is 0)");
-    std::vector<DenseWeight*> dense;
-    WeightBinder b(model, dense);
-    // The standalone draft may carry copies of the shared embedding table and LM head; validate their shapes/types
-    // here, keep the target's embedding table, and keep the draft's LM head only when it is strictly smaller.
-    AM_CHECK(check_optional_global(b, model, "token_embd.weight", WeightRole::Rows, {c.n_embd, c.n_vocab}));
-    const TensorInfo* draft_out = model.tensor("output.weight");
-    const bool use_draft_out =
-        draft_out != nullptr && w.global.output.tensor != nullptr && draft_out->bytes < w.global.output.tensor->bytes;
-    if (use_draft_out)
-        AM_CHECK(b.dense(w.mtp.output, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
-    else
-        AM_CHECK(check_optional_global(b, model, "output.weight", WeightRole::Matrix, {c.n_embd, c.n_vocab}));
-    w.has_mtp = false;
-    AM_CHECK(bind_mtp_block(b, model, c, w));
-    const TensorInfo* t =
-        b.first_unbound([&](const TensorInfo& x) { return model.has_mmproj() && x.file_index == model.mmproj_file(); });
-    if (t != nullptr)
-        return make_error("unknown tensor '{}': not part of the nemochonk MTP draft layout this engine loads", t->name);
     return dense;
 }
 

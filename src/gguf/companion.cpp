@@ -279,4 +279,13 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     return GgufModel(std::move(impl));
 }
 
+Result<std::string> GgufModel::peek_arch(const std::string& path) {
+    AM_TRY(OpenedFile f, OpenedFile::open(path));
+    AM_TRY(ParsedFile parsed, parse_file(f.bytes(), 0, f.fd()));
+    if (!find(parsed.meta, "general.architecture"))
+        return std::string{};
+    AM_TRY(std::string_view arch, get_str(parsed.meta, "general.architecture"));
+    return std::string(arch);
+}
+
 } // namespace am

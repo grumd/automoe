@@ -119,7 +119,7 @@ struct EngineOptions {
     int older_snapshot_spacing = 8192;   // older snapshots in RAM are this many tokens apart (tests lower it)
     uint64_t max_pool_bytes = 0;         // caps the elastic VRAM pool (tests: pressure on a tiny model); 0 = no cap
     // --spec: one config per drafter kind (empty = off). "ngram" (prompt lookup) is the engine's own; every other
-    // kind goes to the model family's loader. A config's model (--draft-model) must outlive the Engine.
+    // kind goes to the model family's loader. A config's model (e.g. DFlash2 GGUF) must outlive the Engine.
     std::vector<DraftConfig> drafts = {};
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
     KvType kv_type = KvType::F16;                     // --kv-cache-type f16|q8_0

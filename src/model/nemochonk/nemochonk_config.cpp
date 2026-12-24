@@ -328,48 +328,6 @@ bool has_target_layout(const GgufModel& model) {
     return model.tensor("blk.0.attn_norm.weight") != nullptr && model.tensor("output_norm.weight") != nullptr;
 }
 
-Status validate_nemochonk_mtp_config(const NemochonkConfig& target, const NemochonkConfig& draft) {
-    if (!draft.has_mtp)
-        return make_error("--draft-model: the draft GGUF has no MTP block (nextn_predict_layers is 0)");
-    if (draft.n_layer != target.n_layer)
-        return make_error("--draft-model: the draft has {} trunk layers, the target has {}", draft.n_layer,
-                          target.n_layer);
-    const auto mismatch = [&](const char* what, auto a, auto b) -> Status {
-        if (a == b)
-            return {};
-        return make_error("--draft-model: the draft's {} ({}) differs from the target's ({})", what, a, b);
-    };
-    AM_CHECK(mismatch("embedding length", draft.n_embd, target.n_embd));
-    AM_CHECK(mismatch("vocabulary", draft.n_vocab, target.n_vocab));
-    AM_CHECK(mismatch("context length", draft.n_ctx_train, target.n_ctx_train));
-    AM_CHECK(mismatch("RMS epsilon", draft.rms_eps, target.rms_eps));
-    AM_CHECK(mismatch("indexer LayerNorm epsilon", draft.index_norm_eps, target.index_norm_eps));
-    AM_CHECK(mismatch("residual stream count", draft.n_stream, target.n_stream));
-    AM_CHECK(mismatch("attention head count", draft.n_head, target.n_head));
-    AM_CHECK(mismatch("attention KV head count", draft.n_head_kv, target.n_head_kv));
-    AM_CHECK(mismatch("attention head dim", draft.head_dim, target.head_dim));
-    AM_CHECK(mismatch("indexer head count", draft.index_n_head, target.index_n_head));
-    AM_CHECK(mismatch("indexer head dim", draft.index_head_dim, target.index_head_dim));
-    AM_CHECK(mismatch("indexer top-k", draft.index_top_k, target.index_top_k));
-    AM_CHECK(mismatch("GDP conv width", draft.ssm_conv_kernel, target.ssm_conv_kernel));
-    AM_CHECK(mismatch("GDP inner size", draft.ssm_inner, target.ssm_inner));
-    AM_CHECK(mismatch("GDP state size", draft.ssm_state, target.ssm_state));
-    AM_CHECK(mismatch("GDP time-step rank", draft.ssm_n_v_head, target.ssm_n_v_head));
-    AM_CHECK(mismatch("GDP group count", draft.ssm_n_k_head, target.ssm_n_k_head));
-    AM_CHECK(mismatch("expert count", draft.n_expert, target.n_expert));
-    AM_CHECK(mismatch("expert used count", draft.n_expert_used, target.n_expert_used));
-    AM_CHECK(mismatch("expert shared count", draft.n_expert_shared, target.n_expert_shared));
-    AM_CHECK(mismatch("dense FFN width", draft.dense_ffn, target.dense_ffn));
-    AM_CHECK(mismatch("expert FFN width", draft.expert_ffn, target.expert_ffn));
-    AM_CHECK(mismatch("MoE latent size", draft.moe_latent, target.moe_latent));
-    AM_CHECK(mismatch("expert scale", draft.expert_scale, target.expert_scale));
-    const auto bias_name = [](kernels::RouterBiasSpace space) {
-        return space == kernels::RouterBiasSpace::Score ? "score" : "logit";
-    };
-    AM_CHECK(mismatch("router bias space", bias_name(draft.router_bias_space), bias_name(target.router_bias_space)));
-    return {};
-}
-
 Status validate_nemochonk_tp_config(const NemochonkConfig& c, int tp_size) {
     if (tp_size == 1)
         return {};
