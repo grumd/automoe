@@ -16,6 +16,7 @@
 #include "kernels/arch/arch.h"
 #include "kernels/arch/dflash.h"
 #include "kernels/arch/dsa.h"
+#include "kernels/arch/engram.h"
 #include "kernels/arch/gdn.h"
 #include "kernels/arch/gdp.h"
 #include "kernels/arch/hc.h"
