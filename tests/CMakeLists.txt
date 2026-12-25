@@ -54,7 +54,7 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_
     kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
     kernels/q8_1_fusion_test.cu kernels/attention_test.cpp kernels/wide_residual_test.cpp kernels/gdp_test.cpp
-    kernels/dsa_test.cpp kernels/pixtral_vision_test.cpp
+    kernels/dsa_test.cpp kernels/pixtral_vision_test.cpp kernels/hy_v4_vision_test.cpp
   DEPS kernels kernels_arch LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp runtime/moe_planner_test.cpp
   DEPS runtime LABELS unit)
