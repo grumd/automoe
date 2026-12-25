@@ -152,6 +152,14 @@ struct StepScratch {
 
     std::optional<gpu::Event> host_staging_done;
     bool host_staging_pending = false;
+
+    struct ImageCopy {
+        int64_t dst_row = 0;
+        int64_t src_row = 0;
+        int64_t n_rows = 0;
+        const float* embeddings = nullptr;
+    };
+    std::vector<ImageCopy> image_copies;
 };
 
 struct StepMeta {
@@ -200,6 +208,7 @@ struct HyV4Flash::Impl {
     HyV4FlashWeights weights;
     float hc_head_scale_host = 0.0f;
     std::optional<DenseArena> arena;
+    std::optional<hy_v4_flash::vision::Model> vision;
     hy_v4_flash_detail::StepScratch scratch;
     // After scratch, so it is destroyed first: its I/O workers write scratch's pinned staging. Rank 0 only.
     std::unique_ptr<hy_v4_flash_detail::EngramIo> engram_io;
@@ -218,8 +227,8 @@ struct HyV4Flash::Impl {
     hy_v4_flash_detail::StepMeta upload_meta(const hy_v4_flash_detail::StepBuffers& b, const StepShape& shape,
                                              uint64_t step_seq, cudaStream_t stream) const;
 
-    void embed(const hy_v4_flash_detail::StepBuffers& b, const hy_v4_flash_detail::StepMeta& meta, cudaStream_t stream,
-               ActivationDumper* dumper) const;
+    Status embed(const hy_v4_flash_detail::StepBuffers& b, const hy_v4_flash_detail::StepMeta& meta,
+                 cudaStream_t stream, ActivationDumper* dumper) const;
     void run_engram(const hy_v4_flash_detail::StepBuffers& b, int il, int engram_idx,
                     const hy_v4_flash_detail::StepMeta& meta, float* residual, cudaStream_t stream,
                     ActivationDumper* dumper) const;

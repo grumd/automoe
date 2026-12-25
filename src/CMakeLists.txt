@@ -70,6 +70,8 @@ automoe_module(model_hy_v4_flash SOURCES
     model/hy_v4_flash/hy_v4_flash_config.cpp model/hy_v4_flash/hy_v4_flash_layer.cpp
     model/hy_v4_flash/hy_v4_flash_load.cpp model/hy_v4_flash/hy_v4_flash_loader.cpp
     model/hy_v4_flash/hy_v4_flash_weights.cpp
+    model/hy_v4_flash/vision/vision.cpp model/hy_v4_flash/vision/vision_config.cpp
+    model/hy_v4_flash/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp

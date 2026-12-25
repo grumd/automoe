@@ -52,6 +52,8 @@ struct PreprocessConfig {
     std::array<float, 3> mean{0.5f, 0.5f, 0.5f};
     std::array<float, 3> std{0.5f, 0.5f, 0.5f};
     ResizeFilter resize_filter = ResizeFilter::PillowBicubic;
+    // Extra output columns appended per row by the projector (e.g., 1 for a per-row newline embedding).
+    int extra_cols_per_row = 0;
 };
 
 // The image-token grid: one token per patch * spatial_merge square.

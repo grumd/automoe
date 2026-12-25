@@ -22,15 +22,27 @@ kernels::BankView bank_view_3d(const DenseWeight& w, int64_t n_in, int64_t n_out
 
 } // namespace
 
-void HyV4Flash::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
-                            ActivationDumper* dumper) const {
+Status HyV4Flash::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaStream_t stream,
+                              ActivationDumper* dumper) const {
     const HyV4FlashConfig& c = config;
     const DenseWeight& e = weights.global.token_embd;
     const uint64_t embd_rb = row_bytes(*quant_info(e.tensor->type), c.n_embd);
     kernels::get_rows(e.tensor->type, e.data, embd_rb, c.n_embd, meta.d_tokens, meta.T, b.x, stream);
+    if (!scratch.image_copies.empty()) {
+        for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
+            if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)
+                return make_error("HyV4Flash::forward: image copy rows [{}, {}) -> [{}, {}) outside the step",
+                                  copy.src_row, copy.src_row + copy.n_rows, copy.dst_row, copy.dst_row + copy.n_rows);
+            gpu::copy_async(b.x + copy.dst_row * c.n_embd, copy.embeddings + copy.src_row * c.n_embd,
+                            size_t(copy.n_rows) * size_t(c.n_embd) * sizeof(float), stream);
+        }
+    }
+    if (dumper != nullptr)
+        dumper->write_f32("inp_embed", b.x, {c.n_embd, meta.T, 1, 1}, stream);
     kernels::ihc_init(b.x, b.residual, c.n_embd, c.hc_count, meta.T, stream);
     if (dumper != nullptr)
         dumper->write_f32("hc_init", b.residual, {c.n_embd, c.hc_count, meta.T, 1}, stream);
+    return {};
 }
 
 void HyV4Flash::Impl::run_engram(const StepBuffers& b, int il, int engram_idx, const StepMeta& meta, float* residual,

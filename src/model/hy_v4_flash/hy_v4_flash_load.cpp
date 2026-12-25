@@ -25,9 +25,6 @@ Result<HyV4Flash> HyV4Flash::load(const GgufModel& model, int device, int page_t
         return make_error("HyV4Flash::load: invalid tp_rank {} for tp_size {}", tp_rank, tp_size);
     if (tp_size != 1 && tp_size != 2)
         return make_error("HyV4Flash::load: tensor parallelism supports tp_size 1 or 2, got {}", tp_size);
-    if (model.has_mmproj())
-        return make_error("hy_v4_flash: the vision projector (--mmproj) is not supported yet; load the text model "
-                          "alone");
 
     auto impl = std::make_unique<Impl>();
     impl->device = device;
@@ -208,6 +205,11 @@ Result<HyV4Flash> HyV4Flash::load(const GgufModel& model, int device, int page_t
     uploader.finish();
     impl->arena.emplace(std::move(arena));
     const double upload_ms = upload.elapsed_ms();
+
+    if (model.has_mmproj()) {
+        AM_TRY(hy_v4_flash::vision::Model projector, hy_v4_flash::vision::Model::load(model, device, tp_rank, tp_size));
+        impl->vision.emplace(std::move(projector));
+    }
 
     // Rank 0 reads the Engram table; the loader pairs rank 1 with it via read_step_inputs_from().
     if (const TensorInfo* table = impl->weights.per_layer_tok_embd;

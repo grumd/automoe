@@ -86,6 +86,7 @@ private:
     std::vector<int64_t> row_ids_;
     std::vector<int32_t> tmp_ids_;
     std::vector<int64_t> tmp_pos_;
+    std::vector<uint8_t> tmp_is_embd_;
     std::vector<int32_t> prev_;
     // Last: destroyed first, so ~RowStore() joins the I/O workers before the buffers and the doorbell go.
     std::optional<RowStore> rows_;

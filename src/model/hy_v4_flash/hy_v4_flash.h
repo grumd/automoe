@@ -4,6 +4,7 @@
 #include "gguf/gguf.h"
 #include "model/hy_v4_flash/hy_v4_flash_config.h"
 #include "model/hy_v4_flash/hy_v4_flash_weights.h"
+#include "model/hy_v4_flash/vision/vision.h"
 #include "model/model.h"
 
 #include <chrono>
@@ -34,6 +35,11 @@ public:
     int n_layers() const;
     std::span<const MoeLayerDesc> moe_layers() const;
     size_t dense_bytes() const override;
+    hy_v4_flash::vision::Model* vision() override;
+    const hy_v4_flash::vision::Model* vision() const override;
+    size_t vision_max_image_tokens() const override;
+    Result<const float*> encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
+                                           const TpComm* tp = nullptr) override;
     float* logits_ptr() const override;
     const float* residual_ptr() const; // device residual [T, hc_count, n_embd] from the last eager forward/enqueue
 

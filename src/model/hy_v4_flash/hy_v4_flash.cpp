@@ -55,6 +55,7 @@ Result<StepShape> HyV4Flash::Impl::stage(const StepPlan& plan, const ModelRuntim
         return make_error("HyV4Flash::forward: reserve() was not called");
     if (plan.tokens.empty() || plan.seqs.empty())
         return make_error("HyV4Flash::forward: a step needs tokens and sequences");
+    scratch.image_copies.clear();
 
     const int64_t T = int64_t(plan.tokens.size());
     const int64_t n_seqs = int64_t(plan.seqs.size());
@@ -81,9 +82,6 @@ Result<StepShape> HyV4Flash::Impl::stage(const StepPlan& plan, const ModelRuntim
         if (sl.first_token != s_idx * n_seq_tokens)
             return make_error("HyV4Flash::forward: seq {} first_token {} != expected {}", s_idx, sl.first_token,
                               s_idx * n_seq_tokens);
-        if (!sl.images.empty())
-            return make_error("HyV4Flash::forward: seq {} has image embeddings, but vision is not supported yet",
-                              s_idx);
         if (sl.snapshot_slot >= 0 || sl.snapshot_tok >= 0)
             return make_error("HyV4Flash::forward: seq {} asks for a state snapshot, but Hy4.1-flash has no recurrent "
                               "state",
@@ -101,6 +99,52 @@ Result<StepShape> HyV4Flash::Impl::stage(const StepPlan& plan, const ModelRuntim
                 max_position = std::max(max_position, int64_t(v) + 1);
         } else {
             max_position = std::max(max_position, sl.start_pos + sl.n_tokens);
+        }
+        if (!sl.images.empty()) {
+            if (sl.positions.empty())
+                return make_error("HyV4Flash::forward: seq {} has image embeddings without a position table", s_idx);
+            const int64_t image_start = start_tok;
+            const int64_t image_end = image_start + sl.n_tokens;
+            for (size_t k = 0; k < sl.images.size(); ++k) {
+                const ImageSlice& image = sl.images[k];
+                if (image.cells.empty() || image.embeddings[size_t(tp_rank)] == nullptr)
+                    return make_error("HyV4Flash::forward: seq {} image {} has {} cells on rank {} (null embeddings)",
+                                      s_idx, k, image.cells.size(), tp_rank);
+                if (k > 0 && image.cells.front() <= sl.images[k - 1].cells.back())
+                    return make_error("HyV4Flash::forward: seq {} images {} and {} overlap", s_idx, k - 1, k);
+                int64_t run_src = 0;
+                int64_t run_dst = 0;
+                int64_t run_rows = 0;
+                const auto flush = [&] {
+                    if (run_rows > 0)
+                        scratch.image_copies.push_back({.dst_row = run_dst,
+                                                        .src_row = run_src,
+                                                        .n_rows = run_rows,
+                                                        .embeddings = image.embeddings[size_t(tp_rank)]});
+                    run_rows = 0;
+                };
+                for (size_t row = 0; row < image.cells.size(); ++row) {
+                    const int64_t cell = image.cells[row];
+                    if (cell < 0 || (row > 0 && cell <= image.cells[row - 1]))
+                        return make_error("HyV4Flash::forward: seq {} image {} cells must be non-negative and strictly "
+                                          "increasing (cell {} at row {})",
+                                          s_idx, k, cell, row);
+                    if (cell >= image_start && cell < image_end) {
+                        const int64_t dst_row = sl.first_token + (cell - image_start);
+                        if (run_rows > 0 && dst_row == run_dst + run_rows) {
+                            ++run_rows;
+                        } else {
+                            flush();
+                            run_src = int64_t(row);
+                            run_dst = dst_row;
+                            run_rows = 1;
+                        }
+                    } else {
+                        flush();
+                    }
+                }
+                flush();
+            }
         }
         max_context = std::max(max_context, start_tok + sl.n_tokens);
         if (rt != nullptr) {
@@ -175,10 +219,13 @@ Result<StepShape> HyV4Flash::Impl::stage(const StepPlan& plan, const ModelRuntim
                 const std::array<int32_t, 4> b4 = sl.seq != nullptr
                                                       ? block_first_pos4(*sl.seq, start_tok + j, kpool)
                                                       : std::array<int32_t, 4>{p4[0], p4[1], p4[2], p4[3]};
-                for (int sec = 0; sec < 4; ++sec) {
+                for (int sec = 0; sec < 3; ++sec) {
                     ml.pos[sec * T + t] = p4[size_t(sec)];
                     ml.pool_pos[sec * T + t] = b4[size_t(sec)];
                 }
+                // With rope_sections {12, 10, 10, 0}, plane 3 carries t (matching llama.cpp's [t, y, x, t] layout).
+                ml.pos[3 * T + t] = c.rope_sections[3] > 0 ? p4[3] : p4[0];
+                ml.pool_pos[3 * T + t] = c.rope_sections[3] > 0 ? b4[3] : b4[0];
             } else {
                 for (int sec = 0; sec < 4; ++sec) {
                     ml.pos[sec * T + t] = int32_t(sl.start_pos + j);
@@ -271,7 +318,22 @@ std::span<const MoeLayerDesc> HyV4Flash::moe_layers() const {
     return impl_->weights.moe;
 }
 size_t HyV4Flash::dense_bytes() const {
-    return impl_->arena->total_bytes();
+    return impl_->arena->total_bytes() + (impl_->vision ? impl_->vision->vram_bytes() : 0);
+}
+hy_v4_flash::vision::Model* HyV4Flash::vision() {
+    return impl_->vision ? &*impl_->vision : nullptr;
+}
+const hy_v4_flash::vision::Model* HyV4Flash::vision() const {
+    return impl_->vision ? &*impl_->vision : nullptr;
+}
+size_t HyV4Flash::vision_max_image_tokens() const {
+    return impl_->vision ? size_t(impl_->vision->config().max_output_tokens()) : 0;
+}
+Result<const float*> HyV4Flash::encode_image_copy(const vision::Preprocessed& image, float* dst, cudaStream_t stream,
+                                                  const TpComm* tp) {
+    if (!impl_->vision)
+        return make_error("encode_image_copy: no vision projector is loaded on this rank");
+    return impl_->vision->encode_image_copy(image, dst, stream, tp);
 }
 float* HyV4Flash::logits_ptr() const {
     return impl_->scratch.b.logits;
@@ -335,7 +397,7 @@ Result<const float*> HyV4Flash::enqueue(const StepShape& shape, const ModelRunti
     AM_TRY(std::optional<ActivationDumper> dumper, open_dumper(dump_dir, b, meta, m.spec.kv.size()));
     ActivationDumper* dump = dumper ? &*dumper : nullptr;
 
-    m.embed(b, meta, stream, dump);
+    AM_CHECK(m.embed(b, meta, stream, dump));
     if (rt.moe != nullptr) {
         rt.moe->begin_prefill(meta.T, stream);
         rt.moe->begin_decode_forward(stream);

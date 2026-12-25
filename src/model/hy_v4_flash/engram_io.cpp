@@ -63,6 +63,7 @@ void EngramIo::reserve(int max_tokens) {
     row_ids_.reserve(size_t(n_engram_) * per_mod);
     tmp_ids_.reserve(per_mod);
     tmp_pos_.reserve(t);
+    tmp_is_embd_.reserve(t);
 }
 
 int EngramIo::take_ahead(const StepPlan& plan) {
@@ -70,6 +71,8 @@ int EngramIo::take_ahead(const StepPlan& plan) {
     if (!ahead_.valid || ahead_.in_flight || plan.seqs.size() != 1)
         return 0;
     const SeqSlice& sl = plan.seqs[0];
+    if (!sl.images.empty())
+        return 0;
     const int64_t first_cell = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
     if (sl.seq == nullptr || sl.seq->id != ahead_.seq_id || first_cell != ahead_.first_cell || sl.n_tokens != ahead_.n)
         return 0;
@@ -94,9 +97,21 @@ Status EngramIo::read(const StepPlan& plan, void* raw_dst, float* valid_dst, uin
             const int64_t first_cell = sl.start_tok < 0 ? sl.start_pos : sl.start_tok;
             for (int j = 0; j < sl.n_tokens; ++j)
                 tmp_pos_[size_t(j)] = first_cell + j;
+            std::span<const uint8_t> is_embd_span;
+            if (!sl.images.empty()) {
+                tmp_is_embd_.assign(size_t(sl.n_tokens), 0);
+                const int64_t end_cell = first_cell + sl.n_tokens;
+                for (const ImageSlice& img : sl.images) {
+                    for (int32_t cell : img.cells) {
+                        if (cell >= first_cell && cell < end_cell)
+                            tmp_is_embd_[size_t(cell - first_cell)] = 1;
+                    }
+                }
+                is_embd_span = tmp_is_embd_;
+            }
             const auto valid_span = std::span(mod_valid + size_t(sl.first_token) * size_t(n_cols_), slice_elems);
             AM_CHECK(engram_hash_tokens(cfg_, m, tokens, engram_predecessors(sl.seq, first_cell, prev_), tmp_pos_,
-                                        tmp_ids_, valid_span));
+                                        tmp_ids_, valid_span, is_embd_span));
             int64_t* dst_ids = mod_row_ids + size_t(sl.first_token) * size_t(n_cols_);
             for (size_t i = 0; i < slice_elems; ++i)
                 dst_ids[i] = int64_t(tmp_ids_[i]);

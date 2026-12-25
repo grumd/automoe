@@ -217,8 +217,8 @@ TargetSize target_size(int width, int height, const PreprocessConfig& config) {
         w_bar = std::max(factor, round_by_factor(static_cast<float>(width)));
         h_bar = std::max(factor, round_by_factor(static_cast<float>(height)));
         if (int64_t(h_bar) * w_bar > config.max_pixels) {
-            const float beta =
-                std::sqrt(static_cast<float>(height) * static_cast<float>(width) / static_cast<float>(config.max_pixels));
+            const float beta = std::sqrt(static_cast<float>(height) * static_cast<float>(width) /
+                                         static_cast<float>(config.max_pixels));
             h_bar = std::max(factor, floor_by_factor(static_cast<float>(height) / beta));
             w_bar = std::max(factor, floor_by_factor(static_cast<float>(width) / beta));
         } else if (int64_t(h_bar) * w_bar < config.min_pixels) {
@@ -329,6 +329,8 @@ Result<Preprocessed> preprocess(const Image& image, const PreprocessConfig& conf
     } else if (config.min_pixels <= 0 || config.max_pixels < config.min_pixels) {
         return make_error("invalid pixel limits [{}, {}]", config.min_pixels, config.max_pixels);
     }
+    if (config.extra_cols_per_row < 0)
+        return make_error("invalid extra_cols_per_row {}", config.extra_cols_per_row);
     for (int c = 0; c < 3; ++c)
         if (config.std[c] == 0.0f)
             return make_error("image std[{}] is zero", c);
@@ -341,7 +343,7 @@ Result<Preprocessed> preprocess(const Image& image, const PreprocessConfig& conf
     Preprocessed out;
     out.width = target.width;
     out.height = target.height;
-    out.grid = {target.width / (config.patch * config.spatial_merge),
+    out.grid = {target.width / (config.patch * config.spatial_merge) + config.extra_cols_per_row,
                 target.height / (config.patch * config.spatial_merge)};
     out.data.resize(static_cast<size_t>(target.width) * target.height * 3);
 
