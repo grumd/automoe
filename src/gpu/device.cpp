@@ -264,7 +264,8 @@ size_t context_bytes(int device) {
     CUdevice dev = 0;
     AM_CUDA(cuDeviceGet(&dev, device));
     CUcontext ctx = nullptr;
-    AM_CUDA(cuCtxCreate(&ctx, nullptr, 0, dev));
+    // Explicit _v4: CUDA 12.x maps cuCtxCreate to the 3-arg _v2, while CUDA 13+ maps it to _v4 (available since 12.5).
+    AM_CUDA(cuCtxCreate_v4(&ctx, nullptr, 0, dev));
     // The runtime binds to the current context: initializing it there loads the modules, as in the primary one.
     AM_CUDA(cudaFree(nullptr));
     size_t after = 0;

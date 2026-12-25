@@ -1190,7 +1190,7 @@ TEST_CASE("dsa_indexer_select split-KV matches single-CTA across decode depths a
         // TP-sharded half ranges with scores.
         const int64_t mid = max_context / 2;
         const std::pair<int64_t, int64_t> ranges[] = {{0, mid}, {mid, max_context}};
-        for (const auto [lo, hi] : ranges) {
+        for (const auto& [lo, hi] : ranges) {
             kernels::dsa_indexer_select_range(as<float>(d_q.data()), as<float>(d_w.data()), raw.ptr(), raw.page_stride,
                                               as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
                                               as<int32_t>(d_sel_ref.data()), as<float>(d_sc_ref.data()),

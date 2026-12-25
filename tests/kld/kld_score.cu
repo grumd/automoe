@@ -194,7 +194,7 @@ Result<GpuKldScorer> GpuKldScorer::create(int device, int max_batch, int n_vocab
     AM_TRY(gpu::PinnedBuffer h_out, gpu::PinnedBuffer::create(out_bytes));
     s.h_recs_.emplace(std::move(h_recs));
     s.h_out_.emplace(std::move(h_out));
-    return s;
+    return Result<GpuKldScorer>(std::move(s));
 }
 
 Result<void> GpuKldScorer::score(const float* d_logits, int n_score, const uint8_t* h_recs,

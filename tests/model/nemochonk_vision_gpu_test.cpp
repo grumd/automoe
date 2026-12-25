@@ -446,7 +446,7 @@ TEST_CASE("the synthetic tiny Pixtral tower matches an fp64 CPU reference") {
     CHECK(ps.end_token == "[IMG_END]");
     CHECK_FALSE(ps.mrope);
 
-    for (const auto [nx, ny, seed] : {std::tuple{1, 1, uint64_t(17)}, std::tuple{2, 2, uint64_t(29)}}) {
+    for (const auto& [nx, ny, seed] : {std::tuple{1, 1, uint64_t(17)}, std::tuple{2, 2, uint64_t(29)}}) {
         CAPTURE(nx);
         CAPTURE(ny);
         const am::vision::Preprocessed img = make_image(nx, ny, p, seed);

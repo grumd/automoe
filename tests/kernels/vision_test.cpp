@@ -133,7 +133,7 @@ TEST_CASE("vision layer_norm and GELU cover the edge shapes and run in place") {
     const gpu::Stream stream = must(gpu::Stream::create(0));
 
     SUBCASE("layer_norm: one row, odd columns, in place, no bias") {
-        for (const auto [n_rows, n_cols] : {std::pair<int64_t, int64_t>{1, 1}, {1, 1152}, {7, 130}, {3, 1153}}) {
+        for (const auto& [n_rows, n_cols] : {std::pair<int64_t, int64_t>{1, 1}, {1, 1152}, {7, 130}, {3, 1153}}) {
             INFO("rows ", n_rows, " cols ", n_cols);
             const std::vector<float> x = random_floats(size_t(n_rows * n_cols), uint64_t(n_cols));
             const std::vector<float> w = random_floats(size_t(n_cols), uint64_t(n_cols) + 1);
@@ -320,7 +320,7 @@ TEST_CASE("vision position resize covers 1x1, odd grids and the identity") {
     must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
     constexpr int64_t kGrid = 48;
-    for (const auto [nx, ny] : {std::pair<int64_t, int64_t>{1, 1}, {7, 13}, {3, 1}, {48, 48}}) {
+    for (const auto& [nx, ny] : {std::pair<int64_t, int64_t>{1, 1}, {7, 13}, {3, 1}, {48, 48}}) {
         INFO("grid ", nx, "x", ny);
         constexpr int64_t kEmbd = 64;
         const std::vector<float> pos = random_floats(size_t(kGrid * kGrid * kEmbd), uint64_t(nx));
@@ -363,7 +363,7 @@ TEST_CASE("vision RoPE covers one token, one head and in place") {
     must(kernels::init());
     must(kernels::arch_init());
     const gpu::Stream stream = must(gpu::Stream::create(0));
-    for (const auto [n_tokens, n_heads, head_dim] :
+    for (const auto& [n_tokens, n_heads, head_dim] :
          {std::tuple<int64_t, int64_t, int64_t>{1, 1, 4}, {1, 16, 72}, {33, 1, 72}, {7, 2, 128}}) {
         INFO("tokens ", n_tokens, " heads ", n_heads, " dim ", head_dim);
         const int64_t rope_dims = head_dim / 2, section_y = head_dim / 4;
@@ -441,7 +441,7 @@ TEST_CASE("vision attention ignores stale shared memory on a partial first tile"
     // 96x96 image is 6x6 patches), so the rows behind the last staged one are whatever the previous launch left in
     // shared memory; poison it with -inf/NaN first and the result must not change.
     const int blocks = 4 * gpu::current_device_info().sm_count;
-    for (const auto [n_tokens, n_heads] : {std::pair<int64_t, int64_t>{36, 16}, {36, 1}, {100, 2}, {64, 2}}) {
+    for (const auto& [n_tokens, n_heads] : {std::pair<int64_t, int64_t>{36, 16}, {36, 1}, {100, 2}, {64, 2}}) {
         for (const int64_t head_dim : {int64_t(72), int64_t(64)}) {
             INFO("tokens ", n_tokens, " heads ", n_heads, " dim ", head_dim);
             const float scale = 1.0f / std::sqrt(float(head_dim));

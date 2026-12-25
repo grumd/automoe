@@ -17,6 +17,7 @@
 #include "kernels/quant/common.cuh"
 #include "kernels/quant/mma.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -594,7 +595,7 @@ __device__ __forceinline__ void gdn_split_half(float v, __half& hi, __half& lo) 
     lo = __float2half_rn((clamped - __half2float(hi)) * kWyLoScale);
 }
 
-__device__ __forceinline__ void gdn_split_half2(float v0, float v1, __half2& hi, __half2& lo) {
+[[maybe_unused]] __device__ __forceinline__ void gdn_split_half2(float v0, float v1, __half2& hi, __half2& lo) {
     __half h0, l0, h1, l1;
     gdn_split_half(v0, h0, l0);
     gdn_split_half(v1, h1, l1);
@@ -604,7 +605,7 @@ __device__ __forceinline__ void gdn_split_half2(float v0, float v1, __half2& hi,
 
 // Emulated-FP32 16x16x16 MMA using 3 f16 MMAs:
 //   (a_hi + 2^-11 * a_lo) * (b_hi + 2^-11 * b_lo)^T ~= a_hi*b_hi + 2^-11 * (a_hi*b_lo + a_lo*b_hi).
-__device__ __forceinline__ void gdn_mma_hilo(mma::tile<16, 16, float>& acc_hi, mma::tile<16, 16, float>& acc_lo,
+[[maybe_unused]] __device__ __forceinline__ void gdn_mma_hilo(mma::tile<16, 16, float>& acc_hi, mma::tile<16, 16, float>& acc_lo,
                                              const mma::tile<16, 8, __half2>& a_hi,
                                              const mma::tile<16, 8, __half2>& a_lo,
                                              const mma::tile<16, 8, __half2>& b_hi,
@@ -614,7 +615,7 @@ __device__ __forceinline__ void gdn_mma_hilo(mma::tile<16, 16, float>& acc_hi, m
     mma::mma(acc_lo, a_lo, b_hi);
 }
 
-__device__ __forceinline__ void gdn_fold_hilo(mma::tile<16, 16, float>& acc_hi,
+[[maybe_unused]] __device__ __forceinline__ void gdn_fold_hilo(mma::tile<16, 16, float>& acc_hi,
                                               const mma::tile<16, 16, float>& acc_lo) {
 #pragma unroll
     for (int e = 0; e < 8; ++e)

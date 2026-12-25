@@ -8,7 +8,7 @@ Currently supports:
 
 ## Build
 
-Requires Linux, CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 13+.
+Requires Linux, CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.6+ (12.8+ for Blackwell / `sm_120`).
 
 With the included preset (uses `ccache` and `CMAKE_CUDA_ARCHITECTURES=native`):
 

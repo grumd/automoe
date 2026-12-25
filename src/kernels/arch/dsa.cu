@@ -120,7 +120,7 @@ __device__ __forceinline__ float dsa_key_to_score(uint32_t key) {
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ float dsa_canon_zero(float v) {
+[[maybe_unused]] __device__ __forceinline__ float dsa_canon_zero(float v) {
     return __float_as_uint(v) == 0x80000000u ? 0.0f : v;
 }
 
@@ -359,7 +359,7 @@ __device__ __forceinline__ uint64_t dsa_make_key_u32(uint32_t skey, uint32_t cel
     return (uint64_t(skey) << cell_bits) | ((~uint64_t(cell)) & cell_mask);
 }
 
-__device__ __forceinline__ uint64_t dsa_make_key(float score, uint32_t cell, int cell_bits, uint64_t cell_mask) {
+[[maybe_unused]] __device__ __forceinline__ uint64_t dsa_make_key(float score, uint32_t cell, int cell_bits, uint64_t cell_mask) {
     return dsa_make_key_u32(float_to_monotone(score), cell, cell_bits, cell_mask);
 }
 
@@ -479,7 +479,7 @@ __device__ void dsa_output_sorted_cells(uint64_t* a, int above, uint64_t* group_
     }
 }
 
-__device__ void dsa_finalize_select(DsaSelectState& st, uint64_t* cand, int64_t cap, int64_t top_k,
+[[maybe_unused]] __device__ void dsa_finalize_select(DsaSelectState& st, uint64_t* cand, int64_t cap, int64_t top_k,
                                     int64_t max_cells, int64_t n_tokens, int64_t t0, int32_t* sel_pos_out,
                                     float* sel_scores_out, int32_t* sel_count_out, int cell_bits, uint64_t cell_mask,
                                     uint32_t* big_hist) {
