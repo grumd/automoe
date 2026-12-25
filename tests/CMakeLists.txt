@@ -120,7 +120,8 @@ target_include_directories(nemochonk_server_e2e SYSTEM PRIVATE ${PROJECT_SOURCE_
 automoe_test(kld_score_test SOURCES kld/kld_score_test.cpp kld/kld_score.cu DEPS gpu LABELS gpu)
 add_executable(automoe_kld kld/automoe_kld.cpp kld/kld_score.cu)
 automoe_warnings(automoe_kld)
-target_link_libraries(automoe_kld PRIVATE automoe_engine automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk automoe_text)
+target_link_libraries(automoe_kld PRIVATE automoe_engine automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk
+  automoe_model_hy_v4_flash automoe_text)
 
 # Decode benchmark: standalone like automoe_kld.
 add_executable(automoe_decode bench/automoe_decode.cpp)

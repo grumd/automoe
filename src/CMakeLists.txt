@@ -65,7 +65,10 @@ automoe_module(model_nemochonk SOURCES
     model/nemochonk/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(model_hy_v4_flash SOURCES
-    model/hy_v4_flash/engram_hash.cpp model/hy_v4_flash/hy_v4_flash_config.cpp
+    model/hy_v4_flash/engram_hash.cpp model/hy_v4_flash/engram_io.cpp
+    model/hy_v4_flash/hy_v4_flash.cpp model/hy_v4_flash/hy_v4_flash_buffers.cpp
+    model/hy_v4_flash/hy_v4_flash_config.cpp model/hy_v4_flash/hy_v4_flash_layer.cpp
+    model/hy_v4_flash/hy_v4_flash_load.cpp model/hy_v4_flash/hy_v4_flash_loader.cpp
     model/hy_v4_flash/hy_v4_flash_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
@@ -110,4 +113,5 @@ target_link_libraries(automoe_server PUBLIC Threads::Threads)
 add_executable(automoe app/cli.cpp app/main.cpp app/registry.cpp)
 automoe_warnings(automoe)
 target_compile_definitions(automoe PRIVATE AUTOMOE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk)
+target_link_libraries(automoe PRIVATE automoe_server automoe_model_qwen4 automoe_model_gemma4 automoe_model_nemochonk
+  automoe_model_hy_v4_flash)

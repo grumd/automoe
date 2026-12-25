@@ -18,6 +18,7 @@
 #include "gpu/stream.h"
 #include "kld_score.h"
 #include "model/gemma4/gemma4_loader.h"
+#include "model/hy_v4_flash/hy_v4_flash_loader.h"
 #include "model/nemochonk/nemochonk_loader.h"
 #include "model/qwen4/qwen4_loader.h"
 #include "model/vision_image.h"
@@ -313,6 +314,8 @@ const am::ModelLoader* pick_loader(std::string_view arch) {
         return &am::gemma4_loader();
     if (arch == "nemochonk")
         return &am::nemochonk_loader();
+    if (arch == "hy_v4_flash")
+        return &am::hy_v4_flash_loader();
     return nullptr;
 }
 
@@ -474,7 +477,8 @@ int main(int argc, char** argv) {
     }
 
     constexpr int kPageTokens = 64;
-    const int64_t max_context = std::max<int64_t>(kPageTokens, ((max_seq_len + kPageTokens - 1) / kPageTokens) * kPageTokens);
+    const int64_t max_context =
+        std::max<int64_t>(kPageTokens, ((max_seq_len + kPageTokens - 1) / kPageTokens) * kPageTokens);
     am::EngineOptions opts;
     opts.device = gpus[0];
     opts.devices = gpus;
@@ -566,7 +570,8 @@ int main(int argc, char** argv) {
             am::Request req;
             req.prompt = s.tokens;
             auto st = engine.prefill_logits(
-                req, s.first, [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
+                req, s.first,
+                [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
                     const int64_t p_begin = std::max(start_tok, s.first);
                     const int64_t p_end = std::min(start_tok + int64_t(n_tokens), n - 1);
                     if (p_begin >= p_end)
@@ -767,7 +772,8 @@ int main(int argc, char** argv) {
             }
 
             auto st = engine.prefill_logits(
-                req, s.first, [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
+                req, s.first,
+                [&](const float* d_logits, int n_tokens, int64_t start_tok, cudaStream_t stream) -> am::Result<void> {
                     const int64_t p_begin = std::max(start_tok, s.first);
                     const int64_t p_end = std::min(start_tok + int64_t(n_tokens), n - 1);
                     if (p_begin >= p_end)
