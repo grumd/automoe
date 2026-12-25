@@ -67,6 +67,7 @@ automoe_test(dflash_unit SOURCES model/dflash_unit_test.cpp DEPS model_qwen4 LAB
 automoe_test(vision_unit SOURCES model/vision_unit_test.cpp DEPS model_qwen4 LABELS unit qwen4)
 automoe_test(nemochonk_vision_unit SOURCES model/nemochonk_vision_unit_test.cpp DEPS model_nemochonk LABELS unit nemochonk)
 automoe_test(nemochonk_unit SOURCES model/nemochonk_unit_test.cpp DEPS model_nemochonk LABELS unit nemochonk)
+automoe_test(hy_v4_flash_unit SOURCES model/hy_v4_flash_unit_test.cpp DEPS model_hy_v4_flash LABELS unit hy_v4_flash)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu nemochonk)
 automoe_test(nemochonk_vision_parity SOURCES model/nemochonk_vision_parity_test.cpp DEPS model_nemochonk LABELS gpu parity nemochonk)
 set_tests_properties(nemochonk_vision_parity PROPERTIES TIMEOUT 1800)

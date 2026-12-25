@@ -64,6 +64,10 @@ automoe_module(model_nemochonk SOURCES
     model/nemochonk/vision/vision.cpp model/nemochonk/vision/vision_config.cpp
     model/nemochonk/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
+automoe_module(model_hy_v4_flash SOURCES
+    model/hy_v4_flash/engram_hash.cpp model/hy_v4_flash/hy_v4_flash_config.cpp
+    model/hy_v4_flash/hy_v4_flash_weights.cpp
+  DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(engine
   SOURCES engine/channel.cpp engine/engine.cpp engine/engine_init.cpp engine/memory_planner.cpp
     engine/draft_arbiter.cpp engine/kv_pages.cpp engine/prefix_cache.cpp engine/sequence_manager.cpp engine/spec.cpp
