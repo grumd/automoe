@@ -1,0 +1,67 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: CUDA ${{ matrix.cuda }} (sm_${{ matrix.archs }})
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: "12.6"
+            image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+            archs: "75;86"
+          - cuda: "13.5"
+            image: nvidia/cuda:13.5.1-devel-ubuntu24.04
+            archs: "86;120"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq cmake ninja-build ccache
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.cuda }}-${{ matrix.archs }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.cuda }}-${{ matrix.archs }}-
+
+      - name: Configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          ccache --zero-stats --max-size=2G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DAUTOMOE_BUILD_TESTS=ON
+
+      - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          cmake --build build
+          ccache --show-stats
+
+      - name: Run CPU unit tests
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R "^(header_check|boundary_lint|base_unit|base_unit_taskset|gguf_unit|cpu_quant_unit|cli_unit|text_unit|server_unit)$"
