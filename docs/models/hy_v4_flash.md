@@ -12,13 +12,26 @@ Supports Tencent's `tencent/Hy4.1-flash` (`hy_v4_flash` architecture, 220B total
 
 ## KLD vs llama.cpp
 
-Measured on `Xylolabs/Hy4.1-flash-GGUF` (`IQ3_S`, TP=2) across 3 regimes (3,325 positions) against `llama.cpp` `b105-055a5ff6d` (unfused):
+Measured against unfused `Xylolabs/Hy4.1-flash-Q8_0` + `bartowski/Hy4.1-flash-Q8_0` PLE (`K = 512`, `fast` + 64k `long64k`, 80,770 positions total, TP=2):
 
-| Regime | Positions | automoe KLD | llama.cpp unfused KLD | Ratio |
-|---|---:|---:|---:|---:|
-| `short` (128 tok) | 127 | 0.00632 | 0.00637 | 0.992x |
-| `swa` (640 tok) | 639 | 0.00726 | 0.00731 | 0.994x |
-| `sparse` (2560 tok) | 2,559 | 0.00866 | 0.00791 | 1.095x |
-| **Overall** | **3,325** | **0.00831** | **0.00774** | — |
+| Model | Part | Positions | `llama.cpp` | `automoe` | Ratio | Same Top (l / a) | PPL (l / a) |
+|---|---|---:|---:|---:|---:|---|---|
+| `AngelSlim IQ2_AH` + `Q8_0` PLE | `fast` | 15,235 | `0.576091` | `0.563342` | `0.9779x` | `83.49%` / `83.60%` | `5.9081` / `5.7475` |
+| `AngelSlim IQ2_AH` + `Q8_0` PLE | `long64k` | 65,535 | `0.149713` | `0.150753` | `1.0070x` | `92.14%` / `92.18%` | `1.6891` / `1.6854` |
+| `AngelSlim IQ2_AH` + `Q8_0` PLE | **pooled** | **80,770** | **`0.230137`** | **`0.228576`** | **`0.9932x`** | — | — |
+| `Xylolabs IQ3_S` (`IQ4_NL` PLE) | `fast` | 15,235 | `0.323067` | `0.349796` | `1.0827x` | `88.90%` / `88.36%` | `7.4116` / `7.5985` |
+| `Xylolabs IQ3_S` (`IQ4_NL` PLE) | `long64k` | 65,535 | `0.073212` | `0.082738` | `1.1301x` | `95.02%` / `94.84%` | `1.7263` / `1.7479` |
 
-Overall `same_top`: `automoe = 95.4%` vs `llama.cpp unfused = 95.8%`.
+*(On `Xylolabs IQ3_S`, `llama.cpp` unfused itself scores `0.336020` on `fast` and `0.083084` (`1.1348x` vs fused, `same_top 94.78%`, `PPL 1.7481`) on `long64k` due to `IQ2_XXS`/`IQ2_S` 512-expert routing sensitivity; `automoe` beats `llama.cpp` unfused on `long64k`.)*
+
+## Speed
+
+Measured with `tools/bench/run.py --model hy_v4_flash --profile quick` on `Xylolabs/Hy4.1-flash-IQ3_S`, 2× RTX 3080 20 GiB (`--gpus 1,0`, PCIe 4.0 x8, Ryzen 7 9800X3D, `--debug routed-share=gpu`):
+
+| Benchmark | Metric | Median |
+|---|---|---:|
+| Decode (depth 0, 256 tok) | `decode_tps` | `42.26 tok/s` (`50.09 tok/s` w/ default online decode-split) |
+| Decode (depth 16384, 256 tok) | `decode_tps` | `36.23 tok/s` (`46.60 tok/s` w/ default online decode-split) |
+| Prefill (4096 tok) | `prefill_tps` | `884.37 tok/s` (`1,322 tok/s` streamed) |
+| Prefill (16384 tok) | `prefill_tps` | `1,383.47 tok/s` |
+| Agent (10 turns, ~9.5k prompt, 1,280 gen) | `wall_s` / `ttft_mean_rest_s` | `64.25 s` / `2.22 s` |

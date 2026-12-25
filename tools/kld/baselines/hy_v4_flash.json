@@ -1,0 +1,37 @@
+{
+  "family": "hy_v4_flash",
+  "gate": 1.02,
+  "note": "Release KLD baseline (fast + 64k long64k, K=512, 80,770 positions) for Xylolabs Hy4.1-flash IQ3_S against Xylolabs Q8_0 + Bartowski Q8_0 PLE unfused reference.",
+  "parts": {
+    "fast": {
+      "n": 15235,
+      "llama": {
+        "kld_mean": 0.32306748592438267,
+        "kld_p99": 7.211625285708031,
+        "same_top": 0.8890055792582868,
+        "ppl": 7.411556660093436
+      },
+      "automoe": {
+        "kld_mean": 0.34979562597478847,
+        "kld_p99": 7.557392066115681,
+        "same_top": 0.88355759763702,
+        "ppl": 7.59854213584943
+      }
+    },
+    "long64k": {
+      "n": 65535,
+      "llama": {
+        "kld_mean": 0.07321195810111218,
+        "kld_p99": 1.3899637633080002,
+        "same_top": 0.9502250705729762,
+        "ppl": 1.726273740705856
+      },
+      "automoe": {
+        "kld_mean": 0.08273776684737827,
+        "kld_p99": 1.576689235731785,
+        "same_top": 0.9484092469672694,
+        "ppl": 1.7479344452881416
+      }
+    }
+  }
+}

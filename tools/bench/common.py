@@ -103,9 +103,12 @@ class Client:
         """One streamed chat completion at temperature 0, thinking off, ignore_eos. Returns the timings and token
         counts. Raises RuntimeError on an HTTP error (for example a prompt longer than the context) or when the server
         sends no usage."""
+        kw = {'enable_thinking': False}
+        if self.args.model == 'hy_v4_flash':
+            kw['reasoning_effort'] = 'no_think'
         body = {'model': self.model, 'messages': messages, 'max_tokens': max_tokens, 'temperature': 0,
                 'stream': True, 'stream_options': {'include_usage': True}, 'ignore_eos': True,
-                'chat_template_kwargs': {'enable_thinking': False}}
+                'chat_template_kwargs': kw}
         body.update(overrides or {})  # e.g. sampling parameters or thinking on
         t0 = time.perf_counter()
         conn, r = self._request('POST', '/v1/chat/completions', body)
