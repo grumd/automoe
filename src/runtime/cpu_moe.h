@@ -28,7 +28,8 @@ struct CpuMoeTiming {
 
 // Pinned physical-core CPU worker pool for hybrid MoE execution (ARCHITECTURE.md sections 2, 5, 9).
 // Workers spin during an active step and for a 50 ms hot window after, then sleep on std::atomic::wait until
-// wake_for_step(). A background watchdog rings all bound doorbells and aborts if a GPU step stalls > 10 s.
+// woken. Graphed decode uses GPU memop doorbells (`done_dbs`) guarded by a per-layer 10 s watchdog; eager prefill
+// uses host-side `wait_prefill_layer()` with no GPU doorbell wait and no step watchdog.
 class CpuMoePool {
 public:
     // Creates a pool over `store`'s pinned host expert banks. `store` must outlive the pool.
@@ -51,12 +52,17 @@ public:
     // Binds the mapped-pinned mailbox and per-layer done doorbells for GPU-driven hybrid decode steps.
     // Pass nullptr to unbind before destroying the mailbox or doorbells.
     void bind_mailbox(kernels::ExpertCpuMailbox* mailbox, std::span<const gpu::Doorbell* const> done_dbs);
-    // Binds an optional second mapped-pinned mailbox for eager hybrid routed prefill (shares `done_dbs`).
+    // Binds an optional second mapped-pinned mailbox for eager hybrid prefill (host-waited via wait_prefill_layer,
+    // never touches `done_dbs`).
     void bind_prefill_mailbox(kernels::ExpertCpuMailbox* mailbox);
 
-    // Wakes sleeping workers (no syscall when already hot) and arms the 10 s watchdog for `step_seq`.
+    // Wakes sleeping workers (no syscall when already hot) and arms the per-layer 10 s decode watchdog for `step_seq`.
     void begin_step(uint64_t step_seq);
-    // Disarms the watchdog once the GPU step completes.
+    // Wakes sleeping workers and keeps them hot during an eager prefill step without arming the decode watchdog.
+    void begin_prefill_step();
+    // Blocks the calling host thread (no busy-spin) until `prefill_mailbox` finishes `(step_seq, layer)` or shutdown.
+    void wait_prefill_layer(uint64_t step_seq, int layer);
+    // Disarms the decode watchdog and clears active prefill spin once the step completes.
     void end_step();
 
     // Synchronous CPU execution of one layer's CPU-assigned routes (used by unit tests, routed prefill, and probes).

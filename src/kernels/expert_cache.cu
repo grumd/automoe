@@ -257,10 +257,17 @@ __global__ void __launch_bounds__(kClassifyThreads)
                 *reinterpret_cast<volatile uint64_t*>(&split.mailbox->req) = req;
             }
         } else if (tid == 0) {
-            // Fast-path: no CPU routes -> ring done doorbell directly on the GPU so CPU never wakes.
+            // Fast-path: no CPU routes. Graphed decode (done_doorbell_ptr != nullptr) rings the GPU doorbell directly
+            // so CPU never wakes; host-waited eager prefill (done_doorbell_ptr == nullptr) posts a zero-count request
+            // so the coordinator signals host completion without touching any GPU doorbell.
             split.mailbox->cpu_count = 0;
             __threadfence_system();
-            *reinterpret_cast<volatile uint64_t*>(split.done_doorbell_ptr) = split.mailbox->step_seq;
+            if (split.done_doorbell_ptr != nullptr) {
+                *reinterpret_cast<volatile uint64_t*>(split.done_doorbell_ptr) = split.mailbox->step_seq;
+            } else {
+                const uint64_t req = (split.mailbox->step_seq << 16) | uint64_t(split.layer);
+                *reinterpret_cast<volatile uint64_t*>(&split.mailbox->req) = req;
+            }
         }
     }
 
@@ -354,10 +361,9 @@ void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int 
               pool_layer, static_cast<const void*>(tables.n_slots));
     ExpertSplitParams sp{};
     if (split != nullptr) {
-        if (split->fetch_share_q16 == nullptr || split->mailbox == nullptr || split->done_doorbell_ptr == nullptr ||
-            split->x == nullptr || split->topk_weights == nullptr || split->n_tokens < 1 || split->n_embd < 1 ||
-            split->layer < 0 || split->layer >= 65536 || tables.last_seen_step == nullptr ||
-            tables.fetch_credit_q16 == nullptr) {
+        if (split->fetch_share_q16 == nullptr || split->mailbox == nullptr || split->x == nullptr ||
+            split->topk_weights == nullptr || split->n_tokens < 1 || split->n_embd < 1 || split->layer < 0 ||
+            split->layer >= 65536 || tables.last_seen_step == nullptr || tables.fetch_credit_q16 == nullptr) {
             fatal("expert_cache_classify: invalid split parameters");
         }
         sp = *split;

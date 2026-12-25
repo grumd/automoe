@@ -253,8 +253,8 @@ void MoeExecutor::Impl::run_staged_compute(int layer, int buf_idx, const float* 
         kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids_t, nt, top_k, sc.routed_buf, ws, stream, true);
         const float* cpu_out = nullptr;
         const int32_t* cpu_count = nullptr;
-        if (span_cpu && prefill_mailbox != nullptr && size_t(layer) < done_dbs.size() && done_dbs[size_t(layer)]) {
-            done_dbs[size_t(layer)]->gpu_wait(stream, decode_step_seq);
+        if (span_cpu && prefill_mailbox != nullptr && cpu_pool != nullptr) {
+            cpu_pool->wait_prefill_layer(decode_step_seq, layer);
             cpu_out = prefill_mailbox->cpu_out + (cpu_token_offset + t0) * n_embd;
             cpu_count = &prefill_mailbox->cpu_count;
         }
@@ -427,8 +427,7 @@ int MoeExecutor::select_active_span_layer(int layer, const int32_t* route_counts
     }
     // Pick CPU experts among the active missing experts, cheapest route count first, while offloading still lowers
     // max(remaining H2D copy, CPU compute). This naturally keeps low-route experts and leaves heavy experts on GPU.
-    const bool cpu_dispatchable = impl_->decode_step_seq != 0 && size_t(layer) < impl_->done_dbs.size() &&
-                                  impl_->done_dbs[size_t(layer)].has_value();
+    const bool cpu_dispatchable = impl_->decode_step_seq != 0;
     const bool have_cost = impl_->cpu_pool != nullptr && impl_->routed_use_cpu && cpu_dispatchable &&
                            impl_->span_fetch_us_per_expert > 0.0 && impl_->span_cpu_us_per_expert > 0.0;
     double cpu_total = 0.0;
@@ -476,8 +475,8 @@ Status MoeExecutor::ensure_span_cpu_mailbox(int layer, int n_tokens, cudaStream_
         return make_error("MoeExecutor::ensure_span_cpu_mailbox: n_tokens {} must be positive", n_tokens);
     if (impl_->decode_step_seq == 0)
         return make_error("MoeExecutor::ensure_span_cpu_mailbox: needs a positive step sequence");
-    if (layer < 0 || size_t(layer) >= impl_->done_dbs.size() || !impl_->done_dbs[size_t(layer)])
-        return make_error("MoeExecutor::ensure_span_cpu_mailbox: layer {} has no doorbell", layer);
+    if (layer < 0 || size_t(layer) >= impl_->layers.size() || impl_->layers[size_t(layer)].pool < 0)
+        return make_error("MoeExecutor::ensure_span_cpu_mailbox: layer {} is not a MoE layer", layer);
     return impl_->ensure_prefill_mailbox(n_tokens, stream);
 }
 
@@ -526,8 +525,8 @@ bool MoeExecutor::prepare_span_cpu_layer(int layer, int n_tokens, const float* l
                                          cudaStream_t stream) {
     if (!impl_->active_span_stream || impl_->cpu_pool == nullptr || n_tokens <= 0)
         return false;
-    if (impl_->decode_step_seq == 0 || layer < 0 || size_t(layer) >= impl_->done_dbs.size() ||
-        !impl_->done_dbs[size_t(layer)])
+    if (impl_->decode_step_seq == 0 || layer < 0 || size_t(layer) >= impl_->layers.size() ||
+        impl_->layers[size_t(layer)].pool < 0)
         return false;
     const ExpertStore::LayerBanks& b = impl_->store->host_banks(layer);
     const int top_k = b.top_k;
@@ -565,7 +564,7 @@ bool MoeExecutor::prepare_span_cpu_layer(int layer, int n_tokens, const float* l
     mb->step_seq = impl_->decode_step_seq;
     if (!impl_->step_cpu_active) {
         impl_->step_cpu_active = true;
-        impl_->cpu_pool->begin_step(impl_->decode_step_seq);
+        impl_->cpu_pool->begin_prefill_step();
     }
     const uint64_t req = (impl_->decode_step_seq << 16) | uint64_t(layer & 0xFFFF);
     std::atomic_ref<uint64_t>(mb->req).store(req, std::memory_order_release);

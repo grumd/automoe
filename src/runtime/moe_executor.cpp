@@ -148,6 +148,16 @@ void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
         impl_->cpu_pool->begin_step(step_seq);
 }
 
+void MoeExecutor::begin_prefill_step(uint64_t step_seq, bool use_cpu) {
+    impl_->decode_step_seq = step_seq;
+    impl_->step_cpu_active = use_cpu && impl_->cpu_pool != nullptr;
+    impl_->routed_cpu_layer_seq.assign(impl_->layers.size(), 0);
+    if (impl_->prefill_mailbox != nullptr)
+        impl_->prefill_mailbox->step_seq = step_seq;
+    if (impl_->step_cpu_active)
+        impl_->cpu_pool->begin_prefill_step();
+}
+
 void MoeExecutor::end_decode_step() {
     impl_->step_cpu_active = false;
     impl_->prepared_layer = -1;
@@ -329,10 +339,10 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     const bool decode_cpu = is_prepared ? impl_->prepared_use_cpu
                                         : (!demote && impl_->decode_use_cpu && has_db &&
                                            n_tokens <= impl_->max_decode_tokens && impl_->mailbox != nullptr);
-    // Routed CPU offload requires an active begin_decode_step(..., true) bracket so CpuMoePool and its watchdog are
-    // armed, and one call per (step_seq, layer): callers that run multiple sub-chunks of the same layer in one step
-    // leave the mailbox already consumed for later sub-chunks, so those run GPU-only instead of reusing stale cpu_out.
-    // Multi-slice calls also stay GPU-only because slices share one mailbox and doorbell sequence value.
+    // Routed CPU offload requires an active begin_prefill_step / begin_decode_step(..., true) bracket so CpuMoePool
+    // workers are awake, and one call per (step_seq, layer): callers that run multiple sub-chunks of the same layer
+    // in one step leave the mailbox already consumed for later sub-chunks, so those run GPU-only instead of reusing
+    // stale cpu_out. Multi-slice calls also stay GPU-only because slices share one mailbox sequence value.
     bool routed_cpu = false;
     if (!is_prepared && demote) {
         if (impl_->routed_cpu_layer_seq.size() < impl_->layers.size())
@@ -340,8 +350,9 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         const bool routed_cpu_seen =
             layer >= 0 && size_t(layer) < impl_->routed_cpu_layer_seq.size() &&
             impl_->routed_cpu_layer_seq[size_t(layer)] == impl_->decode_step_seq;
-        routed_cpu = impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial && has_db &&
-                     n_tokens <= slice_cap && n_tokens <= kMaxMoeCallTokens && !routed_cpu_seen;
+        routed_cpu = impl_->routed_use_cpu && impl_->step_cpu_active && !impl_->prefill_serial &&
+                     impl_->cpu_pool != nullptr && n_tokens <= slice_cap && n_tokens <= kMaxMoeCallTokens &&
+                     !routed_cpu_seen;
     }
     const bool use_cpu = decode_cpu || routed_cpu;
     kernels::ExpertCpuMailbox* active_mb = nullptr;
@@ -389,7 +400,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                 split = {
                     .fetch_share_q16 = routed_cpu ? impl_->routed_fetch_share_q16 : impl_->fetch_share_q16,
                     .mailbox = active_mb,
-                    .done_doorbell_ptr = impl_->done_dbs[size_t(layer)]->ptr(),
+                    .done_doorbell_ptr = decode_cpu ? impl_->done_dbs[size_t(layer)]->ptr() : nullptr,
                     .x = x_t,
                     .topk_weights = w_t,
                     .n_tokens = int(nt),
@@ -433,7 +444,10 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         }
         kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nt, top_k, sc.routed_buf, ws, stream, true);
         if (use_cpu) {
-            impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
+            if (decode_cpu)
+                impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);
+            else
+                impl_->cpu_pool->wait_prefill_layer(impl_->decode_step_seq, layer);
             kernels::moe_combine(sc.routed_buf, w_t, ids, sh_t, sgl_t, shared_gate_stride, out_t, nt, top_k, n_embd,
                                  stream, active_mb->cpu_out, &active_mb->cpu_count);
         } else {

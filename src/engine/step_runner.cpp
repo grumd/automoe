@@ -289,8 +289,12 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
             if (chunk_routed_share)
                 applied_routed_share = *chunk_routed_share;
         }
-        for (Rank& rk : ranks)
-            rk.moe->begin_decode_step(seq, use_cpu || prefill_routed_cpu);
+        for (Rank& rk : ranks) {
+            if (decode)
+                rk.moe->begin_decode_step(seq, use_cpu);
+            else
+                rk.moe->begin_prefill_step(seq, prefill_routed_cpu);
+        }
     }
 
     Status enqueued;

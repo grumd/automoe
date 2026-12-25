@@ -989,7 +989,7 @@ TEST_CASE("MoeExecutor active span hybrid CPU offload matches the host reference
     must(exec.attach_cpu_pool(&cpu_pool));
     must(exec.resize_prefill(kSub, /*need_stream_buf=*/true));
     exec.set_stream_cutoff(32);
-    exec.begin_decode_step(1, /*use_cpu=*/false);
+    exec.begin_prefill_step(1, /*use_cpu=*/false);
     exec.set_span_cpu_cost(50.0, 5.0, 100000.0); // choose every active expert for the CPU
     CHECK_FALSE(exec.ensure_span_cpu_mailbox(0, int(kSpan), stream.get()).ok());
     CHECK(exec.begin_active_span_prefill(kSpan, stream.get()));
@@ -1046,7 +1046,7 @@ TEST_CASE("MoeExecutor repeated routed prefill calls in one step do not reuse a 
     MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, floor, floor, kSub));
     must(exec.attach_cpu_pool(&cpu_pool));
     must(exec.resize_prefill(kSub, /*need_stream_buf=*/false));
-    exec.begin_decode_step(7, /*use_cpu=*/true);
+    exec.begin_prefill_step(7, /*use_cpu=*/true);
     exec.set_routed_fetch_share(0.0f, stream.get());
 
     DeviceInputs in0 = device_inputs(kSub, top_k, n_embd);
@@ -1602,7 +1602,7 @@ TEST_CASE("MoeExecutor + CpuMoePool: hybrid routed prefill parity and decode cac
             ids = routes(T, top_k, n_expert, rng);
         }
         upload_inputs(in, ids, T, top_k, n_embd, ++seed, stream);
-        exec.begin_decode_step(++seq, /*use_cpu=*/true);
+        exec.begin_prefill_step(++seq, /*use_cpu=*/true);
         const auto got = run(exec, 0, in, T, true, n_embd, stream);
         exec.end_decode_step();
         const auto ref = oracle(store.host_banks(0), in, T, true, stream);
@@ -2270,4 +2270,74 @@ TEST_CASE("MoeExecutor streamed prefill at sub-layer floor (max_slots=80 < n_exp
         exec.end_prefill(stream.get());
     }
     exec.set_prefill_streamed(false);
+}
+
+TEST_CASE("CpuMoePool: host-waited eager prefill skips GPU doorbells and RAII releases decode doorbells on shutdown") {
+    gpu::set_device(0);
+    must(kernels::init());
+
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 8, top_k = 2, max_tokens = 4;
+    Banks banks(3);
+    banks.separate(0, n_expert, top_k, n_embd, n_ff, QuantType::Q4_K, QuantType::Q5_K, 41000);
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+
+    gpu::Doorbell done_db = must(gpu::Doorbell::create());
+    const std::array<const gpu::Doorbell*, 1> dbs = {&done_db};
+
+    std::vector<float> x = random_floats(size_t(max_tokens * n_embd), 41100);
+    std::vector<float> w(size_t(max_tokens * top_k), 0.5f);
+    std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<float> out(size_t(max_tokens * n_embd), 0.0f);
+
+    kernels::ExpertCpuMailbox decode_mb{};
+    decode_mb.cpu_ids = ids.data();
+    decode_mb.cpu_weights = w.data();
+    decode_mb.x_pinned = x.data();
+    decode_mb.cpu_out = out.data();
+
+    kernels::ExpertCpuMailbox prefill_mb{};
+    prefill_mb.cpu_ids = ids.data();
+    prefill_mb.cpu_weights = w.data();
+    prefill_mb.x_pinned = x.data();
+    prefill_mb.cpu_out = out.data();
+
+    {
+        CpuMoePool pool = must(CpuMoePool::create(store, detect_cpu(), 2, max_tokens));
+        pool.bind_mailbox(&decode_mb, dbs);
+        pool.bind_prefill_mailbox(&prefill_mb);
+
+        // 1. Eager prefill with cpu_count > 0 completes via wait_prefill_layer without ringing done_db.
+        pool.begin_prefill_step();
+        prefill_mb.n_tokens = max_tokens;
+        prefill_mb.cpu_count = n_expert;
+        prefill_mb.step_seq = 10;
+        std::atomic_ref<uint64_t>(prefill_mb.req).store((uint64_t(10) << 16) | 0u, std::memory_order_release);
+        pool.wait_prefill_layer(10, 0);
+        CHECK(done_db.load() == 0);
+        const auto ref = host_reference(store.host_banks(0), x, ids, w, max_tokens);
+        CHECK(rel_rms_of(out, ref) <= 1e-5);
+
+        // 2. Eager prefill with cpu_count == 0 (fast-path zero-count req) also completes without touching done_db.
+        prefill_mb.cpu_count = 0;
+        prefill_mb.step_seq = 11;
+        std::atomic_ref<uint64_t>(prefill_mb.req).store((uint64_t(11) << 16) | 0u, std::memory_order_release);
+        pool.wait_prefill_layer(11, 0);
+        CHECK(done_db.load() == 0);
+        pool.end_step();
+
+        // 3. Decode mailbox DOES ring done_db and refreshes per-layer liveness.
+        pool.begin_step(20);
+        decode_mb.n_tokens = max_tokens;
+        decode_mb.cpu_count = n_expert;
+        decode_mb.step_seq = 20;
+        std::atomic_ref<uint64_t>(decode_mb.req).store((uint64_t(20) << 16) | 0u, std::memory_order_release);
+        done_db.cpu_wait(20);
+        CHECK(done_db.load() == 20);
+        pool.end_step();
+
+        // 4. Active decode step on pool destruction releases done_db via RAII so GPU streams cannot wedge.
+        pool.begin_step(42);
+    }
+    CHECK(done_db.load() == 42);
 }

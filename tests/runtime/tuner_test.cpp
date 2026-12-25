@@ -247,7 +247,7 @@ TEST_CASE("tuner: CutoffTuner does not oscillate on repeated same-size prompts a
     CHECK(cold_stream.cutoff() < 8192);
 }
 
-TEST_CASE("tuner: derive_routed_share disables CPU offload when activation PCIe traffic exceeds weight savings") {
+TEST_CASE("tuner: derive_routed_share scales with tokens per expert and disables CPU offload when saturated") {
     const am::HostProfile host{
         .h2d_gb_s = 13.4,
         .fetch_us = 193.0,
@@ -263,16 +263,88 @@ TEST_CASE("tuner: derive_routed_share disables CPU offload when activation PCIe 
         .pcie = {.gen = 4, .width = 8},
     };
 
-    // 59% residency, Qwen4-35B-A3B shape (256 experts, top 8, n_embd=2048).
+    // 59% residency, Qwen4-35B-A3B shape (256 experts, top 8, n_embd=2048):
+    // As n_tokens grows, expected tokens/expert m grows, so cpu_us(m) rises and GPU fetch share rises monotonically
+    // until CPU offload is disabled (balanced >= 0.85 or activation PCIe traffic exceeds weight savings).
+    const auto s64 = am::derive_routed_share(host, 0.59, 64, 256, 8, 2048);
     const auto s512 = am::derive_routed_share(host, 0.59, 573, 256, 8, 2048);
+    const auto s1k = am::derive_routed_share(host, 0.59, 1024, 256, 8, 2048);
     const auto s4k = am::derive_routed_share(host, 0.59, 4158, 256, 8, 2048);
     const auto s16k = am::derive_routed_share(host, 0.59, 16384, 256, 8, 2048);
+    REQUIRE(s64.has_value());
     REQUIRE(s512.has_value());
-    REQUIRE(s4k.has_value());
-    CHECK(*s512 >= 0.15f);
-    CHECK(*s512 <= 0.50f);
-    CHECK(*s4k == doctest::Approx(*s512));
-    CHECK(!s16k.has_value()); // 268 MB activation round-trip > ~198 MB saved expert weight H2D -> GPU-only
+    REQUIRE(s1k.has_value());
+    CHECK(*s64 < *s512);
+    CHECK(*s512 < *s1k);
+    CHECK(*s64 >= 0.15f);
+    CHECK(*s1k <= 0.85f);
+    CHECK(!s4k.has_value());
+    CHECK(!s16k.has_value());
+
+    // Legacy synthetic profile with cpu_token_us == 0 reduces to m=1 cost and still applies the activation guard.
+    am::HostProfile no_slope = host;
+    no_slope.cpu_token_us = 0.0;
+    const auto ns512 = am::derive_routed_share(no_slope, 0.59, 573, 256, 8, 2048);
+    const auto ns4k = am::derive_routed_share(no_slope, 0.59, 4158, 256, 8, 2048);
+    const auto ns16k = am::derive_routed_share(no_slope, 0.59, 16384, 256, 8, 2048);
+    REQUIRE(ns512.has_value());
+    REQUIRE(ns4k.has_value());
+    CHECK(*ns4k == doctest::Approx(*ns512));
+    CHECK(!ns16k.has_value());
+}
+
+TEST_CASE("tuner: cpu_us(m) cost model adapts routed_share and stream_cutoff across hardware profiles") {
+    // Fast PCIe 4.0 x8 + desktop CPU (high cpu_token_us): small stream_cutoff, GPU-only at 4096 tokens.
+    const am::HostProfile fast_pcie_desktop{
+        .h2d_gb_s = 13.0,
+        .fetch_us = 115.0,
+        .cpu_gb_s = 30.0,
+        .cpu_us = 55.0,
+        .cpu_token_us = 21.3,
+        .concurrent_h2d_gb_s = 12.5,
+        .concurrent_cpu_gb_s = 28.0,
+        .mean_expert_bytes = 1'500'000,
+        .physical_cores = 8,
+        .cpu_workers = 7,
+        .cpu_isa = am::CpuIsa::Avx512,
+        .pcie = {.gen = 4, .width = 8},
+    };
+    const am::TunedParams desk_init = am::derive_initial_params(fast_pcie_desktop, 0.30, 256, 8);
+    CHECK(desk_init.stream_cutoff >= 512);
+    CHECK(desk_init.stream_cutoff <= 1024);
+    const auto desk_512 = am::derive_routed_share(fast_pcie_desktop, 0.30, 512, 256, 8, 2048);
+    const auto desk_4k = am::derive_routed_share(fast_pcie_desktop, 0.30, 4096, 256, 8, 2048);
+    REQUIRE(desk_512.has_value());
+    CHECK(*desk_512 > 0.65f);
+    CHECK(*desk_512 < 0.85f);
+    CHECK(!desk_4k.has_value()); // m ~= 128 -> cpu_us_m ~= 2760 us >> fetch_us 115 us -> GPU-only
+
+    // Slow PCIe 3.0 x4 + fast server CPU (low cpu_token_us): high stream_cutoff, meaningful CPU offload at 4096.
+    const am::HostProfile slow_pcie_server{
+        .h2d_gb_s = 2.5,
+        .fetch_us = 800.0,
+        .cpu_gb_s = 120.0,
+        .cpu_us = 40.0,
+        .cpu_token_us = 4.0,
+        .concurrent_h2d_gb_s = 2.4,
+        .concurrent_cpu_gb_s = 115.0,
+        .mean_expert_bytes = 2'000'000,
+        .physical_cores = 32,
+        .cpu_workers = 31,
+        .cpu_isa = am::CpuIsa::Avx512,
+        .pcie = {.gen = 3, .width = 4},
+    };
+    const am::TunedParams srv_init = am::derive_initial_params(slow_pcie_server, 0.30, 256, 8);
+    CHECK(srv_init.stream_cutoff > desk_init.stream_cutoff);
+    CHECK(srv_init.stream_cutoff >= 4096);
+    const auto srv_4k = am::derive_routed_share(slow_pcie_server, 0.30, 4096, 256, 8, 2048);
+    REQUIRE(srv_4k.has_value());
+    CHECK(*srv_4k < 0.55f); // CPU takes > 45% of misses even at 4096 tokens
+
+    // Pure balanced >= 0.85 cutoff without activation-bandwidth check (n_embd = 0):
+    // cpu_us_m = 55 + (m - 1) * 21.3 >= (0.85 / 0.15) * 115 = 651.7 us -> m >= 29.0 -> n_tokens >= 928.
+    CHECK(am::derive_routed_share(fast_pcie_desktop, 0.30, 512, 256, 8, 0).has_value());
+    CHECK(!am::derive_routed_share(fast_pcie_desktop, 0.30, 1024, 256, 8, 0).has_value());
 }
 
 TEST_CASE("tuner: ShareTuner RECHECK backoff doubles up to 8x when settled") {

@@ -204,7 +204,7 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     return prof;
 }
 
-TunedParams derive_initial_params(const HostProfile& profile, double cache_residency, int /*n_expert*/, int /*top_k*/) {
+TunedParams derive_initial_params(const HostProfile& profile, double cache_residency, int n_expert, int top_k) {
     TunedParams out;
     out.cpu_workers = profile.cpu_workers;
     const double denom = profile.cpu_us + profile.fetch_us;
@@ -228,15 +228,25 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
         const int idx = ShareTuner::snap(float(seed_share));
         out.decode_share =
             (idx == ShareTuner::kPlainIndex) ? std::nullopt : std::optional<float>(ShareTuner::kLadder[size_t(idx)]);
-        const double rshare = std::clamp(balanced, 0.15, 0.65);
-        out.routed_share = float(rshare);
+        out.routed_share =
+            balanced >= 0.85 ? std::nullopt : std::optional<float>(float(std::clamp(balanced, 0.15, 0.85)));
 
-        // Routed hybrid offloads misses to CPU in parallel with PCIe fetch, so it beats miss-only DMA streaming on
-        // medium chunks (~512..4k) and the crossover rises with cache residency. CutoffTuner refines this online.
-        const double miss_frac = std::max(1.0 - std::clamp(cache_residency, 0.0, 1.0), 0.25);
-        const double raw_cutoff = 2048.0 / miss_frac;
-        const int clamped = int(std::clamp(raw_cutoff, 2048.0, 8192.0));
-        out.stream_cutoff = std::max(2048, (clamped / 128) * 128);
+        // Derive stream_cutoff from the measured cpu_us(m) vs fetch_us crossover where routed CPU offload saturates
+        // to GPU-only (balanced >= 0.85 -> cpu_us_m >= (0.85 / 0.15) * fetch_us). Above that token count, routed
+        // prefill loses its CPU-overlap advantage and nearly all experts are active, so double-buffered miss-only DMA
+        // streaming wins. CutoffTuner refines this online.
+        double raw_cutoff = 0.0;
+        if (profile.cpu_token_us > 0.0 && profile.fetch_us > 0.0 && n_expert > 0 && top_k > 0) {
+            constexpr double kGpuOnlyRatio = 0.85 / 0.15;
+            const double target_cpu_us = kGpuOnlyRatio * profile.fetch_us;
+            const double m_sat = 1.0 + std::max(0.0, (target_cpu_us - profile.cpu_us) / profile.cpu_token_us);
+            raw_cutoff = m_sat * double(n_expert) / double(top_k);
+        } else {
+            const double miss_frac = std::max(1.0 - std::clamp(cache_residency, 0.0, 1.0), 0.25);
+            raw_cutoff = 2048.0 / miss_frac;
+        }
+        const int clamped = int(std::clamp(raw_cutoff, 512.0, 8192.0));
+        out.stream_cutoff = std::max(512, (clamped / 128) * 128);
     }
     return out;
 }
@@ -247,12 +257,17 @@ std::optional<float> derive_routed_share(const HostProfile& profile, double cach
         profile.fetch_us <= 0.0 || n_tokens <= 0 || n_expert <= 0 || top_k <= 0)
         return std::nullopt;
 
-    const double balanced = profile.cpu_us / (profile.cpu_us + profile.fetch_us);
-    const double rshare = std::clamp(balanced, 0.15, 0.65);
+    const double routes = double(n_tokens) * double(top_k);
+    const double active = double(n_expert) * (1.0 - std::exp(-routes / double(n_expert)));
+    const double m = active > 0.0 ? std::max(1.0, routes / active) : 1.0;
+    const double cpu_us_m = profile.cpu_us + std::max(0.0, m - 1.0) * std::max(0.0, profile.cpu_token_us);
+    const double balanced = cpu_us_m / (cpu_us_m + profile.fetch_us);
+    // When CPU would take <= 15% of misses, activation round-trip + host sync overhead outweigh the savings.
+    if (balanced >= 0.85)
+        return std::nullopt;
+    const double rshare = std::clamp(balanced, 0.15, 0.85);
 
     if (n_embd > 0 && profile.mean_expert_bytes > 0) {
-        const double routes = double(n_tokens) * double(top_k);
-        const double active = double(n_expert) * (1.0 - std::exp(-routes / double(n_expert)));
         const double miss = std::max(1.0, active * (1.0 - std::clamp(cache_residency, 0.0, 1.0)));
         const double saved_weight_bytes = (1.0 - rshare) * miss * double(profile.mean_expert_bytes);
         const double act_bytes = 2.0 * double(n_tokens) * double(n_embd) * double(sizeof(float));

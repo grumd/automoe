@@ -38,7 +38,7 @@ struct alignas(64) ExpertCpuMailbox {
 struct ExpertSplitParams {
     const uint32_t* fetch_share_q16 = nullptr; // [1] in VRAM, range [0, 65536]; patchable between graph replays
     ExpertCpuMailbox* mailbox = nullptr;       // mapped pinned mailbox
-    uint64_t* done_doorbell_ptr = nullptr; // mapped pinned doorbell for this layer (written on GPU when cpu_count == 0)
+    uint64_t* done_doorbell_ptr = nullptr; // mapped pinned doorbell for decode (nullptr = host-waited eager prefill)
     const float* x = nullptr;              // [n_tokens, n_embd] device activations
     const float* topk_weights = nullptr;   // [n_tokens * top_k] device routing weights
     int n_tokens = 0;

@@ -144,17 +144,31 @@ struct CpuMoePool::Impl {
     std::vector<std::vector<float>> thread_down;
     std::vector<std::vector<const float*>> thread_g_ptrs;
 
-    // Watchdog state.
-    std::atomic<uint64_t> active_step_seq{0};
-    std::atomic<int64_t> step_start_ns{0};
+    // Watchdog and eager-prefill host completion state.
+    std::atomic<uint64_t> active_step_seq{0}; // non-zero only during graphed/doorbell decode steps
+    std::atomic<bool> prefill_active{false};  // keeps workers hot during eager prefill without arming decode watchdog
+    std::atomic<int64_t> last_progress_ns{0}; // refreshed at begin_step and per completed decode layer
+    std::atomic<uint64_t> prefill_done_req{0}; // packed (step_seq << 16) | layer, or UINT64_MAX on shutdown
     std::mutex wd_mu;
     std::condition_variable wd_cv;
 
     std::vector<std::thread> workers;
     std::thread watchdog;
 
+    void ring_all_done_dbs(uint64_t seq) noexcept {
+        if (seq == 0)
+            return;
+        std::lock_guard b_lock(bind_mu);
+        for (const gpu::Doorbell* db : done_dbs) {
+            if (db != nullptr)
+                db->cpu_ring(seq);
+        }
+    }
+
     ~Impl() {
-        stop.store(true, std::memory_order_release);
+        stop.store(true, std::memory_order_seq_cst);
+        prefill_done_req.store(UINT64_MAX, std::memory_order_seq_cst);
+        prefill_done_req.notify_all();
         wake_gen.fetch_add(1, std::memory_order_release);
         wake_gen.notify_all();
         work_gen.fetch_add(1, std::memory_order_release);
@@ -162,6 +176,7 @@ struct CpuMoePool::Impl {
             if (w.joinable())
                 w.join();
         }
+        ring_all_done_dbs(active_step_seq.load(std::memory_order_acquire));
         {
             std::lock_guard lock(wd_mu);
             wd_cv.notify_all();
@@ -370,10 +385,31 @@ struct CpuMoePool::Impl {
     void coordinator_loop() {
         if (!core_ids.empty())
             (void)pin_current_thread(core_ids[0]);
+        // Guarantee any active decode step's GPU doorbells are released if the coordinator exits.
+        struct CoordinatorExitGuard {
+            Impl* self;
+            ~CoordinatorExitGuard() noexcept {
+                self->ring_all_done_dbs(self->active_step_seq.load(std::memory_order_acquire));
+            }
+        } exit_guard{this};
+
+        struct DoorbellGuard {
+            const gpu::Doorbell* db;
+            uint64_t seq;
+            bool rung = false;
+            void ring() noexcept {
+                if (!rung && db != nullptr) {
+                    db->cpu_ring(seq);
+                    rung = true;
+                }
+            }
+            ~DoorbellGuard() noexcept { ring(); }
+        };
+
         uint64_t last_req = 0;
         uint64_t last_prefill_req = 0;
 
-        auto poll_mailbox = [&](kernels::ExpertCpuMailbox* mb, uint64_t& last) -> bool {
+        auto poll_decode_mailbox = [&](kernels::ExpertCpuMailbox* mb, uint64_t& last) -> bool {
             if (mb == nullptr)
                 return false;
             const uint64_t req = std::atomic_ref<uint64_t>(mb->req).load(std::memory_order_acquire);
@@ -382,24 +418,56 @@ struct CpuMoePool::Impl {
             last = req;
             const uint64_t step_seq = req >> 16;
             const int layer = int(req & 0xFFFFu);
+            const gpu::Doorbell* db = (layer >= 0 && size_t(layer) < done_dbs.size()) ? done_dbs[size_t(layer)] : nullptr;
+            DoorbellGuard db_guard{db, step_seq};
             const int nt = mb->n_tokens;
-            hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
-            const int64_t service_t0 = now_ns();
-            const int active_routes = compute_layer(layer, mb->x_pinned, mb->cpu_ids, mb->cpu_weights, nt, mb->cpu_out);
-            const int64_t service_ns = now_ns() - service_t0;
-            timing_calls.fetch_add(1, std::memory_order_relaxed);
-            timing_routes.fetch_add(uint64_t(active_routes), std::memory_order_relaxed);
-            timing_service_ns.fetch_add(uint64_t(service_ns), std::memory_order_relaxed);
-            hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
-            done_dbs[size_t(layer)]->cpu_ring(step_seq);
+            const int64_t t_start = now_ns();
+            hot_until_ns.store(t_start + kHotWindowNs, std::memory_order_release);
+            last_progress_ns.store(t_start, std::memory_order_release);
+            if (mb->cpu_count > 0 && nt > 0) {
+                const int active_routes =
+                    compute_layer(layer, mb->x_pinned, mb->cpu_ids, mb->cpu_weights, nt, mb->cpu_out);
+                const int64_t t_end = now_ns();
+                timing_calls.fetch_add(1, std::memory_order_relaxed);
+                timing_routes.fetch_add(uint64_t(active_routes), std::memory_order_relaxed);
+                timing_service_ns.fetch_add(uint64_t(t_end - t_start), std::memory_order_relaxed);
+                hot_until_ns.store(t_end + kHotWindowNs, std::memory_order_release);
+            }
+            db_guard.ring();
+            last_progress_ns.store(now_ns(), std::memory_order_release);
+            return true;
+        };
+
+        auto poll_prefill_mailbox = [&](kernels::ExpertCpuMailbox* mb, uint64_t& last) -> bool {
+            if (mb == nullptr)
+                return false;
+            const uint64_t req = std::atomic_ref<uint64_t>(mb->req).load(std::memory_order_acquire);
+            if (req == 0 || req == last)
+                return false;
+            last = req;
+            const int layer = int(req & 0xFFFFu);
+            const int nt = mb->n_tokens;
+            const int64_t t_start = now_ns();
+            hot_until_ns.store(t_start + kHotWindowNs, std::memory_order_release);
+            if (mb->cpu_count > 0 && nt > 0) {
+                const int active_routes =
+                    compute_layer(layer, mb->x_pinned, mb->cpu_ids, mb->cpu_weights, nt, mb->cpu_out);
+                const int64_t t_end = now_ns();
+                timing_calls.fetch_add(1, std::memory_order_relaxed);
+                timing_routes.fetch_add(uint64_t(active_routes), std::memory_order_relaxed);
+                timing_service_ns.fetch_add(uint64_t(t_end - t_start), std::memory_order_relaxed);
+                hot_until_ns.store(t_end + kHotWindowNs, std::memory_order_release);
+            }
+            prefill_done_req.store(req, std::memory_order_release);
+            prefill_done_req.notify_all();
             return true;
         };
 
         while (!stop.load(std::memory_order_acquire)) {
             bool did_work = false;
-            if (poll_mailbox(mailbox.load(std::memory_order_acquire), last_req))
+            if (poll_decode_mailbox(mailbox.load(std::memory_order_acquire), last_req))
                 did_work = true;
-            if (poll_mailbox(prefill_mailbox.load(std::memory_order_acquire), last_prefill_req))
+            if (poll_prefill_mailbox(prefill_mailbox.load(std::memory_order_acquire), last_prefill_req))
                 did_work = true;
 
             // Check synchronous host request (layer < 0 is a no-op barrier used by bind_mailbox).
@@ -417,6 +485,7 @@ struct CpuMoePool::Impl {
                     last_req = 0; // reset on decode mailbox rebind
                 } else if (sync_req.layer == -2) {
                     last_prefill_req = 0; // reset on prefill mailbox rebind
+                    prefill_done_req.store(0, std::memory_order_release);
                 }
                 sync_pending.store(false, std::memory_order_release);
                 sync_done_gen.fetch_add(1, std::memory_order_release);
@@ -428,6 +497,7 @@ struct CpuMoePool::Impl {
                 continue;
 
             if (active_step_seq.load(std::memory_order_acquire) != 0 ||
+                prefill_active.load(std::memory_order_acquire) ||
                 now_ns() < hot_until_ns.load(std::memory_order_acquire)) {
                 cpu_pause();
                 continue;
@@ -447,6 +517,7 @@ struct CpuMoePool::Impl {
                                  has_pending(prefill_mailbox.load(std::memory_order_acquire), last_prefill_req);
             if (!stop.load(std::memory_order_seq_cst) && !has_req && !sync_pending.load(std::memory_order_seq_cst) &&
                 active_step_seq.load(std::memory_order_seq_cst) == 0 &&
+                !prefill_active.load(std::memory_order_seq_cst) &&
                 now_ns() >= hot_until_ns.load(std::memory_order_seq_cst)) {
                 wake_gen.wait(seen, std::memory_order_acquire);
             }
@@ -470,6 +541,7 @@ struct CpuMoePool::Impl {
                 continue;
             }
             if (active_step_seq.load(std::memory_order_acquire) != 0 ||
+                prefill_active.load(std::memory_order_acquire) ||
                 now_ns() < hot_until_ns.load(std::memory_order_acquire)) {
                 cpu_pause();
                 continue;
@@ -478,6 +550,7 @@ struct CpuMoePool::Impl {
             sleeping_count.fetch_add(1, std::memory_order_seq_cst);
             if (!stop.load(std::memory_order_seq_cst) && work_gen.load(std::memory_order_seq_cst) == seen_work &&
                 active_step_seq.load(std::memory_order_seq_cst) == 0 &&
+                !prefill_active.load(std::memory_order_seq_cst) &&
                 now_ns() >= hot_until_ns.load(std::memory_order_seq_cst)) {
                 wake_gen.wait(seen_wake, std::memory_order_acquire);
             }
@@ -494,23 +567,19 @@ struct CpuMoePool::Impl {
             const uint64_t seq = active_step_seq.load(std::memory_order_acquire);
             if (seq == 0)
                 continue;
-            const int64_t elapsed = now_ns() - step_start_ns.load(std::memory_order_acquire);
+            const int64_t elapsed = now_ns() - last_progress_ns.load(std::memory_order_acquire);
             if (elapsed > kWatchdogTimeoutNs) {
-                std::lock_guard b_lock(bind_mu);
-                const auto* pmb = prefill_mailbox.load(std::memory_order_acquire);
-                const uint64_t preq =
-                    pmb ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(pmb->req)).load(std::memory_order_acquire)
+                const auto* dmb = mailbox.load(std::memory_order_acquire);
+                const uint64_t dreq =
+                    dmb ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(dmb->req)).load(std::memory_order_acquire)
                         : 0;
                 log_error(
-                    "CpuMoePool watchdog: step {} stalled for {:.2f} s (prefill req={:#x} layer={} nt={} cpu={}); "
-                    "unblocking GPU doorbells and aborting",
-                    seq, double(elapsed) / 1e9, preq, preq & 0xFFFFu, pmb ? pmb->n_tokens : -1,
-                    pmb ? pmb->cpu_count : -1);
-                for (const gpu::Doorbell* db : done_dbs) {
-                    if (db != nullptr)
-                        db->cpu_ring(seq);
-                }
-                fatal("CpuMoePool watchdog timeout on step {}", seq);
+                    "CpuMoePool watchdog: decode step {} stalled for {:.2f} s without layer progress "
+                    "(decode req={:#x} layer={} nt={} cpu={}); unblocking GPU doorbells and aborting",
+                    seq, double(elapsed) / 1e9, dreq, dreq & 0xFFFFu, dmb ? dmb->n_tokens : -1,
+                    dmb ? dmb->cpu_count : -1);
+                ring_all_done_dbs(seq);
+                fatal("CpuMoePool watchdog timeout on decode step {}", seq);
             }
         }
     }
@@ -656,14 +725,30 @@ void CpuMoePool::bind_prefill_mailbox(kernels::ExpertCpuMailbox* mailbox) {
 }
 
 void CpuMoePool::begin_step(uint64_t step_seq) {
-    impl_->step_start_ns.store(now_ns(), std::memory_order_release);
+    impl_->last_progress_ns.store(now_ns(), std::memory_order_release);
     impl_->active_step_seq.store(step_seq, std::memory_order_seq_cst);
     impl_->wake_all();
+}
+
+void CpuMoePool::begin_prefill_step() {
+    impl_->prefill_active.store(true, std::memory_order_seq_cst);
+    impl_->wake_all();
+}
+
+void CpuMoePool::wait_prefill_layer(uint64_t step_seq, int layer) {
+    const uint64_t target = (step_seq << 16) | uint64_t(layer & 0xFFFF);
+    while (true) {
+        const uint64_t cur = impl_->prefill_done_req.load(std::memory_order_acquire);
+        if (cur == target || impl_->stop.load(std::memory_order_acquire))
+            return;
+        impl_->prefill_done_req.wait(cur, std::memory_order_acquire);
+    }
 }
 
 void CpuMoePool::end_step() {
     impl_->hot_until_ns.store(now_ns() + kHotWindowNs, std::memory_order_release);
     impl_->active_step_seq.store(0, std::memory_order_release);
+    impl_->prefill_active.store(false, std::memory_order_release);
 }
 
 void CpuMoePool::run_layer_sync(int layer, const float* x, const int32_t* cpu_ids, const float* cpu_weights,
