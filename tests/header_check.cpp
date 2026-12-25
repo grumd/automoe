@@ -21,6 +21,7 @@
 #include "kernels/arch/gdp.h"
 #include "kernels/arch/hc.h"
 #include "kernels/arch/ihc.h"
+#include "kernels/arch/mla.h"
 #include "kernels/arch/pixtral_vision.h"
 #include "kernels/arch/ple.h"
 #include "kernels/arch/qsa.h"

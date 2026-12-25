@@ -48,7 +48,8 @@ automoe_test(gpu_multigpu SOURCES gpu/multigpu_test.cpp gpu/test_kernels.cu DEPS
 set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABELS unit)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
-    kernels/hc_test.cpp kernels/ihc_test.cpp kernels/engram_test.cpp kernels/gdn_test.cpp kernels/ple_test.cpp kernels/qsa_test.cpp
+    kernels/hc_test.cpp kernels/ihc_test.cpp kernels/engram_test.cpp kernels/mla_ops_test.cpp kernels/gdn_test.cpp
+    kernels/ple_test.cpp kernels/qsa_test.cpp
     kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp
     kernels/q8_1_fusion_test.cu kernels/attention_test.cpp kernels/wide_residual_test.cpp kernels/gdp_test.cpp
@@ -146,7 +147,8 @@ if(AUTOMOE_BUILD_ORACLE)
 
   add_executable(kernels_oracle
     kernels/matmul_oracle_test.cpp kernels/ops_oracle_test.cpp kernels/hc_oracle_test.cpp kernels/ihc_oracle_test.cpp
-    kernels/engram_oracle_test.cpp kernels/gdn_oracle_test.cpp kernels/gdp_oracle_test.cpp kernels/dsa_oracle_test.cpp
+    kernels/engram_oracle_test.cpp kernels/mla_oracle_test.cpp kernels/gdn_oracle_test.cpp kernels/gdp_oracle_test.cpp
+    kernels/dsa_oracle_test.cpp
     kernels/qsa_oracle_test.cpp kernels/cpu_quant_oracle_test.cpp
     kernels/vision_oracle_test.cpp kernels/dflash_oracle_test.cpp kernels/attention_oracle_test.cpp)
   automoe_warnings(kernels_oracle)
@@ -172,6 +174,7 @@ if(AUTOMOE_BUILD_ORACLE)
   automoe_oracle_test(oracle_hc hc_oracle_test.cpp qwen4)
   automoe_oracle_test(oracle_ihc ihc_oracle_test.cpp)
   automoe_oracle_test(oracle_engram engram_oracle_test.cpp)
+  automoe_oracle_test(oracle_mla mla_oracle_test.cpp)
   automoe_oracle_test(oracle_dflash dflash_oracle_test.cpp qwen4)
   automoe_oracle_test(oracle_gdp gdp_oracle_test.cpp nemochonk)
   automoe_oracle_test(oracle_dsa dsa_oracle_test.cpp nemochonk)
