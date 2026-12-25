@@ -44,9 +44,11 @@ if [[ -z $MODEL ]]; then
     exit 2
   fi
   MODEL=$AUTOMOE_TEST_MODEL_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+  SNAP=${SNAP:-$(dirname "$(dirname "$MODEL")")}
+  PLE=${PLE:-$SNAP/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}
+else
+  PLE=${PLE:-}
 fi
-SNAP=${SNAP:-$(dirname "$(dirname "$MODEL")")}
-PLE=${PLE:-$SNAP/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}
 
 if [[ ! -x $BIN ]]; then echo "no server binary at $BIN (set BIN)" >&2; exit 1; fi
 if [[ ! -f $MODEL ]]; then echo "no model at $MODEL (set MODEL)" >&2; exit 1; fi
@@ -60,8 +62,11 @@ if ! flock -n 9; then echo "waiting for /tmp/automoe-gpu.lock"; flock 9; fi
 IFS=, read -ra GPU_IDS <<< "$GPUS"
 NGPUS=${#GPU_IDS[@]}
 
-SERVER=("$BIN" --gpus "$GPUS" --model "$MODEL" --model "$PLE" \
-        --host 127.0.0.1 --port "$PORT" --spec off)
+SERVER=("$BIN" --gpus "$GPUS" --model "$MODEL")
+if [[ -n $PLE ]]; then
+  SERVER+=(--model "$PLE")
+fi
+SERVER+=(--host 127.0.0.1 --port "$PORT" --spec off)
 if [[ -n $SERVER_ARGS ]]; then
   # shellcheck disable=SC2206
   SERVER+=($SERVER_ARGS)
@@ -86,13 +91,18 @@ for _ in $(seq 1 300); do
 done
 curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { echo "server never became healthy" >&2; exit 1; }
 
+BENCH_MODEL_ARGS=()
+if [[ -n ${BENCH_MODEL:-} ]]; then
+  BENCH_MODEL_ARGS=(--model "$BENCH_MODEL")
+fi
+
 if [[ $KIND == prefill ]]; then
   python3 -I "$ROOT/tools/bench/prefill.py" --server automoe --url "http://127.0.0.1:$PORT" \
-    --model-file "$MODEL" --server-cmd "nsys profile $BIN" --gpus "$NGPUS" \
+    --model-file "$MODEL" --server-cmd "nsys profile $BIN" --gpus "$NGPUS" "${BENCH_MODEL_ARGS[@]}" \
     --out "$OUT.prefill.jsonl" --sizes "$SIZE" --repeat 1 2>&1 | tee "$OUT.client.log"
 elif [[ $KIND == decode ]]; then
   python3 -I "$ROOT/tools/bench/decode_depth.py" --server automoe --url "http://127.0.0.1:$PORT" \
-    --model-file "$MODEL" --server-cmd "nsys profile $BIN" --gpus "$NGPUS" \
+    --model-file "$MODEL" --server-cmd "nsys profile $BIN" --gpus "$NGPUS" "${BENCH_MODEL_ARGS[@]}" \
     --out "$OUT.decode.jsonl" --depths "$SIZE" --tokens "$TOKENS" --repeat 1 2>&1 | tee "$OUT.client.log"
 else
   echo "KIND must be prefill or decode, not '$KIND'" >&2; exit 2
