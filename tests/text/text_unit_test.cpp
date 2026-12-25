@@ -3,6 +3,9 @@
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
 #include "text/families/gemma/gemma_output.h"
+#include "text/families/hy_v4/hy_v4_pre_tokenizer.h"
+#include "text/families/hy_v4/hy_v4_request.h"
+#include "text/families/hy_v4/hy_v4_vocab.h"
 #include "text/families/nemochonk/nemochonk_output.h"
 #include "text/families/nemochonk/nemochonk_pre_tokenizer.h"
 #include "text/families/nemochonk/nemochonk_vocab.h"
@@ -1264,4 +1267,144 @@ TEST_CASE("only the NemoChonk parser's tags are output tags") {
         CHECK(am::is_nemochonk_output_tag(tag));
     for (const char* other : {"[INST]", "[/INST]", "[IMG]", "</s>", "<think>"})
         CHECK_FALSE(am::is_nemochonk_output_tag(other));
+}
+
+// Hy4.1-flash: pre-tokenizer, vocab and request policy.
+namespace {
+
+std::vector<std::string> hy_v4_pieces(std::string_view text) {
+    std::vector<uint32_t> cpts;
+    am::unicode::decode_utf8(text, cpts);
+    std::vector<size_t> lengths;
+    am::split_hy_v4(cpts, lengths);
+    std::vector<std::string> out;
+    size_t at = 0;
+    for (size_t len : lengths) {
+        std::string piece;
+        for (size_t i = 0; i < len; ++i)
+            am::unicode::append_utf8(cpts[at + i], piece);
+        out.push_back(std::move(piece));
+        at += len;
+    }
+    CHECK(at == cpts.size());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("the Hy4.1-flash pre-tokenizer splits as llama.cpp's HY_V4 regex") {
+    SUBCASE("left-grouped num3 digit runs") {
+        CHECK(hy_v4_pieces("1234567") == std::vector<std::string>{"123", "456", "7"});
+        CHECK(hy_v4_pieces("1234") == std::vector<std::string>{"123", "4"});
+        CHECK(hy_v4_pieces("12") == std::vector<std::string>{"12"});
+        CHECK(hy_v4_pieces("123") == std::vector<std::string>{"123"});
+        CHECK(hy_v4_pieces("a1234b") == std::vector<std::string>{"a", "123", "4", "b"});
+        CHECK(hy_v4_pieces("1234abc") == std::vector<std::string>{"123", "4", "abc"});
+    }
+    SUBCASE("CJK, Hiragana, Katakana and 0x9FA5/0x9FA6 boundary") {
+        CHECK(hy_v4_pieces("你好世界") == std::vector<std::string>{"你好世界"});
+        CHECK(hy_v4_pieces("こんにちは") == std::vector<std::string>{"こんにちは"});
+        CHECK(hy_v4_pieces("カタカナ") == std::vector<std::string>{"カタカナ"});
+        // Space before CJK is isolated by pass 2 before pass 3 runs.
+        CHECK(hy_v4_pieces("a 汉") == std::vector<std::string>{"a", " ", "汉"});
+        // U+9FA5 is inside cjk_run; U+9FA6 is outside and stays in the adjacent non-CJK chunk.
+        CHECK(hy_v4_pieces("\xe9\xbe\xa5\xe9\xbe\xa6") == std::vector<std::string>{"\xe9\xbe\xa5", "\xe9\xbe\xa6"});
+        CHECK(hy_v4_pieces(" \xe9\xbe\xa5") == std::vector<std::string>{" ", "\xe9\xbe\xa5"});
+        CHECK(hy_v4_pieces(" \xe9\xbe\xa6") == std::vector<std::string>{" \xe9\xbe\xa6"});
+    }
+    SUBCASE("deepseek3 ASCII punct+alpha code tokens") {
+        CHECK(hy_v4_pieces(".foo") == std::vector<std::string>{".foo"});
+        CHECK(hy_v4_pieces("_bar") == std::vector<std::string>{"_bar"});
+        CHECK(hy_v4_pieces("!baz") == std::vector<std::string>{"!baz"});
+        CHECK(hy_v4_pieces("a.b_c") == std::vector<std::string>{"a", ".b", "_c"});
+        CHECK(hy_v4_pieces("I'm") == std::vector<std::string>{"I", "'m"});
+    }
+    SUBCASE("unicode punct/symbols and CRLF") {
+        CHECK(hy_v4_pieces("hello, world!") == std::vector<std::string>{"hello", ",", " world", "!"});
+        CHECK(hy_v4_pieces("a!!\r\nb") == std::vector<std::string>{"a", "!!\r\n", "b"});
+        CHECK(hy_v4_pieces("a + b") == std::vector<std::string>{"a", " +", " b"});
+        CHECK(hy_v4_pieces("x\xe2\x80\x94y") == std::vector<std::string>{"x", "\xe2\x80\x94", "y"}); // em dash
+    }
+    SUBCASE("whitespace and newline lookahead") {
+        CHECK(hy_v4_pieces("a  b") == std::vector<std::string>{"a", " ", " b"});
+        CHECK(hy_v4_pieces("a   b") == std::vector<std::string>{"a", "  ", " b"});
+        CHECK(hy_v4_pieces("a\nb") == std::vector<std::string>{"a", "\n", "b"});
+        CHECK(hy_v4_pieces("a \n \n b") == std::vector<std::string>{"a", " \n \n", " b"});
+        CHECK(hy_v4_pieces("a  ") == std::vector<std::string>{"a", "  "});
+    }
+    SUBCASE("multilingual and emoji") {
+        CHECK(hy_v4_pieces("caf\xc3\xa9!") == std::vector<std::string>{"caf\xc3\xa9", "!"});
+        CHECK(hy_v4_pieces("a\xcc\x81X") == std::vector<std::string>{"a\xcc\x81X"});
+        CHECK(hy_v4_pieces("hi \xf0\x9f\x98\x80 world") ==
+              std::vector<std::string>{"hi", " \xf0\x9f\x98\x80", " world"});
+    }
+    CHECK(am::kHyV4EogTexts.size() == 1);
+    CHECK(am::kHyV4EogTexts[0] == "<\xef\xbd\x9c"
+                                  "hy_end:opensource\xef\xbd\x9c>");
+}
+
+TEST_CASE("Hy4.1-flash request policy validates reasoning_effort and preserved_thinking") {
+    using Json = nlohmann::ordered_json;
+
+    SUBCASE("default is high") {
+        Json body = {{"messages", Json::array()}};
+        must(am::apply_hy_v4_request_policy(body));
+        CHECK(body["chat_template_kwargs"]["reasoning_effort"] == "high");
+        CHECK_FALSE(body.contains("reasoning_effort"));
+    }
+    SUBCASE("top-level no_think moves into kwargs") {
+        Json body = {{"reasoning_effort", "no_think"}};
+        must(am::apply_hy_v4_request_policy(body));
+        CHECK(body["chat_template_kwargs"]["reasoning_effort"] == "no_think");
+        CHECK_FALSE(body.contains("reasoning_effort"));
+    }
+    SUBCASE("matching top-level and kwargs are accepted") {
+        Json body = {{"reasoning_effort", "high"}, {"chat_template_kwargs", {{"reasoning_effort", "high"}}}};
+        must(am::apply_hy_v4_request_policy(body));
+        CHECK(body["chat_template_kwargs"]["reasoning_effort"] == "high");
+        CHECK_FALSE(body.contains("reasoning_effort"));
+    }
+    SUBCASE("kwargs-only no_think is preserved") {
+        Json body = {{"chat_template_kwargs", {{"reasoning_effort", "no_think"}}}};
+        must(am::apply_hy_v4_request_policy(body));
+        CHECK(body["chat_template_kwargs"]["reasoning_effort"] == "no_think");
+    }
+    SUBCASE("conflicts, invalid values and non-strings are rejected") {
+        Json conflict = {{"reasoning_effort", "high"}, {"chat_template_kwargs", {{"reasoning_effort", "no_think"}}}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(conflict).ok());
+
+        Json invalid_top = {{"reasoning_effort", "low"}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(invalid_top).ok());
+
+        Json invalid_nested = {{"chat_template_kwargs", {{"reasoning_effort", "none"}}}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(invalid_nested).ok());
+
+        Json non_string_top = {{"reasoning_effort", 1}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(non_string_top).ok());
+
+        Json non_string_nested = {{"chat_template_kwargs", {{"reasoning_effort", true}}}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(non_string_nested).ok());
+
+        Json bad_kwargs = {{"chat_template_kwargs", "not-an-object"}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(bad_kwargs).ok());
+    }
+    SUBCASE("preserved_thinking must be boolean") {
+        Json ok_nested = {{"chat_template_kwargs", {{"preserved_thinking", true}}}};
+        must(am::apply_hy_v4_request_policy(ok_nested));
+        CHECK(ok_nested["chat_template_kwargs"]["preserved_thinking"] == true);
+
+        Json ok_top = {{"preserved_thinking", false}};
+        must(am::apply_hy_v4_request_policy(ok_top));
+        CHECK(ok_top["chat_template_kwargs"]["preserved_thinking"] == false);
+        CHECK_FALSE(ok_top.contains("preserved_thinking"));
+
+        Json bad_top = {{"preserved_thinking", "yes"}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(bad_top).ok());
+
+        Json bad_nested = {{"chat_template_kwargs", {{"preserved_thinking", 1}}}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(bad_nested).ok());
+
+        Json conflict_pt = {{"preserved_thinking", true}, {"chat_template_kwargs", {{"preserved_thinking", false}}}};
+        CHECK_FALSE(am::apply_hy_v4_request_policy(conflict_pt).ok());
+    }
 }

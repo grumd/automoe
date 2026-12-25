@@ -26,6 +26,8 @@ struct Flags {
     bool number() const { return bits & Number; }
     bool letter() const { return bits & Letter; }
     bool mark() const { return bits & Mark; }
+    bool punctuation() const { return bits & Punctuation; }
+    bool symbol() const { return bits & Symbol; }
     bool whitespace() const { return bits & Whitespace; }
 };
 
