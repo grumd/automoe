@@ -2,6 +2,8 @@
 // - mla_rope_interleaved_mrope vs hy_v4_flash_rope_to_neox + ggml_rope_multi(GGML_ROPE_TYPE_IMROPE) for q_pe, k_pe
 //   and the trailing 64-dim indexer slice at sections {12, 10, 10, 0}
 // - mla_absorb_q / mla_expand_v vs ggml batched mul_mat of the per-head banks (F32 and Q8_0), gated and ungated.
+// - mla_indexer_select vs ggml_lightning_indexer at 16 heads x 128 dims over F16 pooled history keys, with
+//   host-sorted oracle scores and exact selected cells/counts across contexts, tails and ties.
 
 #include "../gpu/gpu_test.h"
 #include "ggml_oracle.h"
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <doctest.h>
 #include <ggml.h>
+#include <numeric>
 #include <vector>
 
 using namespace am;
@@ -308,4 +311,194 @@ TEST_CASE("mla_expand_v matches ggml batched mul_mat and sigmoid gate on F32 and
     }
     std::printf("[oracle] mla_expand_v worst rel_rms=%.3e max_abs=%.3e bit_diffs=%zu\n", worst.rel_rms, worst.max_abs,
                 worst.exact_mismatches);
+}
+
+TEST_CASE("mla_indexer_select matches ggml_lightning_indexer 16x128 pooled history selection") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t n_heads = 16;
+    constexpr int64_t idx_dim = 128;
+    constexpr int64_t page_tokens = 64;
+    constexpr int64_t kpool = 4;
+    constexpr int64_t blocks_per_page = page_tokens / kpool;
+    const float weights_scale = 1.0f / std::sqrt(float(idx_dim * n_heads));
+
+    struct Case {
+        const char* name;
+        int64_t max_context;
+        int64_t top_k;
+        bool select_tail;
+        std::vector<int32_t> cells;
+        bool tie_token;
+    };
+    const std::vector<Case> cases{
+        {"small_tail_ties", 64, 16, true, {0, 1, 2, 3, 47, 63}, true},
+        {"small_no_tail", 64, 16, false, {0, 1, 2, 3, 47, 63}, true},
+        {"large_tail_ties", 2600, 2048, true, {3, 2047, 2048, 2599}, true},
+        {"large_no_tail", 2600, 2048, false, {3, 2047, 2048, 2599}, true},
+    };
+
+    double sum_d2 = 0.0;
+    double sum_r2 = 0.0;
+    double worst_abs = 0.0;
+    size_t score_checks = 0;
+    size_t cell_checks = 0;
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const Case& c = cases[ci];
+        CAPTURE(c.name);
+        const int64_t max_pools = c.max_context / kpool;
+        const int64_t pages = (max_pools + int32_t(blocks_per_page) - 1) / blocks_per_page;
+        std::vector<int32_t> pt(static_cast<size_t>(pages));
+        for (int64_t p = 0; p < pages; ++p)
+            pt[size_t(p)] = int32_t(pages == 1 ? 0 : (p * 3 + 1) % pages);
+        const int64_t T = int64_t(c.cells.size());
+        const int64_t page_stride = page_tokens * idx_dim;
+        const auto keys_raw = random_floats(size_t(max_pools * idx_dim), uint64_t(3000 + ci));
+        std::vector<uint16_t> cache_host(size_t(pages * page_stride), 0);
+        std::vector<float> keys_rt(size_t(max_pools * idx_dim));
+        for (int64_t p = 0; p < max_pools; ++p) {
+            const int64_t pp = pt[size_t(p / blocks_per_page)];
+            const int64_t off = p % blocks_per_page;
+            for (int64_t d = 0; d < idx_dim; ++d) {
+                const uint16_t h = ggml_fp32_to_fp16(keys_raw[size_t(p * idx_dim + d)]);
+                cache_host[size_t((pp * page_tokens + off) * idx_dim + d)] = h;
+                keys_rt[size_t(p * idx_dim + d)] = ggml_fp16_to_fp32(h);
+            }
+        }
+        auto q = random_floats(size_t(T * n_heads * idx_dim), uint64_t(3100 + ci));
+        auto weights = random_floats(size_t(T * n_heads), uint64_t(3200 + ci));
+        for (float& w : weights)
+            w = w * 1.5f - 0.25f; // include negative raw weights
+        if (c.tie_token) {
+            const int64_t tie_tok = T - 1;
+            for (int64_t h = 0; h < n_heads; ++h)
+                weights[size_t(tie_tok * n_heads + h)] = 0.0f;
+        }
+        std::vector<float> w_scaled(weights.size());
+        for (size_t i = 0; i < weights.size(); ++i)
+            w_scaled[i] = weights[i] * weights_scale;
+
+        // Oracle graph: mask is 0 for complete history pools strictly before the token's own pool group.
+        std::vector<uint16_t> mask(size_t(max_pools * T));
+        const uint16_t h_zero = ggml_fp32_to_fp16(0.0f);
+        const uint16_t h_ninf = ggml_fp32_to_fp16(-INFINITY);
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t cell = c.cells[size_t(t)];
+            const int64_t n_vis = cell >= 0 ? std::min<int64_t>(cell / kpool, max_pools) : 0;
+            for (int64_t p = 0; p < max_pools; ++p)
+                mask[size_t(t * max_pools + p)] = p < n_vis ? h_zero : h_ninf;
+        }
+        const oracle::Input in[] = {
+            {GGML_TYPE_F32, {idx_dim, n_heads, T, 1}, q.data()},
+            {GGML_TYPE_F32, {idx_dim, 1, max_pools, 1}, keys_rt.data()},
+            {GGML_TYPE_F32, {n_heads, T, 1, 1}, w_scaled.data()},
+            {GGML_TYPE_F16, {max_pools, T, 1, 1}, mask.data()},
+        };
+        const auto ref = oracle::run(in, [](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+            return ggml_lightning_indexer(ctx, t[0], t[1], t[2], t[3]);
+        });
+        REQUIRE(ref.size() == size_t(T * max_pools));
+
+        auto d_q = upload(q, stream);
+        auto d_w = upload(weights, stream);
+        auto d_cache = upload(cache_host, stream);
+        auto d_pt = upload(pt, stream);
+        auto d_cells = upload(c.cells, stream);
+        auto d_sel = must(gpu::DeviceBuffer::create(0, size_t(T * c.top_k) * sizeof(int32_t)));
+        auto d_cnt = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+        const size_t ws_bytes =
+            kernels::mla_indexer_select_workspace_bytes(T, c.max_context, page_tokens, kpool, c.top_k, c.select_tail);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 256)));
+        kernels::Workspace ws = ws_bytes > 0 ? kernels::Workspace{d_ws.data(), ws_bytes} : kernels::Workspace{};
+        kernels::mla_indexer_select(as<float>(d_q.data()), as<float>(d_w.data()), as<uint16_t>(d_cache.data()),
+                                    page_stride, as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), pages,
+                                    as<int32_t>(d_sel.data()), as<int32_t>(d_cnt.data()), T, c.max_context, page_tokens,
+                                    n_heads, idx_dim, kpool, c.top_k, c.select_tail, ws, stream.get());
+
+        // Range selection gives the same top pool candidates plus their scores for oracle score checks.
+        const int64_t n_pool_slots = c.top_k / kpool;
+        auto d_rsel = must(gpu::DeviceBuffer::create(0, size_t(T * n_pool_slots) * sizeof(int32_t)));
+        auto d_rscore = must(gpu::DeviceBuffer::create(0, size_t(T * n_pool_slots) * sizeof(float)));
+        auto d_rcnt = must(gpu::DeviceBuffer::create(0, size_t(T) * sizeof(int32_t)));
+        kernels::mla_indexer_select_range(as<float>(d_q.data()), as<float>(d_w.data()), as<uint16_t>(d_cache.data()),
+                                          page_stride, as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()),
+                                          pages, as<int32_t>(d_rsel.data()), as<float>(d_rscore.data()),
+                                          as<int32_t>(d_rcnt.data()), T, c.max_context, page_tokens, n_heads, idx_dim,
+                                          kpool, c.top_k, c.select_tail, 0, c.max_context, ws, stream.get());
+        const auto sel = download<int32_t>(d_sel, size_t(T * c.top_k), stream);
+        const auto cnt = download<int32_t>(d_cnt, size_t(T), stream);
+        const auto rsel = download<int32_t>(d_rsel, size_t(T * n_pool_slots), stream);
+        const auto rscore = download<float>(d_rscore, size_t(T * n_pool_slots), stream);
+        const auto rcnt = download<int32_t>(d_rcnt, size_t(T), stream);
+
+        const int64_t pool_cap = n_pool_slots - (c.select_tail ? 1 : 0);
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t cell = c.cells[size_t(t)];
+            const int64_t n_vis = cell >= 0 ? std::min<int64_t>(cell / kpool, max_pools) : 0;
+            std::vector<int32_t> pools(static_cast<size_t>(n_vis));
+            std::iota(pools.begin(), pools.end(), 0);
+            std::stable_sort(pools.begin(), pools.end(), [&](int32_t a, int32_t b) {
+                const float sa = ref[size_t(t * max_pools + a)];
+                const float sb = ref[size_t(t * max_pools + b)];
+                if (sa != sb)
+                    return sa > sb;
+                return a < b;
+            });
+            const int64_t keep = std::min<int64_t>(n_vis, pool_cap);
+            pools.resize(static_cast<size_t>(keep));
+            std::sort(pools.begin(), pools.end());
+            CHECK(rcnt[size_t(t)] == int32_t(keep));
+            for (int64_t j = 0; j < n_pool_slots; ++j) {
+                const int32_t got_p = rsel[size_t(t * n_pool_slots + j)];
+                const int32_t exp_p = j < keep ? pools[size_t(j)] : -1;
+                CHECK(got_p == exp_p);
+                if (got_p >= 0 && exp_p >= 0 && got_p == exp_p) {
+                    const double gt = double(rscore[size_t(t * n_pool_slots + j)]);
+                    const double rt = double(ref[size_t(t * max_pools + got_p)]);
+                    const double d = gt - rt;
+                    sum_d2 += d * d;
+                    sum_r2 += rt * rt;
+                    worst_abs = std::max(worst_abs, std::abs(d));
+                    ++score_checks;
+                    CHECK(std::abs(d) <= 2e-4 + 2e-4 * std::abs(rt));
+                }
+            }
+            // Expected selected cells: expanded top history pools + unique own tail cells.
+            std::vector<int32_t> exp_cells(static_cast<size_t>(c.top_k), -1);
+            int64_t total = 0;
+            for (int32_t p : pools) {
+                for (int64_t r = 0; r < kpool; ++r)
+                    exp_cells[size_t(total++)] = p * int32_t(kpool) + int32_t(r);
+            }
+            if (c.select_tail && cell >= 0) {
+                const int64_t group = cell / kpool;
+                const int64_t tail_len = cell % kpool + 1;
+                for (int64_t r = 0; r < tail_len; ++r)
+                    exp_cells[size_t(total++)] = int32_t(group * kpool + r);
+            }
+            CHECK(cnt[size_t(t)] == int32_t(total));
+            for (int64_t j = 0; j < c.top_k; ++j) {
+                const int32_t got = sel[size_t(t * c.top_k + j)];
+                CHECK(got == exp_cells[size_t(j)]);
+                if (got != exp_cells[size_t(j)])
+                    ++cell_checks;
+            }
+        }
+        const double rel_case = sum_r2 > 0.0 ? std::sqrt(sum_d2 / sum_r2) : std::sqrt(sum_d2);
+        std::printf("[oracle] mla_indexer_select %s (pools=%lld top_k=%lld tail=%d): cumulative rel_rms=%.3e "
+                    "max_abs=%.3e\n",
+                    c.name, (long long)max_pools, (long long)c.top_k, int(c.select_tail), rel_case, worst_abs);
+    }
+    const double worst_rel = sum_r2 > 0.0 ? std::sqrt(sum_d2 / sum_r2) : std::sqrt(sum_d2);
+    std::printf("[oracle] mla_indexer_select vs ggml_lightning_indexer 16x128 worst rel_rms=%.3e max_abs=%.3e "
+                "score_checks=%zu selection_mismatches=%zu\n",
+                worst_rel, worst_abs, score_checks, cell_checks);
+    CHECK(score_checks > 0);
+    CHECK(worst_rel < 1e-5);
+    CHECK(worst_abs < 1e-4);
+    CHECK(cell_checks == 0);
 }

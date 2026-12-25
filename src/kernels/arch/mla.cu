@@ -503,8 +503,10 @@ __global__ void k_mla_pool_keys(const __half* __restrict__ raw_cache, int64_t ra
 } // namespace
 
 Status mla_init() {
-    // The Phase 3 MLA core kernels need no per-device launch attributes; later MLA selection/attention kernels add
-    // their opt-in dynamic shared memory setup here.
+    if (Status s = mla_indexer_init(); !s.ok())
+        return s.error();
+    if (Status s = mla_detail::mla_tp_init(); !s.ok())
+        return s.error();
     static std::once_flag logged;
     std::call_once(
         logged, [] { log_info("kernels: MLA core ops (interleaved M-RoPE, absorbed projections, K append, pool)"); });

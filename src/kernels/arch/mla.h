@@ -20,6 +20,7 @@
 #include "kernels/kernels.h"
 #include "kernels/kv_tier.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <driver_types.h>
 
@@ -119,5 +120,97 @@ void mla_pool_keys(const uint16_t* side_raw_cache, int64_t side_raw_page_stride,
                    int64_t page_table_stride, uint16_t* side_pool_cache, int64_t side_pool_page_stride,
                    int64_t n_tokens, int64_t page_tokens, int64_t idx_dim, int64_t kpool, const float* ape,
                    cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MLA lightning indexer selection over F16 paged pooled side keys (16 heads x 128 dims) and TP exchange helpers.
+//
+// Pooled key for history pool p (a complete kpool-cell group): page = page_table[seq * page_table_stride +
+// p / blocks_per_page], row at page * side_pool_page_stride + (p % blocks_per_page) * idx_dim, where
+// blocks_per_page = page_tokens / kpool. Token t's complete history pools are n_visible = min(cells[t] / kpool,
+// max_pools) with max_pools = max_context / kpool (cells[t] < 0 means no cells). The score of pool p is
+//   sum_{h < n_idx_heads} (weights[t, h] / sqrt(idx_dim * n_idx_heads)) * relu(dot(idx_q[t, h, :], pool_key[p, :]))
+// with weights passed raw; the kernel applies 1/sqrt(idx_dim * n_idx_heads) internally. n_idx_heads is in [1, 16]
+// and idx_dim in [1, 128] (the model uses 16 x 128).
+//
+// The selected history pools are the top min(n_visible, pool_cap) pools with deterministic ties broken by lower
+// pool index, where pool_cap = top_k / kpool - (select_tail ? 1 : 0). Requires top_k > 0, top_k % kpool == 0,
+// page_tokens % kpool == 0, and top_k / kpool >= 2 when select_tail is true. select_tail appends the token's own
+// partial group cells (cell - cell % kpool .. cell) as unique cells after the expanded selected history pools.
+
+// Workspace bytes for split-K decode scoring (scores of at most max_context / kpool pools per token, reused across
+// tokens). Returns 0 when n_tokens <= 0, max_context <= 0, or all visible history pools always fit in pool_cap (fast
+// path never scores). Validates page_tokens/kpool/top_k/select_tail geometry when a workspace could be needed.
+size_t mla_indexer_select_workspace_bytes(int64_t n_tokens, int64_t max_context, int64_t page_tokens, int64_t kpool,
+                                          int64_t top_k, bool select_tail);
+
+// Full selection:
+// - sel_pos_out: [n_tokens, top_k] int32 selected cells in ascending order; unused slots are -1.
+// - sel_count_out: [n_tokens] int32 number of selected cells (selected history pools * kpool + unique tail cells).
+// When all visible history pools fit in pool_cap no scoring is needed (contiguous cells 0..n_visible*kpool-1 plus
+// the tail cells). With a workspace >= workspace_bytes() and n_tokens <= 8, small decode steps use multi-CTA split-K
+// scoring with dynamic device-side chunking (CUDA-graph safe, device values drive the chunk counts); otherwise the
+// single-CTA streaming tensor-core select path is used. Both paths produce identical results.
+void mla_indexer_select(const float* idx_q, const float* weights, const uint16_t* side_pool_cache,
+                        int64_t side_pool_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                        const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                        int32_t* sel_count_out, int64_t n_tokens, int64_t max_context, int64_t page_tokens,
+                        int64_t n_idx_heads, int64_t idx_dim, int64_t kpool, int64_t top_k, bool select_tail,
+                        Workspace ws, cudaStream_t stream);
+
+// Range-limited pool selection over absolute history pool range [pool_begin, pool_end) (clamped to
+// [0, max_context / kpool)) intersected with each token's visible history pools:
+// - Output is the local top min(local_visible, pool_cap) pool candidates, NOT expanded cells:
+//   sel_pos_out [n_tokens, top_k / kpool] int32 pool ids in ascending order, unused slots -1;
+//   sel_count_out [n_tokens] int32 number of selected pools;
+//   sel_scores_out optional [n_tokens, top_k / kpool] fp32: matching score for each selected pool slot (unused slots
+//   are untouched). Ties break by lower pool index.
+// This is the pool-candidate contract consumed by mla_indexer_tp_pack / mla_indexer_tp_merge.
+void mla_indexer_select_range(const float* idx_q, const float* weights, const uint16_t* side_pool_cache,
+                              int64_t side_pool_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                              const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                              float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
+                              int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t kpool, int64_t top_k,
+                              bool select_tail, int64_t pool_begin, int64_t pool_end, Workspace ws,
+                              cudaStream_t stream);
+
+// Dynamic per-token context split for TP context-split decode. Each token's live visible history span
+// n_visible = min(cells[t] / kpool, max_context / kpool) is partitioned on-device across split_size ranks:
+//   [floor(n_visible * split_rank / split_size), floor(n_visible * (split_rank + 1) / split_size)).
+// Output contract matches mla_indexer_select_range: sel_pos_out [n_tokens, top_k / kpool] local top pool ids
+// (ascending, -1 padded), sel_scores_out optional matching scores, sel_count_out local selected pool counts. The
+// split is computed from device cells so graph-captured decode stays balanced across ranks at every depth; each
+// rank's candidate list can be passed to mla_indexer_tp_pack, then merged by mla_indexer_tp_merge into exactly
+// mla_indexer_select's cells.
+void mla_indexer_select_tp_split(const float* idx_q, const float* weights, const uint16_t* side_pool_cache,
+                                 int64_t side_pool_page_stride, const int32_t* cells, const int32_t* seq_ids,
+                                 const int32_t* page_table, int64_t page_table_stride, int32_t* sel_pos_out,
+                                 float* sel_scores_out, int32_t* sel_count_out, int64_t n_tokens, int64_t max_context,
+                                 int64_t page_tokens, int64_t n_idx_heads, int64_t idx_dim, int64_t kpool,
+                                 int64_t top_k, bool select_tail, int split_rank, int split_size, Workspace ws,
+                                 cudaStream_t stream);
+
+// TP exchange helpers (TP=2):
+// - mla_indexer_tp_merge_workspace_bytes: workspace bytes for one token's [idx0, idx1, score0, score1] regions
+//   (each n_pool_slots = top_k / kpool floats). Returns 0 when top_k <= 0.
+// - mla_indexer_tp_encode_inplace / decode_inplace: token-sharded prefill exchange over final selected-cell rows
+//   [n_tokens, top_k] int32 in place (encode owned tokens as +1-offset float bits, zero peer-owned rows; after a
+//   float all-reduce decode recovers cells and rebuilds sel_count).
+// - mla_indexer_tp_pack: packs one rank's local pool candidates from mla_indexer_select_range/tp_split into ws at
+//   its rank regions, zeroes the peer regions and invalid slots; valid local scores already written by the
+//   range/split call into ws + (2 + rank) * n_pool_slots are preserved. `sel_pos` is one token row of n_pool_slots
+//   pools.
+// - mla_indexer_tp_merge: single-token (T == 1) decode merge over ws after all_reduce_f32(4 * n_pool_slots floats).
+//   Merges the global top pool_cap history pools globally before expanding to kpool cells each, appends the
+//   unique tail cells from cells[0] when select_tail is set, and writes sel_pos_out [top_k] ascending cells /
+//   sel_count_out [1], matching mla_indexer_select for the same token exactly.
+size_t mla_indexer_tp_merge_workspace_bytes(int64_t top_k, int64_t kpool);
+void mla_indexer_tp_encode_inplace(int32_t* sel_pos, int64_t n_tokens, int64_t top_k, int64_t split_tokens, int rank,
+                                   cudaStream_t stream);
+void mla_indexer_tp_decode_inplace(int32_t* sel_pos, int32_t* sel_count, int64_t n_tokens, int64_t top_k,
+                                   cudaStream_t stream);
+void mla_indexer_tp_pack(float* ws, const int32_t* sel_pos, int64_t top_k, int64_t kpool, int rank,
+                         cudaStream_t stream);
+void mla_indexer_tp_merge(const float* ws, int64_t top_k, int64_t kpool, bool select_tail, const int32_t* cells,
+                          int32_t* sel_pos_out, int32_t* sel_count_out, cudaStream_t stream);
 
 } // namespace am::kernels
