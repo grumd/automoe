@@ -49,7 +49,7 @@ set_tests_properties(gpu_test gpu_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(cpu_quant_unit SOURCES kernels/cpu_quant_test.cpp DEPS kernels LABELS unit)
 automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_test.cu kernels/ops_test.cpp
     kernels/hc_test.cpp kernels/ihc_test.cpp kernels/engram_test.cpp kernels/mla_ops_test.cpp
-    kernels/mla_indexer_test.cpp kernels/gdn_test.cpp
+    kernels/mla_indexer_test.cpp kernels/mla_attend_test.cpp kernels/gdn_test.cpp
     kernels/ple_test.cpp kernels/qsa_test.cpp
     kernels/sampler_test.cpp
     kernels/expert_cache_test.cpp kernels/vision_test.cpp kernels/vision_test.cu kernels/dflash_test.cpp

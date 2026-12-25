@@ -502,3 +502,173 @@ TEST_CASE("mla_indexer_select matches ggml_lightning_indexer 16x128 pooled histo
     CHECK(worst_abs < 1e-4);
     CHECK(cell_checks == 0);
 }
+
+TEST_CASE("mla_attend_swa and mla_attend_sparse match ggml_flash_attn_ext (K=576 V=512 sinks)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t kDim = 576;
+    constexpr int64_t vDim = 512;
+    constexpr int64_t ropeDim = 64;
+    constexpr int64_t page_tokens = 64;
+    constexpr float scale = 1.0f / 16.0f; // 1 / sqrt(256)
+
+    // Shared K-only paged cache (768 tokens = 12 pages, shuffled).
+    constexpr int64_t ctx = 768;
+    constexpr int64_t n_pages = ctx / page_tokens;
+    std::vector<int32_t> pt(static_cast<size_t>(n_pages));
+    for (int64_t p = 0; p < n_pages; ++p)
+        pt[size_t(p)] = int32_t((p * 5 + 3) % n_pages);
+
+    const auto k_all = random_floats(size_t(ctx * kDim), 7101);
+    std::vector<float> cmpr(size_t(ctx * vDim)), pe(size_t(ctx * ropeDim));
+    std::vector<ggml_fp16_t> k16(size_t(ctx * kDim));
+    for (int64_t i = 0; i < ctx; ++i) {
+        std::memcpy(cmpr.data() + i * vDim, k_all.data() + i * kDim, size_t(vDim) * sizeof(float));
+        std::memcpy(pe.data() + i * ropeDim, k_all.data() + i * kDim + vDim, size_t(ropeDim) * sizeof(float));
+        for (int64_t d = 0; d < kDim; ++d)
+            k16[size_t(i * kDim + d)] = ggml_fp32_to_fp16(k_all[size_t(i * kDim + d)]);
+    }
+    std::vector<int32_t> all_cells(static_cast<size_t>(ctx));
+    std::iota(all_cells.begin(), all_cells.end(), 0);
+
+    const int64_t row_bytes = int64_t(am::kv_row_bytes(KvType::F16, kDim));
+    const int64_t k_page_stride_bytes = page_tokens * row_bytes;
+    auto d_k_cache = must(gpu::DeviceBuffer::create(0, size_t(n_pages * k_page_stride_bytes)));
+    auto d_cmpr = upload(cmpr, stream);
+    auto d_pe = upload(pe, stream);
+    auto d_all_cells = upload(all_cells, stream);
+    auto d_pt = upload(pt, stream);
+    kernels::mla_append_kv(as<float>(d_cmpr.data()), as<float>(d_pe.data()), nullptr, nullptr,
+                           as<int32_t>(d_all_cells.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                           d_k_cache.data(), k_page_stride_bytes, nullptr, 0, ctx, page_tokens, 0, KvType::F16,
+                           stream.get());
+
+    const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t h_ninf = ggml_fp32_to_fp16(-INFINITY);
+
+    auto run_ggml_mla = [&](const std::vector<float>& q, const std::vector<ggml_fp16_t>& mask,
+                            const std::vector<float>& sinks, int64_t T, int64_t n_q_heads) {
+        std::vector<oracle::Input> in = {
+            {GGML_TYPE_F32, {kDim, n_q_heads, T, 1}, q.data()},
+            {GGML_TYPE_F16, {kDim, 1, ctx, 1}, k16.data()},
+            {GGML_TYPE_F16, {ctx, T, 1, 1}, mask.data()},
+        };
+        if (!sinks.empty())
+            in.push_back({GGML_TYPE_F32, {n_q_heads, 1, 1, 1}, sinks.data()});
+        return oracle::run(in, [&](ggml_context* ctx_g, std::span<ggml_tensor* const> t) {
+            ggml_tensor* qp = ggml_permute(ctx_g, t[0], 0, 2, 1, 3); // [576, T, H, 1]
+            ggml_tensor* kp = ggml_permute(ctx_g, t[1], 0, 2, 1, 3); // [576, ctx, 1, 1]
+            ggml_tensor* vp =
+                ggml_view_4d(ctx_g, kp, vDim, kp->ne[1], kp->ne[2], kp->ne[3], kp->nb[1], kp->nb[2], kp->nb[3], 0);
+            ggml_tensor* out = ggml_flash_attn_ext(ctx_g, qp, kp, vp, t[2], scale, 0.0f, 0.0f);
+            if (!sinks.empty())
+                ggml_flash_attn_ext_set_sinks(out, t[3]);
+            return out;
+        });
+    };
+
+    // 1. SWA: 64 heads, window 512, with and without sinks, SIMT and TC.
+    {
+        constexpr int64_t n_q_heads = 64;
+        constexpr int64_t window = 512;
+        const std::vector<int32_t> q_cells{0, 127, 511, 512, 767};
+        const int64_t T = int64_t(q_cells.size());
+        const auto q = random_floats(size_t(T * n_q_heads * kDim), 7102);
+        auto sinks = random_floats(size_t(n_q_heads), 7103);
+        for (float& s : sinks)
+            s *= 3.0f;
+
+        std::vector<ggml_fp16_t> mask(size_t(T * ctx), h_ninf);
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t c = q_cells[size_t(t)];
+            for (int64_t j = std::max<int64_t>(0, c - window + 1); j <= c; ++j)
+                mask[size_t(t * ctx + j)] = h_zero;
+        }
+
+        auto d_q = upload(q, stream);
+        auto d_cells = upload(q_cells, stream);
+        auto d_sinks = upload(sinks, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * vDim) * sizeof(float)));
+        const size_t ws_bytes = kernels::mla_attend_swa_workspace_bytes(T, n_q_heads, ctx, window);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 256)));
+
+        ErrorMetrics worst{};
+        for (bool use_sinks : {false, true}) {
+            const auto ref = run_ggml_mla(q, mask, use_sinks ? sinks : std::vector<float>{}, T, n_q_heads);
+            for (kernels::MlaAttendPath path : {kernels::MlaAttendPath::simt, kernels::MlaAttendPath::tensor_core}) {
+                if (path == kernels::MlaAttendPath::tensor_core && !kernels::mla_attend_tensor_core_supported())
+                    continue;
+                kernels::mla_attend_swa(as<float>(d_q.data()), d_k_cache.data(), k_page_stride_bytes,
+                                        use_sinks ? as<float>(d_sinks.data()) : nullptr, as<int32_t>(d_cells.data()),
+                                        nullptr, as<int32_t>(d_pt.data()), n_pages, as<float>(d_out.data()), T, ctx,
+                                        window, page_tokens, n_q_heads, scale, KvType::F16, {d_ws.data(), ws_bytes},
+                                        stream.get(), path);
+                const auto got = download<float>(d_out, ref.size(), stream);
+                const ErrorMetrics m = compare_f32(got, ref);
+                track(worst, m);
+                // ggml_flash_attn_ext rounds Q/P to single f16 in its MMA (~1.7e-4 rel-RMS); our SIMT and hi+lo TC
+                // paths keep fp32 precision (verified against fp64 in mla_attend_test).
+                CHECK(m.rel_rms < 5e-4);
+                CHECK(m.max_abs < 1e-3);
+            }
+        }
+        std::printf("[oracle] mla_attend_swa vs ggml_flash_attn_ext (64h w=512) worst rel_rms=%.3e max_abs=%.3e\n",
+                    worst.rel_rms, worst.max_abs);
+    }
+
+    // 2. Sparse: 32 heads, selected cells, with and without sinks, SIMT and TC.
+    {
+        constexpr int64_t n_q_heads = 32;
+        constexpr int64_t n_sel_max = 256;
+        constexpr int64_t T = 4;
+        const auto q = random_floats(size_t(T * n_q_heads * kDim), 7104);
+        auto sinks = random_floats(size_t(n_q_heads), 7105);
+        for (float& s : sinks)
+            s *= 3.0f;
+
+        std::vector<int32_t> sel_pos(size_t(T * n_sel_max), -1);
+        std::vector<int32_t> sel_cnt{1, 32, 129, 256};
+        std::vector<ggml_fp16_t> mask(size_t(T * ctx), h_ninf);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t j = 0; j < sel_cnt[size_t(t)]; ++j) {
+                const int32_t pos = int32_t((j * 3 + t) % ctx);
+                sel_pos[size_t(t * n_sel_max + j)] = pos;
+                mask[size_t(t * ctx + pos)] = h_zero;
+            }
+        }
+
+        auto d_q = upload(q, stream);
+        auto d_sel = upload(sel_pos, stream);
+        auto d_cnt = upload(sel_cnt, stream);
+        auto d_sinks = upload(sinks, stream);
+        auto d_out = must(gpu::DeviceBuffer::create(0, size_t(T * n_q_heads * vDim) * sizeof(float)));
+        const size_t ws_bytes = kernels::mla_attend_sparse_workspace_bytes(T, n_q_heads, n_sel_max);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 256)));
+
+        ErrorMetrics worst{};
+        for (bool use_sinks : {false, true}) {
+            const auto ref = run_ggml_mla(q, mask, use_sinks ? sinks : std::vector<float>{}, T, n_q_heads);
+            for (kernels::MlaAttendPath path : {kernels::MlaAttendPath::simt, kernels::MlaAttendPath::tensor_core}) {
+                if (path == kernels::MlaAttendPath::tensor_core && !kernels::mla_attend_tensor_core_supported())
+                    continue;
+                kernels::mla_attend_sparse(as<float>(d_q.data()), d_k_cache.data(), k_page_stride_bytes,
+                                           use_sinks ? as<float>(d_sinks.data()) : nullptr, as<int32_t>(d_sel.data()),
+                                           as<int32_t>(d_cnt.data()), nullptr, as<int32_t>(d_pt.data()), n_pages,
+                                           as<float>(d_out.data()), T, n_sel_max, page_tokens, n_q_heads, scale,
+                                           KvType::F16, {d_ws.data(), ws_bytes}, stream.get(), path);
+                const auto got = download<float>(d_out, ref.size(), stream);
+                const ErrorMetrics m = compare_f32(got, ref);
+                track(worst, m);
+                // ggml_flash_attn_ext rounds Q/P to single f16 in its MMA (~1.7e-4 rel-RMS); our SIMT and hi+lo TC
+                // paths keep fp32 precision (verified against fp64 in mla_attend_test).
+                CHECK(m.rel_rms < 5e-4);
+                CHECK(m.max_abs < 1e-3);
+            }
+        }
+        std::printf("[oracle] mla_attend_sparse vs ggml_flash_attn_ext (32h) worst rel_rms=%.3e max_abs=%.3e\n",
+                    worst.rel_rms, worst.max_abs);
+    }
+}

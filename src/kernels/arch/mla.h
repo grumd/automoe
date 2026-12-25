@@ -213,4 +213,42 @@ void mla_indexer_tp_pack(float* ws, const int32_t* sel_pos, int64_t top_k, int64
 void mla_indexer_tp_merge(const float* ws, int64_t top_k, int64_t kpool, bool select_tail, const int32_t* cells,
                           int32_t* sel_pos_out, int32_t* sel_count_out, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Absorbed MLA attention (k_dim = 576, v_dim = 512 aliasing the first 512 dims of K, n_kv_heads = 1):
+// - mla_attend_swa: causal sliding-window attention (c <= cells[t] and cells[t] - c < window when window > 0; full
+//   causal when window == 0). The model uses 64 query heads, window = 512, scale = 1 / sqrt(256).
+// - mla_attend_sparse: gather-based sparse attention over explicit sel_pos [n_tokens, n_sel_max] (-1 padded) and
+//   optional sel_count [n_tokens]. The model uses 32 query heads, up to 2048 selected cells, scale = 1 / sqrt(256).
+//   Supports flat-indexed KV cache when page_table == nullptr (sel_pos holds flat slot indices into k_cache, for
+//   tiered VRAM cache).
+//
+// Both support F16 (1152 B/row) and Q8_0 (624 B/row, 18 half scales at byte offset 576; V reads the first 512 int8s
+// and first 16 scales of the same K row), optional per-head attn_sinks [n_q_heads] folded once into the final softmax
+// denominator as exp(sink[h] - m), split-K + LSE combine for CUDA-graph-capturable decode across varying contexts,
+// and an Ampere+ tensor-core prefill path.
+
+// True when this build and device run the Ampere+ f16 MMA tensor-core attention kernel.
+bool mla_attend_tensor_core_supported();
+
+// Path selector for MLA attention (auto_select uses tensor_core from kMlaAttendTcMinTokens on Ampere+, SIMT below).
+enum class MlaAttendPath { auto_select, simt, tensor_core };
+
+constexpr int64_t kMlaAttendTcMinTokens = 16;
+
+// Workspace bytes for mla_attend_swa / mla_attend_sparse on the current device (0 when single-pass split=1 is chosen).
+size_t mla_attend_swa_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t max_context, int64_t window);
+size_t mla_attend_sparse_workspace_bytes(int64_t n_tokens, int64_t n_q_heads, int64_t n_sel_max);
+
+void mla_attend_swa(const float* q, const void* k_cache, int64_t k_page_stride_bytes, const float* attn_sinks,
+                    const int32_t* cells, const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
+                    float* out, int64_t n_tokens, int64_t max_context, int64_t window, int64_t page_tokens,
+                    int64_t n_q_heads, float scale, KvType kv_type, Workspace ws, cudaStream_t stream,
+                    MlaAttendPath path = MlaAttendPath::auto_select);
+
+void mla_attend_sparse(const float* q, const void* k_cache, int64_t k_page_stride_bytes, const float* attn_sinks,
+                       const int32_t* sel_pos, const int32_t* sel_count, const int32_t* seq_ids,
+                       const int32_t* page_table, int64_t page_table_stride, float* out, int64_t n_tokens,
+                       int64_t n_sel_max, int64_t page_tokens, int64_t n_q_heads, float scale, KvType kv_type,
+                       Workspace ws, cudaStream_t stream, MlaAttendPath path = MlaAttendPath::auto_select);
+
 } // namespace am::kernels

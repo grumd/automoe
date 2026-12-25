@@ -88,6 +88,7 @@ Status mla_indexer_init();
 
 namespace mla_detail {
 Status mla_tp_init();
-}
+Status mla_attend_init();
+} // namespace mla_detail
 
 } // namespace am::kernels
