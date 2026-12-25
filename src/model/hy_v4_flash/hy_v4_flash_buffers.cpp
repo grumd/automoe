@@ -101,6 +101,12 @@ size_t compute_step_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, cons
                                                                       c.indexer_kpool_select_tail));
     }
 
+    const int max_head = std::max(max_head_swa, max_head_sparse);
+    if (max_head > 0) {
+        ws = std::max(ws, kernels::mla_project_workspace_bytes(max_head, c.head_dim_qk_nope(), c.kv_lora_rank));
+        ws = std::max(ws, kernels::mla_project_workspace_bytes(max_head, c.kv_lora_rank, c.head_dim_v));
+    }
+
     for (int64_t t = 1; t <= L.max_tokens; ++t) {
         if (max_head_swa > 0)
             ws = std::max(ws, kernels::mla_attend_swa_workspace_bytes(t, max_head_swa, L.max_context, c.window));

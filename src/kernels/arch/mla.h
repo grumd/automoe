@@ -46,6 +46,10 @@ void mla_rope_interleaved_mrope(const float* x, const int32_t* positions, float*
                                 int64_t head_dim, int64_t rope_dims, int64_t rope_offset, const int32_t* sections,
                                 float freq_base, cudaStream_t stream);
 
+// Workspace bytes for the Ampere+ F16 tensor-core prefill path of mla_absorb_q / mla_expand_v
+// (a contiguous [n_heads, n_out, n_in] F16 dequantized weight bank, 16-byte aligned).
+size_t mla_project_workspace_bytes(int64_t n_heads, int64_t n_in, int64_t n_out);
+
 // Per-head absorbed query projection:
 // - wk_b: BankView of n_matrices = n_heads matrices with n_in = q_nope dim, n_out = kv_lora_rank (192 -> 512 for the
 //   model), row_bytes per output row and matrix_bytes per head; offsets, when set, are device byte offsets from
@@ -55,9 +59,11 @@ void mla_rope_interleaved_mrope(const float* x, const int32_t* positions, float*
 // - q_cur: contiguous fp32 [n_tokens, n_heads, wk_b.n_out + qk_rope_dim]; the first wk_b.n_out dims are the per-head
 //   dot with dequantized wk_b, the last qk_rope_dim dims copy q_pe. For the model call: n_in = 192, n_out = 512,
 //   qk_rope_dim = 64 (row width 576).
+// - ws / ws_bytes: optional workspace (>= mla_project_workspace_bytes) enabling the Ampere+ F16 tensor-core prefill
+//   path from 16 tokens.
 // Zero-token guarded, validates geometry/alignment, and is CUDA-graph capturable.
 void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, float* q_cur, int64_t n_tokens,
-                  int64_t qk_rope_dim, cudaStream_t stream);
+                  int64_t qk_rope_dim, cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
 
 // Per-head value expansion:
 // - wv_b: BankView of n_matrices = n_heads matrices with n_in = kv_lora_rank, n_out = v_head_dim (512 -> 256 for the
@@ -66,9 +72,11 @@ void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, 
 // - gate: optional contiguous fp32 [n_tokens, n_heads, wv_b.n_out]; when non-null the result is multiplied by
 //   sigmoid(gate), otherwise the expansion is ungated.
 // - attn: contiguous fp32 [n_tokens, n_heads, wv_b.n_out].
+// - ws / ws_bytes: optional workspace (>= mla_project_workspace_bytes) enabling the Ampere+ F16 tensor-core prefill
+//   path from 16 tokens.
 // Zero-token guarded, validates geometry/alignment, and is CUDA-graph capturable.
 void mla_expand_v(const BankView& wv_b, const float* attn_latent, const float* gate, float* attn, int64_t n_tokens,
-                  cudaStream_t stream);
+                  cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
 
 // K-only paged KV append for V-aliases-K MLA (no V slab is ever written; V reads the first 512 dims of K):
 // - kv_cmpr: contiguous fp32 [n_tokens, 512] (normed); k_pe: contiguous fp32 [n_tokens, 64] (rotated).

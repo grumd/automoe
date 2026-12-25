@@ -1,4 +1,4 @@
-// MLA core kernels: interleaved M-RoPE, absorbed-Q/V projections, K-only paged KV append, and IndexPool key pooling.
+// MLA core kernels: interleaved M-RoPE, K-only paged KV append, and IndexPool key pooling.
 // Layouts and equations match llama.cpp src/models/hy-v4-flash.cpp at the pinned oracle commit.
 
 #include "base/log.h"
@@ -6,7 +6,6 @@
 #include "kernels/arch/mla.h"
 #include "kernels/arch/mla_internal.cuh"
 #include "kernels/kv_encode.cuh"
-#include "kernels/quant/quant_traits.cuh"
 #include "kernels/rope_mrope.cuh"
 
 #include <algorithm>
@@ -23,14 +22,8 @@ using namespace mla_detail;
 namespace {
 
 constexpr int kMlaRopeBlockSize = 256;
-constexpr int kMlaProjectBlockSize = 256;
-constexpr int kMlaProjectTileT = 16;
 constexpr int kMlaAppendBlockSize = 256;
 constexpr int kMlaPoolBlockSize = 256;
-
-bool is_aligned(const void* p, uint64_t align) {
-    return (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 1. mla_rope_interleaved_mrope
@@ -73,259 +66,7 @@ __global__ void k_mla_rope_interleaved(const float* __restrict__ x, const int32_
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// 2. mla_absorb_q / mla_expand_v
-
-// Pair decoder matching ggml get_rows' block layout: each call decodes two weights at element indices d0, d1.
-struct F32PairCodec {
-    static __device__ __forceinline__ void decode(const void* row, int64_t k, int64_t /*n_in*/, float2& v, int64_t& d0,
-                                                  int64_t& d1) {
-        const float* p = static_cast<const float*>(row);
-        d0 = 2 * k;
-        d1 = d0 + 1;
-        v = make_float2(p[d0], p[d1]);
-    }
-};
-
-struct F16PairCodec {
-    static __device__ __forceinline__ void decode(const void* row, int64_t k, int64_t /*n_in*/, float2& v, int64_t& d0,
-                                                  int64_t& d1) {
-        const __half* p = static_cast<const __half*>(row);
-        d0 = 2 * k;
-        d1 = d0 + 1;
-        v = make_float2(__half2float(p[d0]), __half2float(p[d1]));
-    }
-};
-
-template <QuantType type>
-struct GatherPairCodec {
-    using Tr = QuantTraits<type>;
-
-    static __device__ __forceinline__ void decode(const void* row, int64_t k, int64_t /*n_in*/, float2& v, int64_t& d0,
-                                                  int64_t& d1) {
-        constexpr int qk = Tr::qk;
-        constexpr int qr = Tr::qr;
-        constexpr int y_off = qr == 1 ? 1 : qk / 2;
-        const int64_t i00 = 2 * k;
-        const int64_t ib = i00 / qk;
-        const int iqs = int((i00 % qk) / qr);
-        const int64_t ybs = i00 - i00 % qk;
-        Tr::dequantize(row, ib, iqs, v);
-        d0 = ybs + iqs;
-        d1 = ybs + iqs + y_off;
-    }
-};
-
-template <class Codec, bool kGate, bool kCopyPe>
-__global__ void k_mla_project(const char* __restrict__ data, const int64_t* __restrict__ offsets, uint64_t row_bytes,
-                              uint64_t matrix_bytes, const float* __restrict__ x, const float* __restrict__ gate,
-                              const float* __restrict__ q_pe, float* __restrict__ y, int64_t n_heads, int64_t n_in,
-                              int64_t n_out, int64_t out_stride, int64_t qk_rope_dim) {
-    const int64_t row_index = int64_t(blockIdx.x); // token * n_heads + head
-    const int64_t h = row_index % n_heads;
-    const char* mat = data + (offsets != nullptr ? offsets[h] : int64_t(h) * int64_t(matrix_bytes));
-    const float* xr = x + row_index * n_in;
-    float* yr = y + row_index * out_stride;
-
-    const int warp = int(threadIdx.x) / WARP_SIZE;
-    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
-    const int n_warps = int(blockDim.x) / WARP_SIZE;
-    const int64_t n_pairs = n_in / 2;
-    for (int64_t o = warp; o < n_out; o += n_warps) {
-        const char* row = mat + o * int64_t(row_bytes);
-        float acc = 0.0f;
-        for (int64_t k = lane; k < n_pairs; k += WARP_SIZE) {
-            float2 w;
-            int64_t d0 = 0;
-            int64_t d1 = 0;
-            Codec::decode(row, k, n_in, w, d0, d1);
-            acc += w.x * xr[d0] + w.y * xr[d1];
-        }
-        const float sum = warp_reduce_sum(acc);
-        if (lane == 0) {
-            float v = sum;
-            if constexpr (kGate)
-                v *= 1.0f / (1.0f + expf(-gate[row_index * n_out + o]));
-            yr[o] = v;
-        }
-    }
-
-    if constexpr (kCopyPe) {
-        if (qk_rope_dim > 0) {
-            const float* pe = q_pe + row_index * qk_rope_dim;
-            float* dst = yr + n_out;
-            for (int64_t d = int64_t(threadIdx.x); d < qk_rope_dim; d += int64_t(blockDim.x))
-                dst[d] = pe[d];
-        }
-    }
-}
-
-// Prefill token-tiled projection: one CTA per (token tile, head) stages up to kTileT input vectors in shared memory
-// and decodes each weight block once per tile instead of once per token.
-template <class Codec, bool kGate, bool kCopyPe, int kTileT>
-__global__ void k_mla_project_tiled(const char* __restrict__ data, const int64_t* __restrict__ offsets,
-                                    uint64_t row_bytes, uint64_t matrix_bytes, const float* __restrict__ x,
-                                    const float* __restrict__ gate, const float* __restrict__ q_pe,
-                                    float* __restrict__ y, int64_t n_tokens, int64_t n_heads, int64_t n_in,
-                                    int64_t n_out, int64_t out_stride, int64_t qk_rope_dim) {
-    const int64_t h = int64_t(blockIdx.x) % n_heads;
-    const int64_t t0 = (int64_t(blockIdx.x) / n_heads) * kTileT;
-    const int64_t rem = n_tokens - t0;
-    const int t_count = int(rem < kTileT ? rem : kTileT);
-    const char* mat = data + (offsets != nullptr ? offsets[h] : h * int64_t(matrix_bytes));
-
-    extern __shared__ float sx[];
-    const int64_t total_x = int64_t(t_count) * n_in;
-    for (int64_t idx = int64_t(threadIdx.x); idx < total_x; idx += int64_t(blockDim.x)) {
-        const int64_t m = idx / n_in;
-        const int64_t d = idx - m * n_in;
-        sx[idx] = x[((t0 + m) * n_heads + h) * n_in + d];
-    }
-    __syncthreads();
-
-    const int warp = int(threadIdx.x) / WARP_SIZE;
-    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
-    const int n_warps = int(blockDim.x) / WARP_SIZE;
-    const int64_t n_pairs = n_in / 2;
-    for (int64_t o = warp; o < n_out; o += n_warps) {
-        const char* row = mat + o * int64_t(row_bytes);
-        float acc[kTileT];
-#pragma unroll
-        for (int m = 0; m < kTileT; ++m)
-            acc[m] = 0.0f;
-        for (int64_t k = lane; k < n_pairs; k += WARP_SIZE) {
-            float2 w;
-            int64_t d0 = 0;
-            int64_t d1 = 0;
-            Codec::decode(row, k, n_in, w, d0, d1);
-            if (t_count == kTileT) {
-#pragma unroll
-                for (int m = 0; m < kTileT; ++m) {
-                    const float* xm = sx + int64_t(m) * n_in;
-                    acc[m] += w.x * xm[d0] + w.y * xm[d1];
-                }
-            } else {
-                for (int m = 0; m < t_count; ++m) {
-                    const float* xm = sx + int64_t(m) * n_in;
-                    acc[m] += w.x * xm[d0] + w.y * xm[d1];
-                }
-            }
-        }
-        for (int m = 0; m < t_count; ++m) {
-            const float sum = warp_reduce_sum(acc[m]);
-            if (lane == 0) {
-                const int64_t row_index = (t0 + m) * n_heads + h;
-                float v = sum;
-                if constexpr (kGate)
-                    v *= 1.0f / (1.0f + expf(-gate[row_index * n_out + o]));
-                y[row_index * out_stride + o] = v;
-            }
-        }
-    }
-
-    if constexpr (kCopyPe) {
-        if (qk_rope_dim > 0) {
-            const int64_t total_pe = int64_t(t_count) * qk_rope_dim;
-            for (int64_t idx = int64_t(threadIdx.x); idx < total_pe; idx += int64_t(blockDim.x)) {
-                const int64_t m = idx / qk_rope_dim;
-                const int64_t d = idx - m * qk_rope_dim;
-                const int64_t row_index = (t0 + m) * n_heads + h;
-                y[row_index * out_stride + n_out + d] = q_pe[row_index * qk_rope_dim + d];
-            }
-        }
-    }
-}
-
-bool mla_weight_supported(QuantType type) {
-    if (type == QuantType::F32 || type == QuantType::F16)
-        return true;
-    switch (type) {
-#define AM_CASE_(name)                                                                                                 \
-    case QuantType::name:                                                                                              \
-        return true;
-        AM_GPU_GATHER_TYPES(AM_CASE_)
-#undef AM_CASE_
-    default:
-        return false;
-    }
-}
-
-uint64_t mla_weight_alignment(QuantType type) {
-    // Block structs with half2 members need 4-byte alignment; the remaining half/uint16 blocks need 2.
-    if (type == QuantType::F32 || type == QuantType::Q4_K || type == QuantType::Q5_K || type == QuantType::Q5_1)
-        return 4;
-    return 2;
-}
-
-void check_mla_weight_bank(const BankView& bank, const char* what) {
-    if (bank.data == nullptr)
-        fatal("{}: weight data is null", what);
-    if (bank.n_in <= 0 || bank.n_out <= 0 || bank.n_matrices <= 0)
-        fatal("{}: invalid bank geometry n_in={} n_out={} n_matrices={}", what, bank.n_in, bank.n_out, bank.n_matrices);
-    if (!mla_weight_supported(bank.type))
-        fatal("{}: unsupported weight type {}", what, int(bank.type));
-    const QuantInfo* q = quant_info(bank.type);
-    if (q == nullptr)
-        fatal("{}: unknown weight type {}", what, int(bank.type));
-    if (bank.n_in % 2 != 0)
-        fatal("{}: n_in {} must be even", what, bank.n_in);
-    if (bank.n_in % q->block_elems != 0)
-        fatal("{}: n_in {} is not a whole number of {} blocks", what, bank.n_in, q->name);
-    const uint64_t min_row = uint64_t(bank.n_in / q->block_elems) * q->block_bytes;
-    if (bank.row_bytes < min_row || bank.row_bytes % q->block_bytes != 0)
-        fatal("{}: row_bytes {} must be whole {}-byte blocks covering {} values ({} bytes)", what, bank.row_bytes,
-              q->block_bytes, bank.n_in, min_row);
-    if (bank.matrix_bytes < uint64_t(bank.n_out) * bank.row_bytes || bank.matrix_bytes % q->block_bytes != 0)
-        fatal("{}: matrix_bytes {} must be whole {}-byte blocks covering n_out * row_bytes ({})", what,
-              bank.matrix_bytes, q->block_bytes, uint64_t(bank.n_out) * bank.row_bytes);
-    const uint64_t align = mla_weight_alignment(bank.type);
-    if (!is_aligned(bank.data, align) || bank.row_bytes % align != 0 || bank.matrix_bytes % align != 0)
-        fatal("{}: weights, row_bytes {} and matrix_bytes {} must be {}-byte aligned", what, bank.row_bytes,
-              bank.matrix_bytes, align);
-}
-
-template <bool kGate, bool kCopyPe>
-void launch_mla_project(const BankView& bank, const float* x, const float* gate, const float* q_pe, float* y,
-                        int64_t n_tokens, int64_t out_stride, int64_t qk_rope_dim, cudaStream_t stream) {
-    const size_t tile_smem = size_t(kMlaProjectTileT) * size_t(bank.n_in) * sizeof(float);
-    const bool use_tiled = n_tokens > 1 && tile_smem <= gpu::current_device_info().smem_per_block;
-    const int64_t n_tiles = (n_tokens + kMlaProjectTileT - 1) / kMlaProjectTileT;
-    const dim3 grid(unsigned(use_tiled ? n_tiles * bank.n_matrices : n_tokens * bank.n_matrices), 1, 1);
-    const auto launch = [&](auto codec) {
-        using Codec = decltype(codec);
-        if (use_tiled)
-            k_mla_project_tiled<Codec, kGate, kCopyPe, kMlaProjectTileT>
-                <<<grid, kMlaProjectBlockSize, tile_smem, stream>>>(
-                    static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, x, gate, q_pe,
-                    y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride, qk_rope_dim);
-        else
-            k_mla_project<Codec, kGate, kCopyPe><<<grid, kMlaProjectBlockSize, 0, stream>>>(
-                static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, x, gate, q_pe, y,
-                bank.n_matrices, bank.n_in, bank.n_out, out_stride, qk_rope_dim);
-    };
-    switch (bank.type) {
-    case QuantType::F32:
-        launch(F32PairCodec{});
-        break;
-    case QuantType::F16:
-        launch(F16PairCodec{});
-        break;
-    default:
-        switch (bank.type) {
-#define AM_CASE_(name)                                                                                                 \
-    case QuantType::name:                                                                                              \
-        launch(GatherPairCodec<QuantType::name>{});                                                                    \
-        break;
-            AM_GPU_GATHER_TYPES(AM_CASE_)
-#undef AM_CASE_
-        default:
-            fatal("mla project: unsupported weight type {}", int(bank.type));
-        }
-        break;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// 3. mla_append_kv
+// 2. mla_append_kv
 
 template <KvType kType>
 __global__ void k_mla_append_kv(const float* __restrict__ kv_cmpr, const float* __restrict__ k_pe,
@@ -547,41 +288,6 @@ void mla_rope_interleaved_mrope(const float* x, const int32_t* positions, float*
     k_mla_rope_interleaved<<<unsigned(n_rows), kMlaRopeBlockSize, smem, stream>>>(
         x, positions, out, n_tokens, n_heads, head_dim, rope_dims, rope_offset, theta_scale, sec);
     gpu::check_last_error("mla_rope_interleaved_mrope");
-}
-
-void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, float* q_cur, int64_t n_tokens,
-                  int64_t qk_rope_dim, cudaStream_t stream) {
-    if (n_tokens <= 0)
-        return;
-    if (qk_rope_dim < 0)
-        fatal("mla_absorb_q: qk_rope_dim {} must be non-negative", qk_rope_dim);
-    if (q_nope == nullptr || q_cur == nullptr || (qk_rope_dim > 0 && q_pe == nullptr))
-        fatal("mla_absorb_q: q_nope, q_cur and q_pe (when qk_rope_dim > 0) are required");
-    check_mla_weight_bank(wk_b, "mla_absorb_q");
-    if (n_tokens > int64_t(UINT32_MAX) / wk_b.n_matrices)
-        fatal("mla_absorb_q: token * head count exceeds the grid limit");
-    const int64_t out_stride = wk_b.n_out + qk_rope_dim;
-    launch_mla_project</*kGate=*/false, /*kCopyPe=*/true>(wk_b, q_nope, nullptr, q_pe, q_cur, n_tokens, out_stride,
-                                                          qk_rope_dim, stream);
-    gpu::check_last_error("mla_absorb_q");
-}
-
-void mla_expand_v(const BankView& wv_b, const float* attn_latent, const float* gate, float* attn, int64_t n_tokens,
-                  cudaStream_t stream) {
-    if (n_tokens <= 0)
-        return;
-    if (attn_latent == nullptr || attn == nullptr)
-        fatal("mla_expand_v: attn_latent and attn are required");
-    check_mla_weight_bank(wv_b, "mla_expand_v");
-    if (n_tokens > int64_t(UINT32_MAX) / wv_b.n_matrices)
-        fatal("mla_expand_v: token * head count exceeds the grid limit");
-    if (gate != nullptr)
-        launch_mla_project</*kGate=*/true, /*kCopyPe=*/false>(wv_b, attn_latent, gate, nullptr, attn, n_tokens,
-                                                              wv_b.n_out, 0, stream);
-    else
-        launch_mla_project</*kGate=*/false, /*kCopyPe=*/false>(wv_b, attn_latent, nullptr, nullptr, attn, n_tokens,
-                                                               wv_b.n_out, 0, stream);
-    gpu::check_last_error("mla_expand_v");
 }
 
 void mla_append_kv(const float* kv_cmpr, const float* k_pe, const float* iv, const float* ig, const int32_t* cells,

@@ -144,7 +144,7 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     dump("kv_cmpr", b.mla_kv_cmpr, {kv_lora, T, 1, 1});
 
     const kernels::BankView wk_b_view = bank_view_3d(lw.wk_b, n_nope, kv_lora, n_head_l);
-    kernels::mla_absorb_q(wk_b_view, b.mla_q_nope, b.mla_q_pe, b.mla_q_cur, T, n_rot, stream);
+    kernels::mla_absorb_q(wk_b_view, b.mla_q_nope, b.mla_q_pe, b.mla_q_cur, T, n_rot, stream, b.ws, b.ws_bytes);
 
     const size_t tbl = c.kv_table(il);
     const int kv_l = c.kv_layer(il);
@@ -292,11 +292,11 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     kernels::matmul(lw.wqkv_gate.view(), b.x, b.mla_gate, T, ws, stream);
     const kernels::BankView wv_b_view = bank_view_3d(lw.wv_b, kv_lora, v_mla, n_head_l);
     if (dumper != nullptr) {
-        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, nullptr, b.mla_attn_gated, T, stream);
+        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, nullptr, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes);
         dump("attn_kqv", b.mla_attn_gated, {n_head_l * v_mla, T, 1, 1});
         kernels::sigmoid_mul(b.mla_attn_gated, b.mla_gate, b.mla_attn_gated, T * n_head_l * v_mla, stream);
     } else {
-        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, b.mla_gate, b.mla_attn_gated, T, stream);
+        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, b.mla_gate, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes);
     }
     dump("attn_gated", b.mla_attn_gated, {n_head_l * v_mla, T, 1, 1});
 

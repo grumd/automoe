@@ -717,6 +717,101 @@ TEST_CASE("mla_absorb_q and mla_expand_v support non-contiguous BankView offsets
     CHECK(m.max_abs <= 1e-4);
 }
 
+TEST_CASE("mla_absorb_q and mla_expand_v with workspace match CPU reference across decode and TC prefill paths") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    CHECK(kernels::mla_project_workspace_bytes(0, 192, 512) == 0);
+    CHECK(kernels::mla_project_workspace_bytes(64, 0, 512) == 0);
+    CHECK(kernels::mla_project_workspace_bytes(64, 192, 0) == 0);
+    CHECK(kernels::mla_project_workspace_bytes(64, 192, 512) == 64ULL * 512 * 192 * 2);
+    CHECK(kernels::mla_project_workspace_bytes(64, 512, 256) == 64ULL * 256 * 512 * 2);
+    CHECK(kernels::mla_project_workspace_bytes(1, 2, 3) == 16); // 16-byte aligned
+
+    auto run_ws_case = [&](QuantType type, int64_t n_in, int64_t n_out, int64_t H, int64_t n_tokens,
+                           int64_t qk_rope_dim, bool gated, uint64_t seed) {
+        CAPTURE(int(type));
+        CAPTURE(n_in);
+        CAPTURE(n_out);
+        CAPTURE(H);
+        CAPTURE(n_tokens);
+        CAPTURE(qk_rope_dim);
+        CAPTURE(gated);
+
+        const size_t ws_bytes = kernels::mla_project_workspace_bytes(H, n_in, n_out);
+        auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 16)));
+        const bool is_tc = n_tokens >= 16 && (n_in % 16 == 0);
+        const double max_rel_rms = is_tc ? 1.5e-3 : 1e-5;
+        const double max_abs_tol = is_tc ? 2e-2 : 1e-4;
+
+        // Absorb Q
+        {
+            const TestBank wk = make_bank(type, n_in, n_out, H, seed + 1);
+            auto d_wk = upload(wk.data, stream);
+            const auto q_nope = random_floats(size_t(n_tokens * H * n_in), seed + 2);
+            const auto q_pe = qk_rope_dim > 0 ? random_floats(size_t(n_tokens * H * qk_rope_dim), seed + 3)
+                                              : std::vector<float>{};
+            auto d_qn = upload(q_nope, stream);
+            auto d_qp = upload(q_pe, stream);
+            auto d_out =
+                must(gpu::DeviceBuffer::create(0, size_t(n_tokens * H * (n_out + qk_rope_dim)) * sizeof(float)));
+            kernels::mla_absorb_q(bank_view(wk, d_wk), as<float>(d_qn.data()),
+                                  qk_rope_dim > 0 ? as<float>(d_qp.data()) : nullptr, as<float>(d_out.data()), n_tokens,
+                                  qk_rope_dim, stream.get(), d_ws.data(), ws_bytes);
+            const auto got = download<float>(d_out, size_t(n_tokens * H * (n_out + qk_rope_dim)), stream);
+            const auto ref = absorb_q_ref(wk, q_nope, q_pe, n_tokens, qk_rope_dim);
+            const ErrorMetrics m = compare_f32(got, ref);
+            CHECK(m.rel_rms <= max_rel_rms);
+            CHECK(m.max_abs <= max_abs_tol);
+            for (int64_t t = 0; t < n_tokens; ++t)
+                for (int64_t h = 0; h < H; ++h)
+                    for (int64_t d = 0; d < qk_rope_dim; ++d) {
+                        const size_t oi = size_t((t * H + h) * (n_out + qk_rope_dim) + n_out + d);
+                        const size_t pi = size_t((t * H + h) * qk_rope_dim + d);
+                        CHECK(std::memcmp(&got[oi], &q_pe[pi], sizeof(float)) == 0);
+                    }
+        }
+
+        // Expand V
+        {
+            const TestBank wv = make_bank(type, n_in, n_out, H, seed + 4);
+            auto d_wv = upload(wv.data, stream);
+            const auto latent = random_floats(size_t(n_tokens * H * n_in), seed + 5);
+            const auto gate_host = random_floats(size_t(n_tokens * H * n_out), seed + 6);
+            auto d_lat = upload(latent, stream);
+            auto d_gate = upload(gate_host, stream);
+            auto d_out = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * H * n_out) * sizeof(float)));
+            kernels::mla_expand_v(bank_view(wv, d_wv), as<float>(d_lat.data()),
+                                  gated ? as<float>(d_gate.data()) : nullptr, as<float>(d_out.data()), n_tokens,
+                                  stream.get(), d_ws.data(), ws_bytes);
+            const auto got = download<float>(d_out, size_t(n_tokens * H * n_out), stream);
+            const auto ref = expand_v_ref(wv, latent, gated ? &gate_host : nullptr, n_tokens);
+            const ErrorMetrics m = compare_f32(got, ref);
+            CHECK(m.rel_rms <= max_rel_rms);
+            CHECK(m.max_abs <= max_abs_tol);
+        }
+    };
+
+    // Decode (n_tokens = 1) and TC prefill (16, 65, 130) across Q8_0, F16, F32, BF16, gated/ungated, with/without q_pe.
+    uint64_t seed = 900;
+    for (const int64_t n_tokens : {int64_t(1), int64_t(16), int64_t(65), int64_t(130)}) {
+        for (const QuantType type : {QuantType::Q8_0, QuantType::F16, QuantType::F32}) {
+            // Non-multiple-of-tile n_out (70) and non-multiple-of-32 n_in (48 for F16/F32, 64 for Q8_0).
+            const int64_t n_in = type == QuantType::Q8_0 ? 64 : 48;
+            run_ws_case(type, n_in, 70, 3, n_tokens, 16, true, seed += 10);
+            run_ws_case(type, n_in, 13, 2, n_tokens, 0, false, seed += 10);
+        }
+    }
+    // Realistic MLA geometries on TC prefill path (Q8_0 and F16, non-multiple token count 65).
+    run_ws_case(QuantType::Q8_0, 192, 512, 4, 65, 64, false, seed += 10);
+    run_ws_case(QuantType::Q8_0, 512, 256, 4, 65, 0, true, seed += 10);
+    run_ws_case(QuantType::F16, 192, 512, 4, 130, 64, false, seed += 10);
+    run_ws_case(QuantType::BF16, 64, 70, 3, 65, 16, true, seed += 10);
+    run_ws_case(QuantType::IQ4_NL, 64, 70, 2, 16, 8, true, seed += 10);
+}
+
 TEST_CASE("mla_append_kv writes paged F16/Q8_0 rows, side raw rows and tier mirrors") {
     gpu::set_device(0);
     must(kernels::init());
