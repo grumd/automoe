@@ -15,6 +15,7 @@
 #include "kernels/activations.h"
 #include "kernels/arch/arch.h"
 #include "kernels/arch/dflash.h"
+#include "kernels/arch/dfly.h"
 #include "kernels/arch/dsa.h"
 #include "kernels/arch/engram.h"
 #include "kernels/arch/gdn.h"
