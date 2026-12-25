@@ -27,8 +27,10 @@ Status HyV4Flash::Impl::check_runtime(const ModelRuntime& rt) const {
     if ((need_moe && rt.moe == nullptr) || rt.kv.size() != spec.kv.size())
         return make_error("HyV4Flash::forward: ModelRuntime needs {} KV pools (one per page table) and (for MoE) moe",
                           spec.kv.size());
-    if (rt.tp != nullptr)
-        return make_error("HyV4Flash::forward: tensor parallelism is not supported yet");
+    if (tp_size > 1 && (rt.tp == nullptr || rt.tp->world_size() != tp_size))
+        return make_error("HyV4Flash::forward: TP={} needs ModelRuntime::tp with world_size {}", tp_size, tp_size);
+    if (tp_size == 1 && rt.tp != nullptr)
+        return make_error("HyV4Flash::forward: TP=1 model received a TpComm");
     for (size_t t = 0; t < spec.kv.size(); ++t) {
         if (rt.kv[t].geometry() != spec.kv[t])
             return make_error("HyV4Flash::forward: KvPool {} geometry does not match HyV4FlashConfig", t);
@@ -39,8 +41,9 @@ Status HyV4Flash::Impl::check_runtime(const ModelRuntime& rt) const {
 Status HyV4Flash::Impl::check_staging_set(const StepShape& shape) const {
     if (shape.staging_set == 0)
         return {};
-    if (!engram_io || engram_io->ahead_rows(shape.staging_set) == nullptr ||
-        engram_io->ahead_valid(shape.staging_set) == nullptr)
+    const Impl* owner = engram_owner();
+    if (owner == nullptr || owner->engram_io->ahead_rows(shape.staging_set) == nullptr ||
+        owner->engram_io->ahead_valid(shape.staging_set) == nullptr)
         return make_error("HyV4Flash::enqueue: staging set {} holds no Engram rows", shape.staging_set);
     return {};
 }
@@ -192,12 +195,21 @@ Result<StepShape> HyV4Flash::Impl::stage(const StepPlan& plan, const ModelRuntim
         }
     }
 
-    if (rt != nullptr && !skip_engram && engram_io) {
-        if (Status st = engram_io->await(kEngramDrainTimeout); !st)
-            log_warn("HyV4Flash: Engram read failed, the step reads its own rows: {}", st.error().message);
-        shape.staging_set = engram_io->take_ahead(plan);
-        if (shape.staging_set == 0)
-            AM_CHECK(engram_io->read(plan, sbuf->engram_raw, sbuf->engram_valid_host, rt->step_seq));
+    const bool has_engram = !skip_engram && c.n_engram_modules() > 0 && c.engram_n_heads() > 0;
+    if (rt != nullptr && has_engram) {
+        if (engram_owner() == nullptr)
+            return make_error("HyV4Flash::forward: TP rank {} has Engram layers but no Engram rows "
+                              "(read_step_inputs_from)",
+                              tp_rank);
+        if (engram_io) {
+            if (Status st = engram_io->await(kEngramDrainTimeout); !st)
+                log_warn("HyV4Flash: Engram read failed, the step reads its own rows: {}", st.error().message);
+            shape.staging_set = engram_io->take_ahead(plan);
+            if (shape.staging_set == 0)
+                AM_CHECK(engram_io->read(plan, sbuf->engram_raw, sbuf->engram_valid_host, rt->step_seq));
+        } else {
+            shape.staging_set = engram_peer->engram_io->current_set();
+        }
     }
     return shape;
 }
@@ -225,12 +237,13 @@ StepMeta HyV4Flash::Impl::upload_meta(const StepBuffers& b, const StepShape& sha
     meta.d_page_tables[0] = ml.page_tables[0];
     meta.d_page_tables[1] = ml.page_tables[1];
 
-    if (engram_io && b.engram_raw != nullptr) {
-        meta.engram_raw_src = shape.staging_set == 0 ? b.engram_raw : engram_io->ahead_rows(shape.staging_set);
-        meta.engram_valid_src =
-            shape.staging_set == 0 ? b.engram_valid_host : engram_io->ahead_valid(shape.staging_set);
+    if (const Impl* owner = engram_owner(); owner != nullptr && owner->scratch.b.engram_raw != nullptr) {
+        meta.engram_raw_src =
+            shape.staging_set == 0 ? owner->scratch.b.engram_raw : owner->engram_io->ahead_rows(shape.staging_set);
+        meta.engram_valid_src = shape.staging_set == 0 ? owner->scratch.b.engram_valid_host
+                                                       : owner->engram_io->ahead_valid(shape.staging_set);
         if (step_seq > 0 && shape.staging_set == 0) {
-            meta.engram_wait = &engram_io->doorbell();
+            meta.engram_wait = &owner->engram_io->doorbell();
             meta.engram_wait_seq = step_seq;
         }
     }
@@ -265,6 +278,22 @@ float* HyV4Flash::logits_ptr() const {
 }
 const float* HyV4Flash::residual_ptr() const {
     return impl_->last_residual_dev;
+}
+
+Status HyV4Flash::read_step_inputs_from(const HyV4Flash& rank0) {
+    Impl& m = *impl_;
+    const Impl& peer = *rank0.impl_;
+    if (m.tp_rank == 0 || peer.tp_rank != 0)
+        return make_error("HyV4Flash::read_step_inputs_from: TP rank {} cannot read rank {}'s inputs", m.tp_rank,
+                          peer.tp_rank);
+    if (m.config.n_engram_modules() == 0 || m.config.engram_n_heads() == 0)
+        return {};
+    if (!peer.engram_io)
+        return make_error("HyV4Flash::read_step_inputs_from: rank 0 has no Engram rows");
+    // This rank's first Engram layer waits on rank 0's doorbell.
+    AM_CHECK(gpu::probe_memops(m.device));
+    m.engram_peer = &peer;
+    return {};
 }
 
 Status HyV4Flash::await_io(std::chrono::milliseconds timeout) {
@@ -332,7 +361,7 @@ Result<const float*> HyV4Flash::enqueue(const StepShape& shape, const ModelRunti
         rt.moe->end_prefill(stream);
     }
     m.last_residual_dev = b.residual;
-    return m.run_head(b, meta, b.residual, have_pre_norm, stream, dump);
+    return m.run_head(b, meta, b.residual, have_pre_norm, &rt, stream, dump);
 }
 
 void HyV4Flash::fence_staging(cudaStream_t stream) {
@@ -374,6 +403,8 @@ Status HyV4Flash::forward_layer_for_test(int layer, const StepPlan& plan, const 
 Result<const float*> HyV4Flash::forward_head_for_test(const StepPlan& plan, const float* residual_dev,
                                                       cudaStream_t stream, const char* dump_dir) {
     Impl& m = *impl_;
+    if (m.tp_size > 1)
+        return make_error("HyV4Flash::forward_head_for_test: only supported for TP=1");
     if (residual_dev == nullptr)
         return make_error("HyV4Flash::forward_head_for_test: residual_dev is null");
 
@@ -385,7 +416,7 @@ Result<const float*> HyV4Flash::forward_head_for_test(const StepPlan& plan, cons
     AM_TRY(std::optional<ActivationDumper> dumper, open_dumper(dump_dir, *sbuf, meta, m.spec.kv.size()));
     ActivationDumper* dump = dumper ? &*dumper : nullptr;
 
-    const float* logits = m.run_head(*sbuf, meta, residual_dev, /*have_pre_norm=*/false, stream, dump);
+    const float* logits = m.run_head(*sbuf, meta, residual_dev, /*have_pre_norm=*/false, nullptr, stream, dump);
     fence_staging(stream);
     return logits;
 }

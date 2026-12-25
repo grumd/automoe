@@ -450,4 +450,36 @@ Result<HyV4FlashConfig> HyV4FlashConfig::from_gguf(const GgufModel& m) {
     return c;
 }
 
+Status validate_hy_v4_flash_tp_config(const HyV4FlashConfig& c, int tp_size) {
+    if (tp_size == 1)
+        return {};
+    if (tp_size < 1 || tp_size > 2)
+        return make_error("hy_v4_flash: tensor parallelism supports tp_size 1 or 2, got {}", tp_size);
+    if (c.n_vocab < tp_size)
+        return make_error("hy_v4_flash: tensor parallelism (tp_size {}) needs at least {} tokens of vocabulary, got {}",
+                          tp_size, tp_size, c.n_vocab);
+    for (int il = 0; il < c.n_layer; ++il) {
+        const HyV4FlashLayerConfig& lc = c.layers[size_t(il)];
+        if (lc.n_head % tp_size != 0)
+            return make_error(
+                "hy_v4_flash: tensor parallelism (tp_size {}) requires layer {} attention.head_count {} to be "
+                "divisible by {}",
+                tp_size, il, lc.n_head, tp_size);
+        if (il < c.n_layer_dense_lead) {
+            if (lc.n_ff % tp_size != 0)
+                return make_error(
+                    "hy_v4_flash: tensor parallelism (tp_size {}) requires dense layer {} feed_forward_length {} to "
+                    "be divisible by {}",
+                    tp_size, il, lc.n_ff, tp_size);
+        } else {
+            if (lc.n_ff_exp % tp_size != 0)
+                return make_error(
+                    "hy_v4_flash: tensor parallelism (tp_size {}) requires MoE layer {} expert_feed_forward_length {} "
+                    "to be divisible by {}",
+                    tp_size, il, lc.n_ff_exp, tp_size);
+        }
+    }
+    return {};
+}
+
 } // namespace am

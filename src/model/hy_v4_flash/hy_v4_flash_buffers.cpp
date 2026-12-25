@@ -48,26 +48,29 @@ size_t compute_max_matmul_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w
     return ws;
 }
 
-size_t compute_step_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, const StepLimits& L) {
+size_t compute_step_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, const StepLimits& L, int tp_size) {
     size_t ws = compute_max_matmul_ws(c, w, L.max_tokens);
 
     int max_head_swa = 0;
     int max_head_sparse = 0;
     bool has_indexer = false;
     for (const HyV4FlashLayerConfig& lc : c.layers) {
+        const int local_head = lc.n_head / tp_size;
         if (lc.is_swa)
-            max_head_swa = std::max(max_head_swa, lc.n_head);
+            max_head_swa = std::max(max_head_swa, local_head);
         else
-            max_head_sparse = std::max(max_head_sparse, lc.n_head);
+            max_head_sparse = std::max(max_head_sparse, local_head);
         has_indexer = has_indexer || lc.has_indexer;
     }
 
     if (has_indexer) {
+        const size_t tp_merge_ws =
+            tp_size > 1 ? kernels::mla_indexer_tp_merge_workspace_bytes(c.indexer_top_k, c.indexer_kpool) : 0;
         const int64_t idx_decode_cap = std::min<int64_t>(L.max_tokens, 8);
         for (int64_t t = 1; t <= idx_decode_cap; ++t) {
-            ws = std::max(ws,
-                          kernels::mla_indexer_select_workspace_bytes(t, L.max_context, L.page_tokens, c.indexer_kpool,
-                                                                      c.indexer_top_k, c.indexer_kpool_select_tail));
+            const size_t sel_ws = kernels::mla_indexer_select_workspace_bytes(
+                t, L.max_context, L.page_tokens, c.indexer_kpool, c.indexer_top_k, c.indexer_kpool_select_tail);
+            ws = std::max(ws, (t == 1 ? tp_merge_ws : 0) + sel_ws);
         }
         ws = std::max(ws, kernels::mla_indexer_select_workspace_bytes(L.max_tokens, L.max_context, L.page_tokens,
                                                                       c.indexer_kpool, c.indexer_top_k,
@@ -102,7 +105,8 @@ size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stri
 Result<std::pair<size_t, size_t>> layout_step_buffers(const HyV4FlashConfig& c, const StepLimits& L, int64_t max_pages,
                                                       uint64_t engram_row_bytes, size_t ws_bytes, std::byte* dev,
                                                       std::byte* host, StepBuffers& b, int64_t engram_iota_tokens,
-                                                      bool reuse_fixed_logits) {
+                                                      bool reuse_fixed_logits, int tp_rank, int tp_size,
+                                                      int64_t local_vocab) {
     const size_t T = size_t(L.max_tokens);
     const size_t E = size_t(c.n_embd);
     const size_t hc = size_t(c.hc_count);
@@ -117,11 +121,11 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const HyV4FlashConfig& c, 
     int max_ffn_width = 0;
     for (int il = 0; il < c.n_layer; ++il) {
         const HyV4FlashLayerConfig& lc = c.layers[size_t(il)];
-        max_head = std::max(max_head, lc.n_head);
+        max_head = std::max(max_head, lc.n_head / tp_size);
         if (il < c.n_layer_dense_lead)
-            max_ffn_width = std::max(max_ffn_width, lc.n_ff);
+            max_ffn_width = std::max(max_ffn_width, lc.n_ff / tp_size);
         else if (c.n_expert_shared > 0)
-            max_ffn_width = std::max(max_ffn_width, lc.n_ff_exp * c.n_expert_shared);
+            max_ffn_width = std::max(max_ffn_width, (lc.n_ff_exp * c.n_expert_shared) / tp_size);
     }
 
     Carver cv(dev);
@@ -196,7 +200,10 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const HyV4FlashConfig& c, 
     b.ws = cv.take_bytes(ws_bytes);
     b.ws_bytes = ws_bytes;
     b.lm_in = cv.take<float>(size_t(L.max_logit_rows) * E);
-    b.logits = !reuse_fixed_logits ? cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_vocab)) : nullptr;
+    b.logits = (!reuse_fixed_logits && (tp_size == 1 || tp_rank == 0))
+                   ? cv.take<float>(size_t(L.max_logit_rows) * size_t(c.n_vocab))
+                   : nullptr;
+    b.local_logits = (tp_size > 1) ? cv.take<float>(size_t(L.max_logit_rows) * size_t(local_vocab)) : nullptr;
 
     MetaLayout ml;
     b.meta_bytes = layout_meta(nullptr, L.max_tokens, L.max_seqs, max_pages, 2, ml);
@@ -206,14 +213,15 @@ Result<std::pair<size_t, size_t>> layout_step_buffers(const HyV4FlashConfig& c, 
 
     Carver ch(host);
     b.meta_host = static_cast<std::byte*>(ch.take_bytes(b.meta_bytes));
+    const bool host_engram = has_engram && tp_rank == 0;
     size_t engram_total_ids = 0;
     size_t raw_bytes = 0;
-    if (has_engram) {
+    if (host_engram) {
         failed = failed || __builtin_mul_overflow(n_engram, T * n_cols, &engram_total_ids);
         failed = failed || __builtin_mul_overflow(engram_total_ids, size_t(engram_row_bytes), &raw_bytes);
     }
-    b.engram_raw = has_engram ? ch.take_bytes(raw_bytes) : nullptr;
-    b.engram_valid_host = has_engram ? ch.take<float>(engram_total_ids) : nullptr;
+    b.engram_raw = host_engram ? ch.take_bytes(raw_bytes) : nullptr;
+    b.engram_valid_host = host_engram ? ch.take<float>(engram_total_ids) : nullptr;
 
     if (failed || cv.failed() || ch.failed())
         return make_error("HyV4Flash::reserve: step buffers for {} tokens, {} sequences and context {} overflow size_t",
@@ -286,9 +294,10 @@ size_t HyV4Flash::step_bytes(const StepLimits& limits) const {
     if (!check_limits(limits).ok())
         return SIZE_MAX;
     StepBuffers b;
-    const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
-    auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), engram_row_bytes_of(impl_->weights),
-                                     ws, nullptr, nullptr, b, -1, false);
+    const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits, impl_->tp_size);
+    auto sizes =
+        layout_step_buffers(impl_->config, limits, max_pages_of(limits), engram_row_bytes_of(impl_->weights), ws,
+                            nullptr, nullptr, b, -1, false, impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
     return sizes ? sizes.value().first : SIZE_MAX;
 }
 
@@ -303,11 +312,12 @@ size_t HyV4Flash::prefill_chunks_for(const StepLimits& limits, size_t chunk_byte
     if (split || chunk_bytes == 0 || !check_limits(limits).ok())
         return SIZE_MAX;
     StepBuffers b;
-    const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits);
+    const size_t ws = compute_step_ws(impl_->config, impl_->weights, limits, impl_->tp_size);
     const bool reuse_fixed_logits =
         impl_->scratch.limits.max_tokens == 0 || limits.max_logit_rows <= impl_->scratch.limits.max_logit_rows;
     auto sizes = layout_step_buffers(impl_->config, limits, max_pages_of(limits), engram_row_bytes_of(impl_->weights),
-                                     ws, nullptr, nullptr, b, /*engram_iota_tokens=*/0, reuse_fixed_logits);
+                                     ws, nullptr, nullptr, b, /*engram_iota_tokens=*/0, reuse_fixed_logits,
+                                     impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
     if (!sizes)
         return SIZE_MAX;
     const size_t bytes = sizes.value().first;
@@ -367,16 +377,17 @@ Status HyV4Flash::reserve(const StepLimits& limits) {
 
     const int64_t max_pages = max_pages_of(limits);
     const uint64_t engram_rb = engram_row_bytes_of(m.weights);
-    const size_t ws = compute_step_ws(m.config, m.weights, limits);
+    const size_t ws = compute_step_ws(m.config, m.weights, limits, m.tp_size);
     StepBuffers b;
-    AM_TRY(const auto sizes,
-           layout_step_buffers(m.config, limits, max_pages, engram_rb, ws, nullptr, nullptr, b, -1, false));
+    AM_TRY(const auto sizes, layout_step_buffers(m.config, limits, max_pages, engram_rb, ws, nullptr, nullptr, b, -1,
+                                                 false, m.tp_rank, m.tp_size, m.local_vocab));
 
     clear_reservation(s);
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(m.device, sizes.first));
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(sizes.second));
     AM_CHECK(layout_step_buffers(m.config, limits, max_pages, engram_rb, ws, static_cast<std::byte*>(dev.data()),
-                                 static_cast<std::byte*>(host.host()), b, -1, false));
+                                 static_cast<std::byte*>(host.host()), b, -1, false, m.tp_rank, m.tp_size,
+                                 m.local_vocab));
     if (b.engram_iota != nullptr) {
         std::vector<int32_t> iota(size_t(limits.max_tokens) * size_t(m.config.engram_n_heads()));
         std::iota(iota.begin(), iota.end(), 0);
@@ -415,19 +426,20 @@ Status HyV4Flash::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     const uint64_t engram_rb = engram_row_bytes_of(m.weights);
     const int64_t max_tok = std::max(decode_limits.max_tokens, max_prefill_limits.max_tokens);
     const bool reuse_pf_logits = max_prefill_limits.max_logit_rows <= decode_limits.max_logit_rows;
-    const size_t dec_ws = compute_step_ws(m.config, m.weights, decode_limits);
+    const size_t dec_ws = compute_step_ws(m.config, m.weights, decode_limits, m.tp_size);
     StepBuffers dec_b;
-    AM_TRY(const auto dec_sizes, layout_step_buffers(m.config, decode_limits, max_pages, engram_rb, dec_ws, nullptr,
-                                                     nullptr, dec_b, /*engram_iota_tokens=*/max_tok, false));
+    AM_TRY(const auto dec_sizes,
+           layout_step_buffers(m.config, decode_limits, max_pages, engram_rb, dec_ws, nullptr, nullptr, dec_b,
+                               /*engram_iota_tokens=*/max_tok, false, m.tp_rank, m.tp_size, m.local_vocab));
 
     size_t prefill_va_bytes = 0;
     size_t prefill_host_bytes = 0;
     if (max_prefill_limits.max_tokens > decode_limits.max_tokens) {
-        const size_t pf_ws = compute_step_ws(m.config, m.weights, max_prefill_limits);
+        const size_t pf_ws = compute_step_ws(m.config, m.weights, max_prefill_limits, m.tp_size);
         StepBuffers pf_b;
         AM_TRY(const auto pf_sizes,
                layout_step_buffers(m.config, max_prefill_limits, max_pages, engram_rb, pf_ws, nullptr, nullptr, pf_b,
-                                   /*engram_iota_tokens=*/0, reuse_pf_logits));
+                                   /*engram_iota_tokens=*/0, reuse_pf_logits, m.tp_rank, m.tp_size, m.local_vocab));
         prefill_va_bytes = pf_sizes.first;
         prefill_host_bytes = pf_sizes.second;
     }
@@ -439,7 +451,7 @@ Status HyV4Flash::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     AM_TRY(gpu::PinnedBuffer host, gpu::PinnedBuffer::create(host_bytes));
     AM_CHECK(layout_step_buffers(m.config, decode_limits, max_pages, engram_rb, dec_ws,
                                  static_cast<std::byte*>(dev.data()), static_cast<std::byte*>(host.host()), dec_b,
-                                 /*engram_iota_tokens=*/max_tok, false));
+                                 /*engram_iota_tokens=*/max_tok, false, m.tp_rank, m.tp_size, m.local_vocab));
 
     // Re-carve host staging pointers to cover the larger of decode and prefill limits.
     {
@@ -449,7 +461,7 @@ Status HyV4Flash::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
         if (pf_meta == SIZE_MAX)
             return make_error("HyV4Flash::reserve_elastic: prefill metadata overflows");
         const size_t max_meta = std::max(dec_b.meta_bytes, pf_meta);
-        const bool has_engram = m.config.n_engram_modules() > 0 && m.config.engram_n_heads() > 0;
+        const bool has_engram = m.tp_rank == 0 && m.config.n_engram_modules() > 0 && m.config.engram_n_heads() > 0;
         size_t engram_total_ids = 0;
         size_t raw_bytes = 0;
         if (has_engram) {
@@ -528,14 +540,15 @@ Status HyV4Flash::resize_prefill(int max_tokens, bool split) {
     cur.max_tokens = max_tokens;
     cur.max_logit_rows = std::min(cur.max_logit_rows, max_tokens);
     const bool reuse_logits = cur.max_logit_rows <= s.limits.max_logit_rows;
-    const size_t ws = compute_step_ws(m.config, m.weights, cur);
+    const size_t ws = compute_step_ws(m.config, m.weights, cur, m.tp_size);
     StepBuffers b;
-    AM_TRY(const auto sizes, layout_step_buffers(m.config, cur, s.max_pages, s.engram_row_bytes, ws, nullptr, nullptr,
-                                                 b, /*engram_iota_tokens=*/0, reuse_logits));
+    AM_TRY(const auto sizes,
+           layout_step_buffers(m.config, cur, s.max_pages, s.engram_row_bytes, ws, nullptr, nullptr, b,
+                               /*engram_iota_tokens=*/0, reuse_logits, m.tp_rank, m.tp_size, m.local_vocab));
     AM_CHECK(s.prefill_device->resize(sizes.first));
     AM_CHECK(layout_step_buffers(m.config, cur, s.max_pages, s.engram_row_bytes, ws,
                                  static_cast<std::byte*>(s.prefill_device->data()), nullptr, b,
-                                 /*engram_iota_tokens=*/0, reuse_logits));
+                                 /*engram_iota_tokens=*/0, reuse_logits, m.tp_rank, m.tp_size, m.local_vocab));
     if (reuse_logits)
         b.logits = s.b.logits;
     b.engram_iota = s.b.engram_iota;

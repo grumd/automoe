@@ -92,7 +92,7 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     dump("attn_norm", b.x, {E, T, 1, 1});
 
     // 2. MLA attention (SWA or Sparse with pooled indexer)
-    const int64_t n_head_l = lc.n_head;
+    const int64_t n_head_l = lc.n_head / tp_size;
     const int64_t k_mla = c.head_dim_k;
     const int64_t v_mla = c.head_dim_v;
     const int64_t n_rot = c.n_rot;
@@ -157,10 +157,17 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
         kernels::matmul(lw.indexer.kpool_value.view(), b.idx_k, b.idx_iv, T, ws, stream);
         kernels::matmul(lw.indexer.kpool_gate.view(), b.idx_k, b.idx_ig, T, ws, stream);
 
+        const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
+        const bool tier_stage_prefill =
+            kv.is_tiered() && T > kKvTierStageMinTokens && active_pages <= kv.tier_stage_capacity_pages(1);
+        const int32_t* tier_b2s = kv.is_tiered() ? kv.tier_block_to_slot(kv_l) : nullptr;
+        void* tier_k = tier_b2s != nullptr ? kv.tier_k_vram(kv_l) : nullptr;
+        const kernels::KvHostSlabs host_kv =
+            (kv.is_tiered() && kv.is_host_writer()) ? kv.tier_host_slabs(kv_l) : kernels::KvHostSlabs{};
         kernels::mla_append_kv(b.mla_kv_cmpr, b.mla_k_pe, b.idx_iv, b.idx_ig, meta.d_cells, seq_ids_arg, pt,
                                meta.page_table_stride, kv.k_base(kv_l), kv.k_page_stride_bytes(),
                                kv.side_raw_base(kv_l), kv.side_raw_page_stride(), T, page_tokens, n_idx, kv_type,
-                               stream);
+                               stream, tier_b2s, tier_k, kv.geometry().block_tokens, host_kv);
 
         kernels::mla_pool_keys(kv.side_raw_base(kv_l), kv.side_raw_page_stride(), lw.indexer.comp_norm.f32(), c.rms_eps,
                                n_rot, freq_base_l, meta.d_cells, meta.mrope ? meta.d_pool_pos : nullptr, T,
@@ -170,14 +177,87 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
 
         // Pass raw indexer weights: mla_indexer_select scales by 1/sqrt(idx_dim * n_idx_heads) internally.
         kernels::matmul(lw.indexer.proj.view(), b.x, b.idx_weights, T, ws, stream);
-        kernels::mla_indexer_select(b.idx_q, b.idx_weights, kv.side_pool_base(kv_l), kv.side_pool_page_stride(),
-                                    meta.d_cells, seq_ids_arg, pt, meta.page_table_stride, b.mla_sel_pos, b.mla_sel_cnt,
-                                    T, meta.max_context, page_tokens, n_idx_head, n_idx, kpool, top_k,
-                                    c.indexer_kpool_select_tail, ws, stream);
+        if (tp_size > 1 && meta.max_context > top_k && meta.max_context > (int64_t(1) << 24))
+            return make_error("HyV4Flash::forward: TP indexer exchange encodes cell indices in fp32 exactly only up to "
+                              "context {} (got {})",
+                              int64_t(1) << 24, meta.max_context);
+        if (tp_size <= 1 || meta.max_context <= top_k) {
+            kernels::mla_indexer_select(b.idx_q, b.idx_weights, kv.side_pool_base(kv_l), kv.side_pool_page_stride(),
+                                        meta.d_cells, seq_ids_arg, pt, meta.page_table_stride, b.mla_sel_pos,
+                                        b.mla_sel_cnt, T, meta.max_context, page_tokens, n_idx_head, n_idx, kpool,
+                                        top_k, c.indexer_kpool_select_tail, ws, stream);
+        } else if (T > 1) {
+            if (meta.n_seq_tokens == 1 && T * top_k > TpComm::kLlSlotLines)
+                return make_error("HyV4Flash::forward: batched TP decode ({} tokens x top_k {} = {} floats) exceeds "
+                                  "the graph-capturable LL index exchange slot ({})",
+                                  T, top_k, T * top_k, TpComm::kLlSlotLines);
+            const int64_t split = (T + 1) / 2;
+            const int64_t lo = tp_rank == 0 ? 0 : split;
+            const int64_t hi = tp_rank == 0 ? split : T;
+            const int64_t own = hi - lo;
+            kernels::mla_indexer_select(
+                b.idx_q + lo * n_idx_head * n_idx, b.idx_weights + lo * n_idx_head, kv.side_pool_base(kv_l),
+                kv.side_pool_page_stride(), meta.d_cells + lo, seq_ids_arg != nullptr ? seq_ids_arg + lo : nullptr, pt,
+                meta.page_table_stride, b.mla_sel_pos + lo * top_k, b.mla_sel_cnt + lo, own, meta.max_context,
+                page_tokens, n_idx_head, n_idx, kpool, top_k, c.indexer_kpool_select_tail, ws, stream);
+            kernels::mla_indexer_tp_encode_inplace(b.mla_sel_pos, T, top_k, split, tp_rank, stream);
+            rt.tp->all_reduce_f32(tp_rank, reinterpret_cast<float*>(b.mla_sel_pos), T * top_k, stream);
+            kernels::mla_indexer_tp_decode_inplace(b.mla_sel_pos, b.mla_sel_cnt, T, top_k, stream);
+        } else {
+            const int64_t n_pool_slots = top_k / kpool;
+            const size_t merge_bytes = kernels::mla_indexer_tp_merge_workspace_bytes(top_k, kpool);
+            if (b.ws == nullptr || b.ws_bytes < merge_bytes)
+                return make_error("HyV4Flash::forward: TP indexer merge workspace ({} B) is too small for top_k {} / "
+                                  "kpool {}",
+                                  b.ws_bytes, top_k, kpool);
+            auto* merge_ws = static_cast<float*>(b.ws);
+            const kernels::Workspace select_ws{static_cast<std::byte*>(b.ws) + merge_bytes, b.ws_bytes - merge_bytes};
+            float* local_scores = merge_ws + size_t(2 + tp_rank) * size_t(n_pool_slots);
+            kernels::mla_indexer_select_tp_split(b.idx_q, b.idx_weights, kv.side_pool_base(kv_l),
+                                                 kv.side_pool_page_stride(), meta.d_cells, seq_ids_arg, pt,
+                                                 meta.page_table_stride, b.mla_sel_pos, local_scores, b.mla_sel_cnt, T,
+                                                 meta.max_context, page_tokens, n_idx_head, n_idx, kpool, top_k,
+                                                 c.indexer_kpool_select_tail, tp_rank, tp_size, select_ws, stream);
+            kernels::mla_indexer_tp_pack(merge_ws, b.mla_sel_pos, top_k, kpool, tp_rank, stream);
+            rt.tp->all_reduce_f32(tp_rank, merge_ws, 4 * n_pool_slots, stream);
+            kernels::mla_indexer_tp_merge(merge_ws, top_k, kpool, c.indexer_kpool_select_tail, meta.d_cells,
+                                          b.mla_sel_pos, b.mla_sel_cnt, stream);
+        }
 
-        kernels::mla_attend_sparse(b.mla_q_cur, kv.k_base(kv_l), kv.k_page_stride_bytes(), lw.attn_sinks.f32(),
-                                   b.mla_sel_pos, b.mla_sel_cnt, seq_ids_arg, pt, meta.page_table_stride,
-                                   b.mla_attn_latent, T, top_k, page_tokens, n_head_l, kq_scale, kv_type, ws, stream);
+        if (kv.is_tiered()) {
+            if (kv.is_replicated() && tp_size > 1) {
+                // System-fenced barrier: rank 0's host K writes from mla_append_kv must be globally visible before
+                // rank 1 reads the current step's tokens via tier_stage_layer or tier_resolve.
+                rt.tp->barrier(tp_rank, stream);
+            }
+            if (tier_stage_prefill) {
+                kv.tier_stage_layer(kv_l, active_pages, stream, 0, 1);
+                kernels::mla_attend_sparse(b.mla_q_cur, kv.tier_stage_k(0, 1), kv.tier_stage_page_stride_bytes(),
+                                           lw.attn_sinks.f32(), b.mla_sel_pos, b.mla_sel_cnt, seq_ids_arg, pt,
+                                           meta.page_table_stride, b.mla_attn_latent, T, top_k, page_tokens, n_head_l,
+                                           kq_scale, kv_type, ws, stream);
+            } else {
+                const int64_t block_tokens = kv.geometry().block_tokens;
+                const int64_t blocks_per_tok = std::max<int64_t>(1, (top_k + block_tokens - 1) / block_tokens);
+                const int64_t step_cap = std::max<int64_t>(
+                    1, std::min<int64_t>(kKvTierCachedStepMaxTokens, int64_t(kv.tier_cache_blocks()) / blocks_per_tok));
+                for (int64_t t0 = 0; t0 < T; t0 += step_cap) {
+                    const int64_t nt = std::min(step_cap, T - t0);
+                    const int32_t* sub_seq = seq_ids_arg != nullptr ? seq_ids_arg + t0 : nullptr;
+                    int32_t* sub_sel = b.mla_sel_pos + t0 * top_k;
+                    kv.tier_resolve(kv_l, sub_sel, sub_seq, pt, meta.page_table_stride, sub_sel, nt, top_k, stream);
+                    kernels::mla_attend_sparse(b.mla_q_cur + t0 * n_head_l * kv_k_dim, kv.tier_k_vram(kv_l), 0,
+                                               lw.attn_sinks.f32(), sub_sel, b.mla_sel_cnt + t0, nullptr, nullptr, 0,
+                                               b.mla_attn_latent + t0 * n_head_l * kv_lora, nt, top_k, 0, n_head_l,
+                                               kq_scale, kv_type, ws, stream);
+                }
+            }
+        } else {
+            kernels::mla_attend_sparse(b.mla_q_cur, kv.k_base(kv_l), kv.k_page_stride_bytes(), lw.attn_sinks.f32(),
+                                       b.mla_sel_pos, b.mla_sel_cnt, seq_ids_arg, pt, meta.page_table_stride,
+                                       b.mla_attn_latent, T, top_k, page_tokens, n_head_l, kq_scale, kv_type, ws,
+                                       stream);
+        }
     } else {
         kernels::mla_append_kv(b.mla_kv_cmpr, b.mla_k_pe, nullptr, nullptr, meta.d_cells, seq_ids_arg, pt,
                                meta.page_table_stride, kv.k_base(kv_l), kv.k_page_stride_bytes(), nullptr, 0, T,
@@ -200,7 +280,10 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     dump("attn_gated", b.mla_attn_gated, {n_head_l * v_mla, T, 1, 1});
 
     kernels::matmul(lw.wo.view(), b.mla_attn_gated, b.blk_out, T, ws, stream);
-    kernels::rms_norm(b.blk_out, lw.attn_post_norm.f32(), b.blk_out, T, E, 1, c.rms_eps, stream);
+    if (tp_size > 1)
+        rt.tp->all_reduce_f32_rms_norm(tp_rank, b.blk_out, lw.attn_post_norm.f32(), T, E, 1, c.rms_eps, stream);
+    else
+        kernels::rms_norm(b.blk_out, lw.attn_post_norm.f32(), b.blk_out, T, E, 1, c.rms_eps, stream);
     dump("attn_out", b.blk_out, {E, T, 1, 1});
 
     // 3. Attention iHC post-add (fuses flat RMSNorm for hc_ffn_fn into b.xn)
@@ -214,9 +297,10 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
 
     // 5. FFN (Dense leading layer vs LatentMoE)
     if (il < c.n_layer_dense_lead) {
+        const int64_t local_ff = lc.n_ff / tp_size;
         kernels::matmul(lw.dense_ffn.gate.view(), b.x, b.ffn_gate, T, ws, stream);
         kernels::matmul(lw.dense_ffn.up.view(), b.x, b.ffn_up, T, ws, stream);
-        kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, lc.n_ff, stream, /*clamp=*/0.0f);
+        kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, local_ff, stream, /*clamp=*/0.0f);
         kernels::matmul(lw.dense_ffn.down.view(), b.ffn_act, b.blk_out, T, ws, stream);
     } else {
         const HyV4FlashMoeWeights& mw = lw.moe;
@@ -239,17 +323,20 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
             kernels::matmul(mw.routed_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
 
         if (c.n_expert_shared > 0) {
-            const int64_t sh_width = int64_t(lc.n_ff_exp) * int64_t(c.n_expert_shared);
+            const int64_t local_sh = (int64_t(lc.n_ff_exp) * int64_t(c.n_expert_shared)) / tp_size;
             kernels::matmul(mw.gate_shexp.view(), b.x, b.ffn_gate, T, ws, stream);
             kernels::matmul(mw.up_shexp.view(), b.x, b.ffn_up, T, ws, stream);
-            kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, sh_width, stream, /*clamp=*/0.0f);
+            kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, local_sh, stream, /*clamp=*/0.0f);
             kernels::matmul(mw.down_shexp.view(), b.ffn_act, b.sh_out, T, ws, stream);
             kernels::add_inplace(b.blk_out, b.sh_out, T * E, stream);
         }
     }
 
     // 6. Post-FFN norm + FFN iHC post-add (fuses flat RMSNorm for next layer/head unless next layer has Engram)
-    kernels::rms_norm(b.blk_out, lw.ffn_post_norm.f32(), b.blk_out, T, E, 1, c.rms_eps, stream);
+    if (tp_size > 1)
+        rt.tp->all_reduce_f32_rms_norm(tp_rank, b.blk_out, lw.ffn_post_norm.f32(), T, E, 1, c.rms_eps, stream);
+    else
+        kernels::rms_norm(b.blk_out, lw.ffn_post_norm.f32(), b.blk_out, T, E, 1, c.rms_eps, stream);
     dump("ffn_out", b.blk_out, {E, T, 1, 1});
     kernels::ihc_post_add(residual, b.blk_out, b.hc_post, want_next_norm ? b.xn : nullptr, c.rms_eps, E, hc, T, stream);
     dump("l_out", residual, {E, hc, T, 1});
@@ -257,7 +344,8 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
 }
 
 const float* HyV4Flash::Impl::run_head(const StepBuffers& b, const StepMeta& meta, const float* residual,
-                                       bool have_pre_norm, cudaStream_t stream, ActivationDumper* dumper) const {
+                                       bool have_pre_norm, const ModelRuntime* rt, cudaStream_t stream,
+                                       ActivationDumper* dumper) const {
     const HyV4FlashConfig& c = config;
     const HyV4FlashGlobalWeights& gw = weights.global;
     const int64_t T = meta.T;
@@ -293,10 +381,17 @@ const float* HyV4Flash::Impl::run_head(const StepBuffers& b, const StepMeta& met
         }
     }
 
-    kernels::matmul(gw.output.view(), lm_in, b.logits, n_out, ws, stream);
-    if (dumper != nullptr)
-        dumper->write_f32("result_output", b.logits, {c.n_vocab, n_out, 1, 1}, stream);
-    return b.logits;
+    const float* logits = b.logits;
+    if (tp_size == 1) {
+        kernels::matmul(gw.output.view(), lm_in, b.logits, n_out, ws, stream);
+    } else {
+        kernels::matmul(gw.output.view(), lm_in, b.local_logits, n_out, ws, stream);
+        rt->tp->gather_logits_f32(tp_rank, b.local_logits, n_out, local_vocab, vocab_offset, c.n_vocab, stream);
+        logits = tp_rank == 0 ? b.logits : b.local_logits;
+    }
+    if (dumper != nullptr && (tp_size == 1 || tp_rank == 0))
+        dumper->write_f32("result_output", logits, {c.n_vocab, n_out, 1, 1}, stream);
+    return logits;
 }
 
 } // namespace am

@@ -109,4 +109,8 @@ struct HyV4FlashConfig {
     static Result<HyV4FlashConfig> from_gguf(const GgufModel& model);
 };
 
+// Checks that the model's shardable dimensions split evenly across `tp_size` ranks (1 or 2). Quant block
+// alignment of column-sharded weights and expert banks is checked from the bound tensor types in HyV4Flash::load.
+Status validate_hy_v4_flash_tp_config(const HyV4FlashConfig& c, int tp_size);
+
 } // namespace am

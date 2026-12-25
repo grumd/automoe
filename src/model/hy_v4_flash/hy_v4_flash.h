@@ -20,10 +20,13 @@ public:
     // `device`, opens the disk-backed Engram RowStore (when present), and describes the routed experts to the runtime.
     // `model` must outlive the HyV4Flash.
     static Result<HyV4Flash> load(const GgufModel& model, int device, int page_tokens = 64,
-                                  KvType kv_type = KvType::F16);
+                                  KvType kv_type = KvType::F16, int tp_rank = 0, int tp_size = 1);
     HyV4Flash(HyV4Flash&&) noexcept;
     HyV4Flash& operator=(HyV4Flash&&) noexcept;
     ~HyV4Flash() override;
+
+    // Pairs a non-zero TP rank with rank 0 so both share rank 0's EngramIo staging buffers and doorbell.
+    Status read_step_inputs_from(const HyV4Flash& rank0);
 
     const ModelSpec& spec() const override;
     const HyV4FlashConfig& config() const;
