@@ -36,7 +36,7 @@ Labels cover both execution tiers and model families (combine with `-L` or `-R`,
 | `e2e` | the reference model | `ctest --preset release -L e2e` |
 | `qwen4`, `gemma4`, `nemochonk` | family-scoped tests | `ctest --preset release -L <family>` |
 
-`kernels_oracle` is built as a single executable and registered as per-file CTest entries: `oracle_matmul`, `oracle_ops`, `oracle_attention`, `oracle_qsa`, `oracle_gdn`, `oracle_hc`, `oracle_dflash`, `oracle_gdp`, `oracle_dsa`, `oracle_vision`, and `oracle_cpu_quant`.
+`kernels_oracle` is built as a single executable and registered as per-file CTest entries: `oracle_matmul`, `oracle_ops`, `oracle_attention`, `oracle_qsa`, `oracle_gdn`, `oracle_hc`, `oracle_ihc`, `oracle_engram`, `oracle_mla`, `oracle_dflash`, `oracle_gdp`, `oracle_dsa`, `oracle_vision`, and `oracle_cpu_quant`.
 
 A test whose resource is not configured prints `[SKIP]` and CTest reports it as skipped (unless `AUTOMOE_TEST_REQUIRE_ALL=1` is set); a variable that is set but does not point at the named files fails. It never passes silently.
 
