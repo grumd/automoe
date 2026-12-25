@@ -170,7 +170,7 @@ inline std::string write_tiny_hy_v4_flash(const TempDir& dir, const TinyHyV4Flas
     add("output_hc_scale.weight", Q::F32, {1});
 
     if (opts.with_engram)
-        add("per_layer_token_embd.weight", Q::F16, {ple_head_dim, engram_total_rows});
+        add("per_layer_token_embd.weight", Q::Q8_0, {ple_head_dim, engram_total_rows});
 
     for (int il = 0; il < n_meta_blocks; ++il) {
         const bool is_nextn = il >= n_trunk;
