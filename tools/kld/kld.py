@@ -112,7 +112,7 @@ def configure(name, need_env=True):
     CORPUS = OUT / 'corpus'
     CHAT = CORPUS / 'chat'
     AUTOMOE_DIR = OUT / 'scores' / 'automoe'
-    BASELINE_RUN = 'native-fused' if name in ('nemochonk', 'hy_v4_flash') else 'q4-fused'
+    BASELINE_RUN = 'native-fused' if name == 'nemochonk' else 'q4-fused'
     AUTOMOE_CHUNK = 512 if name == 'nemochonk' else 4096
     if not need_env:
         return
@@ -198,26 +198,29 @@ def configure(name, need_env=True):
         BASELINE_RUN = 'native-fused'
         BATCH[:] = ['-b', '2048', '-ub', '2048']
     elif name == 'hy_v4_flash':
-        NATIVE_FLAGS = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
+        HY_FLAGS = ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fa', 'on', '-fit', 'off', '-t', '8']
         ENGRAM = None
-        BF16 = root / entry['native']
-        Q4 = BF16
-        BF16_ARGS = ['-m', BF16, *NATIVE_FLAGS]
-        Q4_ARGS = BF16_ARGS
-        REFERENCE = (BF16_ARGS, UNFUSED)
+        BF16 = root / entry['ref']
+        Q4 = root / entry['q4']
+        ref_ple = os.environ.get('AUTOMOE_TEST_HY_V4_FLASH_REF_PLE')
+        BF16_ARGS = ['-m', BF16, *(['--ple', Path(ref_ple)] if ref_ple else []), *HY_FLAGS]
+        Q4_ARGS = ['-m', Q4, *HY_FLAGS]
+        REFERENCE = (BF16_ARGS, {**UNFUSED, 'LLAMA_MOE_CACHE_DIRECT_IO': '1'})
         RUNS = {
-            'native-unfused': REFERENCE,
-            'native-fused': (BF16_ARGS, {}),
-            'native-fused-repeat': (BF16_ARGS, {}),
+            'q8-unfused': REFERENCE,
+            'q8-fused': (BF16_ARGS, {'LLAMA_MOE_CACHE_DIRECT_IO': '1'}),
+            'q4-fused': (Q4_ARGS, {}),
+            'q4-unfused': (Q4_ARGS, UNFUSED),
+            'q4-fused-repeat': (Q4_ARGS, {}),
         }
         HAS_VISION = False
         VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
         VISION_MMPROJS = {}
         VISION_RUNS = {}
-        AUTOMOE_MODEL, AUTOMOE_PLE = BF16, None
+        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, None
         AUTOMOE_MMPROJ = None
         AUTOMOE_CHUNK = 4096
-        BASELINE_RUN = 'native-fused'
+        BASELINE_RUN = 'q4-fused'
 
 
 def vision_reference_mmproj():
@@ -362,6 +365,10 @@ def corpus_fast():
         with server:
             for p in picks:
                 body = json.loads(p.read_text(encoding='utf-8'))
+                if MODEL == 'hy_v4_flash':
+                    kw = body.get('chat_template_kwargs')
+                    if isinstance(kw, dict) and kw.get('reasoning_effort') not in (None, 'no_think', 'high'):
+                        kw['reasoning_effort'] = 'no_think' if kw['reasoning_effort'] in ('low', 'none') else 'high'
                 prompt = post('/apply-template', body)['prompt']
                 ids = post('/tokenize', {'content': prompt, 'add_special': True, 'parse_special': True})['tokens']
                 ids = ids[:FAST_CHAT_KEEP]
@@ -1056,8 +1063,10 @@ def step_compare(*raw_args):
     if ple is not None:
         llama_base_flags += ['--ple', ple]
     llama_base_flags += ['-fa', 'on', '-t', '8']
-    if MODEL in ('nemochonk', 'hy_v4_flash'):
+    if MODEL == 'nemochonk':
         llama_base_flags += ['-ngl', '99', '-ot', 'exps=CPU', '-fit', 'off']
+    elif MODEL == 'hy_v4_flash':
+        llama_base_flags += ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fit', 'off']
 
     for part in parts:
         out_json = llama_dir / f'{part}.json'

@@ -53,8 +53,9 @@ MODELS = {
     'hy_v4_flash': {
         'env': 'AUTOMOE_TEST_HY_V4_FLASH_DIR',
         'what': 'the Xylolabs/Hy4.1-flash-GGUF snapshot directory',
-        'native': 'IQ3_S/Hy4.1-flash-IQ3_S-00001-of-00002.gguf',
-        'mmproj': 'mmproj-BF16.gguf',
+        'q4': 'Hy4.1-flash-IQ3_S-00001-of-00002.gguf',
+        'ref': 'Hy4.1-flash-Q8_0-00001-of-00002.gguf',
+        'mmproj': 'mmproj-Hy4.1-flash-Q8_0.gguf',
         'fixture': 'hy-v4-flash',
         'kld': 'kld-hy-v4-flash',
         'offsets': 'offsets_hy_v4_flash.json',
@@ -86,7 +87,7 @@ def model_dir(name='qwen4'):
     return _required(entry['env'], entry['what'])
 
 
-_FILE_KINDS = ('q4', 'bf16', 'engram', 'native', 'mmproj', 'mtp')
+_FILE_KINDS = ('q4', 'bf16', 'ref', 'engram', 'native', 'mmproj', 'mtp')
 
 
 def model_path(name, kind):
