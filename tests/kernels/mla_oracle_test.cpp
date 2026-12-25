@@ -339,6 +339,12 @@ TEST_CASE("mla_indexer_select matches ggml_lightning_indexer 16x128 pooled histo
         {"small_no_tail", 64, 16, false, {0, 1, 2, 3, 47, 63}, true},
         {"large_tail_ties", 2600, 2048, true, {3, 2047, 2048, 2599}, true},
         {"large_no_tail", 2600, 2048, false, {3, 2047, 2048, 2599}, true},
+        {"large_prefill_tail",
+         2600,
+         2048,
+         true,
+         {3, 2047, 2048, 2049, 2051, 2052, 2100, 2200, 2300, 2400, 2500, 2550, 2580, 2597, 2598, 2599},
+         true},
     };
 
     double sum_d2 = 0.0;

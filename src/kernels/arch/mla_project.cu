@@ -3,8 +3,9 @@
 //   CTA, 1 warp per row), stages xr in shared memory, and uses fast whole-block Q8_0 and vectorized F32/F16/BF16 dot
 //   loops plus GatherPairCodec for all remaining AM_GPU_GATHER_TYPES.
 // - Prefill Ampere+ tensor-core path (n_tokens >= 16 with workspace, n_in % 16 == 0): dequantizes the per-head weight
-//   bank once to contiguous F16 in ws, runs a batched m16n8k16 fp32-accumulate GEMM reading strided fp32 activations
-//   directly into swizzled F16 shared tiles, and copies q_pe when requested.
+//   bank once to contiguous F16 (single F16 for F16/BF16 weights; hi+lo F16 split for Q8_0/F32/gather weights) in ws,
+//   runs a batched m16n8k16 fp32-accumulate GEMM reading strided fp32 activations split into hi+lo F16 swizzled shared
+//   tiles, and copies q_pe when requested.
 
 #include "base/log.h"
 #include "gpu/device.h"
@@ -32,11 +33,31 @@ constexpr int kTcWarpsM = 2;
 constexpr int kTcWarpsN = 2;
 constexpr int kTcWarps = kTcWarpsM * kTcWarpsN; // 4 warps = 128 threads
 constexpr int kTcThreads = kTcWarps * WARP_SIZE;
-constexpr int kTcStageElems = (kTcBM + kTcBN) * kTcBK;
-constexpr size_t kTcSmemBytes = size_t(2) * size_t(kTcStageElems) * sizeof(__half); // 16 KiB
+constexpr int kTcStageElems = (kTcBM + 2 * kTcBN) * kTcBK;
+constexpr int kTcStageElemsSplit = (2 * kTcBM + 2 * kTcBN) * kTcBK;
+constexpr size_t kTcSmemBytes = size_t(2) * size_t(kTcStageElems) * sizeof(__half);           // 24 KiB
+constexpr size_t kTcSmemBytesSplit = size_t(2) * size_t(kTcStageElemsSplit) * sizeof(__half); // 32 KiB
 
 __host__ __device__ __forceinline__ bool is_aligned(const void* p, uint64_t align) {
     return (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
+}
+
+__device__ __forceinline__ void split_f32_to_f16(float v, __half& hi, __half& lo) {
+    hi = __float2half_rn(v);
+    lo = __float2half_rn(v - __half2float(hi));
+}
+
+__device__ __forceinline__ void split_f32x2_to_f16x2(float2 v, __half2& hi, __half2& lo) {
+    hi = __float22half2_rn(v);
+    const float2 hf = __half22float2(hi);
+    lo = __float22half2_rn(make_float2(v.x - hf.x, v.y - hf.y));
+}
+
+size_t mla_project_bank_bytes(int64_t n_heads, int64_t n_in, int64_t n_out) {
+    if (n_heads <= 0 || n_in <= 0 || n_out <= 0)
+        return 0;
+    const size_t bytes = size_t(n_heads) * size_t(n_out) * size_t(n_in) * sizeof(uint16_t);
+    return (bytes + 15) & ~size_t(15);
 }
 
 bool mla_project_tc_supported() {
@@ -96,6 +117,8 @@ void check_mla_weight_bank(const BankView& bank, const char* what) {
 // Codecs for decode dot products and F16 bank dequantization
 
 struct F32Codec {
+    static constexpr bool kSplitW = true;
+
     static __device__ __forceinline__ float dot(const char* row, const float* sx, int64_t n_in, int lane) {
         const float* p = reinterpret_cast<const float*>(row);
         float acc = 0.0f;
@@ -118,26 +141,32 @@ struct F32Codec {
         return acc;
     }
 
-    static __device__ __forceinline__ void dequant_f16(const char* row, __half* dst, int64_t n_in, int lane) {
+    static __device__ __forceinline__ void dequant_f16_split(const char* row, __half* dst_hi, __half* dst_lo,
+                                                             int64_t n_in, int lane) {
         const float* p = reinterpret_cast<const float*>(row);
         if (is_aligned(p, 16) && (n_in & 3) == 0) {
             const float4* p4 = reinterpret_cast<const float4*>(p);
-            uint2* d4 = reinterpret_cast<uint2*>(dst);
+            uint2* dh4 = reinterpret_cast<uint2*>(dst_hi);
+            uint2* dl4 = reinterpret_cast<uint2*>(dst_lo);
             const int64_t n4 = n_in / 4;
             for (int64_t k = lane; k < n4; k += WARP_SIZE) {
                 const float4 v = p4[k];
-                const __half2 lo = __float22half2_rn(make_float2(v.x, v.y));
-                const __half2 hi = __float22half2_rn(make_float2(v.z, v.w));
-                d4[k] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+                __half2 h0, l0, h1, l1;
+                split_f32x2_to_f16x2(make_float2(v.x, v.y), h0, l0);
+                split_f32x2_to_f16x2(make_float2(v.z, v.w), h1, l1);
+                dh4[k] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+                dl4[k] = make_uint2(*reinterpret_cast<const uint32_t*>(&l0), *reinterpret_cast<const uint32_t*>(&l1));
             }
         } else {
             for (int64_t k = lane; k < n_in; k += WARP_SIZE)
-                dst[k] = __float2half_rn(p[k]);
+                split_f32_to_f16(p[k], dst_hi[k], dst_lo[k]);
         }
     }
 };
 
 struct F16Codec {
+    static constexpr bool kSplitW = false;
+
     static __device__ __forceinline__ float dot(const char* row, const float* sx, int64_t n_in, int lane) {
         float acc = 0.0f;
         if (is_aligned(row, 4)) {
@@ -174,6 +203,8 @@ struct F16Codec {
 };
 
 struct BF16Codec {
+    static constexpr bool kSplitW = false;
+
     static __device__ __forceinline__ float dot(const char* row, const float* sx, int64_t n_in, int lane) {
         float acc = 0.0f;
         if (is_aligned(row, 4)) {
@@ -210,6 +241,8 @@ struct BF16Codec {
 };
 
 struct Q8_0Codec {
+    static constexpr bool kSplitW = true;
+
     static __device__ __forceinline__ float dot(const char* row, const float* sx, int64_t n_in, int lane) {
         const block_q8_0* blocks = reinterpret_cast<const block_q8_0*>(row);
         const int64_t n_blocks = n_in / QK8_0;
@@ -223,19 +256,22 @@ struct Q8_0Codec {
         return acc;
     }
 
-    static __device__ __forceinline__ void dequant_f16(const char* row, __half* dst, int64_t n_in, int lane) {
+    static __device__ __forceinline__ void dequant_f16_split(const char* row, __half* dst_hi, __half* dst_lo,
+                                                             int64_t n_in, int lane) {
         const block_q8_0* blocks = reinterpret_cast<const block_q8_0*>(row);
         const int64_t n_blocks = n_in / QK8_0;
 #pragma unroll 4
         for (int64_t ib = 0; ib < n_blocks; ++ib) {
             const float d = __half2float(blocks[ib].d);
-            dst[ib * QK8_0 + lane] = __float2half_rn(d * float(blocks[ib].qs[lane]));
+            const int64_t idx = ib * QK8_0 + lane;
+            split_f32_to_f16(d * float(blocks[ib].qs[lane]), dst_hi[idx], dst_lo[idx]);
         }
     }
 };
 
 template <QuantType type>
 struct GatherCodec {
+    static constexpr bool kSplitW = true;
     using Tr = QuantTraits<type>;
 
     static __device__ __forceinline__ void decode_pair(const void* row, int64_t k, float2& v, int64_t& d0,
@@ -266,15 +302,16 @@ struct GatherCodec {
         return acc;
     }
 
-    static __device__ __forceinline__ void dequant_f16(const char* row, __half* dst, int64_t n_in, int lane) {
+    static __device__ __forceinline__ void dequant_f16_split(const char* row, __half* dst_hi, __half* dst_lo,
+                                                             int64_t n_in, int lane) {
         const int64_t n_pairs = n_in / 2;
         for (int64_t k = lane; k < n_pairs; k += WARP_SIZE) {
             float2 w;
             int64_t d0 = 0;
             int64_t d1 = 0;
             decode_pair(row, k, w, d0, d1);
-            dst[d0] = __float2half_rn(w.x);
-            dst[d1] = __float2half_rn(w.y);
+            split_f32_to_f16(w.x, dst_hi[d0], dst_lo[d0]);
+            split_f32_to_f16(w.y, dst_hi[d1], dst_lo[d1]);
         }
     }
 };
@@ -346,6 +383,22 @@ __global__ void k_mla_dequant_bank_f16(const char* __restrict__ data, const int6
     Codec::dequant_f16(src, dst, n_in, lane);
 }
 
+template <class Codec>
+__global__ void k_mla_dequant_bank_f16_split(const char* __restrict__ data, const int64_t* __restrict__ offsets,
+                                             uint64_t row_bytes, uint64_t matrix_bytes, __half* __restrict__ w_hi,
+                                             __half* __restrict__ w_lo, int64_t n_heads, int64_t n_in, int64_t n_out) {
+    const int warp = int(threadIdx.x) / WARP_SIZE;
+    const int lane = int(threadIdx.x) & (WARP_SIZE - 1);
+    const int64_t row_id = int64_t(blockIdx.x) * kProjectRowsPerBlock + warp;
+    if (row_id >= n_heads * n_out)
+        return;
+    const int64_t h = row_id / n_out;
+    const int64_t o = row_id - h * n_out;
+    const char* mat = data + (offsets != nullptr ? offsets[h] : h * int64_t(matrix_bytes));
+    const char* src = mat + o * int64_t(row_bytes);
+    Codec::dequant_f16_split(src, w_hi + row_id * n_in, w_lo + row_id * n_in, n_in, lane);
+}
+
 #ifdef CP_ASYNC_AVAILABLE
 static __device__ __forceinline__ void mla_cp_async_16_zfill(void* dst, const void* src, bool valid) {
     const unsigned d = unsigned(__cvta_generic_to_shared(dst));
@@ -363,21 +416,24 @@ static __device__ __forceinline__ void mla_cp_async_wait() {
 }
 #endif
 
-template <bool kGate>
+template <bool kGate, bool kSplitW>
 __launch_bounds__(kTcThreads, 2) __global__
-    void k_mla_project_tc(const __half* __restrict__ w_f16, const float* __restrict__ x, const float* __restrict__ gate,
-                          float* __restrict__ y, int64_t n_tokens, int64_t n_heads, int64_t n_in, int64_t n_out,
-                          int64_t out_stride) {
+    void k_mla_project_tc(const __half* __restrict__ w_hi, const __half* __restrict__ w_lo, const float* __restrict__ x,
+                          const float* __restrict__ gate, float* __restrict__ y, int64_t n_tokens, int64_t n_heads,
+                          int64_t n_in, int64_t n_out, int64_t out_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
     using namespace mma;
     constexpr int WTM = kTcBM / kTcWarpsM;       // 32
     constexpr int WTN = kTcBN / kTcWarpsN;       // 32
     constexpr int FM = WTM / 16;                 // 2
     constexpr int FN = WTN / 8;                  // 4
-    constexpr int STRIDE2 = kTcBK / 2;           // 16 half2 = 64 bytes/row
-    constexpr int B_OFF2 = kTcBM * STRIDE2;      // half2 offset of B tile within a stage
-    constexpr int A_PER = (kTcBM * kTcBK / 8) / kTcThreads; // 2 chunks of 8 halves per thread
-    constexpr int B_PER = (kTcBN * kTcBK / 8) / kTcThreads; // 2 chunks of 8 floats per thread
+    constexpr int STAGE_ELEMS = kSplitW ? kTcStageElemsSplit : kTcStageElems;
+    constexpr int STRIDE2 = kTcBK / 2;                           // 16 half2 = 64 bytes/row
+    constexpr int A_LO_OFF2 = kTcBM * STRIDE2;                   // half2 offset of A_lo tile when kSplitW
+    constexpr int B_HI_OFF2 = (kSplitW ? 2 : 1) * kTcBM * STRIDE2; // half2 offset of B_hi tile within a stage
+    constexpr int B_LO_OFF2 = B_HI_OFF2 + kTcBN * STRIDE2;       // half2 offset of B_lo tile within a stage
+    constexpr int A_PER = (kTcBM * kTcBK / 8) / kTcThreads;      // 2 chunks of 8 halves per thread
+    constexpr int B_PER = (kTcBN * kTcBK / 8) / kTcThreads;      // 2 chunks of 8 floats per thread
     static_assert(A_PER * kTcThreads * 8 == kTcBM * kTcBK);
     static_assert(B_PER * kTcThreads * 8 == kTcBN * kTcBK);
 
@@ -390,12 +446,14 @@ __launch_bounds__(kTcThreads, 2) __global__
     const int64_t o0 = int64_t(blockIdx.x) * kTcBM;
     const int64_t t0 = int64_t(blockIdx.y) * kTcBN;
     const int64_t h = int64_t(blockIdx.z);
-    const __half* w_head = w_f16 + h * n_out * n_in;
+    const __half* w_hi_head = w_hi + h * n_out * n_in;
+    const __half* w_lo_head = kSplitW ? w_lo + h * n_out * n_in : nullptr;
     const bool x_aligned16 = is_aligned(x, 16);
 
     const auto issue_a = [&](int buf, int kt) {
         const int64_t k0 = int64_t(kt) * kTcBK;
-        __half2* as2 = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(smem_raw) + buf * kTcStageElems);
+        __half2* a_hi2 = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(smem_raw) + buf * STAGE_ELEMS);
+        __half2* a_lo2 = a_hi2 + A_LO_OFF2;
 #pragma unroll
         for (int i = 0; i < A_PER; ++i) {
             const int c = tid + i * kTcThreads;
@@ -403,14 +461,17 @@ __launch_bounds__(kTcThreads, 2) __global__
             const int kc = (c % (kTcBK / 8)) * 8;
             const bool valid = (o0 + r < n_out) && (k0 + kc + 8 <= n_in);
             const int off = int(swizzle<STRIDE2, __half2>(uint32_t(r * STRIDE2 + kc / 2), uint32_t(r)));
-            mla_cp_async_16_zfill(as2 + off, valid ? w_head + (o0 + r) * n_in + k0 + kc : w_head, valid);
+            mla_cp_async_16_zfill(a_hi2 + off, valid ? w_hi_head + (o0 + r) * n_in + k0 + kc : w_hi_head, valid);
+            if constexpr (kSplitW)
+                mla_cp_async_16_zfill(a_lo2 + off, valid ? w_lo_head + (o0 + r) * n_in + k0 + kc : w_lo_head, valid);
         }
     };
 
     const auto load_b_to_smem = [&](int buf, int kt) {
         const int64_t k0 = int64_t(kt) * kTcBK;
-        __half2* bs2 =
-            reinterpret_cast<__half2*>(reinterpret_cast<__half*>(smem_raw) + buf * kTcStageElems) + B_OFF2;
+        __half2* stage2 = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(smem_raw) + buf * STAGE_ELEMS);
+        __half2* b_hi2 = stage2 + B_HI_OFF2;
+        __half2* b_lo2 = stage2 + B_LO_OFF2;
 #pragma unroll
         for (int i = 0; i < B_PER; ++i) {
             const int c = tid + i * kTcThreads;
@@ -418,7 +479,8 @@ __launch_bounds__(kTcThreads, 2) __global__
             const int kc = (c % (kTcBK / 8)) * 8;
             const bool valid = (t0 + r < n_tokens) && (k0 + kc + 8 <= n_in);
             const int off = int(swizzle<STRIDE2, __half2>(uint32_t(r * STRIDE2 + kc / 2), uint32_t(r)));
-            uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+            uint4 packed_hi = make_uint4(0u, 0u, 0u, 0u);
+            uint4 packed_lo = make_uint4(0u, 0u, 0u, 0u);
             if (valid) {
                 const float* xp = x + ((t0 + r) * n_heads + h) * n_in + k0 + kc;
                 float4 v0, v1;
@@ -429,38 +491,62 @@ __launch_bounds__(kTcThreads, 2) __global__
                     v0 = make_float4(xp[0], xp[1], xp[2], xp[3]);
                     v1 = make_float4(xp[4], xp[5], xp[6], xp[7]);
                 }
-                const __half2 h0 = __float22half2_rn(make_float2(v0.x, v0.y));
-                const __half2 h1 = __float22half2_rn(make_float2(v0.z, v0.w));
-                const __half2 h2 = __float22half2_rn(make_float2(v1.x, v1.y));
-                const __half2 h3 = __float22half2_rn(make_float2(v1.z, v1.w));
-                packed = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                                    *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+                __half2 h0, l0, h1, l1, h2, l2, h3, l3;
+                split_f32x2_to_f16x2(make_float2(v0.x, v0.y), h0, l0);
+                split_f32x2_to_f16x2(make_float2(v0.z, v0.w), h1, l1);
+                split_f32x2_to_f16x2(make_float2(v1.x, v1.y), h2, l2);
+                split_f32x2_to_f16x2(make_float2(v1.z, v1.w), h3, l3);
+                packed_hi =
+                    make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                               *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+                packed_lo =
+                    make_uint4(*reinterpret_cast<const uint32_t*>(&l0), *reinterpret_cast<const uint32_t*>(&l1),
+                               *reinterpret_cast<const uint32_t*>(&l2), *reinterpret_cast<const uint32_t*>(&l3));
             }
-            *reinterpret_cast<uint4*>(bs2 + off) = packed;
+            *reinterpret_cast<uint4*>(b_hi2 + off) = packed_hi;
+            *reinterpret_cast<uint4*>(b_lo2 + off) = packed_lo;
         }
     };
 
     tile<16, 8, float> acc[FM][FN];
     const auto compute = [&](int buf) {
-        const __half2* as2 =
-            reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(smem_raw) + buf * kTcStageElems);
-        const __half2* bs2 = as2 + B_OFF2;
+        const __half2* a_hi2 =
+            reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(smem_raw) + buf * STAGE_ELEMS);
+        const __half2* b_hi2 = a_hi2 + B_HI_OFF2;
+        const __half2* b_lo2 = a_hi2 + B_LO_OFF2;
 #pragma unroll
         for (int kk = 0; kk < kTcBK; kk += 16) {
             const int kk2 = kk / 2;
-            tile<16, 8, __half2> a[FM];
-            tile<8, 8, __half2> b[FN];
+            tile<16, 8, __half2> a_hi[FM];
+            tile<8, 8, __half2> b_hi[FN];
+            tile<8, 8, __half2> b_lo[FN];
 #pragma unroll
             for (int i = 0; i < FM; ++i)
-                load_ldmatrix_swizzled<STRIDE2>(a[i], as2, (wm * WTM + i * 16) * STRIDE2 + kk2);
+                load_ldmatrix_swizzled<STRIDE2>(a_hi[i], a_hi2, (wm * WTM + i * 16) * STRIDE2 + kk2);
 #pragma unroll
-            for (int j = 0; j < FN; ++j)
-                load_ldmatrix_swizzled<STRIDE2>(b[j], bs2, (wn * WTN + j * 8) * STRIDE2 + kk2);
+            for (int j = 0; j < FN; ++j) {
+                load_ldmatrix_swizzled<STRIDE2>(b_hi[j], b_hi2, (wn * WTN + j * 8) * STRIDE2 + kk2);
+                load_ldmatrix_swizzled<STRIDE2>(b_lo[j], b_lo2, (wn * WTN + j * 8) * STRIDE2 + kk2);
+            }
 #pragma unroll
             for (int i = 0; i < FM; ++i)
 #pragma unroll
-                for (int j = 0; j < FN; ++j)
-                    mma::mma(acc[i][j], a[i], b[j]);
+                for (int j = 0; j < FN; ++j) {
+                    mma::mma(acc[i][j], a_hi[i], b_hi[j]);
+                    mma::mma(acc[i][j], a_hi[i], b_lo[j]);
+                }
+            if constexpr (kSplitW) {
+                const __half2* a_lo2 = a_hi2 + A_LO_OFF2;
+                tile<16, 8, __half2> a_lo[FM];
+#pragma unroll
+                for (int i = 0; i < FM; ++i)
+                    load_ldmatrix_swizzled<STRIDE2>(a_lo[i], a_lo2, (wm * WTM + i * 16) * STRIDE2 + kk2);
+#pragma unroll
+                for (int i = 0; i < FM; ++i)
+#pragma unroll
+                    for (int j = 0; j < FN; ++j)
+                        mma::mma(acc[i][j], a_lo[i], b_hi[j]);
+            }
         }
     };
 
@@ -505,7 +591,8 @@ __launch_bounds__(kTcThreads, 2) __global__
         }
     }
 #else
-    (void)w_f16, (void)x, (void)gate, (void)y, (void)n_tokens, (void)n_heads, (void)n_in, (void)n_out, (void)out_stride;
+    (void)w_hi, (void)w_lo, (void)x, (void)gate, (void)y, (void)n_tokens, (void)n_heads, (void)n_in, (void)n_out,
+        (void)out_stride;
     NO_DEVICE_CODE;
 #endif
 }
@@ -555,7 +642,9 @@ template <bool kGate, bool kCopyPe>
 void launch_mla_project(const BankView& bank, const float* x, const float* gate, const float* q_pe, float* y,
                         int64_t n_tokens, int64_t out_stride, int64_t qk_rope_dim, void* ws, size_t ws_bytes,
                         cudaStream_t stream) {
-    const size_t need_ws = mla_project_workspace_bytes(bank.n_matrices, bank.n_in, bank.n_out);
+    const bool split_w = bank.type != QuantType::F16 && bank.type != QuantType::BF16;
+    const size_t bank_bytes = mla_project_bank_bytes(bank.n_matrices, bank.n_in, bank.n_out);
+    const size_t need_ws = split_w ? 2 * bank_bytes : bank_bytes;
     const int64_t n_o_tiles = (bank.n_out + kTcBM - 1) / kTcBM;
     const int64_t n_t_tiles = (n_tokens + kTcBN - 1) / kTcBN;
     const bool use_tc = n_tokens >= kProjectTcMinTokens && ws != nullptr && ws_bytes >= need_ws && is_aligned(ws, 16) &&
@@ -563,20 +652,32 @@ void launch_mla_project(const BankView& bank, const float* x, const float* gate,
                         bank.n_matrices <= 65535;
 
     if (use_tc) {
-        auto* w_f16 = static_cast<__half*>(ws);
+        auto* w_hi = static_cast<__half*>(ws);
+        auto* w_lo = split_w ? reinterpret_cast<__half*>(static_cast<char*>(ws) + bank_bytes) : nullptr;
         const int64_t total_rows = bank.n_matrices * bank.n_out;
         const unsigned dq_grid = unsigned((total_rows + kProjectRowsPerBlock - 1) / kProjectRowsPerBlock);
         dispatch_mla_codec(bank.type, [&](auto codec) {
             using Codec = decltype(codec);
-            k_mla_dequant_bank_f16<Codec><<<dq_grid, kProjectBlockSize, 0, stream>>>(
-                static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, w_f16,
-                bank.n_matrices, bank.n_in, bank.n_out);
+            if constexpr (Codec::kSplitW) {
+                k_mla_dequant_bank_f16_split<Codec><<<dq_grid, kProjectBlockSize, 0, stream>>>(
+                    static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, w_hi, w_lo,
+                    bank.n_matrices, bank.n_in, bank.n_out);
+            } else {
+                k_mla_dequant_bank_f16<Codec><<<dq_grid, kProjectBlockSize, 0, stream>>>(
+                    static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, w_hi,
+                    bank.n_matrices, bank.n_in, bank.n_out);
+            }
         });
 
         const dim3 tc_grid(unsigned(n_o_tiles), unsigned(n_t_tiles), unsigned(bank.n_matrices));
         const dim3 tc_block(WARP_SIZE, kTcWarps);
-        k_mla_project_tc<kGate><<<tc_grid, tc_block, kTcSmemBytes, stream>>>(
-            w_f16, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride);
+        if (split_w) {
+            k_mla_project_tc<kGate, /*kSplitW=*/true><<<tc_grid, tc_block, kTcSmemBytesSplit, stream>>>(
+                w_hi, w_lo, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride);
+        } else {
+            k_mla_project_tc<kGate, /*kSplitW=*/false><<<tc_grid, tc_block, kTcSmemBytes, stream>>>(
+                w_hi, nullptr, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride);
+        }
 
         if constexpr (kCopyPe) {
             if (qk_rope_dim > 0) {
@@ -606,10 +707,7 @@ void launch_mla_project(const BankView& bank, const float* x, const float* gate,
 } // namespace
 
 size_t mla_project_workspace_bytes(int64_t n_heads, int64_t n_in, int64_t n_out) {
-    if (n_heads <= 0 || n_in <= 0 || n_out <= 0)
-        return 0;
-    const size_t bytes = size_t(n_heads) * size_t(n_out) * size_t(n_in) * sizeof(uint16_t);
-    return (bytes + 15) & ~size_t(15);
+    return 2 * mla_project_bank_bytes(n_heads, n_in, n_out);
 }
 
 void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, float* q_cur, int64_t n_tokens,

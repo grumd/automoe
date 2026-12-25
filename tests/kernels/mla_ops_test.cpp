@@ -726,9 +726,9 @@ TEST_CASE("mla_absorb_q and mla_expand_v with workspace match CPU reference acro
     CHECK(kernels::mla_project_workspace_bytes(0, 192, 512) == 0);
     CHECK(kernels::mla_project_workspace_bytes(64, 0, 512) == 0);
     CHECK(kernels::mla_project_workspace_bytes(64, 192, 0) == 0);
-    CHECK(kernels::mla_project_workspace_bytes(64, 192, 512) == 64ULL * 512 * 192 * 2);
-    CHECK(kernels::mla_project_workspace_bytes(64, 512, 256) == 64ULL * 256 * 512 * 2);
-    CHECK(kernels::mla_project_workspace_bytes(1, 2, 3) == 16); // 16-byte aligned
+    CHECK(kernels::mla_project_workspace_bytes(64, 192, 512) == 2ULL * 64 * 512 * 192 * 2);
+    CHECK(kernels::mla_project_workspace_bytes(64, 512, 256) == 2ULL * 64 * 256 * 512 * 2);
+    CHECK(kernels::mla_project_workspace_bytes(1, 2, 3) == 32); // two 16-byte aligned banks
 
     auto run_ws_case = [&](QuantType type, int64_t n_in, int64_t n_out, int64_t H, int64_t n_tokens,
                            int64_t qk_rope_dim, bool gated, uint64_t seed) {

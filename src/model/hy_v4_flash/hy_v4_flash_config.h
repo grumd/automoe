@@ -69,7 +69,7 @@ struct HyV4FlashConfig {
     int indexer_n_head = 0;
     int indexer_head_size = 0;
     int indexer_kpool = 0;
-    bool indexer_kpool_select_tail = false;
+    bool indexer_kpool_select_tail = true;
 
     // Engram (optional n-gram hash table shared across Engram layers)
     std::vector<int> engram_layers; // sorted trunk layer indices owning an Engram module

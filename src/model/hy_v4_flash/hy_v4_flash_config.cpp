@@ -396,7 +396,7 @@ Result<HyV4FlashConfig> HyV4FlashConfig::from_gguf(const GgufModel& m) {
     AM_TRY(c.indexer_n_head, get_int(m, "attention.indexer.head_count", 1));
     AM_TRY(c.indexer_head_size, get_int(m, "attention.indexer.key_length", 1));
     AM_TRY(c.indexer_kpool, get_int(m, "attention.indexer.kpool", 1));
-    AM_TRY(c.indexer_kpool_select_tail, get_bool_or(m, "attention.indexer.kpool_select_tail", false));
+    AM_TRY(c.indexer_kpool_select_tail, get_bool_or(m, "attention.indexer.kpool_select_tail", true));
     AM_TRY(std::vector<bool> indexer_arr, get_per_layer_bools_or(m, "attention.indexer.types", c.n_layer, true));
 
     bool any_indexer = false;
