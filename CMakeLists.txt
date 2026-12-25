@@ -17,7 +17,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 # One CUDA runtime per process: the gpu module links the shared cudart, so executables with .cu files must too.
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 
-find_package(CUDAToolkit 13 REQUIRED)
+find_package(CUDAToolkit 12.6 REQUIRED)
 
 option(AUTOMOE_BUILD_TESTS "Build tests" ON)
 option(AUTOMOE_BUILD_ORACLE "Build the oracle tests against upstream ggml (fetches and builds ggml)" OFF)

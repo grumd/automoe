@@ -364,7 +364,7 @@ __global__ void k_qsa_attend_splitk_q8_0(const float* q, int64_t q_token_stride,
     }
 }
 
-__device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2* dst) {
+[[maybe_unused]] __device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2* dst) {
     auto unpack = [d](uint32_t w, __half2& h0, __half2& h1) {
         const int8_t b0 = int8_t(w & 0xFFu);
         const int8_t b1 = int8_t((w >> 8) & 0xFFu);
@@ -386,7 +386,7 @@ __device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2*
 // Two f16 MMAs for one operand split into an f16 hi/lo pair: hi + lo carries the operand to ~2^-22 relative, the
 // standard emulated-fp32 GEMM trick. The other operand (K or V) is exactly f16 in memory, so this removes the input
 // rounding rather than trading it for a larger one. Both products accumulate into the same fp32 accumulator.
-__device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const mma::tile<16, 8, __half2>& a,
+[[maybe_unused]] __device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const mma::tile<16, 8, __half2>& a,
                                             const mma::tile<8, 8, __half2>& b_hi,
                                             const mma::tile<8, 8, __half2>& b_lo) {
     mma::mma(acc, a, b_hi);
@@ -394,7 +394,7 @@ __device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const 
 }
 
 // Splits an fp32 MMA operand into an f16 hi/lo pair; f16(hi) + f16(lo) reproduces v to ~2^-22 relative.
-__device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
+[[maybe_unused]] __device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
     hi = __float2half(v);
     lo = __float2half(v - __half2float(hi));
 }
@@ -414,15 +414,15 @@ __device__ __forceinline__ void qsa_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" : : "n"(kPending));
 }
 #else
-__device__ __forceinline__ void qsa_cp_async_16(void* dst, const void* src, bool valid) {
+[[maybe_unused]] __device__ __forceinline__ void qsa_cp_async_16(void* dst, const void* src, bool valid) {
     *static_cast<uint4*>(dst) = valid ? *static_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 }
-__device__ __forceinline__ void qsa_cp_async_commit() {}
+[[maybe_unused]] __device__ __forceinline__ void qsa_cp_async_commit() {}
 template <int kPending>
-__device__ __forceinline__ void qsa_cp_async_wait() {}
+[[maybe_unused]] __device__ __forceinline__ void qsa_cp_async_wait() {}
 #endif
 
-__device__ __forceinline__ float qsa_warp_max_f32(float v) {
+[[maybe_unused]] __device__ __forceinline__ float qsa_warp_max_f32(float v) {
 #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));

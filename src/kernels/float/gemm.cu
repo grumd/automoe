@@ -245,7 +245,8 @@ __launch_bounds__(C::threads, C::min_blocks) __global__
 #else
     (void)w, (void)x, (void)y, (void)n_in, (void)n_out, (void)n_tokens, (void)stride_w, (void)n_o_tiles,
         (void)n_t_tiles;
-    (void)C::warps_m, (void)C::warps_n, (void)C::ksplit; // used only by the Ampere+ body
+    (void)C::warps_m, (void)C::warps_n, (void)C::ksplit, (void)C::stages,
+        (void)C::tile_group; // used only by the Ampere+ body
     NO_DEVICE_CODE;
 #endif
 }

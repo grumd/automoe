@@ -3,6 +3,7 @@
 // A small PEG engine for the Gemma 4 output grammar, with the semantics of llama.cpp's common/peg-parser.cpp in
 // lenient mode (input that ends inside a construct is "need more input", and its nodes are kept, marked partial).
 // Special tokens (token(), and the delimiters of until()) never match partially at the end of the text.
+#include <bitset>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -65,7 +66,7 @@ private:
         std::string text;               // literal, tag name or rule name
         std::vector<int> children;      // sequence, choice, or the one child
         std::vector<std::string> words; // until delimiters
-        std::vector<bool> set;          // chars: 256 entries
+        std::bitset<256> set;           // chars: 256 entries
         int min = 0;
         int max = -1;
         int rule = -1; // Ref: index into rules_

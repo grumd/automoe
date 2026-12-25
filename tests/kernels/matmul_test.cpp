@@ -600,7 +600,7 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
           QuantType::IQ3_S, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S,
           QuantType::IQ1_M, QuantType::MXFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
-        for (const auto [n_in, n_tokens] :
+        for (const auto& [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
             // A type without an MMQ has no kernel past mmvq's token limit.
             if (!kernels::gpu_has_mmq(type) && n_tokens > 8)
@@ -718,7 +718,7 @@ TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
             for (const int64_t n_tokens : {1, 2, 7, 12, 16, 17, 24, 31, 32, 33, 100, 300})
                 check(w, n_tokens);
         }
-    for (const auto [type, n_out, n_tokens] : {std::tuple{QuantType::BF16, int64_t(257), int64_t(4097)},
+    for (const auto& [type, n_out, n_tokens] : {std::tuple{QuantType::BF16, int64_t(257), int64_t(4097)},
                                                std::tuple{QuantType::BF16, int64_t(1000), int64_t(300)},
                                                std::tuple{QuantType::F16, int64_t(257), int64_t(4097)},
                                                std::tuple{QuantType::F16, int64_t(1000), int64_t(300)},

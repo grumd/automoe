@@ -79,7 +79,7 @@ TEST_CASE("SequenceView: a table prefill in chunks matches the engine's explicit
     const History h;
     const am::SequenceView v = h.view();
     // The engine staged prompt_pos[((start + j) / ratio) * ratio] for a table chunk.
-    for (const auto [start, n] : {std::pair{0, 5}, std::pair{5, 9}, std::pair{14, 9}}) {
+    for (const auto& [start, n] : {std::pair{0, 5}, std::pair{5, 9}, std::pair{14, 9}}) {
         CAPTURE(start);
         check_cells(h, v, start, n);
         for (int j = 0; j < n; ++j)

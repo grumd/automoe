@@ -83,7 +83,6 @@ int Grammar::chars(std::string_view spec, int min, int max) {
     p.kind = Kind::Chars;
     p.min = min;
     p.max = max;
-    p.set.assign(256, false);
     const bool negated = spec.starts_with('^');
     if (negated)
         spec.remove_prefix(1);

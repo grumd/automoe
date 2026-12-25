@@ -435,7 +435,7 @@ __global__ void k_qsa_indexer_score(const float* idx_q, const __half* idx_pool_c
 // 3b. Ampere+ F16 tensor-core indexer score (IdxDim == 128, n_idx_heads <= 4, uniform seq_ids == nullptr)
 
 constexpr int kTcScoreTokens = 16; // 16 tokens x 4 heads = 64 Q-rows (4 tokens / 16 rows per warp)
-constexpr int kTcScoreBlocks = 64; // 64 pooled K-blocks per tile
+[[maybe_unused]] constexpr int kTcScoreBlocks = 64; // 64 pooled K-blocks per tile
 constexpr int kTcScoreWarps = 4;
 constexpr int kTcScoreBlockSize = kTcScoreWarps * WARP_SIZE;
 
@@ -452,12 +452,12 @@ __device__ __forceinline__ void idx_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" : : "n"(kPending));
 }
 #else
-__device__ __forceinline__ void idx_cp_async_16(void* dst, const void* src) {
+[[maybe_unused]] __device__ __forceinline__ void idx_cp_async_16(void* dst, const void* src) {
     *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
 }
-__device__ __forceinline__ void idx_cp_async_commit() {}
+[[maybe_unused]] __device__ __forceinline__ void idx_cp_async_commit() {}
 template <int kPending>
-__device__ __forceinline__ void idx_cp_async_wait() {}
+[[maybe_unused]] __device__ __forceinline__ void idx_cp_async_wait() {}
 #endif
 
 __global__ void __launch_bounds__(kTcScoreBlockSize, 2)
