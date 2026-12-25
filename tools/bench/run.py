@@ -2,7 +2,7 @@
 """Unified benchmark runner and A/B JSONL comparator.
 
 Run mode:
-  python3 -I tools/bench/run.py --model qwen4|gemma4|nemochonk [--profile quick|full]
+  python3 -I tools/bench/run.py --model qwen4|gemma4|nemochonk|hy_v4_flash [--profile quick|full]
          [--benches decode,prefill,agent] [--gpus 0,1] [--bin build/release/bin/automoe]
          [--extra-args "..."] [--port 18096] [--out FILE.jsonl] [--compare BASELINE.jsonl]
          [--threshold 0.03]

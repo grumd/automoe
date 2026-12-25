@@ -74,6 +74,7 @@ automoe_test(hy_v4_flash_tp SOURCES model/hy_v4_flash_tp_test.cpp DEPS model_hy_
 set_tests_properties(hy_v4_flash_tp PROPERTIES TIMEOUT 300)
 automoe_test(hy_v4_flash_dfly SOURCES model/hy_v4_flash_dfly_test.cpp DEPS model_hy_v4_flash engine LABELS gpu fast hy_v4_flash)
 automoe_test(hy_v4_flash_vision_gpu SOURCES model/hy_v4_flash_vision_gpu_test.cpp DEPS model_hy_v4_flash LABELS gpu hy_v4_flash)
+automoe_test(hy_v4_flash_vision_parity SOURCES model/hy_v4_flash_vision_parity_test.cpp DEPS model_hy_v4_flash LABELS gpu parity hy_v4_flash)
 automoe_test(nemochonk_vision_gpu SOURCES model/nemochonk_vision_gpu_test.cpp DEPS model_nemochonk LABELS gpu nemochonk)
 automoe_test(nemochonk_vision_parity SOURCES model/nemochonk_vision_parity_test.cpp DEPS model_nemochonk LABELS gpu parity nemochonk)
 set_tests_properties(nemochonk_vision_parity PROPERTIES TIMEOUT 1800)

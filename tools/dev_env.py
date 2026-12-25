@@ -4,6 +4,8 @@
 - AUTOMOE_TEST_GEMMA4_DIR: the unsloth/gemma-4-26B-A4B-it-GGUF snapshot directory.
 - AUTOMOE_TEST_NEMOCHONK_DIR: the NemoChonk Nano GGUF directory (native text GGUF plus optional mmproj/*.gguf and
   mtp-*.gguf companions).
+- AUTOMOE_TEST_HY_V4_FLASH_DIR: the Hy4.1-flash GGUF snapshot directory (text GGUF plus optional mmproj and
+  dfly companions).
 - AUTOMOE_TEST_LLAMA_CPP: a llama.cpp checkout at the pinned commit (build/ and gguf-py/ live under it).
 - AUTOMOE_TEST_VISION_IMAGES: the directory of the vision reference images (never part of the repository).
 
@@ -47,6 +49,15 @@ MODELS = {
         'fixture': 'nemochonk-nano',
         'kld': 'kld-nemochonk',
         'offsets': 'offsets_nemochonk.json',
+    },
+    'hy_v4_flash': {
+        'env': 'AUTOMOE_TEST_HY_V4_FLASH_DIR',
+        'what': 'the Xylolabs/Hy4.1-flash-GGUF snapshot directory',
+        'native': 'IQ3_S/Hy4.1-flash-IQ3_S-00001-of-00002.gguf',
+        'mmproj': 'mmproj-BF16.gguf',
+        'fixture': 'hy-v4-flash',
+        'kld': 'kld-hy-v4-flash',
+        'offsets': 'offsets_hy_v4_flash.json',
     },
 }
 MODEL_NAMES = tuple(MODELS)

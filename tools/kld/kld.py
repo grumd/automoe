@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """KLD reference and quality gates (`fast` + 64k `long64k`, plus Qwen4 `vision`). See README.md.
 
-Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk] <step> [args]
+Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk|hy_v4_flash] <step> [args]
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
@@ -34,8 +34,9 @@ paging, sparse top-k eviction, and recurrent state depth. Both use K = 512. `--m
 (default qwen4). Every step skips what is already done, so a stopped run resumes where it left off.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
-pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR or AUTOMOE_TEST_NEMOCHONK_DIR (the
-model snapshot directory); for Qwen4 vision also AUTOMOE_TEST_VISION_IMAGES and AUTOMOE_TEST_VISION_Q8_MMPROJ.
+pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR, AUTOMOE_TEST_NEMOCHONK_DIR or
+AUTOMOE_TEST_HY_V4_FLASH_DIR (the model snapshot directory); for Qwen4 vision also AUTOMOE_TEST_VISION_IMAGES and
+AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
 import argparse
 import fcntl
@@ -111,7 +112,7 @@ def configure(name, need_env=True):
     CORPUS = OUT / 'corpus'
     CHAT = CORPUS / 'chat'
     AUTOMOE_DIR = OUT / 'scores' / 'automoe'
-    BASELINE_RUN = 'native-fused' if name == 'nemochonk' else 'q4-fused'
+    BASELINE_RUN = 'native-fused' if name in ('nemochonk', 'hy_v4_flash') else 'q4-fused'
     AUTOMOE_CHUNK = 512 if name == 'nemochonk' else 4096
     if not need_env:
         return
@@ -196,6 +197,27 @@ def configure(name, need_env=True):
         AUTOMOE_CHUNK = 512
         BASELINE_RUN = 'native-fused'
         BATCH[:] = ['-b', '2048', '-ub', '2048']
+    elif name == 'hy_v4_flash':
+        NATIVE_FLAGS = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
+        ENGRAM = None
+        BF16 = root / entry['native']
+        Q4 = BF16
+        BF16_ARGS = ['-m', BF16, *NATIVE_FLAGS]
+        Q4_ARGS = BF16_ARGS
+        REFERENCE = (BF16_ARGS, UNFUSED)
+        RUNS = {
+            'native-unfused': REFERENCE,
+            'native-fused': (BF16_ARGS, {}),
+            'native-fused-repeat': (BF16_ARGS, {}),
+        }
+        HAS_VISION = False
+        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
+        VISION_MMPROJS = {}
+        VISION_RUNS = {}
+        AUTOMOE_MODEL, AUTOMOE_PLE = BF16, None
+        AUTOMOE_MMPROJ = None
+        AUTOMOE_CHUNK = 4096
+        BASELINE_RUN = 'native-fused'
 
 
 def vision_reference_mmproj():
@@ -487,6 +509,8 @@ def require_vision(step):
         if MODEL == 'nemochonk':
             sys.exit(f'{step} is not supported for {MODEL}: the KLD gate covers the text parts; use '
                      'tools/fixtures/nemochonk_vision_fixtures.py and nemochonk_vision_parity for vision')
+        if MODEL == 'hy_v4_flash':
+            sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
         sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
 
 
@@ -1032,7 +1056,7 @@ def step_compare(*raw_args):
     if ple is not None:
         llama_base_flags += ['--ple', ple]
     llama_base_flags += ['-fa', 'on', '-t', '8']
-    if MODEL == 'nemochonk':
+    if MODEL in ('nemochonk', 'hy_v4_flash'):
         llama_base_flags += ['-ngl', '99', '-ot', 'exps=CPU', '-fit', 'off']
 
     for part in parts:
@@ -1152,15 +1176,15 @@ def parse_model(argv):
         a = argv[i]
         if a == '--model':
             if i + 1 >= len(argv):
-                sys.exit('--model needs a value (qwen4, gemma4 or nemochonk)')
+                sys.exit('--model needs a value (qwen4, gemma4, nemochonk or hy_v4_flash)')
             model, i = argv[i + 1], i + 2
         elif a.startswith('--model='):
             model, i = a.split('=', 1)[1], i + 1
         else:
             rest.append(a)
             i += 1
-    if model not in ('qwen4', 'gemma4', 'nemochonk'):
-        sys.exit(f'unknown model {model}; models: qwen4 gemma4 nemochonk')
+    if model not in ('qwen4', 'gemma4', 'nemochonk', 'hy_v4_flash'):
+        sys.exit(f'unknown model {model}; models: qwen4 gemma4 nemochonk hy_v4_flash')
     return model, rest
 
 
