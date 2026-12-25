@@ -46,6 +46,35 @@ TEST_CASE("CLI accepts repeated --model with --spec mtp, ngram, and dflash") {
         CHECK(cfg.value().engine.drafts[0].kind == "dflash");
     }
     {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "dfly"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        REQUIRE(cfg.value().engine.drafts.size() == 1);
+        CHECK(cfg.value().engine.drafts[0].kind == "dfly");
+        CHECK(cfg.value().engine.drafts[0].n_max == 7);
+        CHECK(cfg.value().engine.drafts[0].p_min == 0.0f);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--model", "dfly.gguf", "--spec", "dfly,ngram",
+                          "--spec-dfly-n-max", "3", "--spec-dfly-p-min", "0.4"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        REQUIRE(cfg.value().models.size() == 2);
+        REQUIRE(cfg.value().engine.drafts.size() == 2);
+        CHECK(cfg.value().engine.drafts[0].kind == "dfly");
+        CHECK(cfg.value().engine.drafts[0].n_max == 3);
+        CHECK(cfg.value().engine.drafts[0].p_min == doctest::Approx(0.4f));
+        CHECK(cfg.value().engine.drafts[1].kind == "ngram");
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "dfly,mtp"});
+        REQUIRE_FALSE(cfg.ok());
+        CHECK(cfg.error().message.find("dfly") != std::string::npos);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--spec", "dfly,dflash"});
+        REQUIRE_FALSE(cfg.ok());
+        CHECK(cfg.error().message.find("dflash") != std::string::npos);
+    }
+    {
         auto cfg = parse({"automoe", "--model", "m.gguf", "--draft-model", "draft.gguf"});
         REQUIRE_FALSE(cfg.ok());
         CHECK(cfg.error().message.find("unknown option") != std::string::npos);
