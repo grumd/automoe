@@ -26,10 +26,35 @@ constexpr std::string_view kArgKeyClose = "</arg_key:opensource>";
 constexpr std::string_view kArgValueOpen = "<arg_value:opensource>";
 constexpr std::string_view kArgValueClose = "</arg_value:opensource>";
 
-constexpr std::array<std::string_view, 10> kAllOutputTags = {
-    kThinkOpen,     kThinkClose, kToolCallsOpen, kToolCallsClose, kToolCallOpen,
-    kToolCallClose, kArgKeyOpen, kArgKeyClose,   kArgValueOpen,   kArgValueClose,
-};
+constexpr std::string_view kThinkOpenAlt = "<think:6124c78e>";
+constexpr std::string_view kThinkCloseAlt = "</think:6124c78e>";
+constexpr std::string_view kToolCallsOpenAlt = "<tool_calls:6124c78e>";
+constexpr std::string_view kToolCallsCloseAlt = "</tool_calls:6124c78e>";
+constexpr std::string_view kToolCallOpenAlt = "<tool_call:6124c78e>";
+constexpr std::string_view kToolCallCloseAlt = "</tool_call:6124c78e>";
+constexpr std::string_view kArgKeyOpenAlt = "<arg_key:6124c78e>";
+constexpr std::string_view kArgKeyCloseAlt = "</arg_key:6124c78e>";
+constexpr std::string_view kArgValueOpenAlt = "<arg_value:6124c78e>";
+constexpr std::string_view kArgValueCloseAlt = "</arg_value:6124c78e>";
+
+bool is_think_open(std::string_view t) {
+    return t == kThinkOpen || t == kThinkOpenAlt;
+}
+bool is_think_close(std::string_view t) {
+    return t == kThinkClose || t == kThinkCloseAlt;
+}
+bool is_tool_calls_open(std::string_view t) {
+    return t == kToolCallsOpen || t == kToolCallsOpenAlt;
+}
+bool is_tool_calls_close(std::string_view t) {
+    return t == kToolCallsClose || t == kToolCallsCloseAlt;
+}
+bool is_tool_call_open(std::string_view t) {
+    return t == kToolCallOpen || t == kToolCallOpenAlt;
+}
+bool is_tool_call_close(std::string_view t) {
+    return t == kToolCallClose || t == kToolCallCloseAlt;
+}
 
 constexpr int kMaxSchemaDepth = 64;
 
@@ -218,27 +243,25 @@ struct TermMatch {
     bool partial = false;
 };
 
-constexpr std::array<std::string_view, 5> kContentTerms = {
-    kThinkOpen, kThinkClose, kToolCallsOpen, kToolCallsClose, kToolCallOpen,
+constexpr std::array<std::string_view, 10> kContentTerms = {
+    kThinkOpen,    kThinkClose,    kToolCallsOpen,    kToolCallsClose,    kToolCallOpen,
+    kThinkOpenAlt, kThinkCloseAlt, kToolCallsOpenAlt, kToolCallsCloseAlt, kToolCallOpenAlt,
 };
-constexpr std::array<std::string_view, 4> kReasoningTerms = {
-    kThinkOpen,
-    kThinkClose,
-    kToolCallsOpen,
-    kToolCallOpen,
+constexpr std::array<std::string_view, 8> kReasoningTerms = {
+    kThinkOpen,    kThinkClose,    kToolCallsOpen,    kToolCallOpen,
+    kThinkOpenAlt, kThinkCloseAlt, kToolCallsOpenAlt, kToolCallOpenAlt,
 };
-constexpr std::array<std::string_view, 3> kToolCallsTerms = {
-    kToolCallOpen,
-    kToolCallsClose,
-    kThinkOpen,
+constexpr std::array<std::string_view, 6> kToolCallsTerms = {
+    kToolCallOpen,    kToolCallsClose,    kThinkOpen,
+    kToolCallOpenAlt, kToolCallsCloseAlt, kThinkOpenAlt,
 };
-constexpr std::array<std::string_view, 2> kToolNameTerms = {
-    kArgKeyOpen,
-    kToolCallClose,
+constexpr std::array<std::string_view, 4> kToolNameTerms = {
+    kArgKeyOpen,    kToolCallClose,
+    kArgKeyOpenAlt, kToolCallCloseAlt,
 };
-constexpr std::array<std::string_view, 1> kArgKeyCloseTerms = {kArgKeyClose};
-constexpr std::array<std::string_view, 1> kArgValueOpenTerms = {kArgValueOpen};
-constexpr std::array<std::string_view, 1> kArgValueCloseTerms = {kArgValueClose};
+constexpr std::array<std::string_view, 2> kArgKeyCloseTerms = {kArgKeyClose, kArgKeyCloseAlt};
+constexpr std::array<std::string_view, 2> kArgValueOpenTerms = {kArgValueOpen, kArgValueOpenAlt};
+constexpr std::array<std::string_view, 2> kArgValueCloseTerms = {kArgValueClose, kArgValueCloseAlt};
 
 // Earliest full terminal at or after `from`; while streaming, a trailing proper prefix of any terminal stops the scan
 // so a forming tag is never emitted as text.
@@ -291,9 +314,11 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
     const std::string tool_name(trim_view(generated.substr(body_start, name_end.pos - body_start)));
     if (tool_name.empty()) {
         if (complete) {
-            const size_t end_tag = generated.find(kToolCallClose, name_end.pos);
-            if (end_tag != std::string_view::npos) {
-                const size_t after = end_tag + kToolCallClose.size();
+            const TermMatch end_tag = next_terminal(generated, name_end.pos,
+                                                    std::array<std::string_view, 2>{kToolCallClose, kToolCallCloseAlt},
+                                                    true);
+            if (end_tag.pos != std::string_view::npos) {
+                const size_t after = end_tag.pos + end_tag.term.size();
                 content.append(generated.substr(call_tag_start, after - call_tag_start));
                 next_pos = after;
                 return true;
@@ -306,18 +331,23 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
 
     Json args = Json::object();
     size_t p = name_end.pos;
-    if (name_end.term == kToolCallClose) {
-        next_pos = p + kToolCallClose.size();
+    if (is_tool_call_close(name_end.term)) {
+        next_pos = p + name_end.term.size();
         calls.push_back({.id = {}, .name = tool_name, .arguments_json = args.dump()});
         return true;
     }
 
-    // Consume zero or more <arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource>
-    // pairs, followed by </tool_call:opensource>.
+    // Consume zero or more <arg_key:...>k</arg_key:...><arg_value:...>v</arg_value:...> pairs,
+    // followed by </tool_call:...>.
     for (;;) {
-        if (!generated.substr(p).starts_with(kArgKeyOpen))
+        size_t key_open_len = 0;
+        if (generated.substr(p).starts_with(kArgKeyOpen))
+            key_open_len = kArgKeyOpen.size();
+        else if (generated.substr(p).starts_with(kArgKeyOpenAlt))
+            key_open_len = kArgKeyOpenAlt.size();
+        else
             break;
-        p += kArgKeyOpen.size();
+        p += key_open_len;
         const TermMatch key_end = next_terminal(generated, p, kArgKeyCloseTerms, complete);
         if (key_end.pos == std::string_view::npos || key_end.partial) {
             if (complete) {
@@ -327,7 +357,7 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
             return false;
         }
         const std::string arg_key(trim_view(generated.substr(p, key_end.pos - p)));
-        p = key_end.pos + kArgKeyClose.size();
+        p = key_end.pos + key_end.term.size();
 
         while (p < n && is_space(generated[p]))
             ++p;
@@ -341,7 +371,6 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
 
         const TermMatch val_open = next_terminal(generated, p, kArgValueOpenTerms, complete);
         if (val_open.partial || (val_open.pos == std::string_view::npos && !complete)) {
-            // Check whether the remaining bytes could still be kArgValueOpen.
             if (!complete)
                 return false;
         }
@@ -352,7 +381,7 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
             }
             return false;
         }
-        p += kArgValueOpen.size();
+        p += val_open.term.size();
 
         const TermMatch val_end = next_terminal(generated, p, kArgValueCloseTerms, complete);
         if (val_end.pos == std::string_view::npos || val_end.partial) {
@@ -363,7 +392,7 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
             return false;
         }
         const std::string_view raw_val = generated.substr(p, val_end.pos - p);
-        p = val_end.pos + kArgValueClose.size();
+        p = val_end.pos + val_end.term.size();
 
         if (!arg_key.empty())
             args[arg_key] = typed_arg_value(raw_val, lookup_param_kinds(schemas, tool_name, arg_key));
@@ -378,7 +407,7 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
             return false;
         }
 
-        // Next must be either another <arg_key:opensource> or </tool_call:opensource>.
+        // Next must be either another <arg_key:...> or </tool_call:...>.
         const TermMatch next = next_terminal(generated, p, kToolNameTerms, complete);
         if (next.partial && next.pos == p)
             return false;
@@ -389,12 +418,11 @@ bool parse_one_tool_call(std::string_view generated, size_t call_tag_start, size
             }
             return false;
         }
-        if (next.term == kToolCallClose) {
-            next_pos = p + kToolCallClose.size();
+        if (is_tool_call_close(next.term)) {
+            next_pos = p + next.term.size();
             calls.push_back({.id = {}, .name = tool_name, .arguments_json = args.dump()});
             return true;
         }
-        // Otherwise next.term == kArgKeyOpen; continue loop.
     }
 
     if (complete) {
@@ -416,7 +444,7 @@ public:
     bool reasoning_open_from_prompt(std::string_view prompt_text) const override {
         while (!prompt_text.empty() && is_space(prompt_text.back()))
             prompt_text.remove_suffix(1);
-        return prompt_text.ends_with(kThinkOpen);
+        return prompt_text.ends_with(kThinkOpen) || prompt_text.ends_with(kThinkOpenAlt);
     }
 
     bool is_output_tag(std::string_view special_text) const override { return is_hy_v4_output_tag(special_text); }
@@ -443,13 +471,13 @@ ParsedMessage parse_hy_v4_output(std::string_view generated, bool reasoning_open
                 content.append(generated.substr(pos, end - pos));
             if (m.pos == std::string_view::npos || m.partial)
                 break;
-            if (m.term == kThinkOpen) {
+            if (is_think_open(m.term)) {
                 pos = m.pos + m.term.size();
                 state = State::Reasoning;
-            } else if (m.term == kToolCallsOpen) {
+            } else if (is_tool_calls_open(m.term)) {
                 pos = m.pos + m.term.size();
                 state = State::ToolCalls;
-            } else if (m.term == kToolCallOpen) {
+            } else if (is_tool_call_open(m.term)) {
                 size_t next_pos = pos;
                 if (!parse_one_tool_call(generated, m.pos, m.pos + m.term.size(), schemas, complete, calls, content,
                                          next_pos)) {
@@ -457,7 +485,7 @@ ParsedMessage parse_hy_v4_output(std::string_view generated, bool reasoning_open
                 }
                 pos = next_pos;
             } else {
-                // Stray </think:opensource> or </tool_calls:opensource> in content is absorbed.
+                // Stray </think:...> or </tool_calls:...> in content is absorbed.
                 pos = m.pos + m.term.size();
             }
             continue;
@@ -470,16 +498,16 @@ ParsedMessage parse_hy_v4_output(std::string_view generated, bool reasoning_open
                 reasoning.append(generated.substr(pos, end - pos));
             if (m.pos == std::string_view::npos || m.partial)
                 break;
-            if (m.term == kThinkOpen) {
+            if (is_think_open(m.term)) {
                 pos = m.pos + m.term.size(); // absorb duplicate opener
-            } else if (m.term == kThinkClose) {
+            } else if (is_think_close(m.term)) {
                 pos = m.pos + m.term.size();
                 state = State::Content;
-            } else if (m.term == kToolCallsOpen) {
+            } else if (is_tool_calls_open(m.term)) {
                 pos = m.pos + m.term.size();
                 state = State::ToolCalls;
             } else {
-                // Standalone <tool_call:opensource> closes reasoning and starts a call.
+                // Standalone <tool_call:...> closes reasoning and starts a call.
                 size_t next_pos = pos;
                 if (!parse_one_tool_call(generated, m.pos, m.pos + m.term.size(), schemas, complete, calls, content,
                                          next_pos)) {
@@ -504,14 +532,14 @@ ParsedMessage parse_hy_v4_output(std::string_view generated, bool reasoning_open
         const std::string_view between = generated.substr(pos, m.pos - pos);
         if (!trim_view(between).empty())
             content.append(between);
-        if (m.term == kToolCallOpen) {
+        if (is_tool_call_open(m.term)) {
             size_t next_pos = pos;
             if (!parse_one_tool_call(generated, m.pos, m.pos + m.term.size(), schemas, complete, calls, content,
                                      next_pos)) {
                 break;
             }
             pos = next_pos;
-        } else if (m.term == kToolCallsClose) {
+        } else if (is_tool_calls_close(m.term)) {
             pos = m.pos + m.term.size();
             state = State::Content;
         } else {
@@ -526,7 +554,16 @@ ParsedMessage parse_hy_v4_output(std::string_view generated, bool reasoning_open
 }
 
 bool is_hy_v4_output_tag(std::string_view special_text) {
-    return std::ranges::find(kAllOutputTags, special_text) != kAllOutputTags.end();
+    if (special_text.size() < 4 || special_text.front() != '<' || special_text.back() != '>')
+        return false;
+    std::string_view inner = special_text.substr(1, special_text.size() - 2);
+    if (!inner.empty() && inner.front() == '/')
+        inner.remove_prefix(1);
+    const size_t colon = inner.find(':');
+    if (colon == std::string_view::npos || colon + 1 >= inner.size())
+        return false;
+    const std::string_view tag = inner.substr(0, colon);
+    return tag == "think" || tag == "tool_calls" || tag == "tool_call" || tag == "arg_key" || tag == "arg_value";
 }
 
 std::unique_ptr<OutputParser> make_hy_v4_output_parser() {

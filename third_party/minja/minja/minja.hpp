@@ -1613,6 +1613,57 @@ public:
               start_pos += after.length();
             }
             return str;
+          } else if (method->get_name() == "format") {
+            std::string res;
+            res.reserve(str.size());
+            size_t auto_idx = 0;
+            for (size_t i = 0; i < str.size(); ++i) {
+              if (str[i] == '{') {
+                if (i + 1 < str.size() && str[i + 1] == '{') {
+                  res.push_back('{');
+                  ++i;
+                  continue;
+                }
+                size_t close = str.find('}', i + 1);
+                if (close == std::string::npos) {
+                  throw std::runtime_error("Single '{' encountered in format string");
+                }
+                std::string field = str.substr(i + 1, close - i - 1);
+                Value val;
+                if (field.empty()) {
+                  if (auto_idx >= vargs.args.size()) {
+                    throw std::runtime_error("format: replacement index out of range");
+                  }
+                  val = vargs.args[auto_idx++];
+                } else if (std::all_of(field.begin(), field.end(), ::isdigit)) {
+                  size_t idx = std::stoull(field);
+                  if (idx >= vargs.args.size()) {
+                    throw std::runtime_error("format: replacement index out of range");
+                  }
+                  val = vargs.args[idx];
+                } else {
+                  bool found = false;
+                  for (const auto& kw : vargs.kwargs) {
+                    if (kw.first == field) {
+                      val = kw.second;
+                      found = true;
+                      break;
+                    }
+                  }
+                  if (!found) {
+                    throw std::runtime_error("format: unknown keyword argument '" + field + "'");
+                  }
+                }
+                res += val.is_string() ? val.get<std::string>() : val.to_str();
+                i = close;
+              } else if (str[i] == '}' && i + 1 < str.size() && str[i + 1] == '}') {
+                res.push_back('}');
+                ++i;
+              } else {
+                res.push_back(str[i]);
+              }
+            }
+            return Value(res);
           }
         }
         throw std::runtime_error("Unknown method: " + method->get_name());

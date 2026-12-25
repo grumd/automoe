@@ -1339,7 +1339,7 @@ TEST_CASE("the Hy4.1-flash pre-tokenizer splits as llama.cpp's HY_V4 regex") {
         CHECK(hy_v4_pieces("hi \xf0\x9f\x98\x80 world") ==
               std::vector<std::string>{"hi", " \xf0\x9f\x98\x80", " world"});
     }
-    CHECK(am::kHyV4EogTexts.size() == 1);
+    CHECK(am::kHyV4EogTexts.size() == 2);
     CHECK(am::kHyV4EogTexts[0] == "<\xef\xbd\x9c"
                                   "hy_end:opensource\xef\xbd\x9c>");
 }
@@ -1421,7 +1421,7 @@ TEST_CASE("the Hy4.1-flash family is found by pre and arch and owns its parser")
     CHECK_FALSE(f->force_bos);
     CHECK_FALSE(f->newline_run_lookup);
     CHECK(am::supported_tokenizer_names().find("hy_v4") != std::string::npos);
-    CHECK(f->eog_texts.size() == 1);
+    CHECK(f->eog_texts.size() == 2);
     CHECK(f->eog_texts[0] == am::kHyV4EogTexts[0]);
     CHECK(f->request_policy == &am::apply_hy_v4_request_policy);
 

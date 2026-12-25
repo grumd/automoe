@@ -104,7 +104,7 @@ Result<Config> Config::from_mmproj(const GgufModel& model) {
     const TensorInfo* pos = model.tensor("v.position_embd.weight");
     if (pos == nullptr || pos->file_index != model.mmproj_file())
         return make_error("missing tensor 'v.position_embd.weight' in mmproj");
-    if (pos->n_dims != 2 || pos->type != QuantType::F32 || pos->ne[0] != c.hidden || pos->ne[1] <= 0)
+    if (pos->ne[2] != 1 || pos->ne[3] != 1 || pos->type != QuantType::F32 || pos->ne[0] != c.hidden || pos->ne[1] <= 0)
         return make_error("v.position_embd.weight must be 2D F32 [{}, n_grid^2]", c.hidden);
     const int64_t n_pos = pos->ne[1];
     const int64_t grid = std::llround(std::sqrt(double(n_pos)));

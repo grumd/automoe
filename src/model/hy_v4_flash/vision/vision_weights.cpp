@@ -196,8 +196,12 @@ std::string summarize_types(const std::vector<Weight*>& order) {
     return s;
 }
 
+bool is_1d_tensor(const TensorInfo& t) {
+    return t.ne[1] == 1 && t.ne[2] == 1 && t.ne[3] == 1;
+}
+
 size_t storage_bytes(const Weight& w) {
-    if (w.tensor->n_dims == 1)
+    if (is_1d_tensor(*w.tensor))
         return size_t(w.n_in) * sizeof(float);
     if (w.is_matmul)
         return size_t(w.n_out) * row_bytes(*quant_info(w.tensor->type), w.n_in);
@@ -256,7 +260,7 @@ std::unordered_map<const Weight*, Shard> make_tp_shards(const Config& c, const W
 
 Status upload_one(const Weight& w, const Shard& sh, const DenseArena& arena, size_t i, DenseUploader& uploader,
                   std::vector<std::byte>& src_buf, std::vector<std::byte>& dst_buf) {
-    const bool is_1d = w.tensor->n_dims == 1;
+    const bool is_1d = is_1d_tensor(*w.tensor);
     const size_t dst_bytes = storage_bytes(w);
     const uint64_t src_rb = is_1d ? sizeof(float) : row_bytes(*quant_info(w.tensor->type), w.full_n_in);
 
@@ -305,7 +309,7 @@ Result<UploadedWeights> upload_vision_weights(const GgufModel& model, const Conf
         if (it == shards.end())
             continue;
         const Shard& sh = it->second;
-        const bool is_1d = w->tensor->n_dims == 1;
+        const bool is_1d = is_1d_tensor(*w->tensor);
         if (sh.kind == ShardKind::RowRange)
             (is_1d ? w->n_in : w->n_out) = sh.count;
         else if (sh.kind == ShardKind::QkvBands)

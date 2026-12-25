@@ -182,6 +182,9 @@ struct Model::Impl {
     Weights weights;
     std::string path;
     std::string types;
+    std::string start_token;
+    std::string image_token;
+    std::string end_token;
     uint64_t tensor_bytes = 0;
     int tp_rank = 0;
     int tp_size = 1;
@@ -235,6 +238,22 @@ Result<Model> Model::load(const GgufModel& model, int device, int tp_rank, int t
     auto impl = std::make_unique<Impl>(std::move(config), std::move(up.weights), path, std::move(up.type_summary),
                                        up.tensor_bytes, tp_rank, tp_size, std::move(up.arena), std::move(workspace),
                                        std::move(raw_host));
+
+    // Detect checkpoint-specific HYTK suffix (e.g. ":opensource" or ":6124c78e") from tokenizer vocabulary.
+    std::string hytk = ":opensource";
+    if (auto toks = model.strs("tokenizer.ggml.tokens"); toks) {
+        constexpr std::string_view kPrefix = "<\xef\xbd\x9c" "hy_image\xe2\x96\x81start";
+        constexpr std::string_view kSuffix = "\xef\xbd\x9c>";
+        for (const std::string_view tok : toks.value()) {
+            if (tok.size() >= kPrefix.size() + kSuffix.size() && tok.starts_with(kPrefix) && tok.ends_with(kSuffix)) {
+                hytk = std::string(tok.substr(kPrefix.size(), tok.size() - kPrefix.size() - kSuffix.size()));
+                break;
+            }
+        }
+    }
+    impl->start_token = std::format("<\xef\xbd\x9c" "hy_image\xe2\x96\x81start{}\xef\xbd\x9c>", hytk);
+    impl->image_token = std::format("<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad{}\xef\xbd\x9c>", hytk);
+    impl->end_token = std::format("<\xef\xbd\x9c" "hy_image\xe2\x96\x81" "end{}\xef\xbd\x9c>", hytk);
 
     const Config& c = impl->config;
     const std::string tp_tag = tp_size > 1 ? std::format(" [TP {}/{}]", tp_rank, tp_size) : std::string();
@@ -419,14 +438,10 @@ am::vision::PreprocessConfig Model::preprocess_config() const {
 
 am::vision::PromptSpec Model::prompt_spec() const {
     return {.layout = am::vision::PromptLayout::StartPadsEnd,
-            .start_token = "<\xef\xbd\x9c"
-                           "hy_image\xe2\x96\x81start:opensource\xef\xbd\x9c>",
-            .image_token = "<\xef\xbd\x9c"
-                           "hy_image\xe2\x96\x81pad:opensource\xef\xbd\x9c>",
+            .start_token = impl_->start_token,
+            .image_token = impl_->image_token,
             .break_token = {},
-            .end_token = "<\xef\xbd\x9c"
-                         "hy_image\xe2\x96\x81"
-                         "end:opensource\xef\xbd\x9c>",
+            .end_token = impl_->end_token,
             .mrope = true};
 }
 

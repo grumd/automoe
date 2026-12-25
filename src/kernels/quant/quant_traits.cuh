@@ -632,6 +632,30 @@ struct QuantTraits<QuantType::BF16> {
     }
 };
 
+// Gather only: FP8 E4M3FN tables (e.g. Hy4.1-flash Engram tables in AngelSlim GGUFs).
+template <>
+struct QuantTraits<QuantType::F8_E4M3> {
+    static constexpr int qk = 2;
+    static constexpr int qr = 2;
+
+    static __device__ __forceinline__ float decode(uint8_t b) {
+        const uint8_t mag = b & 0x7Fu;
+        if (mag == 0x7Fu)
+            return __uint_as_float(0x7fc00000u);
+        const int exp = (mag >> 3) & 0x0Fu;
+        const int man = mag & 0x07u;
+        const float val = exp == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) * 0.125f, exp - 7);
+        return (b & 0x80u) ? -val : val;
+    }
+
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const uint8_t* x = (const uint8_t*)vx;
+        const int64_t i = qk * ib + iqs;
+        v.x = decode(x[i + 0]);
+        v.y = decode(x[i + 1]);
+    }
+};
+
 // Compile-time completeness checks tying quant_types.h dispatch lists to QuantTraits and gguf::quant_block_*.
 #define AM_ASSERT_GPU_MMQ_TRAITS_(name)                                                                                \
     static_assert(QuantTraits<QuantType::name>::qk == int(quant_block_elems(QuantType::name)),                         \
