@@ -8,8 +8,10 @@
 #include "base/time.h"
 #include "text/chat_template.h"
 #include "text/families/gemma/gemma_output.h"
+#include "text/families/hy_v4/hy_v4_output.h"
 #include "text/families/nemochonk/nemochonk_output.h"
 #include "text/families/qwen/qwen_output.h"
+#include "text/families/registry.h"
 #include "text/tokenizer.h"
 
 #include <cstdlib>
@@ -585,4 +587,60 @@ TEST_CASE("NemoChonk: every prefix of the parser cases parses as the golden pars
         ++n;
     }
     CHECK(n > 500);
+}
+
+// Hy4.1-flash: self-contained parser golden checks plus fixture-gated tokenizer parity when AUTOMOE_TEST_HY_V4_MODEL
+// is set.
+TEST_CASE("Hy4.1-flash: self-contained parser goldens match end-to-end") {
+    using Json = nlohmann::ordered_json;
+    const auto parser = am::make_output_parser("hy_v4_flash");
+    REQUIRE(parser != nullptr);
+    CHECK(parser->has_reasoning());
+
+    struct Case {
+        std::string_view prompt;
+        std::string_view raw;
+        std::string_view reasoning;
+        std::string_view content;
+        std::vector<std::pair<std::string, std::string>> calls;
+    };
+    const std::vector<Case> cases = {
+        {"<|hy_user|>\nhi\n<think:opensource>\n",
+         "thinking...</think:opensource>hello world",
+         "thinking...",
+         "hello world",
+         {}},
+        {"<|hy_user|>\ncall\n",
+         "<think:opensource>need tool</think:opensource>"
+         "<tool_calls:opensource><tool_call:opensource>add"
+         "<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>2</arg_value:opensource>"
+         "<arg_key:opensource>b</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>"
+         "</tool_call:opensource></tool_calls:opensource>",
+         "need tool",
+         "",
+         {{"add", R"({"a":2,"b":3})"}}},
+    };
+    for (const Case& c : cases) {
+        const bool open = parser->reasoning_open_from_prompt(c.prompt);
+        const am::ParsedMessage m = parser->parse(c.raw, open, Json(), true);
+        CHECK(m.reasoning == c.reasoning);
+        CHECK(m.content == c.content);
+        REQUIRE(m.tool_calls.size() == c.calls.size());
+        for (size_t i = 0; i < c.calls.size(); ++i) {
+            CHECK(m.tool_calls[i].name == c.calls[i].first);
+            CHECK(m.tool_calls[i].arguments_json == c.calls[i].second);
+        }
+    }
+}
+
+TEST_CASE("Hy4.1-flash: tokenizer loads from GGUF when AUTOMOE_TEST_HY_V4_MODEL is set") {
+    const char* env = std::getenv("AUTOMOE_TEST_HY_V4_MODEL");
+    if (!env || env[0] == '\0' || !fs::exists(env)) {
+        am::test::skip("AUTOMOE_TEST_HY_V4_MODEL is not set or missing");
+        return;
+    }
+    const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{env}));
+    const am::Tokenizer tokenizer = must(am::Tokenizer::from_gguf(model));
+    CHECK(tokenizer.family().pre.name == "hy_v4");
+    CHECK_FALSE(tokenizer.adds_bos());
 }

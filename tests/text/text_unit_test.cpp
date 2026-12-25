@@ -3,6 +3,7 @@
 #include "../support/gguf_writer.h"
 #include "text/chat_template.h"
 #include "text/families/gemma/gemma_output.h"
+#include "text/families/hy_v4/hy_v4_output.h"
 #include "text/families/hy_v4/hy_v4_pre_tokenizer.h"
 #include "text/families/hy_v4/hy_v4_request.h"
 #include "text/families/hy_v4/hy_v4_vocab.h"
@@ -1406,5 +1407,164 @@ TEST_CASE("Hy4.1-flash request policy validates reasoning_effort and preserved_t
 
         Json conflict_pt = {{"preserved_thinking", true}, {"chat_template_kwargs", {{"preserved_thinking", false}}}};
         CHECK_FALSE(am::apply_hy_v4_request_policy(conflict_pt).ok());
+    }
+}
+
+TEST_CASE("the Hy4.1-flash family is found by pre and arch and owns its parser") {
+    const am::TextFamily* f = am::find_text_family("hy_v4", "gpt2");
+    REQUIRE(f != nullptr);
+    CHECK(f == am::find_text_family_by_pre("hy_v4"));
+    CHECK(f == am::find_text_family_by_arch("hy_v4_flash"));
+    CHECK(f == am::find_text_family_by_arch("hy_v4"));
+    CHECK(f->bpe_kind == am::BpeKind::Bytes);
+    CHECK_FALSE(f->pre.ignore_merges);
+    CHECK_FALSE(f->force_bos);
+    CHECK_FALSE(f->newline_run_lookup);
+    CHECK(am::supported_tokenizer_names().find("hy_v4") != std::string::npos);
+    CHECK(f->eog_texts.size() == 1);
+    CHECK(f->eog_texts[0] == am::kHyV4EogTexts[0]);
+    CHECK(f->request_policy == &am::apply_hy_v4_request_policy);
+
+    const auto parser = am::make_output_parser("hy_v4_flash");
+    REQUIRE(parser != nullptr);
+    CHECK(parser->has_reasoning());
+    CHECK_FALSE(parser->reasoning_open_from_prompt("hello"));
+    CHECK(parser->reasoning_open_from_prompt("prefix<think:opensource>"));
+    CHECK(parser->reasoning_open_from_prompt("prefix<think:opensource>\n  "));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("prefix<think:opensource></think:opensource>"));
+    CHECK_FALSE(parser->reasoning_open_from_prompt("prefix<think:opensource>draft"));
+}
+
+TEST_CASE("only the Hy4.1-flash parser's 10 tags are output tags") {
+    constexpr const char* kTags[] = {
+        "<think:opensource>",     "</think:opensource>",     "<tool_calls:opensource>", "</tool_calls:opensource>",
+        "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>",    "</arg_key:opensource>",
+        "<arg_value:opensource>", "</arg_value:opensource>",
+    };
+    for (const char* tag : kTags)
+        CHECK(am::is_hy_v4_output_tag(tag));
+    for (const char* other : {"<think>", "</think>", "<tool_call>", "[THINK]", "</s>", "<|endoftext|>"})
+        CHECK_FALSE(am::is_hy_v4_output_tag(other));
+}
+
+TEST_CASE("Hy4.1-flash output parser handles reasoning, tool calls, typing, streaming and malformed tags") {
+    using Json = nlohmann::ordered_json;
+    const Json tools = Json::parse(R"([
+        {"type": "function", "function": {"name": "search", "parameters": {"type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+                "exact": {"type": "boolean"},
+                "filters": {"type": "object"}
+            }}}},
+        {"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}
+    ])");
+
+    const auto calls_of = [](const am::ParsedMessage& m) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const am::ToolCall& c : m.tool_calls)
+            out.emplace_back(c.name, c.arguments_json);
+        return out;
+    };
+
+    SUBCASE("reasoning and content") {
+        const auto m =
+            am::parse_hy_v4_output("<think:opensource>step 1\nstep 2\n</think:opensource>Answer.", false, Json(), true);
+        CHECK(m.reasoning == "step 1\nstep 2");
+        CHECK(m.content == "Answer.");
+        CHECK(m.tool_calls.empty());
+    }
+    SUBCASE("reasoning_open from prompt") {
+        const auto m = am::parse_hy_v4_output("draft thought</think:opensource>Done.", true, Json(), true);
+        CHECK(m.reasoning == "draft thought");
+        CHECK(m.content == "Done.");
+    }
+    SUBCASE("multi-call and multi-arg XML tool calls with schema typing") {
+        const std::string text =
+            "<think:opensource>Let me check.</think:opensource>"
+            "Checking.\n"
+            "<tool_calls:opensource>\n"
+            "  <tool_call:opensource> search \n"
+            "    <arg_key:opensource> query </arg_key:opensource><arg_value:opensource>12345</arg_value:opensource>\n"
+            "    <arg_key:opensource> limit </arg_key:opensource><arg_value:opensource>5</arg_value:opensource>\n"
+            "    <arg_key:opensource> exact </arg_key:opensource><arg_value:opensource>true</arg_value:opensource>\n"
+            "    <arg_key:opensource> filters </arg_key:opensource>"
+            "<arg_value:opensource>{\"lang\":\"en\"}</arg_value:opensource>\n"
+            "  </tool_call:opensource>\n"
+            "  <tool_call:opensource>ping</tool_call:opensource>\n"
+            "</tool_calls:opensource>";
+        const auto m = am::parse_hy_v4_output(text, false, tools, true);
+        CHECK(m.reasoning == "Let me check.");
+        CHECK(m.content == "Checking.\n");
+        REQUIRE(m.tool_calls.size() == 2);
+        CHECK(m.tool_calls[0].name == "search");
+        // "query" is schema-typed string so "12345" stays a string; limit/exact/filters parse as JSON.
+        CHECK(m.tool_calls[0].arguments_json == R"({"query":"12345","limit":5,"exact":true,"filters":{"lang":"en"}})");
+        CHECK(m.tool_calls[1].name == "ping");
+        CHECK(m.tool_calls[1].arguments_json == "{}");
+    }
+    SUBCASE("untyped fallback parses JSON non-strings and keeps plain strings") {
+        const std::string text =
+            "<tool_call:opensource>custom"
+            "<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>42</arg_value:opensource>"
+            "<arg_key:opensource>b</arg_key:opensource><arg_value:opensource>false</arg_value:opensource>"
+            "<arg_key:opensource>z</arg_key:opensource><arg_value:opensource>null</arg_value:opensource>"
+            "<arg_key:opensource>arr</arg_key:opensource><arg_value:opensource>[1, 2]</arg_value:opensource>"
+            "<arg_key:opensource>obj</arg_key:opensource><arg_value:opensource>{\"k\":1}</arg_value:opensource>"
+            "<arg_key:opensource>s</arg_key:opensource><arg_value:opensource>hello</arg_value:opensource>"
+            "</tool_call:opensource>";
+        const auto m = am::parse_hy_v4_output(text, false, Json(), true);
+        CHECK(calls_of(m) == std::vector<std::pair<std::string, std::string>>{
+                                 {"custom", R"({"n":42,"b":false,"z":null,"arr":[1,2],"obj":{"k":1},"s":"hello"})"}});
+    }
+    SUBCASE("byte-by-byte streaming prefixes extend cleanly with tag holdback") {
+        const std::string full =
+            "<think:opensource>Plan here.</think:opensource>Result: "
+            "<tool_calls:opensource>"
+            "<tool_call:opensource>search"
+            "<arg_key:opensource>query</arg_key:opensource><arg_value:opensource>hy_v4</arg_value:opensource>"
+            "<arg_key:opensource>limit</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>"
+            "</tool_call:opensource>"
+            "<tool_call:opensource>ping</tool_call:opensource>"
+            "</tool_calls:opensource>tail";
+        const am::ParsedMessage final_msg = am::parse_hy_v4_output(full, false, tools, true);
+        CHECK(final_msg.reasoning == "Plan here.");
+        CHECK(final_msg.content == "Result: tail");
+        REQUIRE(final_msg.tool_calls.size() == 2);
+
+        am::ParsedMessage prev;
+        for (size_t n = 0; n <= full.size(); ++n) {
+            CAPTURE(n);
+            const am::ParsedMessage m =
+                am::parse_hy_v4_output(std::string_view(full).substr(0, n), false, tools, false);
+            CHECK(final_msg.reasoning.starts_with(m.reasoning));
+            CHECK(final_msg.content.starts_with(m.content));
+            CHECK(m.reasoning.starts_with(prev.reasoning));
+            CHECK(m.content.starts_with(prev.content));
+            REQUIRE(m.tool_calls.size() <= final_msg.tool_calls.size());
+            REQUIRE(m.tool_calls.size() >= prev.tool_calls.size());
+            for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+                CHECK(m.tool_calls[i].name == final_msg.tool_calls[i].name);
+                CHECK(m.tool_calls[i].arguments_json == final_msg.tool_calls[i].arguments_json);
+            }
+            prev = m;
+        }
+
+        // Trailing proper prefixes of hy_v4 tags are held back while streaming.
+        CHECK(am::parse_hy_v4_output("<think:open", false, Json(), false).content.empty());
+        CHECK(am::parse_hy_v4_output("<think:opensource>hi</think:op", false, Json(), false).reasoning == "hi");
+        CHECK(am::parse_hy_v4_output("ok<tool_calls:op", false, tools, false).content == "ok");
+    }
+    SUBCASE("incomplete and malformed fragments flush cleanly on complete") {
+        const std::string unclosed = "<tool_call:opensource>search<arg_key:opensource>query</arg_key:opensource>";
+        CHECK(am::parse_hy_v4_output(unclosed, false, tools, false).content.empty());
+        CHECK(am::parse_hy_v4_output(unclosed, false, tools, false).tool_calls.empty());
+        const auto flushed = am::parse_hy_v4_output(unclosed, false, tools, true);
+        CHECK(flushed.tool_calls.empty());
+        CHECK(flushed.content == unclosed);
+
+        const std::string partial_tag = "hello<think:op";
+        CHECK(am::parse_hy_v4_output(partial_tag, false, Json(), false).content == "hello");
+        CHECK(am::parse_hy_v4_output(partial_tag, false, Json(), true).content == partial_tag);
     }
 }

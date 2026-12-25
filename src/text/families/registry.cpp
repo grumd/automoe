@@ -3,6 +3,10 @@
 #include "text/families/gemma/gemma_output.h"
 #include "text/families/gemma/gemma_pre_tokenizer.h"
 #include "text/families/gemma/gemma_vocab.h"
+#include "text/families/hy_v4/hy_v4_output.h"
+#include "text/families/hy_v4/hy_v4_pre_tokenizer.h"
+#include "text/families/hy_v4/hy_v4_request.h"
+#include "text/families/hy_v4/hy_v4_vocab.h"
 #include "text/families/nemochonk/nemochonk_output.h"
 #include "text/families/nemochonk/nemochonk_pre_tokenizer.h"
 #include "text/families/nemochonk/nemochonk_request.h"
@@ -22,7 +26,8 @@ namespace {
 // Gemma 4 has no tokenizer.ggml.pre: its tokenizer.ggml.model "gemma4" names the family (llama.cpp's GEMMA4 pre
 // type), and a BOS is always added.
 // NemoChonk's Tekken v15 tokenizer uses pre "tekken-num3" (llama.cpp's TEKKEN_NUM3: ignore_merges, BOS forced).
-const std::array<TextFamily, 3> kFamilies = {{
+// Hy4.1-flash uses pre "hy_v4" (llama.cpp's HY_V4: num3, cjk_run, deepseek3).
+const std::array<TextFamily, 4> kFamilies = {{
     {.pre = {"qwen4", split_qwen35, true},
      .tokenizer_model = "gpt2",
      .bpe_kind = BpeKind::Bytes,
@@ -56,6 +61,17 @@ const std::array<TextFamily, 3> kFamilies = {{
      .matches_arch = [](std::string_view arch) { return arch == "nemochonk"; },
      .make_parser = make_nemochonk_output_parser,
      .request_policy = apply_nemochonk_request_policy},
+    {.pre = {"hy_v4", split_hy_v4, false},
+     .tokenizer_model = "gpt2",
+     .bpe_kind = BpeKind::Bytes,
+     .newline_run_lookup = false,
+     .force_bos = false,
+     .closed_turn = {},
+     .model_turn = {},
+     .eog_texts = kHyV4EogTexts,
+     .matches_arch = [](std::string_view arch) { return arch.starts_with("hy_v4"); },
+     .make_parser = make_hy_v4_output_parser,
+     .request_policy = apply_hy_v4_request_policy},
 }};
 
 } // namespace

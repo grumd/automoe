@@ -77,7 +77,8 @@ automoe_module(text
     text/families/gemma/gemma_schema.cpp
     text/families/nemochonk/nemochonk_output.cpp text/families/nemochonk/nemochonk_pre_tokenizer.cpp
     text/families/nemochonk/nemochonk_request.cpp
-    text/families/hy_v4/hy_v4_pre_tokenizer.cpp text/families/hy_v4/hy_v4_request.cpp
+    text/families/hy_v4/hy_v4_output.cpp text/families/hy_v4/hy_v4_pre_tokenizer.cpp
+    text/families/hy_v4/hy_v4_request.cpp
     text/unicode.cpp text/unicode_data.cpp
   DEPS base gguf)
 # Copied header-only libraries are system includes, so their own warnings don't fail the build.
