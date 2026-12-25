@@ -65,6 +65,7 @@ automoe_module(model_nemochonk SOURCES
     model/nemochonk/vision/vision_weights.cpp
   DEPS base gguf gpu kernels kernels_arch runtime model)
 automoe_module(model_hy_v4_flash SOURCES
+    model/hy_v4_flash/dfly_config.cpp model/hy_v4_flash/dfly_drafter.cpp model/hy_v4_flash/dfly_weights.cpp
     model/hy_v4_flash/engram_hash.cpp model/hy_v4_flash/engram_io.cpp
     model/hy_v4_flash/hy_v4_flash.cpp model/hy_v4_flash/hy_v4_flash_buffers.cpp
     model/hy_v4_flash/hy_v4_flash_config.cpp model/hy_v4_flash/hy_v4_flash_layer.cpp

@@ -15,6 +15,15 @@
 
 namespace am {
 
+// Read-only view of target hidden states and sparse indexer top-k cells captured for DFly2.1.
+struct DflyTapView {
+    const float* hidden = nullptr; // [max_rows, n_embd] post-output_norm hidden states
+    const int32_t* topk = nullptr; // [n_layers, max_rows, top_k] captured indexer cell positions
+    int max_rows = 0;
+    int n_layers = 0;
+    int top_k = 0;
+};
+
 class HyV4Flash : public Model {
 public:
     // Validates the config, binds every trunk tensor to its role, uploads the dense weights to one VRAM arena on
@@ -42,6 +51,15 @@ public:
                                            const TpComm* tp = nullptr) override;
     float* logits_ptr() const override;
     const float* residual_ptr() const; // device residual [T, hc_count, n_embd] from the last eager forward/enqueue
+
+    // Optional DFly2.1 target taps (zero cost when not enabled). Call before reserve().
+    Status enable_dfly_taps(std::span<const int> index_layers);
+    DflyTapView dfly_taps() const;
+    size_t dfly_tap_bytes() const;
+    int64_t local_vocab() const;
+    int64_t vocab_offset() const;
+    int tp_rank() const;
+    int tp_size() const;
 
     Status await_io(std::chrono::milliseconds timeout) override;
     void prefetch(const StepLookahead& next) override;

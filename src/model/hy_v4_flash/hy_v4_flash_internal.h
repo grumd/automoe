@@ -185,6 +185,19 @@ struct StepMeta {
     uint64_t engram_wait_seq = 0;
 };
 
+struct DflyTapState {
+    bool enabled = false;
+    int n_layers = 0;
+    int max_rows = 0;
+    std::vector<std::vector<int>> slots_by_layer; // [target.n_layer] -> DFly layer indices
+    std::optional<gpu::DeviceBuffer> buf;
+    float* hidden = nullptr;
+    int32_t* topk = nullptr;
+};
+
+size_t dfly_tap_buffer_bytes(const HyV4FlashConfig& c, int n_dfly_layers, int max_rows);
+Status allocate_dfly_tap(int device, const HyV4FlashConfig& c, DflyTapState& tap, int max_rows);
+
 size_t compute_max_matmul_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, int64_t T);
 size_t compute_step_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, const StepLimits& L, int tp_size = 1);
 size_t layout_meta(std::byte* base, int64_t T, int64_t n_seqs, int64_t page_stride, size_t n_tables, MetaLayout& out);
@@ -214,6 +227,7 @@ struct HyV4Flash::Impl {
     std::unique_ptr<hy_v4_flash_detail::EngramIo> engram_io;
     const Impl* engram_peer = nullptr; // rank > 0: rank 0, whose Engram staging and read-ahead this rank reads
     const float* last_residual_dev = nullptr;
+    hy_v4_flash_detail::DflyTapState dfly_tap;
 
     // The rank whose EngramIo serves this rank's Engram layers (itself on rank 0), null without one.
     const Impl* engram_owner() const {

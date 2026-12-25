@@ -4,6 +4,30 @@ namespace am {
 
 namespace hy_v4_flash_detail {
 
+size_t dfly_tap_buffer_bytes(const HyV4FlashConfig& c, int n_dfly_layers, int max_rows) {
+    if (n_dfly_layers <= 0 || max_rows <= 0)
+        return 0;
+    Carver cv(nullptr);
+    cv.take<float>(size_t(max_rows) * size_t(c.n_embd));
+    cv.take<int32_t>(size_t(n_dfly_layers) * size_t(max_rows) * size_t(c.indexer_top_k));
+    return cv.failed() ? SIZE_MAX : cv.used();
+}
+
+Status allocate_dfly_tap(int device, const HyV4FlashConfig& c, DflyTapState& tap, int max_rows) {
+    if (!tap.enabled)
+        return {};
+    const size_t bytes = dfly_tap_buffer_bytes(c, tap.n_layers, max_rows);
+    if (bytes == SIZE_MAX)
+        return make_error("HyV4Flash::reserve: DFly tap buffer overflows size_t");
+    AM_TRY(gpu::DeviceBuffer buf, gpu::DeviceBuffer::create(device, bytes));
+    Carver cv(static_cast<std::byte*>(buf.data()));
+    tap.hidden = cv.take<float>(size_t(max_rows) * size_t(c.n_embd));
+    tap.topk = cv.take<int32_t>(size_t(tap.n_layers) * size_t(max_rows) * size_t(c.indexer_top_k));
+    tap.max_rows = max_rows;
+    tap.buf.emplace(std::move(buf));
+    return {};
+}
+
 size_t compute_max_matmul_ws(const HyV4FlashConfig& c, const HyV4FlashWeights& w, int64_t T) {
     size_t ws = 0;
     auto consider = [&](const DenseWeight& dw, int64_t n_tok) {
@@ -298,7 +322,15 @@ size_t HyV4Flash::step_bytes(const StepLimits& limits) const {
     auto sizes =
         layout_step_buffers(impl_->config, limits, max_pages_of(limits), engram_row_bytes_of(impl_->weights), ws,
                             nullptr, nullptr, b, -1, false, impl_->tp_rank, impl_->tp_size, impl_->local_vocab);
-    return sizes ? sizes.value().first : SIZE_MAX;
+    if (!sizes)
+        return SIZE_MAX;
+    size_t total = sizes.value().first;
+    if (impl_->dfly_tap.enabled) {
+        const size_t tap_b = dfly_tap_buffer_bytes(impl_->config, impl_->dfly_tap.n_layers, limits.max_tokens);
+        if (tap_b == SIZE_MAX || __builtin_add_overflow(total, tap_b, &total))
+            return SIZE_MAX;
+    }
+    return total;
 }
 
 size_t HyV4Flash::prefill_fixed_bytes(int max_prefill_tokens) const {
@@ -355,7 +387,7 @@ bool HyV4Flash::pipeline_capable(int64_t n_tokens, int64_t min_tokens) const {
 }
 
 size_t HyV4Flash::fixed_step_bytes() const {
-    return impl_->scratch.device ? impl_->scratch.device->bytes() : 0;
+    return (impl_->scratch.device ? impl_->scratch.device->bytes() : 0) + dfly_tap_bytes();
 }
 
 void HyV4Flash::release_elastic() {
@@ -406,6 +438,7 @@ Status HyV4Flash::reserve(const StepLimits& limits) {
     s.engram_row_bytes = engram_rb;
     if (m.engram_io)
         m.engram_io->reserve(limits.max_tokens);
+    AM_CHECK(allocate_dfly_tap(m.device, m.config, m.dfly_tap, limits.max_tokens));
     s.limits = limits;
     return {};
 }
@@ -510,6 +543,7 @@ Status HyV4Flash::reserve_elastic(gpu::ChunkPool& pool, const StepLimits& decode
     s.engram_row_bytes = engram_rb;
     if (m.engram_io)
         m.engram_io->reserve(int(max_tok));
+    AM_CHECK(allocate_dfly_tap(m.device, m.config, m.dfly_tap, decode_limits.max_tokens));
     s.limits = decode_limits;
     s.prefill_max_limits = max_prefill_limits;
     s.prefill_chunk_bytes = pool.chunk_bytes();

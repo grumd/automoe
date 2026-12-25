@@ -13,7 +13,7 @@ namespace {
 
 constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...] [options]
 
-  --model PATH               the GGUF model; repeat for splits or companions (engram, MTP, DFlash2, mmproj)
+  --model PATH               the GGUF model; repeat for splits or companions (engram, MTP, DFlash2, DFly, mmproj)
   --host HOST                address to listen on (default 127.0.0.1)
   --port N                   port to listen on (default 8080)
   --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
@@ -23,12 +23,14 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-cache-type TYPE       KV cache storage type: f16 or q8_0 (default f16)
   --kv-ram-offload MODE      sparse-attention K/V RAM tier: auto, on, or off (default auto)
-  --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, or dflash (default off)
+  --spec LIST                speculative decoding: off, mtp, ngram, mtp,ngram, dflash, dfly, or dfly,ngram (default off)
   --spec-mtp-n-max N         MTP drafts per round (default 2; verify width is N + 1)
   --spec-ngram-n-max N       n-gram drafts per round (default 8; verify width is N + 1)
   --spec-mtp-p-min P         drop an MTP draft whose proposal probability is below P (default 0.5, 0 = off)
   --spec-dflash-n-max N      DFlash2 proposals per round (default 7; range 1..7; verify width is N + 1)
   --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
+  --spec-dfly-n-max N        DFly2.1 drafts per round (default 7; range 1..7; verify width is N + 1)
+  --spec-dfly-p-min P        drop a DFly2.1 draft whose confidence is below P (default 0 = off)
   --help                     this text
 )";
 
@@ -139,6 +141,7 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
     DraftConfig spec_mtp{.kind = "mtp", .n_max = 2, .p_min = 0.5f};
     DraftConfig spec_ngram{.kind = "ngram", .n_max = 8, .p_min = 0.0f};
     DraftConfig spec_dflash{.kind = "dflash", .n_max = 7, .p_min = 0.0f};
+    DraftConfig spec_dfly{.kind = "dfly", .n_max = 7, .p_min = 0.0f};
     const auto has_kind = [&](std::string_view k) { return std::ranges::find(spec_kinds, k) != spec_kinds.end(); };
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -228,8 +231,9 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             for (size_t pos = 0; pos < value.size();) {
                 const size_t comma = value.find(',', pos);
                 const std::string_view item = value.substr(pos, comma == std::string_view::npos ? comma : comma - pos);
-                if (item != "mtp" && item != "ngram" && item != "dflash")
-                    return make_error("--spec {}: expected off, mtp, ngram, mtp,ngram, or dflash", value);
+                if (item != "mtp" && item != "ngram" && item != "dflash" && item != "dfly")
+                    return make_error("--spec {}: expected off, mtp, ngram, mtp,ngram, dflash, dfly, or dfly,ngram",
+                                      value);
                 if (!has_kind(item))
                     spec_kinds.emplace_back(item);
                 if (comma == std::string_view::npos)
@@ -237,7 +241,9 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
                 pos = comma + 1;
             }
             if (has_kind("dflash") && spec_kinds.size() > 1)
-                return make_error("--spec {}: dflash cannot be combined with mtp or ngram", value);
+                return make_error("--spec {}: dflash cannot be combined with mtp, ngram, or dfly", value);
+            if (has_kind("dfly") && has_kind("mtp"))
+                return make_error("--spec {}: dfly cannot be combined with mtp", value);
         } else if (arg == "--spec-dflash-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 7)
@@ -248,6 +254,16 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             if (!p || *p < 0.0f || *p > 1.0f)
                 return make_error("--spec-dflash-p-min {}: expected a float in [0, 1]", value);
             spec_dflash.p_min = *p;
+        } else if (arg == "--spec-dfly-n-max") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 7)
+                return make_error("--spec-dfly-n-max {}: expected an integer in [1, 7]", value);
+            spec_dfly.n_max = *n;
+        } else if (arg == "--spec-dfly-p-min") {
+            const std::optional<float> p = to_number<float>(value);
+            if (!p || *p < 0.0f || *p > 1.0f)
+                return make_error("--spec-dfly-p-min {}: expected a float in [0, 1]", value);
+            spec_dfly.p_min = *p;
         } else if (arg == "--spec-mtp-n-max") {
             const std::optional<int> n = to_number<int>(value);
             if (!n || *n < 1 || *n > 8)
@@ -276,7 +292,7 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
     if (cfg.gpus.size() == 2 && cfg.gpus[0] == cfg.gpus[1])
         return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
     for (const std::string& k : spec_kinds)
-        cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : spec_dflash);
+        cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : k == "dfly" ? spec_dfly : spec_dflash);
 
     cfg.engine.device = cfg.gpus.front();
     cfg.engine.devices = cfg.gpus;

@@ -181,6 +181,9 @@ Result<std::vector<DenseWeight*>> bind_hy_v4_flash_weights(const GgufModel& mode
     const TensorInfo* t = b.first_unbound([&](const TensorInfo& x) {
         if (model.has_mmproj() && x.file_index == model.mmproj_file())
             return true;
+        // Skip DFly2.1 speculative drafter tensors (bound separately by DflyWeights).
+        if (x.name.starts_with("dfly."))
+            return true;
         // Skip NextN/MTP blocks (blk.i.* for i >= n_layer).
         const int il = block_of(x.name);
         if (il >= c.n_layer)

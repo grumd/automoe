@@ -236,6 +236,15 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
                                           b.mla_sel_pos, b.mla_sel_cnt, stream);
         }
 
+        if (dfly_tap.enabled && !dfly_tap.slots_by_layer[size_t(il)].empty()) {
+            const int64_t tap_stride = int64_t(dfly_tap.max_rows) * top_k;
+            const bool copy_all = T <= dfly_tap.max_rows;
+            const int32_t* src = copy_all ? b.mla_sel_pos : b.mla_sel_pos + (T - 1) * top_k;
+            const size_t n_bytes = size_t(copy_all ? T : 1) * size_t(top_k) * sizeof(int32_t);
+            for (int slot : dfly_tap.slots_by_layer[size_t(il)])
+                gpu::copy_async(dfly_tap.topk + int64_t(slot) * tap_stride, src, n_bytes, stream);
+        }
+
         if (kv.is_tiered()) {
             if (kv.is_replicated() && tp_size > 1) {
                 // System-fenced barrier: rank 0's host K writes from mla_append_kv must be globally visible before
@@ -377,6 +386,12 @@ const float* HyV4Flash::Impl::run_head(const StepBuffers& b, const StepMeta& met
     kernels::rms_norm(b.x, gw.output_norm.f32(), b.x, T, E, 1, c.rms_eps, stream);
     if (dumper != nullptr)
         dumper->write_f32("result_norm", b.x, {E, T, 1, 1}, stream);
+    if (dfly_tap.enabled) {
+        const bool copy_all = T <= dfly_tap.max_rows;
+        const float* src = copy_all ? b.x : b.x + (T - 1) * E;
+        const size_t n_bytes = size_t(copy_all ? T : 1) * size_t(E) * sizeof(float);
+        gpu::copy_async(dfly_tap.hidden, src, n_bytes, stream);
+    }
 
     const float* lm_in = b.x;
     int64_t n_out = T;

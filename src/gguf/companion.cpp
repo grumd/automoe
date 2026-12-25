@@ -151,35 +151,44 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     }
 
     // Companion kinds: a PLE-only file (the engram table), an MTP pack (a standalone draft file, recognized by
-    // its .nextn. tensors), and a vision projector (general.type = "mmproj"). The pack's blk tensors replace the
-    // main set's and its own token_embd/output replicas are dropped. The projector only adds tensors; its metadata
-    // is kept apart from the main file's.
+    // its .nextn. tensors), a DFly2.1 drafter companion (recognized by its dfly. tensors), and a vision projector
+    // (general.type = "mmproj"). The pack's blk tensors replace the main set's and its own token_embd/output
+    // replicas are dropped. The projector only adds tensors; its metadata is kept apart from the main file's.
     std::vector<char> ple_only(parsed.size(), 0);
     std::vector<char> pack(parsed.size(), 0);
     std::vector<char> mmproj(parsed.size(), 0);
+    std::vector<char> dfly(parsed.size(), 0);
     int mmproj_index = -1;
     for (size_t i = n_main; i < parsed.size(); ++i) {
         ple_only[i] = parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
-        for (const TensorInfo& t : parsed[i].tensors)
+        bool has_dfly = false;
+        for (const TensorInfo& t : parsed[i].tensors) {
             if (t.name.find(".nextn.") != std::string::npos)
                 pack[i] = 1;
-        if (!general_type_is(parsed[i], "mmproj"))
+            if (t.name.starts_with("dfly."))
+                has_dfly = true;
+        }
+        if (general_type_is(parsed[i], "mmproj")) {
+            auto encoder = has_vision_encoder(parsed[i]);
+            if (!encoder)
+                return make_error("{}: {}", impl->paths[i], encoder.error().message);
+            if (!encoder.value())
+                return make_error("{}: general.type is mmproj but the file has no vision encoder "
+                                  "(clip.has_vision_encoder is not true and clip.vision.block_count is not positive)",
+                                  impl->paths[i]);
+            if (pack[i])
+                return make_error(
+                    "{}: is both a vision projector (general.type mmproj) and an MTP pack (.nextn. tensors)",
+                    impl->paths[i]);
+            if (mmproj_index >= 0)
+                return make_error("more than one mmproj companion: {} and {}", impl->paths[size_t(mmproj_index)],
+                                  impl->paths[i]);
+            mmproj_index = int(i);
+            mmproj[i] = 1;
             continue;
-        auto encoder = has_vision_encoder(parsed[i]);
-        if (!encoder)
-            return make_error("{}: {}", impl->paths[i], encoder.error().message);
-        if (!encoder.value())
-            return make_error("{}: general.type is mmproj but the file has no vision encoder (clip.has_vision_encoder "
-                              "is not true and clip.vision.block_count is not positive)",
-                              impl->paths[i]);
-        if (pack[i])
-            return make_error("{}: is both a vision projector (general.type mmproj) and an MTP pack (.nextn. tensors)",
-                              impl->paths[i]);
-        if (mmproj_index >= 0)
-            return make_error("more than one mmproj companion: {} and {}", impl->paths[size_t(mmproj_index)],
-                              impl->paths[i]);
-        mmproj_index = int(i);
-        mmproj[i] = 1;
+        }
+        if (has_dfly && !pack[i])
+            dfly[i] = 1;
     }
 
     for (size_t i = 0; i < parsed.size(); ++i) {
@@ -224,7 +233,7 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
             absent += (absent.empty() ? "" : ", ") + p;
         size_t merged = 0;
         for (const TensorInfo& t : impl->tensors)
-            if (int(t.file_index) != mmproj_index)
+            if (int(t.file_index) != mmproj_index && !dfly[size_t(t.file_index)])
                 ++merged;
         if (find(parsed[0].meta, "split.tensors.count")) {
             AM_TRY(uint64_t declared, get_u64(parsed[0].meta, "split.tensors.count"));
@@ -242,7 +251,7 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     // Like llama.cpp, a companion's declared count is only a hint (the engram file declares its model's count).
     // A mmproj's count is its own 334, so it is not compared with the combined model.
     for (size_t i = n_main; i < parsed.size(); ++i) {
-        if (mmproj[i])
+        if (mmproj[i] || dfly[i])
             continue;
         auto declared = get_u64(parsed[i].meta, "split.tensors.count");
         if (declared && declared.value() != impl->tensors.size())
@@ -255,8 +264,8 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         if (!find(parsed[i].meta, "general.architecture"))
             continue;
         if (arch_file < parsed.size()) {
-            // A PLE-only companion, an MTP pack or a mmproj may restate the main arch; its metadata is ignored.
-            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i]))
+            // A PLE-only companion, an MTP pack, a DFly companion or a mmproj may restate the main arch.
+            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i] || dfly[i]))
                 continue;
             return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
         }
@@ -265,6 +274,14 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     if (arch_file == parsed.size())
         return make_error("none of the files defines general.architecture (first: {})", impl->paths[0]);
     impl->meta = std::move(parsed[arch_file].meta);
+    for (size_t i = n_main; i < parsed.size(); ++i) {
+        if (!dfly[i])
+            continue;
+        for (MetaValue& mv : parsed[i].meta) {
+            if (mv.key.starts_with("hy_v4_flash.dfly.") && find(impl->meta, mv.key) == nullptr)
+                impl->meta.push_back(std::move(mv));
+        }
+    }
     if (mmproj_index >= 0) {
         impl->mmproj_file = mmproj_index;
         impl->mmproj_meta = std::move(parsed[size_t(mmproj_index)].meta);

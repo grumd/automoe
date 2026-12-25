@@ -342,6 +342,56 @@ const float* HyV4Flash::residual_ptr() const {
     return impl_->last_residual_dev;
 }
 
+Status HyV4Flash::enable_dfly_taps(std::span<const int> index_layers) {
+    Impl& m = *impl_;
+    if (index_layers.empty())
+        return make_error("HyV4Flash::enable_dfly_taps: index_layers is empty");
+    if (m.scratch.limits.max_tokens > 0)
+        return make_error("HyV4Flash::enable_dfly_taps: must be called before reserve()");
+    std::vector<std::vector<int>> slots(size_t(m.config.n_layer));
+    for (size_t i = 0; i < index_layers.size(); ++i) {
+        const int il = index_layers[i];
+        if (il < 0 || il >= m.config.n_layer || !m.config.layers[size_t(il)].has_indexer)
+            return make_error("HyV4Flash::enable_dfly_taps: layer {} is not an indexer layer", il);
+        slots[size_t(il)].push_back(int(i));
+    }
+    m.dfly_tap.enabled = true;
+    m.dfly_tap.n_layers = int(index_layers.size());
+    m.dfly_tap.slots_by_layer = std::move(slots);
+    return {};
+}
+
+DflyTapView HyV4Flash::dfly_taps() const {
+    const DflyTapState& t = impl_->dfly_tap;
+    return DflyTapView{
+        .hidden = t.hidden,
+        .topk = t.topk,
+        .max_rows = t.max_rows,
+        .n_layers = t.n_layers,
+        .top_k = impl_->config.indexer_top_k,
+    };
+}
+
+size_t HyV4Flash::dfly_tap_bytes() const {
+    return impl_->dfly_tap.buf ? impl_->dfly_tap.buf->bytes() : 0;
+}
+
+int64_t HyV4Flash::local_vocab() const {
+    return impl_->local_vocab;
+}
+
+int64_t HyV4Flash::vocab_offset() const {
+    return impl_->vocab_offset;
+}
+
+int HyV4Flash::tp_rank() const {
+    return impl_->tp_rank;
+}
+
+int HyV4Flash::tp_size() const {
+    return impl_->tp_size;
+}
+
 Status HyV4Flash::read_step_inputs_from(const HyV4Flash& rank0) {
     Impl& m = *impl_;
     const Impl& peer = *rank0.impl_;
