@@ -31,6 +31,7 @@ struct TinyHyV4FlashOptions {
     int64_t indexer_top_k = 8;
     bool indexer_select_tail = true;
     int64_t sliding_window = 16;
+    int64_t expert_ffn = 32;
     std::string filename = "tiny_hy_v4_flash.gguf";
 };
 
@@ -61,7 +62,7 @@ inline std::string write_tiny_hy_v4_flash(const TempDir& dir, const TinyHyV4Flas
     constexpr int64_t n_expert_used = 2;
     constexpr int64_t n_expert_shared = 1;
     constexpr int64_t n_expert_latent = 32;
-    constexpr int64_t expert_ffn = 32;
+    const int64_t expert_ffn = opts.expert_ffn;
 
     // Engram geometry (1 module on L1, bigram + trigram, 2 heads per ngram -> 4 cols)
     constexpr int64_t ple_ngram = 3;
