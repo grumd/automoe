@@ -15,7 +15,6 @@ permissions:
   contents: read
 
 env:
-  CUDA_IMAGE: nvidia/cuda:12.9.1-devel-ubuntu24.04
   # Native SASS for Turing through Blackwell + PTX for forward compatibility.
   CUDA_ARCHS: "75-real;80-real;86-real;89-real;90-real;120-real;120-virtual"
 
@@ -24,7 +23,7 @@ jobs:
     name: Build Linux x86_64 (CUDA 12.9)
     runs-on: ubuntu-latest
     container:
-      image: ${{ env.CUDA_IMAGE }}
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       publish: ${{ steps.version.outputs.publish }}
