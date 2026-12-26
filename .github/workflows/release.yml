@@ -78,6 +78,7 @@ jobs:
           key: ccache-release-12.9-${{ github.sha }}
           restore-keys: |
             ccache-release-12.9-
+          save-always: true
 
       - name: Configure
         env:
@@ -125,7 +126,10 @@ jobs:
           LDD_OUT=$(env -u LD_LIBRARY_PATH ldd "${STAGE}/automoe")
           echo "${LDD_OUT}"
           echo "${LDD_OUT}" | grep -F "${STAGE}/$(basename "${CUDART}")"
-          env -u LD_LIBRARY_PATH "${STAGE}/automoe" --help >/dev/null
+          mkdir -p /tmp/cuda-stub
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stub/libcuda.so.1
+          LD_LIBRARY_PATH=/tmp/cuda-stub "${STAGE}/automoe" --help >/dev/null
+          rm -rf /tmp/cuda-stub
 
           mkdir -p release-assets
           tar -C "${GITHUB_WORKSPACE}/dist" -czf "release-assets/${PKG}.tar.gz" "${PKG}"
