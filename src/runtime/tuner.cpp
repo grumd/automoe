@@ -220,12 +220,9 @@ TunedParams derive_initial_params(const HostProfile& profile, double cache_resid
         out.routed_share = std::nullopt;
         out.stream_cutoff = 4096;
     } else {
-        // When CPU compute beats PCIe fetch, async background promotion lets CPU cover all misses while promoting
-        // at a moderate rate; seed at <=0.12 when CPU is >2x faster than PCIe so cold cache warms quickly and
-        // ShareTuner explores 0.06..0.25 online.
-        const double seed_share =
-            (profile.cpu_us * 2.0 < profile.fetch_us) ? std::min(balanced, 0.12) : balanced;
-        const int idx = ShareTuner::snap(float(seed_share));
+        // Two-phase decode splits current-step misses between CPU and PCIe+GPU: balanced = cpu_us / (cpu_us + fetch_us)
+        // equalizes both branches, and ShareTuner refines the split online.
+        const int idx = ShareTuner::snap(float(balanced));
         out.decode_share =
             (idx == ShareTuner::kPlainIndex) ? std::nullopt : std::optional<float>(ShareTuner::kLadder[size_t(idx)]);
         out.routed_share =

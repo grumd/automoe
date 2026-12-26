@@ -228,7 +228,7 @@ void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_
     const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
                         impl_->done_dbs[size_t(layer)].has_value();
     const bool decode_cpu = impl_->decode_use_cpu && has_db && impl_->mailbox != nullptr;
-    const bool async_promote = decode_cpu && l.n_copies > 0;
+    const bool two_phase = decode_cpu && l.n_copies > 0;
 
     kernels::ExpertSplitParams split{};
     if (decode_cpu) {
@@ -242,7 +242,8 @@ void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_
             .n_embd = int(n_embd),
             .layer = layer,
             .rank_by_frequency = false,
-            .async_promote = async_promote,
+            .hit_slot_ids = two_phase ? sc.hit_slot_ids : nullptr,
+            .miss_slot_ids = two_phase ? sc.miss_slot_ids : nullptr,
         };
     }
 
@@ -252,8 +253,8 @@ void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_
     if (l.n_copies > 0) {
         impl_->classify_done->record(stream);
         impl_->classify_done->make_wait(*impl_->fetch_stream);
-        // Limit side-stream CTAs so concurrent mixer/shared-expert kernels keep SMs while PCIe stays saturated.
-        const int async_blocks = decode_cpu ? std::min(16, impl_->fetch_blocks) : std::min(32, impl_->fetch_blocks);
+        // Limit side-stream CTAs so concurrent mixer/shared-expert/Phase-0 kernels keep SMs while PCIe stays saturated.
+        const int async_blocks = decode_cpu ? std::min(8, impl_->fetch_blocks) : std::min(32, impl_->fetch_blocks);
         kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
                                     impl_->fetch_stream->get());
         impl_->fetch_done->record(*impl_->fetch_stream);
@@ -263,7 +264,7 @@ void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_
     impl_->prepared_layer = layer;
     impl_->prepared_n_tokens = n_tokens;
     impl_->prepared_use_cpu = decode_cpu;
-    impl_->prepared_async_promote = async_promote;
+    impl_->prepared_two_phase = two_phase;
 }
 
 void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const float* topk_weights, int64_t n_tokens,
@@ -368,8 +369,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
     }
     const auto& [gate, up, gate_up, down] = pool.slots;
     const int32_t* ids = sc.slot_ids;
-    const bool async_promote = is_prepared ? impl_->prepared_async_promote
-                                           : (decode_cpu && impl_->fetch_stream.has_value() && l.n_copies > 0);
+    const bool two_phase = is_prepared ? impl_->prepared_two_phase
+                                       : (decode_cpu && impl_->fetch_stream.has_value() && l.n_copies > 0);
 
     for (int64_t t0 = 0; t0 < n_tokens; t0 += slice_cap) {
         const int64_t nt = std::min<int64_t>(slice_cap, n_tokens - t0);
@@ -389,8 +390,24 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                 kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };
 
+        const auto run_expert_mlp = [&](const int32_t* route_slots) {
+            if (b.ungated) {
+                slice_gate_up_mm(up, route_slots, sc.gate_buf);
+                kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
+            } else if (gate_up.data != nullptr) {
+                slice_gate_up_mm(gate_up, route_slots, sc.gate_buf);
+                kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
+            } else {
+                slice_gate_up_mm(gate, route_slots, sc.gate_buf);
+                slice_gate_up_mm(up, route_slots, sc.up_buf);
+                kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
+            }
+            kernels::matmul_ids(down, pool.n_expert, sc.act_buf, route_slots, nt, top_k, sc.routed_buf, ws, stream,
+                                true);
+        };
+
         if (is_prepared) {
-            if (!async_promote && impl_->fetch_pending) {
+            if (!two_phase && impl_->fetch_pending) {
                 impl_->fetch_done->make_wait(stream);
                 impl_->fetch_pending = false;
             }
@@ -407,7 +424,8 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                     .n_embd = int(n_embd),
                     .layer = layer,
                     .rank_by_frequency = routed_cpu,
-                    .async_promote = async_promote,
+                    .hit_slot_ids = two_phase ? sc.hit_slot_ids : nullptr,
+                    .miss_slot_ids = two_phase ? sc.miss_slot_ids : nullptr,
                 };
             }
 
@@ -415,12 +433,12 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                                            impl_->fetch, impl_->stats + size_t(layer) * 3, stream, demote,
                                            use_cpu ? &split : nullptr);
             if (l.n_copies > 0) {
-                if (async_promote) {
-                    // Promote selected misses asynchronously on fetch_stream while GPU runs pre-existing hits and CPU
-                    // computes all misses in parallel.
+                if (two_phase) {
+                    // Fetch GPU-assigned misses on fetch_stream while Phase 0 runs pre-existing hits on GPU and CPU
+                    // computes the remaining misses in parallel.
                     impl_->classify_done->record(stream);
                     impl_->classify_done->make_wait(*impl_->fetch_stream);
-                    const int async_blocks = std::min(16, impl_->fetch_blocks);
+                    const int async_blocks = std::min(8, impl_->fetch_blocks);
                     kernels::expert_cache_fetch(l.copies.data(), l.n_copies, impl_->fetch, async_blocks,
                                                 impl_->fetch_stream->get());
                     impl_->fetch_done->record(*impl_->fetch_stream);
@@ -431,18 +449,16 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
             }
         }
 
-        if (b.ungated) {
-            slice_gate_up_mm(up, ids, sc.gate_buf);
-            kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
-        } else if (gate_up.data != nullptr) {
-            slice_gate_up_mm(gate_up, ids, sc.gate_buf);
-            kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
+        if (two_phase) {
+            run_expert_mlp(sc.hit_slot_ids);
+            if (impl_->fetch_pending) {
+                impl_->fetch_done->make_wait(stream);
+                impl_->fetch_pending = false;
+            }
+            run_expert_mlp(sc.miss_slot_ids);
         } else {
-            slice_gate_up_mm(gate, ids, sc.gate_buf);
-            slice_gate_up_mm(up, ids, sc.up_buf);
-            kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
+            run_expert_mlp(ids);
         }
-        kernels::matmul_ids(down, pool.n_expert, sc.act_buf, ids, nt, top_k, sc.routed_buf, ws, stream, true);
         if (use_cpu) {
             if (decode_cpu)
                 impl_->done_dbs[size_t(layer)]->gpu_wait(stream, impl_->decode_step_seq);

@@ -139,13 +139,15 @@ CallScratch bind_call_scratch(std::byte* base, const CallScratchLayout& lay) {
         .act_buf = reinterpret_cast<float*>(base + lay.act),
         .routed_buf = reinterpret_cast<float*>(base + lay.routed),
         .slot_ids = reinterpret_cast<int32_t*>(base + lay.ids),
+        .hit_slot_ids = reinterpret_cast<int32_t*>(base + lay.hit_ids),
+        .miss_slot_ids = reinterpret_cast<int32_t*>(base + lay.miss_ids),
         .ws = base + lay.ws,
         .ws_bytes = lay.ws_bytes,
     };
 }
 
 Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std::vector<PoolPlan>& plans,
-                                            const std::vector<int>& max_slots, int max_tokens) {
+                                            const std::vector<int>& max_slots, int max_tokens, bool alias_routed) {
     if (max_tokens <= 0)
         return make_error("MoeExecutor: max_tokens ({}) must be positive", max_tokens);
     const int eff_tokens = std::min(max_tokens, kMaxMoeCallTokens);
@@ -188,12 +190,21 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     // half (up feeds the activation directly).
     const size_t half_gu_aligned = ceil_div(max_half_gu_bytes, kAlignBytes) * kAlignBytes;
     const size_t gu_halves = needs_second_gu_half ? size_t(2) : size_t(1);
-    const size_t gu_or_routed = std::max(checked_mul(gu_halves, half_gu_aligned, "gate_up"), max_routed_bytes);
-    lay.gate = carve.take(gu_or_routed);
-    lay.up = needs_second_gu_half ? lay.gate + half_gu_aligned : lay.gate;
-    lay.routed = lay.gate;
+    const size_t gu_bytes = checked_mul(gu_halves, half_gu_aligned, "gate_up");
+    if (alias_routed) {
+        lay.gate = carve.take(std::max(gu_bytes, max_routed_bytes));
+        lay.up = needs_second_gu_half ? lay.gate + half_gu_aligned : lay.gate;
+        lay.routed = lay.gate;
+    } else {
+        // Two-phase decode keeps Phase 0 routed_buf alive while Phase 1 runs gate/up on fetched misses.
+        lay.gate = carve.take(gu_bytes);
+        lay.up = needs_second_gu_half ? lay.gate + half_gu_aligned : lay.gate;
+        lay.routed = carve.take(max_routed_bytes);
+    }
     lay.act = carve.take(max_half_gu_bytes);
     lay.ids = carve.take(max_routes * sizeof(int32_t));
+    lay.hit_ids = carve.take(max_routes * sizeof(int32_t));
+    lay.miss_ids = carve.take(max_routes * sizeof(int32_t));
     lay.ws_bytes = std::max(ws_bytes, kAlignBytes);
     lay.ws = carve.take(lay.ws_bytes);
     lay.total = carve.total;
@@ -228,7 +239,7 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_deco
     if (lay.plans.empty())
         return make_error("MoeExecutor::create: ExpertStore has no layers");
     AM_TRY(const std::vector<int> max_slots, split_pool_slots(lay.plans, max_cache_bytes));
-    AM_TRY(lay.decode, plan_call_scratch(store, lay.plans, max_slots, max_decode_tokens));
+    AM_TRY(lay.decode, plan_call_scratch(store, lay.plans, max_slots, max_decode_tokens, /*alias_routed=*/false));
 
     Carver carve;
     size_t max_expert = 0;

@@ -96,7 +96,7 @@ struct PoolPlan {
 
 // Per-call activation and workspace scratch layout (used for both fixed decode scratch and elastic prefill scratch).
 struct CallScratchLayout {
-    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, ws = 0, ws_bytes = 0, total = 0;
+    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, hit_ids = 0, miss_ids = 0, ws = 0, ws_bytes = 0, total = 0;
 };
 
 struct CallScratch {
@@ -105,6 +105,8 @@ struct CallScratch {
     float* act_buf = nullptr;
     float* routed_buf = nullptr;
     int32_t* slot_ids = nullptr;
+    int32_t* hit_slot_ids = nullptr;
+    int32_t* miss_slot_ids = nullptr;
     void* ws = nullptr;
     size_t ws_bytes = 0;
 };
@@ -140,7 +142,8 @@ Result<std::vector<int>> split_pool_slots(const std::vector<PoolPlan>& plans, si
 size_t chunks_for_slots(const std::vector<PoolPlan>& plans, const std::vector<int>& slots, size_t chunk_bytes);
 CallScratch bind_call_scratch(std::byte* base, const CallScratchLayout& lay);
 Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std::vector<PoolPlan>& plans,
-                                            const std::vector<int>& max_slots, int max_tokens);
+                                            const std::vector<int>& max_slots, int max_tokens,
+                                            bool alias_routed = true);
 std::pair<std::array<size_t, 4>, size_t> plan_stream_layer(const PoolPlan& plan);
 size_t max_stream_layer_bytes(const std::vector<PoolPlan>& plans);
 Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_decode_tokens, size_t max_cache_bytes);
@@ -217,7 +220,7 @@ struct MoeExecutor::Impl {
     int prepared_layer = -1;
     int64_t prepared_n_tokens = 0;
     bool prepared_use_cpu = false;
-    bool prepared_async_promote = false;
+    bool prepared_two_phase = false;
     std::array<std::optional<gpu::Event>, 2> buf_ready;
     std::array<std::optional<gpu::Event>, 2> buf_done;
     std::optional<gpu::Event> prefill_fence;

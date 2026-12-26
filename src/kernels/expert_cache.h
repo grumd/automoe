@@ -48,9 +48,12 @@ struct ExpertSplitParams {
     // true (routed prefill): rounded share of this call's misses, ranked by route frequency desc (does not touch
     // credit).
     bool rank_by_frequency = false;
-    // true (hybrid decode async promotion): promote n_fetch misses into cache slots on a side stream while routing
-    // ALL misses to the CPU for the current step (slot_ids keeps only pre-existing hits).
-    bool async_promote = false;
+    // Optional two-phase decode split outputs (both non-null together when decode splits misses between CPU and
+    // PCIe+GPU): hit_slot_ids receives pre-existing GPU hits (-1 for all misses), miss_slot_ids receives newly
+    // fetched misses (-1 for hits and CPU routes), while slot_ids receives all GPU routes (hits + fetched misses)
+    // for moe_combine. When null, single-phase split writes all GPU routes to slot_ids.
+    int32_t* hit_slot_ids = nullptr;
+    int32_t* miss_slot_ids = nullptr;
 };
 
 // What a classify call leaves for the fetch: experts[i] (a row of the layer's banks) goes into slots[i], i < *count.

@@ -195,6 +195,10 @@ __global__ void __launch_bounds__(kClassifyThreads)
     __syncthreads();
 
     const int n_fetch = s_n_fetch;
+    if (split.hit_slot_ids != nullptr) {
+        for (int r = tid; r < n_routes; r += kClassifyThreads)
+            split.hit_slot_ids[r] = ids[r] >= 0 ? slot[ids[r]] : -1;
+    }
     for (int i = 0; i < n_fetch; ++i) {
         uint64_t best_u = UINT64_MAX;
         int best_s = INT_MAX;
@@ -218,8 +222,7 @@ __global__ void __launch_bounds__(kClassifyThreads)
             t.usage[best_s] = step;
             fetch.slots[i] = best_s;
             fetch.experts[i] = e;
-            if (!split.async_promote)
-                slot[e] = best_s;
+            slot[e] = best_s;
         }
         __syncthreads();
     }
@@ -234,11 +237,15 @@ __global__ void __launch_bounds__(kClassifyThreads)
             t.usage[fetch.slots[i]] = kPrefillUsage;
     }
 
-    for (int r = tid; r < n_routes; r += kClassifyThreads)
-        slot_ids[r] = ids[r] >= 0 ? slot[ids[r]] : -1;
+    for (int r = tid; r < n_routes; r += kClassifyThreads) {
+        const int32_t s = ids[r] >= 0 ? slot[ids[r]] : -1;
+        slot_ids[r] = s;
+        if (split.miss_slot_ids != nullptr)
+            split.miss_slot_ids[r] = (s >= 0 && split.hit_slot_ids[r] < 0) ? s : -1;
+    }
 
     if (has_split) {
-        const int n_cpu = split.async_promote ? n_miss : (n_miss - n_fetch);
+        const int n_cpu = n_miss - n_fetch;
         if (n_cpu > 0) {
             const int n_x = split.n_tokens * split.n_embd;
             for (int idx = tid; idx < n_x; idx += kClassifyThreads)
@@ -363,7 +370,8 @@ void expert_cache_classify(const ExpertCacheTables& tables, int pool_layer, int 
     if (split != nullptr) {
         if (split->fetch_share_q16 == nullptr || split->mailbox == nullptr || split->x == nullptr ||
             split->topk_weights == nullptr || split->n_tokens < 1 || split->n_embd < 1 || split->layer < 0 ||
-            split->layer >= 65536 || tables.last_seen_step == nullptr || tables.fetch_credit_q16 == nullptr) {
+            split->layer >= 65536 || tables.last_seen_step == nullptr || tables.fetch_credit_q16 == nullptr ||
+            (split->hit_slot_ids == nullptr) != (split->miss_slot_ids == nullptr)) {
             fatal("expert_cache_classify: invalid split parameters");
         }
         sp = *split;
