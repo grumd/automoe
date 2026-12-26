@@ -99,10 +99,10 @@ class Client:
         finally:
             conn.close()
 
-    def chat(self, messages, max_tokens, overrides=None):
+    def chat(self, messages, max_tokens, overrides=None, return_text=False):
         """One streamed chat completion at temperature 0, thinking off, ignore_eos. Returns the timings and token
-        counts. Raises RuntimeError on an HTTP error (for example a prompt longer than the context) or when the server
-        sends no usage."""
+        counts (or `(result, content_text)` when `return_text=True`). Raises RuntimeError on an HTTP error (for example
+        a prompt longer than the context) or when the server sends no usage."""
         kw = {'enable_thinking': False}
         if self.args.model == 'hy_v4_flash':
             kw['reasoning_effort'] = 'no_think'
@@ -115,7 +115,7 @@ class Client:
         try:
             if r.status != 200:
                 raise RuntimeError(f'HTTP {r.status}: {r.read()[:500]!r}')
-            arrivals, usage, timings, finish = [], None, None, None
+            arrivals, content_parts, usage, timings, finish = [], [], None, None, None
             while line := r.readline():
                 t = time.perf_counter()
                 if not line.startswith(b'data: '):
@@ -130,7 +130,10 @@ class Client:
                 timings = chunk.get('timings') or timings
                 for choice in chunk.get('choices', []):
                     delta = choice.get('delta') or {}
-                    piece = (delta.get('content') or '') + (delta.get('reasoning_content') or '')
+                    content = delta.get('content') or ''
+                    if return_text and content:
+                        content_parts.append(content)
+                    piece = content + (delta.get('reasoning_content') or '')
                     if piece or delta.get('tool_calls'):
                         arrivals.append(t)
                     finish = choice.get('finish_reason') or finish
@@ -143,9 +146,12 @@ class Client:
             raise RuntimeError('the server sent no usage (stream_options.include_usage): token counts unknown')
         n = usage['completion_tokens']
         span = arrivals[-1] - arrivals[0]
-        return {
+        cached_tok = (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
+        if cached_tok is None and isinstance(timings, dict):
+            cached_tok = timings.get('cache_n')
+        res = {
             'prompt_tokens': usage.get('prompt_tokens'),
-            'cached_tokens': (usage.get('prompt_tokens_details') or {}).get('cached_tokens'),
+            'cached_tokens': cached_tok,
             'completion_tokens': n,
             'stream_chunks': len(arrivals),
             'ttft_s': arrivals[0] - t0,
@@ -154,6 +160,7 @@ class Client:
             'finish_reason': finish,
             'server_timings': timings,
         }
+        return (res, ''.join(content_parts)) if return_text else res
 
     def record(self, bench, **fields):
         """Appends one measurement to the JSONL file with what was measured and how."""

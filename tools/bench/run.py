@@ -35,7 +35,7 @@ BENCHES = {
 
 QUICK_ARGS = {
     'decode': ['--depths', '0,16384', '--tokens', '256', '--repeat', '2'],
-    'prefill': ['--sizes', '4096,16384', '--repeat', '2'],
+    'prefill': ['--sizes', '64,512,4096,16384', '--repeat', '2'],
     'agent': ['--turns', '10', '--repeat', '2'],
 }
 
@@ -43,6 +43,8 @@ QUICK_ARGS = {
 METRIC_DIRECTION = {
     'decode_tps': True,
     'prefill_tps': True,
+    'prefill_tps_rest': True,
+    'decode_tps_pooled': True,
     'wall_s': False,
     'ttft_mean_rest_s': False,
 }
@@ -71,7 +73,11 @@ def _load_grouped(path):
                 if rec.get('turn') != 'total':
                     continue
                 bucket = 'total'
-                metrics = ('wall_s', 'ttft_mean_rest_s')
+                metrics = (
+                    ('prefill_tps_rest', 'decode_tps_pooled')
+                    if rec.get('prefill_tps_rest') is not None
+                    else ('wall_s', 'ttft_mean_rest_s')
+                )
             else:
                 continue
             for m in metrics:
