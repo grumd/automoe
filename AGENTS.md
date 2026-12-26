@@ -45,3 +45,5 @@ See [docs/models/index.md](docs/models/index.md).
 - **FP32 reassociation:** schedule/tiling changes that only reorder fp32 summation are acceptable if pooled KLD does not increase and every part stays `<= 1.02x` llama.cpp.
 - **Honesty:** never report a test or benchmark as run if it wasn't.
 - **Commits:** Conventional Commits (`feat(engine): ...`, `refactor(runtime): ...`), imperative, lowercase. Never push unless asked.
+- **Branches & PRs:** Never push directly to `main`; work on a short-lived branch and merge via PR after the `Build` checks (`CUDA 12.6` + `CUDA 13.5` + CPU unit tests) pass.
+- **Releases:** Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish the Linux tarball; `project(automoe VERSION ...)` in `CMakeLists.txt` must match the tag.
