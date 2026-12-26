@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 env:
   # Native SASS for Turing through Blackwell + PTX for forward compatibility.
   CUDA_ARCHS: "75-real;80-real;86-real;89-real;90-real;120-real;120-virtual"
