@@ -119,7 +119,7 @@ struct CallScratch {
 struct ScratchLayout {
     struct Pool {
         int max_slots = 0;
-        size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0;
+        size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0, policy = 0;
         size_t last_seen_step = 0, fetch_credit_q16 = 0;
     };
     std::vector<moe_detail::PoolPlan> plans;
@@ -166,6 +166,8 @@ struct MoeExecutor::Impl {
         std::array<size_t, 4> stream_offsets{};   // per-matrix byte offset within one streaming layer buffer
         kernels::ExpertCacheTables tables;
         int32_t* n_slots_dev = nullptr;    // device storage for tables.n_slots
+        int32_t* policy_dev = nullptr;     // device storage for tables.policy
+        kernels::EvictionPolicy policy = kernels::EvictionPolicy::Lru;
         int32_t* stream_slot_of = nullptr; // pinned host snapshot of tables.slot_of for DMA prefill streaming
         int32_t* stream_owner = nullptr;   // pinned host snapshot of tables.owner for free-slot reuse
         uint64_t* stream_usage = nullptr;  // pinned host snapshot of tables.usage to preserve decode hotness
@@ -224,6 +226,7 @@ struct MoeExecutor::Impl {
     int64_t prepared_n_tokens = 0;
     bool prepared_use_cpu = false;
     bool prepared_two_phase = false;
+    bool policy_locked = false;
     std::array<std::optional<gpu::Event>, 2> buf_ready;
     std::array<std::optional<gpu::Event>, 2> buf_done;
     std::optional<gpu::Event> prefill_fence;

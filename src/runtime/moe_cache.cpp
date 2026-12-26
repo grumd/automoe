@@ -11,6 +11,20 @@ namespace am {
 
 using namespace moe_detail;
 
+namespace {
+
+// Low-residency pools (< 65%) benefit from frequency-gated admission + non-evicting overflow slots;
+// high-residency pools (>= 65%, e.g. Qwen4) stay on pure LRU.
+constexpr double kLfuResidencyThreshold = 0.65;
+
+kernels::EvictionPolicy select_eviction_policy(int n_slots, int n_layers, int n_expert) {
+    const double total = double(std::max(1, n_layers)) * double(std::max(1, n_expert));
+    return (double(n_slots) / total) < kLfuResidencyThreshold ? kernels::EvictionPolicy::LfuGate
+                                                              : kernels::EvictionPolicy::Lru;
+}
+
+} // namespace
+
 Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore& store,
                                                                      std::optional<gpu::ChunkPool> owned_pool,
                                                                      gpu::ChunkPool* chunk_pool, int max_decode_tokens,
@@ -110,13 +124,16 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         }
 
         pool.n_slots_dev = reinterpret_cast<int32_t*>(base + off.n_slots);
+        pool.policy_dev = reinterpret_cast<int32_t*>(base + off.policy);
+        pool.policy = select_eviction_policy(pool.n_slots, pool.n_layers, pool.n_expert);
         pool.tables = {reinterpret_cast<int32_t*>(base + off.slot_of),
                        reinterpret_cast<int32_t*>(base + off.owner),
                        reinterpret_cast<uint64_t*>(base + off.usage),
                        reinterpret_cast<uint64_t*>(base + off.step),
                        pool.n_slots_dev,
                        reinterpret_cast<uint64_t*>(base + off.last_seen_step),
-                       reinterpret_cast<uint32_t*>(base + off.fetch_credit_q16)};
+                       reinterpret_cast<uint32_t*>(base + off.fetch_credit_q16),
+                       pool.policy_dev};
         if (vram_resident) {
             std::vector<int32_t> slot_of(keys);
             for (size_t s = 0; s < keys; ++s)
@@ -136,6 +153,8 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
         gpu::copy_async(pool.tables.step, &init_step, sizeof(uint64_t), init);
         static_assert(sizeof(pool.n_slots) == sizeof(int32_t));
         gpu::copy_async(pool.n_slots_dev, &pool.n_slots, sizeof(int32_t), init);
+        const int32_t pol_i32 = int32_t(pool.policy);
+        gpu::copy_async(pool.policy_dev, &pol_i32, sizeof(int32_t), init);
 
         for (size_t k = 0; k < plan.layers.size(); ++k) {
             MoeExecutor::Impl::Layer& layer = impl->layers[size_t(plan.layers[k])];
@@ -540,6 +559,15 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
                 AM_CHECK(p.vbufs[mi]->resize(matrix_array_bytes(size_t(new_s), shape_of(p.slots[mi]))));
         }
         p.n_slots = new_s;
+        if (!impl_->policy_locked) {
+            const kernels::EvictionPolicy new_pol = select_eviction_policy(p.n_slots, p.n_layers, p.n_expert);
+            if (new_pol != p.policy) {
+                p.policy = new_pol;
+                const int32_t pol_i32 = int32_t(new_pol);
+                gpu::copy_async(p.policy_dev, &pol_i32, sizeof(int32_t), stream);
+                gpu::sync_stream(stream);
+            }
+        }
     }
 
     // 2. Grow pools (roll back mapped VirtualBuffers on error).
@@ -582,6 +610,14 @@ Status MoeExecutor::resize(size_t target_cache_bytes, cudaStream_t stream) {
             gpu::memset_async(p.tables.usage + old_s, 0, added * sizeof(uint64_t), stream);
             p.n_slots = new_s;
             gpu::copy_async(p.n_slots_dev, &p.n_slots, sizeof(int32_t), stream);
+            if (!impl_->policy_locked) {
+                const kernels::EvictionPolicy new_pol = select_eviction_policy(p.n_slots, p.n_layers, p.n_expert);
+                if (new_pol != p.policy) {
+                    p.policy = new_pol;
+                    const int32_t pol_i32 = int32_t(new_pol);
+                    gpu::copy_async(p.policy_dev, &pol_i32, sizeof(int32_t), stream);
+                }
+            }
         }
         gpu::sync_stream(stream);
     }

@@ -10,16 +10,23 @@
 
 namespace am::kernels {
 
+// Cache replacement policy for an expert slot pool.
+enum class EvictionPolicy : uint8_t {
+    Lru = 0,     // Pure LRU (optimal at high residency >= 65% where the working set fits mostly in VRAM).
+    LfuGate = 1, // Decaying-LFU + admission gate + non-evicting overflow slots (low-residency hybrid decode).
+};
+
 // One slot pool's tables in device memory. A key names an expert of the pool: pool_layer * n_expert + expert.
 struct ExpertCacheTables {
     int32_t* slot_of = nullptr;       // [n_pool_layers * n_expert]: the slot holding a key, or -1
     int32_t* owner = nullptr;         // [max_slots]: the key held by a slot, or -1 when empty
-    uint64_t* usage = nullptr;        // [max_slots]: the step of a slot's last use, 0 when never used
+    uint64_t* usage = nullptr;        // [max_slots]: the step (or packed heat|step) of a slot's last use, 0 when empty
     uint64_t* step = nullptr;         // [1]: the number of classify calls on this pool
     const int32_t* n_slots = nullptr; // [1]: live slot count in device memory (>= n_active per call)
     // Optional hybrid-split state (allocated when CPU offload is attached, nullptr otherwise):
-    uint64_t* last_seen_step = nullptr;   // [n_pool_layers * n_expert]: last step each expert was routed (recency)
+    uint64_t* last_seen_step = nullptr;   // [n_pool_layers * n_expert]: last step (or packed heat|step) per expert
     uint32_t* fetch_credit_q16 = nullptr; // [n_pool_layers]: carried Q16 fractional fetch credit across steps
+    const int32_t* policy = nullptr;      // [1] in VRAM (EvictionPolicy); nullptr defaults to Lru
 };
 
 // Mapped pinned mailbox shared by the GPU classify kernel and CpuMoePool. Fixed address for CUDA graph capture.

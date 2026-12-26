@@ -15,6 +15,10 @@ constexpr int kWarp = 32;
 constexpr int kClassifyThreads = 1024;
 constexpr int kClassifyWarps = kClassifyThreads / kWarp;
 constexpr unsigned kFullMask = 0xffffffffu;
+constexpr uint64_t kStepMask = (1ull << 48) - 1;
+constexpr uint32_t kMaxHeat = 15u;
+constexpr uint32_t kHeatDecayShift = 12; // halve heat every 4096 classify calls
+constexpr uint64_t kStaleVictimSteps = 8192ull;
 static_assert(kClassifyWarps == kWarp, "block_argmin reduces one value per warp in one warp");
 
 // Lexicographic min of (usage, slot) over the block; the result is valid in thread 0.
@@ -68,6 +72,9 @@ __global__ void __launch_bounds__(kClassifyThreads)
 
     const int key_base = pool_layer * n_expert;
     const bool has_split = split.fetch_share_q16 != nullptr;
+    const bool lfu_pool =
+        t.policy != nullptr && *t.policy == int32_t(EvictionPolicy::LfuGate) && t.last_seen_step != nullptr;
+    const bool lfu_gate = lfu_pool && has_split && !demote;
     const int tid = int(threadIdx.x);
     const int lane = tid % kWarp;
     const int warp = tid / kWarp;
@@ -97,14 +104,29 @@ __global__ void __launch_bounds__(kClassifyThreads)
         const int e = e0 + tid;
         const bool is_active = e < n_expert && active[e] != 0;
         const int s = is_active ? t.slot_of[key_base + e] : -1;
+        uint64_t hit_stamp = step;
         if (is_active && t.last_seen_step != nullptr) {
-            prev_seen[e] = t.last_seen_step[key_base + e];
-            t.last_seen_step[key_base + e] = step;
+            if (lfu_pool) {
+                const uint64_t packed = t.last_seen_step[key_base + e];
+                const uint32_t old_heat = uint32_t(packed >> 48);
+                const uint64_t old_step = packed & kStepMask;
+                const uint64_t age = step > old_step ? (step - old_step) : 0;
+                const uint32_t shifts = uint32_t(age >> kHeatDecayShift);
+                const uint32_t decayed = shifts >= 4u ? 0u : (old_heat >> shifts);
+                const uint32_t new_heat = decayed < kMaxHeat ? (decayed + 1u) : kMaxHeat;
+                prev_seen[e] = (uint64_t(new_heat) << 48) | old_step;
+                hit_stamp = (uint64_t(new_heat) << 48) | (step & kStepMask);
+                if (!demote)
+                    t.last_seen_step[key_base + e] = hit_stamp;
+            } else {
+                prev_seen[e] = t.last_seen_step[key_base + e];
+                t.last_seen_step[key_base + e] = step;
+            }
         }
         if (s >= 0) {
             if (demote)
                 hit_usage[e] = t.usage[s];
-            t.usage[s] = step;
+            t.usage[s] = hit_stamp;
         }
         if (e < n_expert)
             slot[e] = s;
@@ -199,12 +221,17 @@ __global__ void __launch_bounds__(kClassifyThreads)
         for (int r = tid; r < n_routes; r += kClassifyThreads)
             split.hit_slot_ids[r] = ids[r] >= 0 ? slot[ids[r]] : -1;
     }
+    const int overflow_slots = (lfu_gate && n_slots >= 4 * n_routes) ? n_routes : 0;
+    const int perm_slots = n_slots - overflow_slots;
     for (int i = 0; i < n_fetch; ++i) {
         uint64_t best_u = UINT64_MAX;
         int best_s = INT_MAX;
-        for (int s = tid; s < n_slots; s += kClassifyThreads) {
+        for (int s = tid; s < perm_slots; s += kClassifyThreads) {
             const uint64_t u = t.usage[s];
-            if (u < step && u < best_u) {
+            const int old_k = t.owner[s];
+            const bool cur_active =
+                old_k >= key_base && old_k < key_base + n_expert && active[old_k - key_base] != 0;
+            if (!cur_active && u < best_u) {
                 best_u = u;
                 best_s = s;
             }
@@ -214,15 +241,42 @@ __global__ void __launch_bounds__(kClassifyThreads)
             if (best_s == INT_MAX)
                 __trap(); // below n_active: caller violated the slot invariant
             const int e = miss[i];
-            const int old = t.owner[best_s];
+            int target_s = best_s;
+            uint64_t target_u = lfu_pool ? ((prev_seen[e] & ~kStepMask) | (step & kStepMask)) : step;
+            if (lfu_gate) {
+                const uint32_t cand_heat = uint32_t(prev_seen[e] >> 48);
+                const uint32_t vic_heat = best_u <= kPrefillUsage ? 0u : uint32_t(best_u >> 48);
+                const uint64_t vic_step = best_u & kStepMask;
+                const bool admit = overflow_slots == 0 || best_u <= kPrefillUsage ||
+                                   (cand_heat >= 2u && cand_heat >= vic_heat) ||
+                                   (step > vic_step && (step - vic_step) >= kStaleVictimSteps);
+                if (!admit) {
+                    // Cold one-off miss: stage in a non-evicting overflow slot so warm permanent slots stay intact.
+                    const int start_ov = int((step + uint64_t(i)) % uint64_t(overflow_slots));
+                    int ov_s = perm_slots + start_ov;
+                    for (int probe = 0; probe < overflow_slots; ++probe) {
+                        const int cand_s = perm_slots + ((start_ov + probe) % overflow_slots);
+                        const int old_k = t.owner[cand_s];
+                        const bool cur_active =
+                            old_k >= key_base && old_k < key_base + n_expert && active[old_k - key_base] != 0;
+                        if (!cur_active) {
+                            ov_s = cand_s;
+                            break;
+                        }
+                    }
+                    target_s = ov_s;
+                    target_u = kPrefillUsage;
+                }
+            }
+            const int old = t.owner[target_s];
             if (old >= 0)
                 t.slot_of[old] = -1;
-            t.owner[best_s] = key_base + e;
-            t.slot_of[key_base + e] = best_s;
-            t.usage[best_s] = step;
-            fetch.slots[i] = best_s;
+            t.owner[target_s] = key_base + e;
+            t.slot_of[key_base + e] = target_s;
+            t.usage[target_s] = target_u;
+            fetch.slots[i] = target_s;
             fetch.experts[i] = e;
-            slot[e] = best_s;
+            slot[e] = target_s;
         }
         __syncthreads();
     }

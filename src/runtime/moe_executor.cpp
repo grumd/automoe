@@ -214,6 +214,7 @@ void MoeExecutor::prepare_decode(int layer, const float* x, const int32_t* topk_
     if (!can_prepare_decode(layer, n_tokens))
         fatal("MoeExecutor::prepare_decode: layer {} with n_tokens {} is not eligible for decode overlap", layer,
               n_tokens);
+    impl_->policy_locked = true;
     // Join any prior background fetch before mutating impl_->fetch.
     if (impl_->fetch_pending) {
         impl_->fetch_done->make_wait(stream);
@@ -272,6 +273,7 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                       int64_t shared_gate_stride, kernels::Q8_1Activations* xq, int64_t cpu_token_offset) {
     if (n_tokens == 0)
         return;
+    impl_->policy_locked = true;
     const int limit = max_tokens();
     if (n_tokens < 0 || n_tokens > limit)
         fatal("MoeExecutor::run: n_tokens {} out of range [0, {}]", n_tokens, limit);
