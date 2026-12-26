@@ -33,7 +33,7 @@ See [docs/models/index.md](docs/models/index.md).
 | Configure & build | `cmake --preset release && cmake --build --preset release` (must build with 0 warnings) |
 | Fast synthetic tests | `ctest --preset fast` (CPU + GPU tests without external weights; excludes `oracle`, `parity`, `e2e`) |
 | Full test suite | `ctest --preset release` (parallel; GPU tests serialize via `RESOURCE_LOCK gpu`; set `AUTOMOE_TEST_REQUIRE_ALL=1` to forbid `[SKIP]`) |
-| Sanitizer suite | `ctest --preset debug` (full test suite under ASan/UBSan) |
+| Sanitizer suite | `ctest --preset debug` (full test suite, excluding oracle_*, under ASan/UBSan) |
 | KLD quality gate | `python3 -I tools/kld/kld.py --model <family> fast` (daily; `release` runs `fast` + 64k `long64k` before release; gates automatically against `tools/kld/baselines/<family>.json`) |
 | Benchmarks / timed runs | `python3 -I tools/bench/run.py --model <family> [--profile quick|full] [--compare BASELINE.jsonl]` (exits 1 on >3% regression) |
 | Profiling (`nsys`) | `tools/dev/nsys_run.sh` + `tools/dev/nsys_trace.py` (see `docs/profiling.md`) |

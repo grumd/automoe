@@ -58,7 +58,7 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_
     kernels/dsa_test.cpp kernels/pixtral_vision_test.cpp kernels/hy_v4_vision_test.cpp
   DEPS kernels kernels_arch LABELS gpu)
 automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp runtime/moe_planner_test.cpp
-  DEPS runtime LABELS unit)
+  DEPS runtime LABELS unit gpu)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime kernels_arch LABELS gpu)
 automoe_test(p2p_multigpu SOURCES runtime/p2p_test.cpp DEPS runtime kernels_arch LABELS gpu multigpu)
 set_tests_properties(p2p_multigpu PROPERTIES TIMEOUT 300)

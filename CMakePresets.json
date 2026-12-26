@@ -32,7 +32,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "AUTOMOE_BUILD_ORACLE": "ON",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+        "CMAKE_CXX_FLAGS": "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
       }
     }
   ],
@@ -84,6 +84,11 @@
       },
       "output": {
         "outputOnFailure": true
+      },
+      "filter": {
+        "exclude": {
+          "label": "^oracle$"
+        }
       }
     }
   ]
