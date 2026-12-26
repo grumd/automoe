@@ -925,7 +925,7 @@ TEST_CASE("MXFP4 matmul and matmul_ids match ggml on large model shapes") {
     Device& dev = device();
     uint64_t seed = 12000;
     std::mt19937 rng(23);
-    for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}}) {
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}}) {
         const std::vector<uint8_t> q = oracle::random_quantized(GGML_TYPE_MXFP4, n_out, n_in, seed++);
         gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
         gpu::copy_async(wd.data(), q.data(), q.size(), dev.stream);
@@ -943,7 +943,7 @@ TEST_CASE("MXFP4 matmul and matmul_ids match ggml on large model shapes") {
     }
     constexpr int64_t kMat = 8;
     constexpr int kRoutes = 4;
-    for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}, {768, 128}}) {
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{768, 4096}, {4096, 768}, {768, 128}}) {
         const std::vector<uint8_t> q = oracle::random_quantized(GGML_TYPE_MXFP4, kMat * n_out, n_in, seed++);
         const size_t matrix_bytes = q.size() / size_t(kMat);
         gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));

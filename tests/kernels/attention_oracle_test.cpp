@@ -211,7 +211,7 @@ TEST_CASE("attend matches ggml_flash_attn_ext: head dims x GQA x context x step"
                                           {33000, 512}, {33000, 4096}};
     for (const int D : {128, 256, 512}) {
         for (const int gqa : {2, 8}) {
-            for (const auto [ctx, n] : shapes) {
+            for (const auto& [ctx, n] : shapes) {
                 Case c;
                 c.name = "causal";
                 c.D = D;
@@ -307,7 +307,7 @@ TEST_CASE("attend matches ggml_flash_attn_ext: Q8_0 KV cache") {
     const std::pair<int, int> shapes[] = {{1, 1}, {63, 1}, {1025, 1}, {1025, 16}, {4096, 4096}};
     for (const int D : {64, 128, 256, 512}) {
         for (const int gqa : {2, 8}) {
-            for (const auto [ctx, n] : shapes) {
+            for (const auto& [ctx, n] : shapes) {
                 Case c;
                 c.name = "q8_0";
                 c.D = D;

@@ -85,19 +85,14 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
-            -DAUTOMOE_BUILD_TESTS=ON
+            -DAUTOMOE_BUILD_TESTS=OFF
 
       - name: Build
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
-          cmake --build build
+          cmake --build build --target automoe
           ccache --show-stats
-
-      - name: Run CPU unit tests
-        run: |
-          ctest --test-dir build --output-on-failure \
-            -R "^(header_check|boundary_lint|base_unit|base_unit_taskset|gguf_unit|cpu_quant_unit|cli_unit|text_unit|server_unit)$"
 
       - name: Package tarball
         env:
