@@ -22,6 +22,5 @@ Measured at automoe `0.2.0` (`93a3b83`) on 2x RTX 3080 20 GB, `UD-Q8_K_XL`, plai
 |---|---:|
 | Decode @ 0 | 101.2 tok/s |
 | Decode @ 16k | 99.1 tok/s |
-| Prefill 4k | 2,083 tok/s |
-| Prefill 16k | 3,151 tok/s |
-| Agent turns (10 turns, ~9.4k final depth) | 100.4 tok/s (0.53 s mean TTFT) |
+| Prefill 4k | 1.99 s (2,083 tok/s) |
+| Prefill 16k | 5.21 s (3,151 tok/s) |

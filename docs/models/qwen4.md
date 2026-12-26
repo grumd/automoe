@@ -69,14 +69,14 @@ Plain (no MTP), 1024 generated tokens per run, temperature 0, median of 3 timed 
 
 | Prompt tokens | automoe | Strata | Basalt |
 |---:|---:|---:|---:|
-| 512 | 0.44 s (1,325) | 0.60 s (957) | 0.49 s (1,180) |
-| 4k | 1.21 s (3,434) | 1.73 s (2,404) | 1.03 s (4,058) |
-| 32k | 6.96 s (4,719) | 15.51 s (2,116) | 5.81 s (5,651) |
+| 512 | 0.44 s (1,325 tok/s) | 0.60 s (957 tok/s) | 0.49 s (1,180 tok/s) |
+| 4k | 1.21 s (3,434 tok/s) | 1.73 s (2,404 tok/s) | 1.03 s (4,058 tok/s) |
+| 32k | 6.96 s (4,719 tok/s) | 15.51 s (2,116 tok/s) | 5.81 s (5,651 tok/s) |
 
 **2 GPUs, all experts in VRAM (q8_0 / int8 KV)**
 
 | Prompt tokens | automoe | Strata | Basalt |
 |---:|---:|---:|---:|
-| 512 | 0.15 s (3,958) | 0.21 s (2,680) | 0.26 s (2,234) |
-| 4k | 0.70 s (5,908) | 0.87 s (4,761) | 0.82 s (5,046) |
-| 32k | 5.19 s (6,324) | 3.96 s (8,289) | 6.20 s (5,296) |
+| 512 | 0.15 s (3,958 tok/s) | 0.21 s (2,680 tok/s) | 0.26 s (2,234 tok/s) |
+| 4k | 0.70 s (5,908 tok/s) | 0.87 s (4,761 tok/s) | 0.82 s (5,046 tok/s) |
+| 32k | 5.19 s (6,324 tok/s) | 3.96 s (8,289 tok/s) | 6.20 s (5,296 tok/s) |

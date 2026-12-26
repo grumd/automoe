@@ -5,6 +5,7 @@ A C++20/CUDA inference server for GGUF models on consumer systems. It measures P
 Currently supports:
 - **[Qwen4-35B-A3B](docs/models/qwen4.md)** + MTP, DFlash2, external engram, vision.
 - **[NemoChonk Nano 95B-A7B](docs/models/nemochonk.md)** + MTP, vision.
+- **[Hy4.1-flash](docs/models/hy_v4_flash.md)** + DFly2.1, engram, vision.
 
 ## Build
 
@@ -35,7 +36,7 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model PATH` | *(required)* | GGUF model path. Repeat to add companion files (engram PLE, MTP, DFlash2, or vision `mmproj`). Splits (`-0000X-of-0000Y.gguf`) are discovered automatically. |
+| `--model PATH` | *(required)* | GGUF model path. Repeat to add companion files (engram PLE, MTP, DFlash2, DFly2.1, or vision `mmproj`). Splits (`-0000X-of-0000Y.gguf`) are discovered automatically. |
 | `--gpus LIST` | `0` | Comma-separated CUDA device ordinals (1 or 2 GPUs; 2 GPUs run tensor-parallel). |
 | `--max-context N\|auto` | `auto` | Maximum context length in tokens (`auto` picks the largest that fits). |
 | `--kv-cache-type TYPE` | `f16` | KV cache type: `f16` or `q8_0`. |
@@ -43,12 +44,14 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 | `--keep-free-vram-mib N` | `512` | VRAM headroom to leave free on each GPU (MiB). |
 | `--keep-free-ram-mib N` | `2048` | System RAM headroom to leave free (MiB). |
 | `--prefix-cache-ram-mib N\|auto` | `8192` | System RAM cap for cached past sessions and rewind points in MiB (`0` = VRAM-only, `auto` = follow `--keep-free-ram-mib`). |
-| `--spec LIST` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, or `dflash`. |
+| `--spec LIST` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, `dflash`, `dfly`, or `dfly,ngram`. |
 | `--spec-mtp-n-max N` | `2` | MTP drafts per round (`1..8`). |
 | `--spec-mtp-p-min P` | `0.5` | Drop MTP drafts with probability below `P` (`0` = off). |
 | `--spec-ngram-n-max N` | `8` | N-gram drafts per round (`1..16`). |
 | `--spec-dflash-n-max N` | `7` | DFlash2 drafts per round (`1..7`). |
 | `--spec-dflash-p-min P` | `0` | Drop DFlash2 drafts with probability below `P` (`0` = off). |
+| `--spec-dfly-n-max N` | `7` | DFly2.1 drafts per round (`1..7`). |
+| `--spec-dfly-p-min P` | `0` | Drop DFly2.1 drafts with confidence below `P` (`0` = off). |
 | `--host HOST` | `127.0.0.1` | Listen address. |
 | `--port N` | `8080` | Listen port. |
 
@@ -88,6 +91,7 @@ Per-model support details, KLD vs `llama.cpp`, and speed benchmarks:
 
 - [Qwen4-35B-A3B](docs/models/qwen4.md)
 - [NemoChonk Nano 95B-A7B](docs/models/nemochonk.md)
+- [Hy4.1-flash](docs/models/hy_v4_flash.md)
 
 ## Architecture
 

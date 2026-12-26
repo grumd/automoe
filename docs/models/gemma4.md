@@ -35,11 +35,8 @@
 | decode 32k | 118.8 tok/s | 87.9 tok/s |
 | decode 64k | 107.9 tok/s | 88.8 tok/s |
 | decode 128k | 105.5 tok/s | 74.9 tok/s |
-| prefill 1k | 5334 tok/s | 1946 tok/s |
-| prefill 4k | 5845 tok/s | 2531 tok/s |
-| prefill 16k | 5335 tok/s | 2642 tok/s |
-| agent_turns wall | 24.91 s | 35.88 s |
-| agent_turns mean TTFT | 0.299 s | 0.561 s |
-| agent_turns decode | 135.3 tok/s | 105.8 tok/s |
+| prefill 1k | 0.20 s (5,334 tok/s) | 0.55 s (1,946 tok/s) |
+| prefill 4k | 0.71 s (5,845 tok/s) | 1.64 s (2,531 tok/s) |
+| prefill 16k | 3.08 s (5,335 tok/s) | 6.22 s (2,642 tok/s) |
 
 llama.cpp used its default auto-fit because explicit `-ngl 99` OOMs at this single-GPU context; automoe's client-visible 64k/128k decode spreads (12.7%/44.5%) are stream-chunk coalescing from parser buffering, while server logs show stable ~90–91 tok/s at 128k.
