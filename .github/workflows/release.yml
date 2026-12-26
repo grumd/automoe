@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish assets for (e.g. v0.3.1); leave empty for a dry run"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CUDA_IMAGE: nvidia/cuda:12.9.1-devel-ubuntu24.04
+  # Native SASS for Turing through Blackwell + PTX for forward compatibility.
+  CUDA_ARCHS: "75-real;80-real;86-real;89-real;90-real;120-real;120-virtual"
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 (CUDA 12.9)
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ env.CUDA_IMAGE }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Determine release version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          CMAKE_VER=$(sed -n 's/^project(automoe VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ -z "$CMAKE_VER" ]; then
+            echo "Failed to parse project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          else
+            TAG="v${CMAKE_VER}-dev.${GITHUB_SHA::7}"
+            PUBLISH="false"
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$TAG" != "v${CMAKE_VER}" ]; then
+            echo "Tag ${TAG} does not match CMakeLists.txt version v${CMAKE_VER}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${TAG} (publish=${PUBLISH})"
+
+      - name: Install build tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq cmake ninja-build ccache patchelf
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-release-12.9-${{ github.sha }}
+          restore-keys: |
+            ccache-release-12.9-
+
+      - name: Configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          ccache --zero-stats --max-size=4G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DAUTOMOE_BUILD_TESTS=ON
+
+      - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          cmake --build build
+          ccache --show-stats
+
+      - name: Run CPU unit tests
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -R "^(header_check|boundary_lint|base_unit|base_unit_taskset|gguf_unit|cpu_quant_unit|cli_unit|text_unit|server_unit)$"
+
+      - name: Package tarball
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          PKG="automoe-${TAG}-linux-x86_64-cuda12"
+          STAGE="${GITHUB_WORKSPACE}/dist/${PKG}"
+          mkdir -p "${STAGE}"
+
+          cp build/bin/automoe "${STAGE}/automoe"
+          strip --strip-unneeded "${STAGE}/automoe"
+          patchelf --set-rpath '$ORIGIN' "${STAGE}/automoe"
+
+          CUDART=$(ldd build/bin/automoe | awk '/libcudart\.so\.[0-9]+/ {print $3; exit}')
+          if [ -z "$CUDART" ] || [ ! -f "$CUDART" ]; then
+            echo "Could not locate libcudart.so from ldd output" >&2
+            ldd build/bin/automoe
+            exit 1
+          fi
+          cp -L "${CUDART}" "${STAGE}/$(basename "${CUDART}")"
+
+          cp README.md "${STAGE}/"
+          [ -f LICENSE ] && cp LICENSE "${STAGE}/"
+
+          echo "--- Verify bundled RPATH & binary ---"
+          LDD_OUT=$(env -u LD_LIBRARY_PATH ldd "${STAGE}/automoe")
+          echo "${LDD_OUT}"
+          echo "${LDD_OUT}" | grep -F "${STAGE}/$(basename "${CUDART}")"
+          env -u LD_LIBRARY_PATH "${STAGE}/automoe" --help >/dev/null
+
+          mkdir -p release-assets
+          tar -C "${GITHUB_WORKSPACE}/dist" -czf "release-assets/${PKG}.tar.gz" "${PKG}"
+          (cd release-assets && sha256sum "${PKG}.tar.gz" > SHA256SUMS.txt)
+          ls -lh release-assets/
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build-linux
+    if: needs.build-linux.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-linux.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" \
+              release-assets/* \
+              --title "${TAG}" \
+              --generate-notes
+          fi
