@@ -109,7 +109,7 @@ TEST_CASE("matmul speed vs ggml") {
     std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
 
     for (const QuantType type : kTypes) {
-        for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}}) {
+        for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}}) {
             const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_out, n_in, 1);
             gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
             gpu::copy_async(wd.data(), q.data(), q.size(), stream);
@@ -133,7 +133,7 @@ TEST_CASE("matmul speed vs ggml") {
                 report("matmul", type, n_in, n_out, n_tokens, g, o);
             }
         }
-        for (const auto [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}}) {
+        for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}}) {
             const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), kExperts * n_out, n_in, 3);
             gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
             gpu::copy_async(wd.data(), q.data(), q.size(), stream);

@@ -29,11 +29,11 @@ namespace {
 
 constexpr int64_t kMlaSplitMaxTokens = 8;
 
-__device__ __forceinline__ float mla_canon_zero(float v) {
+[[maybe_unused]] __device__ __forceinline__ float mla_canon_zero(float v) {
     return __float_as_uint(v) == 0x80000000u ? 0.0f : v;
 }
 
-__device__ __forceinline__ void mla_effective_range(int32_t cell, int64_t max_pools, int64_t kpool, int64_t range_begin,
+[[maybe_unused]] __device__ __forceinline__ void mla_effective_range(int32_t cell, int64_t max_pools, int64_t kpool, int64_t range_begin,
                                                     int64_t range_end, int split_rank, int split_size,
                                                     int64_t& eff_begin, int64_t& loc_nv) {
     if (cell < 0) {
@@ -242,7 +242,7 @@ mla_fill_score_tile(const __half* pool_cache, int64_t pool_page_stride, int64_t 
 
 // Exclusive prefix scan of a flag over the first 64 threads (two warps); all threads must call. `warp_sums`
 // receives the per-warp totals so callers can read the tile total after the internal barrier.
-__device__ __forceinline__ uint32_t mla_scan64(bool flag, int tid, uint32_t* warp_sums) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t mla_scan64(bool flag, int tid, uint32_t* warp_sums) {
     uint32_t inc = 0u;
     const int lane = tid & (WARP_SIZE - 1);
     if (tid < 64) {

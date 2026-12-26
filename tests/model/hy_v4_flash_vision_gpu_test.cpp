@@ -509,7 +509,7 @@ TEST_CASE("hy_v4_flash vision encoder matches fp64 cpu reference across aspect r
         CHECK(ps.mrope);
 
         const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
-        for (const auto [ow, oh] : std::array<std::pair<int, int>, 3>{{{2, 2}, {3, 2}, {2, 3}}}) {
+        for (const auto& [ow, oh] : std::array<std::pair<int, int>, 3>{{{2, 2}, {3, 2}, {2, 3}}}) {
             const am::vision::Preprocessed img = make_preprocessed(shape, ow, oh);
             REQUIRE(img.image_tokens() == (ow + 1) * oh);
             const float* dev = must(vis.encode_preprocessed(img, stream.get()));

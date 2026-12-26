@@ -26,8 +26,8 @@ constexpr int kSimtBlockSize = 256; // 8 warps = up to 8 Q heads per CTA
 constexpr int kSimtWarps = kSimtBlockSize / WARP_SIZE;
 constexpr int kMaxSplits = 64;
 
-constexpr int kTcMmaHeads = 8; // Q heads per m16n8k16 n-tile
-constexpr int kTcTileK = 32;   // KV cells per tile in the Ampere+ tensor-core kernel
+[[maybe_unused]] constexpr int kTcMmaHeads = 8; // Q heads per m16n8k16 n-tile
+[[maybe_unused]] constexpr int kTcTileK = 32;   // KV cells per tile in the Ampere+ tensor-core kernel
 constexpr int kTcWarps = 4;    // 128 threads/CTA
 constexpr int kTcBlockSize = kTcWarps * WARP_SIZE;
 
@@ -59,7 +59,7 @@ __device__ __forceinline__ float mla_warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float mla_warp_max(float v) {
+[[maybe_unused]] __device__ __forceinline__ float mla_warp_max(float v) {
 #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
@@ -309,7 +309,7 @@ k_mla_attend_simt(const float* __restrict__ q, const uint8_t* __restrict__ k_cac
 // ---------------------------------------------------------------------------------------------------------------------
 // 2. Ampere+ tensor-core attention kernel (hi/lo f16 MMA, V aliases K in shared memory)
 
-__device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2* dst) {
+[[maybe_unused]] __device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2* dst) {
     auto unpack = [d](uint32_t w, __half2& h0, __half2& h1) {
         const int8_t b0 = int8_t(w & 0xFFu);
         const int8_t b1 = int8_t((w >> 8) & 0xFFu);
@@ -328,14 +328,14 @@ __device__ __forceinline__ void dequant_q8_u4_to_half(uint4 q, float d, __half2*
     out4[1] = *reinterpret_cast<const uint4*>(&h[4]);
 }
 
-__device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const mma::tile<16, 8, __half2>& a,
+[[maybe_unused]] __device__ __forceinline__ void mma_split_b(mma::tile<16, 8, float>& acc, const mma::tile<16, 8, __half2>& a,
                                             const mma::tile<8, 8, __half2>& b_hi,
                                             const mma::tile<8, 8, __half2>& b_lo) {
     mma::mma(acc, a, b_hi);
     mma::mma(acc, a, b_lo);
 }
 
-__device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
+[[maybe_unused]] __device__ __forceinline__ void split_half(float v, __half& hi, __half& lo) {
     hi = __float2half(v);
     lo = __float2half(v - __half2float(hi));
 }
@@ -354,12 +354,12 @@ __device__ __forceinline__ void mla_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" : : "n"(kPending));
 }
 #else
-__device__ __forceinline__ void mla_cp_async_16(void* dst, const void* src, bool valid) {
+[[maybe_unused]] __device__ __forceinline__ void mla_cp_async_16(void* dst, const void* src, bool valid) {
     *static_cast<uint4*>(dst) = valid ? *static_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 }
-__device__ __forceinline__ void mla_cp_async_commit() {}
+[[maybe_unused]] __device__ __forceinline__ void mla_cp_async_commit() {}
 template <int kPending>
-__device__ __forceinline__ void mla_cp_async_wait() {}
+[[maybe_unused]] __device__ __forceinline__ void mla_cp_async_wait() {}
 #endif
 
 // Tensor-core MLA attention: 32-cell tile walk, 4 active warps (128 threads/CTA), Q hi/lo held in registers across the
