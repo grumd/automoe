@@ -141,6 +141,8 @@ CallScratch bind_call_scratch(std::byte* base, const CallScratchLayout& lay) {
         .slot_ids = reinterpret_cast<int32_t*>(base + lay.ids),
         .hit_slot_ids = reinterpret_cast<int32_t*>(base + lay.hit_ids),
         .miss_slot_ids = reinterpret_cast<int32_t*>(base + lay.miss_ids),
+        .x_q8_1 = base + lay.x_q8_1,
+        .x_q8_1_bytes = lay.x_q8_1_bytes,
         .ws = base + lay.ws,
         .ws_bytes = lay.ws_bytes,
     };
@@ -154,6 +156,7 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     size_t max_half_gu_bytes = 0;
     size_t max_routed_bytes = 0;
     size_t max_routes = 0;
+    size_t x_q8_1_bytes = 0;
     size_t ws_bytes = 0;
     bool needs_second_gu_half = false;
     for (size_t pi = 0; pi < plans.size(); ++pi) {
@@ -171,9 +174,11 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
                 std::max(max_routed_bytes, checked_mul(n_rows, size_t(b.down.n_out) * sizeof(float), "routed_buf"));
             max_routes = std::max(max_routes, n_rows);
             for (const kernels::BankView* v : {&b.gate, &b.up, &b.gate_up}) {
-                if (v->matrix_bytes > 0)
+                if (v->matrix_bytes > 0) {
+                    x_q8_1_bytes = std::max(x_q8_1_bytes, kernels::q8_1_bytes(v->n_in, eff_tokens));
                     ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(
                                                       v->type, v->n_in, n_matrices, plan.n_expert, eff_tokens, b.top_k));
+                }
             }
             ws_bytes = std::max(ws_bytes, kernels::matmul_ids_workspace_bytes(b.down.type, b.down.n_in, n_matrices,
                                                                               plan.n_expert, eff_tokens, b.top_k,
@@ -205,6 +210,8 @@ Result<CallScratchLayout> plan_call_scratch(const ExpertStore& store, const std:
     lay.ids = carve.take(max_routes * sizeof(int32_t));
     lay.hit_ids = carve.take(max_routes * sizeof(int32_t));
     lay.miss_ids = carve.take(max_routes * sizeof(int32_t));
+    lay.x_q8_1_bytes = std::max(x_q8_1_bytes, kAlignBytes);
+    lay.x_q8_1 = carve.take(lay.x_q8_1_bytes);
     lay.ws_bytes = std::max(ws_bytes, kAlignBytes);
     lay.ws = carve.take(lay.ws_bytes);
     lay.total = carve.total;

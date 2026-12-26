@@ -118,18 +118,32 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
                                                                                  c.rope_sections[2], c.rope_sections[3]}
                                                         : std::array<int32_t, 4>{int32_t(n_rot / 2), 0, 0, 0};
 
-    kernels::matmul(lw.wq_a.view(), b.x, b.mla_q_resid, T, ws, stream);
+    if (lc.has_indexer) {
+        const kernels::WeightView w_x[5] = {lw.wq_a.view(), lw.wkv_a_mqa.view(), lw.wqkv_gate.view(),
+                                            lw.indexer.attn_k.view(), lw.indexer.proj.view()};
+        float* const y_x[5] = {b.mla_q_resid, b.mla_kv_a, b.mla_gate, b.idx_k, b.idx_weights};
+        kernels::matmul_multi(w_x, y_x, 5, b.x, T, ws, stream);
+    } else {
+        const kernels::WeightView w_x[3] = {lw.wq_a.view(), lw.wkv_a_mqa.view(), lw.wqkv_gate.view()};
+        float* const y_x[3] = {b.mla_q_resid, b.mla_kv_a, b.mla_gate};
+        kernels::matmul_multi(w_x, y_x, 3, b.x, T, ws, stream);
+    }
     kernels::rms_norm(b.mla_q_resid, lw.attn_q_a_norm.f32(), b.mla_q_resid, T, q_lora, 1, c.rms_eps, stream);
     dump("q_resid", b.mla_q_resid, {q_lora, T, 1, 1});
 
-    kernels::matmul(lw.wq_b.view(), b.mla_q_resid, b.mla_q_b, T, ws, stream);
+    if (lc.has_indexer) {
+        const kernels::WeightView w_q[2] = {lw.wq_b.view(), lw.indexer.attn_q_b.view()};
+        float* const y_q[2] = {b.mla_q_b, b.idx_q};
+        kernels::matmul_multi(w_q, y_q, 2, b.mla_q_resid, T, ws, stream);
+    } else {
+        kernels::matmul(lw.wq_b.view(), b.mla_q_resid, b.mla_q_b, T, ws, stream);
+    }
     AM_CHECK(gpu::copy_2d_async(b.mla_q_nope, size_t(n_nope) * sizeof(float), b.mla_q_b, size_t(k_mla) * sizeof(float),
                                 size_t(n_nope) * sizeof(float), size_t(T * n_head_l), stream));
     AM_CHECK(gpu::copy_2d_async(b.mla_q_pe, size_t(n_rot) * sizeof(float), b.mla_q_b + n_nope,
                                 size_t(k_mla) * sizeof(float), size_t(n_rot) * sizeof(float), size_t(T * n_head_l),
                                 stream));
 
-    kernels::matmul(lw.wkv_a_mqa.view(), b.x, b.mla_kv_a, T, ws, stream);
     AM_CHECK(gpu::copy_2d_async(b.mla_kv_cmpr, size_t(kv_lora) * sizeof(float), b.mla_kv_a,
                                 size_t(kv_k_dim) * sizeof(float), size_t(kv_lora) * sizeof(float), size_t(T), stream));
     AM_CHECK(gpu::copy_2d_async(b.mla_k_pe, size_t(n_rot) * sizeof(float), b.mla_kv_a + kv_lora,
@@ -160,14 +174,13 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
         const int64_t kpool = c.indexer_kpool;
         const int64_t top_k = c.indexer_top_k;
 
-        kernels::matmul(lw.indexer.attn_q_b.view(), b.mla_q_resid, b.idx_q, T, ws, stream);
         kernels::mla_rope_interleaved_mrope(b.idx_q, meta.d_pos, b.idx_q, T, n_idx_head, n_idx, n_rot, n_idx - n_rot,
                                             sections.data(), freq_base_l, stream);
 
-        kernels::matmul(lw.indexer.attn_k.view(), b.x, b.idx_k, T, ws, stream);
         kernels::rms_norm(b.idx_k, lw.indexer.k_norm.f32(), b.idx_k, T, n_idx, 1, c.rms_eps, stream);
-        kernels::matmul(lw.indexer.kpool_value.view(), b.idx_k, b.idx_iv, T, ws, stream);
-        kernels::matmul(lw.indexer.kpool_gate.view(), b.idx_k, b.idx_ig, T, ws, stream);
+        const kernels::WeightView w_kp[2] = {lw.indexer.kpool_value.view(), lw.indexer.kpool_gate.view()};
+        float* const y_kp[2] = {b.idx_iv, b.idx_ig};
+        kernels::matmul_multi(w_kp, y_kp, 2, b.idx_k, T, ws, stream);
 
         const int active_pages = kv.is_tiered() ? kv.active_page_limit() : 0;
         const bool tier_stage_prefill =
@@ -187,8 +200,7 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
                                kv.side_pool_page_stride(), T, page_tokens, n_idx, kpool, lw.indexer.kpool_ape.f32(),
                                stream);
 
-        // Pass raw indexer weights: mla_indexer_select scales by 1/sqrt(idx_dim * n_idx_heads) internally.
-        kernels::matmul(lw.indexer.proj.view(), b.x, b.idx_weights, T, ws, stream);
+        // b.idx_weights was computed with the attn_norm multi-matmul; mla_indexer_select scales internally.
         if (tp_size > 1 && meta.max_context > top_k && meta.max_context > (int64_t(1) << 24))
             return make_error("HyV4Flash::forward: TP indexer exchange encodes cell indices in fp32 exactly only up to "
                               "context {} (got {})",
@@ -289,7 +301,6 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
                                 meta.max_context, c.window, page_tokens, n_head_l, kq_scale, kv_type, ws, stream);
     }
 
-    kernels::matmul(lw.wqkv_gate.view(), b.x, b.mla_gate, T, ws, stream);
     const kernels::BankView wv_b_view = bank_view_3d(lw.wv_b, kv_lora, v_mla, n_head_l);
     if (dumper != nullptr) {
         kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, nullptr, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes);
@@ -319,33 +330,37 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     // 5. FFN (Dense leading layer vs LatentMoE)
     if (il < c.n_layer_dense_lead) {
         const int64_t local_ff = lc.n_ff / tp_size;
-        kernels::matmul(lw.dense_ffn.gate.view(), b.x, b.ffn_gate, T, ws, stream);
-        kernels::matmul(lw.dense_ffn.up.view(), b.x, b.ffn_up, T, ws, stream);
+        const kernels::WeightView w_gu[2] = {lw.dense_ffn.gate.view(), lw.dense_ffn.up.view()};
+        float* const y_gu[2] = {b.ffn_gate, b.ffn_up};
+        kernels::matmul_multi(w_gu, y_gu, 2, b.x, T, ws, stream);
         kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, local_ff, stream, /*clamp=*/0.0f);
         kernels::matmul(lw.dense_ffn.down.view(), b.ffn_act, b.blk_out, T, ws, stream);
     } else {
         const HyV4FlashMoeWeights& mw = lw.moe;
-        kernels::matmul(mw.gate_inp.view(), b.x, b.router_logits, T, ws, stream);
+        const float* routed_in = b.x;
+        float* routed_out = b.blk_out;
+        if (c.n_expert_latent > 0) {
+            const kernels::WeightView w_r[2] = {mw.gate_inp.view(), mw.routed_down.view()};
+            float* const y_r[2] = {b.router_logits, b.moe_latent_in};
+            kernels::matmul_multi(w_r, y_r, 2, b.x, T, ws, stream);
+            routed_in = b.moe_latent_in;
+            routed_out = b.moe_latent_out;
+        } else {
+            kernels::matmul(mw.gate_inp.view(), b.x, b.router_logits, T, ws, stream);
+        }
         int32_t* ids = router_ids_out != nullptr ? router_ids_out : b.topk_ids;
         float* probs = router_weights_out != nullptr ? router_weights_out : b.topk_weights;
         kernels::router_sigmoid_topk(b.router_logits, mw.exp_probs_b.f32(), ids, probs, T, c.n_expert, c.n_expert_used,
                                      0, kernels::RouterBiasSpace::Score, c.expert_weights_scale, stream);
-
-        const float* routed_in = b.x;
-        float* routed_out = b.blk_out;
-        if (c.n_expert_latent > 0) {
-            kernels::matmul(mw.routed_down.view(), b.x, b.moe_latent_in, T, ws, stream);
-            routed_in = b.moe_latent_in;
-            routed_out = b.moe_latent_out;
-        }
         // Launch cache classification, CPU miss dispatch, and async fetch before the independent shared expert so the
         // shared expert overlaps with CPU/PCIe work on decode steps.
         if (c.n_expert_shared > 0) {
             if (dumper == nullptr && rt.moe->can_prepare_decode(il, T))
                 rt.moe->prepare_decode(il, routed_in, ids, probs, T, stream);
             const int64_t local_sh = (int64_t(lc.n_ff_exp) * int64_t(c.n_expert_shared)) / tp_size;
-            kernels::matmul(mw.gate_shexp.view(), b.x, b.ffn_gate, T, ws, stream);
-            kernels::matmul(mw.up_shexp.view(), b.x, b.ffn_up, T, ws, stream);
+            const kernels::WeightView w_sh[2] = {mw.gate_shexp.view(), mw.up_shexp.view()};
+            float* const y_sh[2] = {b.ffn_gate, b.ffn_up};
+            kernels::matmul_multi(w_sh, y_sh, 2, b.x, T, ws, stream);
             kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, local_sh, stream, /*clamp=*/0.0f);
             kernels::matmul(mw.down_shexp.view(), b.ffn_act, b.sh_out, T, ws, stream);
         }

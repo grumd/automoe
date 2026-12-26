@@ -382,10 +382,14 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         const float* sh_t = shared_out != nullptr ? shared_out + t0 * n_embd : nullptr;
         const float* sgl_t = shared_gate_logits != nullptr ? shared_gate_logits + t0 * shared_gate_stride : nullptr;
         const bool reuse_xq = xq != nullptr && t0 == 0 && nt == n_tokens;
+        // Share one q8_1 copy of x_t across gate+up (and Phase 0 + Phase 1 in two-phase decode) when no caller xq is
+        // passed.
+        kernels::Q8_1Activations local_xq(x_t, sc.x_q8_1, sc.x_q8_1_bytes);
+        kernels::Q8_1Activations* active_xq = reuse_xq ? xq : (sc.x_q8_1 != nullptr ? &local_xq : nullptr);
 
         const auto slice_gate_up_mm = [&](const kernels::BankView& bank, const int32_t* slot_ids_ptr, float* dst) {
-            if (reuse_xq)
-                kernels::matmul_ids(bank, pool.n_expert, *xq, slot_ids_ptr, nt, top_k, dst, ws, stream);
+            if (active_xq != nullptr)
+                kernels::matmul_ids(bank, pool.n_expert, *active_xq, slot_ids_ptr, nt, top_k, dst, ws, stream);
             else
                 kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };

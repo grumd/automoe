@@ -521,20 +521,26 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                 unsupported("down", b.down.type);
         }
     }
-    // Core partition: physical core 0 (the first entry) stays with the engine thread; the
-    // remaining physical cores split evenly across ranks, leftovers unassigned. Symmetric lanes only.
+    // Core partition: normally keep physical core 0 for the engine thread and split the rest evenly across ranks.
+    // When SMT is available and reserving core 0 would leave a physical core idle across TP ranks (e.g. 8 cores /
+    // 16 threads with TP=2 -> 3+3 instead of 4+4), use all physical cores and place core 0 as the last helper slot
+    // so the engine thread shares core 0's SMT sibling while all ranks get full symmetric width.
     std::vector<std::vector<int>> cpu_lanes;
     cpu_lanes.resize(size_t(tp_size));
     {
         const int phys = int(cpu.physical_core_cpus.size());
         if (phys >= 2) {
-            const int per_rank = std::max(1, (phys - 1) / tp_size);
+            const bool use_all_phys =
+                tp_size > 1 && cpu.logical_cpus > phys && phys >= 2 * tp_size && (phys - 1) / tp_size < phys / tp_size;
+            const int per_rank = use_all_phys ? (phys / tp_size) : std::max(1, (phys - 1) / tp_size);
             for (int r = 0; r < tp_size; ++r) {
-                const int begin = 1 + r * per_rank;
-                if (begin < phys) {
-                    const int end = std::min(phys, begin + per_rank);
-                    cpu_lanes[size_t(r)].assign(cpu.physical_core_cpus.begin() + begin,
-                                                cpu.physical_core_cpus.begin() + end);
+                cpu_lanes[size_t(r)].reserve(size_t(per_rank));
+                for (int k = 0; k < per_rank; ++k) {
+                    const int idx = 1 + r * per_rank + k;
+                    if (idx < phys)
+                        cpu_lanes[size_t(r)].push_back(cpu.physical_core_cpus[size_t(idx)]);
+                    else if (use_all_phys && idx == phys)
+                        cpu_lanes[size_t(r)].push_back(cpu.physical_core_cpus[0]);
                 }
             }
         }

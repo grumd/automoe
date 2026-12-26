@@ -96,7 +96,8 @@ struct PoolPlan {
 
 // Per-call activation and workspace scratch layout (used for both fixed decode scratch and elastic prefill scratch).
 struct CallScratchLayout {
-    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, hit_ids = 0, miss_ids = 0, ws = 0, ws_bytes = 0, total = 0;
+    size_t gate = 0, up = 0, act = 0, routed = 0, ids = 0, hit_ids = 0, miss_ids = 0, x_q8_1 = 0, x_q8_1_bytes = 0,
+           ws = 0, ws_bytes = 0, total = 0;
 };
 
 struct CallScratch {
@@ -107,6 +108,8 @@ struct CallScratch {
     int32_t* slot_ids = nullptr;
     int32_t* hit_slot_ids = nullptr;
     int32_t* miss_slot_ids = nullptr;
+    void* x_q8_1 = nullptr;
+    size_t x_q8_1_bytes = 0;
     void* ws = nullptr;
     size_t ws_bytes = 0;
 };
