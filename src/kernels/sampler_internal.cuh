@@ -227,8 +227,8 @@ __launch_bounds__(kBlockThreads, 1) __global__
     SamplingParams p = params[seq];
     if constexpr (Spec)
         p.step += uint64_t(j);
-    const bool has_draft = Spec && (j < W - 1);
-    const int32_t draft_id = has_draft ? draft_ids[seq * (W - 1) + j] : -1;
+    const int32_t draft_id = (Spec && j < W - 1) ? draft_ids[seq * (W - 1) + j] : -1;
+    const bool has_draft = Spec && (j < W - 1) && draft_id >= 0;
     const int64_t cand_base =
         Mode == SampleMode::kSpec ? (seq * (W - 1) + j) * n_cand : (Mode == SampleMode::kDraft ? r * n_cand : 0);
 

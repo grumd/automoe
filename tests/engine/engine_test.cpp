@@ -480,7 +480,7 @@ TEST_CASE("engine: the memory plan adds up, fails below the cache floor, and ste
     {
         Running r(fx.create({}));
         plan = r.engine.memory_plan();
-        CHECK(plan.max_seqs == 8);
+        CHECK(plan.max_seqs == 4);
         CHECK(plan.max_context == 4096); // tiny model's context_length (auto)
         // The context is in the budget; no CUDA context is below 64 MiB or above 1 GiB.
         CHECK(plan.context > (uint64_t(64) << 20));

@@ -89,6 +89,7 @@ public:
     Status bind(const BoundTarget& target) override; // one history per draft slot
     Status on_admit(int seq, int64_t cached_cells) override;
     Status on_target_step(const TargetStep& step) override; // its own verified rounds teach the policy
+    bool supports_batched_propose() const override { return true; }
     // Syncs the slot's history with the tokens, then drafts up to the query's max_k (the verify window, not n_max).
     Proposal propose(const DraftQuery& query, const DraftStaging& staging) override;
     void on_finish(int seq) override;

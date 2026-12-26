@@ -80,4 +80,26 @@ TEST_CASE("CLI accepts repeated --model with --spec mtp, ngram, and dflash") {
         CHECK(cfg.error().message.find("unknown option") != std::string::npos);
     }
     CHECK(std::string(am::cli_usage()).find("--draft-model") == std::string::npos);
+    CHECK(std::string(am::cli_usage()).find("--max-seqs") != std::string::npos);
+}
+
+TEST_CASE("CLI parses --max-seqs with default 4 and rejects out-of-range values") {
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.max_seqs == 4);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--max-seqs", "8"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.max_seqs == 8);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--max-seqs", "0"});
+        REQUIRE_FALSE(cfg.ok());
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--max-seqs", "65"});
+        REQUIRE_FALSE(cfg.ok());
+    }
 }

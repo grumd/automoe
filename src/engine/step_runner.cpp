@@ -16,9 +16,11 @@ Status Engine::Impl::carve_sampler(int max_seqs) {
     AM_TRY(gpu::DeviceBuffer dev, gpu::DeviceBuffer::create(device, sampler_bytes(max_seqs, verify_max_w, n_vocab)));
     const size_t params_bytes = align_up(size_t(max_seqs) * sizeof(kernels::SamplingParams));
     const size_t sampled_bytes = align_up(size_t(max_seqs) * sizeof(int32_t));
-    const size_t spec_draft_bytes = verify_max_w > 1 ? align_up(size_t(verify_max_w) * sizeof(int32_t)) : 0;
-    const size_t spec_i32_bytes = verify_max_w > 1 ? align_up(sizeof(int32_t)) : 0;
-    const size_t spec_cand_n = verify_max_w > 1 ? size_t(verify_max_w - 1) * size_t(kernels::kDraftCandidates) : 0;
+    const size_t spec_draft_bytes =
+        verify_max_w > 1 ? align_up(size_t(max_seqs) * size_t(verify_max_w) * sizeof(int32_t)) : 0;
+    const size_t spec_i32_bytes = verify_max_w > 1 ? align_up(size_t(max_seqs) * sizeof(int32_t)) : 0;
+    const size_t spec_cand_n =
+        verify_max_w > 1 ? size_t(max_seqs) * size_t(verify_max_w - 1) * size_t(kernels::kDraftCandidates) : 0;
     const size_t spec_cand_id_bytes = verify_max_w > 1 ? align_up(spec_cand_n * sizeof(int32_t)) : 0;
     const size_t spec_cand_q_bytes = verify_max_w > 1 ? align_up(spec_cand_n * sizeof(float)) : 0;
     const size_t spec_cand_bytes = spec_cand_id_bytes + spec_cand_q_bytes;
@@ -82,29 +84,31 @@ Status Engine::Impl::enqueue_step(size_t r, const StepShape& shape, int n_sample
     return {};
 }
 
-// The capturable part of a single-sequence verify step of width W on rank `r`:
+// The capturable part of a batched verify step (n_seqs x W) on rank `r`:
 // non-mutating trunk forward + speculative acceptance + on-device StateSlots::commit(L) (rank 0).
 Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt) {
     Rank& rk = ranks[r];
     AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), nullptr));
     if (r == 0) {
+        const int n_seqs = int(shape.n_seqs);
         const int W = int(shape.n_seq_tokens);
-        gpu::copy_async(params_dev, params_host, sizeof(kernels::SamplingParams), *rk.stream);
+        gpu::copy_async(params_dev, params_host, size_t(n_seqs) * sizeof(kernels::SamplingParams), *rk.stream);
         if (W > 1)
-            gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(W - 1) * sizeof(int32_t), *rk.stream);
-        gpu::copy_async(spec_slot_dev, spec_slot_host, sizeof(int32_t), *rk.stream);
+            gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(n_seqs) * size_t(W - 1) * sizeof(int32_t),
+                            *rk.stream);
+        gpu::copy_async(spec_slot_dev, spec_slot_host, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
         const size_t n_cand = size_t(std::min(kernels::kDraftCandidates, int(n_vocab)));
-        const size_t cand_n = size_t(W - 1) * n_cand;
+        const size_t cand_n = size_t(n_seqs) * size_t(W - 1) * n_cand;
         if (cand_n > 0) {
             gpu::copy_async(spec_cand_ids_dev, spec_cand_ids_host, cand_n * sizeof(int32_t), *rk.stream);
             gpu::copy_async(spec_cand_q_dev, spec_cand_q_host, cand_n * sizeof(float), *rk.stream);
         }
-        kernels::speculative_accept(logits, 1, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
+        kernels::speculative_accept(logits, n_seqs, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
                                     spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
                                     sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
         if (rk.states && rk.verify_scratch)
-            rk.states->commit(spec_slot_dev, spec_n_acc_dev, 1, W, *rk.verify_scratch, *rk.stream);
-        gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, sizeof(int32_t), *rk.stream);
+            rk.states->commit(spec_slot_dev, spec_n_acc_dev, n_seqs, W, *rk.verify_scratch, *rk.stream);
+        gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
     }
     return {};
 }
@@ -162,22 +166,23 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
             AM_CHECK(capture_arm(true, rk.decode_split_graphs));
         if (verify_max_w > 1) {
             const ModelRuntime verify_rt = runtime(r, 1, /*verify=*/true);
-            auto capture_verify_arm = [&](bool split, std::vector<std::vector<gpu::Graph>>& out_graphs) -> Status {
+            auto capture_verify_arm = [&](bool split, std::vector<gpu::Graph>& out_graphs) -> Status {
                 if (rk.moe) {
                     rk.moe->set_decode_use_cpu(split);
                     if (split)
                         rk.moe->begin_decode_step(1, /*use_cpu=*/false);
                 }
-                for (int w = 2; w <= verify_max_w; ++w) {
-                    out_graphs.emplace_back();
-                    for (int bucket_ctx : graph_buckets) {
-                        gpu::Graph::begin_capture(*rk.stream);
-                        const Status enqueued = enqueue_verify(r, verify_shape(w, bucket_ctx), verify_rt);
-                        Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
-                        AM_CHECK(enqueued);
-                        if (!graph)
-                            return graph.error();
-                        out_graphs.back().push_back(std::move(graph).value());
+                for (int n = 1; n <= plan.max_seqs; ++n) {
+                    for (int w = 2; w <= verify_max_w; ++w) {
+                        for (int bucket_ctx : graph_buckets) {
+                            gpu::Graph::begin_capture(*rk.stream);
+                            const Status enqueued = enqueue_verify(r, verify_shape(n, w, bucket_ctx), verify_rt);
+                            Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
+                            AM_CHECK(enqueued);
+                            if (!graph)
+                                return graph.error();
+                            out_graphs.push_back(std::move(graph).value());
+                        }
                     }
                 }
                 return {};
@@ -445,11 +450,11 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
             AM_TRY(const StepShape sh, ranks[r].model->prepare(vp, rts[r]));
             (void)sh;
         }
-        const StepShape vsh = verify_shape(W, max_context);
+        const StepShape vsh = verify_shape(1, W, max_context);
         if (use_graphs && drafts.warm_verify_graphed() && !r0().verify_graphs.empty()) {
             for (Rank& rk : ranks) {
                 gpu::set_device(rk.device);
-                rk.verify_graphs[size_t(W - 2)][0].launch(*rk.stream, 1);
+                rk.verify_graphs[verify_graph_index(1, W, 0)].launch(*rk.stream, 1);
             }
         } else if (ranks.size() == 2) {
             Status r1_st;
@@ -592,7 +597,7 @@ Status Engine::Impl::ensure_prefill_logits_capacity(int logit_rows) {
     if (tp_logits_buf)
         AM_CHECK(tp_logits_buf->resize(0));
 
-    const int decode_max_tok = std::max(plan.max_seqs, verify_max_w);
+    const int decode_max_tok = decode_max_tokens(plan.max_seqs);
     const StepLimits dec_lim = decode_limits(plan.max_seqs, plan.max_context);
     const StepLimits pf_lim = {.max_tokens = std::max(prefill_max_tokens, decode_max_tok),
                                .max_seqs = 1,
@@ -686,7 +691,7 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
     const bool need_logits = first_tok < n_prompt;
     int logit_cap = 0;
     if (need_logits) {
-        const int decode_max_tok = std::max(plan.max_seqs, verify_max_w);
+        const int decode_max_tok = decode_max_tokens(plan.max_seqs);
         const int max_pf_tok = std::max(prefill_max_tokens, decode_max_tok);
         // Cap all_logits chunks at 2048 tokens: keeps the [n_tokens, n_vocab] logit buffer <= 2 GiB on 262k-vocab
         // models and stays below span-prefill thresholds that do not support all_logits.
@@ -924,14 +929,16 @@ void Engine::Impl::decode_step() {
         return;
     // A table request runs as a plain batched decode in v1: the MTP/n-gram draft and verify plans would need the
     // same per-cell pool table before they can be exact (the image API wires image requests end to end).
-    if (batch.size() == 1 && verify_max_w > 1 && dump_dir.empty() && batch[0]->draft_slot >= 0) {
-        spec_decode_single(*batch[0]);
+    const bool table = std::ranges::any_of(batch, [](const Sequence* s) { return !s->prompt_positions.empty(); });
+    const bool all_have_draft = std::ranges::all_of(batch, [](const Sequence* s) { return s->draft_slot >= 0; });
+    if (!table && all_have_draft && verify_max_w > 1 && dump_dir.empty() &&
+        (batch.size() == 1 || drafts.can_batch())) {
+        spec_decode_batch(batch);
         return;
     }
     // If any sequence in this step carries a position table, every sequence stages one: a table can complete an
     // indexer block whose first cell is in an earlier step, which the model derives from each slice's history. Text
     // slices get equal positions, so IMROPE is bit-identical to rope_neox.
-    const bool table = std::ranges::any_of(batch, [](const Sequence* s) { return !s->prompt_positions.empty(); });
     std::vector<int32_t> positions;
     if (table) {
         positions.resize(4 * batch.size());
@@ -970,22 +977,27 @@ void Engine::Impl::decode_step() {
         return;
     }
     const double step_ms = step_sw.elapsed_ms();
-    std::vector<ModelRuntime> rts;
-    if (drafts.active())
-        rts = draft_runtimes();
-    for (size_t i = 0; i < batch.size(); ++i) {
-        const Sequence& s = *batch[i];
-        drafts.after_step({.kind = TargetStep::Kind::Decode,
-                           .seq = s.draft_slot,
-                           .state_slot = s.slot,
-                           .cell = s.n_done,
-                           .pos = s.next_pos,
-                           .n_tokens = 1,
-                           .row = int(i),
-                           .batch_rows = int(batch.size()),
-                           .tokens = s.tokens,
-                           .kv_pages = s.pages.spans(),
-                           .rts = rts});
+    if (drafts.active()) {
+        std::vector<ModelRuntime> rts = draft_runtimes();
+        std::vector<TargetStep> steps;
+        steps.reserve(batch.size());
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const Sequence& s = *batch[i];
+            if (s.draft_slot < 0)
+                continue;
+            steps.push_back({.kind = TargetStep::Kind::Decode,
+                             .seq = s.draft_slot,
+                             .state_slot = s.slot,
+                             .cell = s.n_done,
+                             .pos = s.next_pos,
+                             .n_tokens = 1,
+                             .row = int(i),
+                             .batch_rows = int(batch.size()),
+                             .tokens = s.tokens,
+                             .kv_pages = s.pages.spans(),
+                             .rts = rts});
+        }
+        drafts.after_step_batch(steps);
     }
     for (size_t i = 0; i < batch.size(); ++i) {
         note_decode(*batch[i], 1, step_ms);

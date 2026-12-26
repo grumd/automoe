@@ -24,8 +24,9 @@ public:
     // `stage_elems` is the largest tensor one all_reduce_f32 call may hand over (one per parity slot).
     // `broadcast_bytes` sizes the fixed one-way rank 0 -> rank 1 broadcast slot; 0 allocates nothing. The slot is
     // allocated on both ranks (rank 0's stays unused) so both GPUs' fixed P2P footprint stays symmetric.
+    // `ll_slot_lines` sizes each parity slot of the 1-CTA graph-capturable LL inbox (floats; floored at kLlSlotLines).
     static Result<TpComm> create(std::span<const int> devices, int64_t stage_elems = kStageElems,
-                                 size_t broadcast_bytes = 0);
+                                 size_t broadcast_bytes = 0, int64_t ll_slot_lines = kLlSlotLines);
     TpComm(TpComm&&) noexcept;
     TpComm& operator=(TpComm&&) noexcept;
     ~TpComm();
@@ -33,6 +34,7 @@ public:
     int world_size() const;
     int device(int rank) const;
     size_t device_bytes() const; // fixed P2P VRAM per GPU
+    int64_t ll_slot_lines() const;
 
     // In-place FP32 sum across both ranks on `rank`'s stream for small tensors (the 1-CTA LL kernel, bit-exact FP32).
     // For large tensors (> kLlSlotLines) it narrows this rank's partial to FP16 (rounding `x` in place to the same
