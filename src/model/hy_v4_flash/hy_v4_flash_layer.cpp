@@ -338,19 +338,23 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
             routed_in = b.moe_latent_in;
             routed_out = b.moe_latent_out;
         }
-        rt.moe->run(il, routed_in, ids, probs, T, routed_out, stream);
-        dump("ffn_moe_out", routed_out, {c.expert_latent_dim(), T, 1, 1});
-        if (c.n_expert_latent > 0)
-            kernels::matmul(mw.routed_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
-
+        // Launch cache classification, CPU miss dispatch, and async fetch before the independent shared expert so the
+        // shared expert overlaps with CPU/PCIe work on decode steps.
         if (c.n_expert_shared > 0) {
+            if (dumper == nullptr && rt.moe->can_prepare_decode(il, T))
+                rt.moe->prepare_decode(il, routed_in, ids, probs, T, stream);
             const int64_t local_sh = (int64_t(lc.n_ff_exp) * int64_t(c.n_expert_shared)) / tp_size;
             kernels::matmul(mw.gate_shexp.view(), b.x, b.ffn_gate, T, ws, stream);
             kernels::matmul(mw.up_shexp.view(), b.x, b.ffn_up, T, ws, stream);
             kernels::glu(kernels::GluAct::Silu, b.ffn_gate, b.ffn_up, b.ffn_act, T, local_sh, stream, /*clamp=*/0.0f);
             kernels::matmul(mw.down_shexp.view(), b.ffn_act, b.sh_out, T, ws, stream);
-            kernels::add_inplace(b.blk_out, b.sh_out, T * E, stream);
         }
+        rt.moe->run(il, routed_in, ids, probs, T, routed_out, stream);
+        dump("ffn_moe_out", routed_out, {c.expert_latent_dim(), T, 1, 1});
+        if (c.n_expert_latent > 0)
+            kernels::matmul(mw.routed_up.view(), b.moe_latent_out, b.blk_out, T, ws, stream);
+        if (c.n_expert_shared > 0)
+            kernels::add_inplace(b.blk_out, b.sh_out, T * E, stream);
     }
 
     // 6. Post-FFN norm + FFN iHC post-add (fuses flat RMSNorm for next layer/head unless next layer has Engram)
