@@ -68,7 +68,7 @@ def _load_grouped(path):
                 metrics = ('decode_tps',)
             elif bench == 'prefill':
                 bucket = str(rec.get('size'))
-                metrics = ('prefill_tps',)
+                metrics = ('prefill_tps', 'ttft_s')
             elif bench == 'agent_turns':
                 if rec.get('turn') != 'total':
                     continue
@@ -105,6 +105,8 @@ def compare_jsonl(baseline_path, candidate_path, threshold=0.03):
     print('|---|---:|---:|---:|---|')
     failed = 0
     for bench, bucket, metric in keys:
+        if metric not in METRIC_DIRECTION:
+            continue
         b_med = statistics.median(base[(bench, bucket, metric)])
         c_med = statistics.median(cand[(bench, bucket, metric)])
         delta = (c_med - b_med) / b_med if b_med else 0.0
@@ -119,6 +121,28 @@ def compare_jsonl(baseline_path, candidate_path, threshold=0.03):
         print(f'| `{label}` | {_fmt_val(metric, b_med)} | {_fmt_val(metric, c_med)} | {100 * delta:+.2f}% | {status} |')
     print(f'\nthreshold: {100 * threshold:.1f}%, {len(keys)} metrics, {failed} regressed')
     return 1 if failed else 0
+
+
+def print_markdown_table(path):
+    """Print the docs/models/<family>.md speed table from a benchmark JSONL file."""
+    groups = _load_grouped(path)
+    def fmt_k(n):
+        return f'{n // 1024}k' if n >= 1024 and n % 1024 == 0 else str(n)
+    print('| Metric | Median |')
+    print('|---|---:|')
+    decode_depths = sorted((int(b) for (bn, b, m) in groups if bn == 'decode_depth' and m == 'decode_tps' and b.isdigit()))
+    for d in decode_depths:
+        tps = statistics.median(groups[('decode_depth', str(d), 'decode_tps')])
+        print(f'| Decode @ {fmt_k(d)} | {tps:.1f} tok/s |')
+    prefill_sizes = sorted((int(b) for (bn, b, m) in groups if bn == 'prefill' and m == 'prefill_tps' and b.isdigit()))
+    for sz in prefill_sizes:
+        tps = statistics.median(groups[('prefill', str(sz), 'prefill_tps')])
+        ttft = statistics.median(groups[('prefill', str(sz), 'ttft_s')]) if ('prefill', str(sz), 'ttft_s') in groups else None
+        suffix = ' (warm)' if sz <= 512 else ''
+        if ttft is not None:
+            print(f'| Prefill {fmt_k(sz)}{suffix} | {ttft:.2f} s ({tps:,.0f} tok/s) |')
+        else:
+            print(f'| Prefill {fmt_k(sz)}{suffix} | {tps:,.0f} tok/s |')
 
 
 def run_benchmarks(args):
@@ -173,6 +197,8 @@ def run_benchmarks(args):
         log_path.unlink(missing_ok=True)
 
     print(f'wrote {out}', flush=True)
+    if args.markdown:
+        print_markdown_table(str(out))
     if args.compare:
         return compare_jsonl(args.compare[0], str(out), args.threshold)
     return 0
@@ -192,6 +218,8 @@ def main():
                    help='BASELINE.jsonl (after running) or BASELINE.jsonl CANDIDATE.jsonl (compare-only)')
     p.add_argument('--threshold', type=float, default=0.03,
                    help='max allowed relative regression before exit 1 (default 0.03)')
+    p.add_argument('--markdown', action='store_true',
+                   help='print a docs/models/<family>.md Markdown speed table from the run')
     args = p.parse_args()
 
     if args.compare is not None:
