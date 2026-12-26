@@ -24,33 +24,42 @@ void Engine::Impl::spec_on_finish(Sequence& s) {
     s.draft_slot = -1;
 }
 
-Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> window,
-                                          const std::function<void(int)>& on_accepted, double& out_ms) {
-    const int W = int(window.size()) + 1;
+Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* const> batch, int W,
+                                                        std::span<const int> seq_draft_counts,
+                                                        const std::function<void(std::span<const int>)>& on_accepted,
+                                                        double& out_ms) {
+    const int n_seqs = int(batch.size());
+    const int g = W - 1;
     step_tokens.clear();
-    step_tokens.push_back(s.tokens[size_t(s.n_done)]);
-    step_tokens.insert(step_tokens.end(), window.begin(), window.end());
-    // A table request stages every verify cell's position. Text (empty prompt_positions) keeps the old path: no
-    // table, rope_neox.
-    std::vector<int32_t> positions;
-    if (!s.prompt_positions.empty()) {
-        positions.resize(size_t(4 * W));
-        for (int j = 0; j < W; ++j) {
-            const auto p4 = s.pos4_of_cell(s.n_done + j);
-            std::copy(p4.begin(), p4.end(), positions.begin() + 4 * j);
-        }
-    }
-    step_views.assign(1, s.view());
-    step_plan.tokens = step_tokens;
+    step_tokens.reserve(size_t(n_seqs) * size_t(W));
+    step_views.resize(size_t(n_seqs));
     step_plan.all_logits = true;
-    step_plan.seqs = {{.state_slot = s.slot,
-                       .first_token = 0,
-                       .n_tokens = W,
-                       .start_pos = s.next_pos,
-                       .start_tok = s.n_done,
-                       .positions = positions,
-                       .kv_pages = s.pages.spans(),
-                       .seq = &step_views[0]}};
+    step_plan.seqs.clear();
+    step_plan.seqs.reserve(size_t(n_seqs));
+
+    for (int i = 0; i < n_seqs; ++i) {
+        const Sequence& s = *batch[size_t(i)];
+        const int32_t root_tok = s.tokens[size_t(s.n_done)];
+        step_tokens.push_back(root_tok);
+        const int n_i = std::min(seq_draft_counts[size_t(i)], g);
+        for (int j = 0; j < g; ++j) {
+            const int32_t d = spec_drafts_host[size_t(i) * size_t(g) + size_t(j)];
+            // Padded slots (j >= n_i) carry draft_id == -1 in spec_drafts_host so the sampler rejects them at j = n_i,
+            // while step_tokens keeps a valid vocab token id for the trunk embedding lookup.
+            step_tokens.push_back((j < n_i && d >= 0) ? d : root_tok);
+        }
+        step_views[size_t(i)] = s.view();
+        step_plan.seqs.push_back({.state_slot = s.slot,
+                                  .first_token = i * W,
+                                  .n_tokens = W,
+                                  .start_pos = s.next_pos,
+                                  .start_tok = s.n_done,
+                                  .kv_pages = s.pages.spans(),
+                                  .seq = &step_views[size_t(i)]});
+        params_host[i] = sampling_of(s);
+        spec_slot_host[i] = s.slot;
+    }
+    step_plan.tokens = step_tokens;
 
     await_step_io();
     const Stopwatch sw;
@@ -64,13 +73,11 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
         if (r == 0)
             shape = sh;
     }
-    params_host[0] = sampling_of(s);
-    spec_slot_host[0] = s.slot;
 
     const bool active_tuner = has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
     float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
     if (active_tuner) {
-        const std::optional<float> arm = share_tuner_for(1, W).arm();
+        const std::optional<float> arm = share_tuner_for(n_seqs, W).arm();
         chosen_share = arm.has_value() ? *arm : -1.0f;
     }
     const bool use_cpu = has_cpu_pools() && chosen_share >= 0.0f && dump_dir.empty();
@@ -89,19 +96,17 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     }
 
     Status enqueued;
-    // A table verify step runs eagerly: the captured graph has pool_pos null and would rotate at a cell. So does one
-    // whose inputs are in another staging set than the one graphs read.
-    const bool graphed = use_graphs && W >= 2 && W <= verify_max_w && !r0().verify_graphs.empty() &&
-                         !shape.position_table && shape.staging_set == 0;
+    const bool graphed = use_graphs && n_seqs >= 1 && n_seqs <= plan.max_seqs && W >= 2 && W <= verify_max_w &&
+                         !r0().verify_graphs.empty() && !shape.position_table && shape.staging_set == 0;
     if (graphed) {
         const size_t bucket = graph_bucket_for(shape);
+        const size_t gidx = verify_graph_index(n_seqs, W, bucket);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[size_t(W - 2)][bucket]
-                                                                : rk.verify_graphs[size_t(W - 2)][bucket];
+            return (use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[gidx] : rk.verify_graphs[gidx];
         });
     } else {
-        StepShape launch_shape = shape.position_table ? shape : verify_shape(W, plan.max_context);
+        StepShape launch_shape = shape.position_table ? shape : verify_shape(n_seqs, W, plan.max_context);
         launch_shape.staging_set = shape.staging_set;
         enqueued = launch_eager_ranks(launch_shape, use_cpu,
                                       [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
@@ -112,134 +117,233 @@ Result<int> Engine::Impl::run_verify_step(Sequence& s, std::span<const int32_t> 
     AM_CHECK(enqueued);
     AM_CHECK(io);
 
-    const int L = std::clamp(spec_n_acc_host[0], 1, W);
-    on_accepted(L);
+    std::vector<int> accepted(size_t(n_seqs), 1);
+    for (int i = 0; i < n_seqs; ++i) {
+        const int max_l = std::min(seq_draft_counts[size_t(i)], g) + 1;
+        accepted[size_t(i)] = std::clamp(spec_n_acc_host[i], 1, max_l);
+    }
+    on_accepted(accepted);
     if (ranks.size() == 2 && ranks[1].states && ranks[1].verify_scratch) {
         Rank& r1 = ranks[1];
         gpu::set_device(r1.device);
-        const int32_t pair[2] = {s.slot, L};
-        auto* dev_pair = static_cast<int32_t*>(r1.spec_commit->data());
-        gpu::copy_async(dev_pair, pair, sizeof(pair), *r1.stream);
-        r1.states->commit(dev_pair, dev_pair + 1, 1, W, *r1.verify_scratch, *r1.stream);
+        std::vector<int32_t> commit_buf(size_t(2 * n_seqs));
+        for (int i = 0; i < n_seqs; ++i) {
+            commit_buf[size_t(i)] = batch[size_t(i)]->slot;
+            commit_buf[size_t(n_seqs + i)] = accepted[size_t(i)];
+        }
+        auto* dev_buf = static_cast<int32_t*>(r1.spec_commit->data());
+        gpu::copy_async(dev_buf, commit_buf.data(), commit_buf.size() * sizeof(int32_t), *r1.stream);
+        r1.states->commit(dev_buf, dev_buf + n_seqs, n_seqs, W, *r1.verify_scratch, *r1.stream);
         r1.stream->sync();
     }
     out_ms = sw.elapsed_ms();
     if (active_tuner) {
-        ShareTuner& st = share_tuner_for(1, W);
+        ShareTuner& st = share_tuner_for(n_seqs, W);
         if (st.observe_step(out_ms)) {
             const auto cur = st.current();
-            log_info("autotune: verify (W={}) -> {}", W,
+            log_info("autotune: verify (B={}, W={}) -> {}", n_seqs, W,
                      cur ? std::format("split share {:.2f}", *cur) : std::string("plain (GPU-only)"));
         }
     }
-    return L;
+    return accepted;
 }
 
-void Engine::Impl::spec_decode_single(Sequence& s) {
-    const int rem_gen = s.request.max_tokens - s.n_generated;
-    const int rem_ctx = plan.max_context - int(s.n_done) - 1;
-    const int max_k = std::min({verify_max_w - 1, rem_gen - 1, rem_ctx});
+void Engine::Impl::spec_decode_batch(std::span<Sequence* const> batch) {
+    const int n_seqs = int(batch.size());
+    const int max_drafts = verify_max_w - 1;
+    const int n_cand = std::min(kernels::kDraftCandidates, int(n_vocab));
 
-    // The drafter that proposes writes its rows straight into the verify staging.
-    const DraftStaging staging = draft_staging();
-    std::vector<ModelRuntime> rts;
-    if (s.draft_slot >= 0)
-        rts = draft_runtimes();
-    const DraftQuery query{.seq = s.draft_slot,
-                           .state_slot = s.slot,
-                           .n_done = s.n_done,
-                           .next_pos = s.next_pos,
-                           .max_k = max_k,
-                           .tokens = s.tokens,
-                           .sampling = sampling_of(s),
-                           .rts = rts,
-                           .map_cells = [&](int64_t end) {
-                               return grow_pages(s, end) ? s.pages.spans() : KvPageTables{};
-                           }};
-    const DraftArbiter::Round round = drafts.propose(query, staging, s.spec_stats);
+    std::vector<ModelRuntime> rts = draft_runtimes();
+    std::vector<int32_t> stage_toks(size_t(n_seqs) * size_t(max_drafts), -1);
+    std::vector<int32_t> stage_cids(size_t(n_seqs) * size_t(max_drafts) * size_t(n_cand), -1);
+    std::vector<float> stage_cq(size_t(n_seqs) * size_t(max_drafts) * size_t(n_cand), 0.0f);
+    const size_t n_seqs_sz = size_t(n_seqs);
+    std::vector<DraftStaging> stagings(n_seqs_sz);
+    std::vector<DraftQuery> queries(n_seqs_sz);
+    std::vector<SpecStats*> stats_ptrs(n_seqs_sz);
 
-    const std::span<const int32_t> window(staging.tokens, size_t(round.n));
-    if (window.empty()) {
-        // Plain W = 1 decode step.
-        ++s.spec_stats.plain;
-        step_tokens.assign(1, s.tokens[size_t(s.n_done)]);
-        step_views.assign(1, s.view());
-        step_params.assign(1, sampling_of(s));
+    for (int i = 0; i < n_seqs; ++i) {
+        Sequence& s = *batch[size_t(i)];
+        const int rem_gen = s.request.max_tokens - s.n_generated;
+        const int rem_ctx = plan.max_context - int(s.n_done) - 1;
+        const int max_k = std::min({max_drafts, rem_gen - 1, rem_ctx});
+        stagings[size_t(i)] = {
+            .tokens = stage_toks.data() + size_t(i) * size_t(max_drafts),
+            .cand_ids = stage_cids.data() + size_t(i) * size_t(max_drafts) * size_t(n_cand),
+            .cand_q = stage_cq.data() + size_t(i) * size_t(max_drafts) * size_t(n_cand),
+            .n_cand = n_cand,
+        };
+        queries[size_t(i)] = {.seq = s.draft_slot,
+                              .state_slot = s.slot,
+                              .n_done = s.n_done,
+                              .next_pos = s.next_pos,
+                              .max_k = max_k,
+                              .tokens = s.tokens,
+                              .sampling = sampling_of(s),
+                              .rts = rts,
+                              .map_cells = [this, &s](int64_t end) {
+                                  return grow_pages(s, end) ? s.pages.spans() : KvPageTables{};
+                              }};
+        stats_ptrs[size_t(i)] = &s.spec_stats;
+    }
+
+    const std::vector<DraftArbiter::Round> rounds = drafts.propose_batch(queries, stagings, stats_ptrs);
+
+    int max_n = 0;
+    for (const DraftArbiter::Round& r : rounds)
+        max_n = std::max(max_n, r.n);
+
+    // Ensure every sequence can fit the verify window [n_done, n_done + W) in KV; shrink W if VRAM/context is tight.
+    int W = max_n + 1;
+    while (W > 1) {
+        bool all_fit = true;
+        for (int i = 0; i < n_seqs; ++i) {
+            if (!grow_pages(*batch[size_t(i)], batch[size_t(i)]->n_done + W)) {
+                all_fit = false;
+                break;
+            }
+        }
+        if (all_fit)
+            break;
+        --W;
+    }
+
+    if (W <= 1) {
+        // Plain W = 1 batched decode step.
+        step_tokens.clear();
+        step_views.resize(size_t(n_seqs));
+        step_params.clear();
         step_plan.all_logits = false;
+        step_plan.seqs.clear();
+        for (int i = 0; i < n_seqs; ++i) {
+            Sequence& s = *batch[size_t(i)];
+            ++s.spec_stats.plain;
+            step_tokens.push_back(s.tokens[size_t(s.n_done)]);
+            step_params.push_back(sampling_of(s));
+            step_views[size_t(i)] = s.view();
+            step_plan.seqs.push_back({.state_slot = s.slot,
+                                      .first_token = i,
+                                      .n_tokens = 1,
+                                      .start_pos = s.next_pos,
+                                      .start_tok = s.n_done,
+                                      .kv_pages = s.pages.spans(),
+                                      .seq = &step_views[size_t(i)]});
+        }
         step_plan.tokens = step_tokens;
-        step_plan.seqs = {{.state_slot = s.slot,
-                           .first_token = 0,
-                           .n_tokens = 1,
-                           .start_pos = s.next_pos,
-                           .start_tok = s.n_done,
-                           .kv_pages = s.pages.spans(),
-                           .seq = &step_views[0]}};
         auto ids = run_step(step_plan, step_params, /*decode=*/true, plan.max_context);
         if (!ids) {
             log_error("engine: decode step failed: {}", ids.error().message);
-            finish(s, FinishReason::Error, ids.error().message);
+            for (Sequence* s : batch)
+                finish(*s, FinishReason::Error, ids.error().message);
             return;
         }
-        drafts.after_step({.kind = TargetStep::Kind::Decode,
-                           .seq = s.draft_slot,
-                           .state_slot = s.slot,
-                           .cell = s.n_done,
-                           .pos = s.next_pos,
-                           .n_tokens = 1,
-                           .tokens = s.tokens,
-                           .kv_pages = s.pages.spans(),
-                           .rts = rts});
-        note_decode(s, 1, round.clock.elapsed_ms());
-        ++s.n_done;
-        s.next_pos = s.pos4_of_cell(s.n_done)[0];
-        reclaim_kv_pages(s);
-        take_token(s, ids.value()[0]);
+        std::vector<TargetStep> steps;
+        steps.reserve(size_t(n_seqs));
+        for (int i = 0; i < n_seqs; ++i) {
+            const Sequence& s = *batch[size_t(i)];
+            steps.push_back({.kind = TargetStep::Kind::Decode,
+                             .seq = s.draft_slot,
+                             .state_slot = s.slot,
+                             .cell = s.n_done,
+                             .pos = s.next_pos,
+                             .n_tokens = 1,
+                             .row = i,
+                             .batch_rows = n_seqs,
+                             .tokens = s.tokens,
+                             .kv_pages = s.pages.spans(),
+                             .rts = rts});
+        }
+        drafts.after_step_batch(steps);
+        for (int i = 0; i < n_seqs; ++i) {
+            Sequence& s = *batch[size_t(i)];
+            note_decode(s, 1, rounds[size_t(i)].clock.elapsed_ms());
+            ++s.n_done;
+            s.next_pos = s.pos4_of_cell(s.n_done)[0];
+            reclaim_kv_pages(s);
+            take_token(s, ids.value()[size_t(i)]);
+        }
         return;
     }
 
-    const int W = int(window.size()) + 1;
-    if (!grow_pages(s, s.n_done + W)) {
-        finish(s, FinishReason::Length);
-        return;
+    const int g = W - 1;
+    std::vector<int> seq_draft_counts(size_t(n_seqs), 0);
+    // Pack per-sequence proposals into the contiguous [n_seqs, g] staging buffers, padding shorter sequences with -1.
+    for (int i = 0; i < n_seqs; ++i) {
+        const int n_i = std::min(rounds[size_t(i)].n, g);
+        seq_draft_counts[size_t(i)] = n_i;
+        int32_t* dst_tok = spec_drafts_host + size_t(i) * size_t(g);
+        int32_t* dst_cid = spec_cand_ids_host + size_t(i) * size_t(g) * size_t(n_cand);
+        float* dst_cq = spec_cand_q_host + size_t(i) * size_t(g) * size_t(n_cand);
+        const DraftStaging& src = stagings[size_t(i)];
+        if (n_i > 0) {
+            std::copy_n(src.tokens, size_t(n_i), dst_tok);
+            std::copy_n(src.cand_ids, size_t(n_i) * size_t(n_cand), dst_cid);
+            std::copy_n(src.cand_q, size_t(n_i) * size_t(n_cand), dst_cq);
+        }
+        if (n_i < g) {
+            std::fill(dst_tok + n_i, dst_tok + g, -1);
+            std::fill(dst_cid + size_t(n_i) * size_t(n_cand), dst_cid + size_t(g) * size_t(n_cand), -1);
+            std::fill(dst_cq + size_t(n_i) * size_t(n_cand), dst_cq + size_t(g) * size_t(n_cand), 0.0f);
+        }
     }
-    const int64_t C = s.n_done;
-    const int64_t verify_pos = s.next_pos; // position of the window's first token, cell C
-    TargetStep step{.kind = TargetStep::Kind::Accepted,
-                    .seq = s.draft_slot,
-                    .state_slot = s.slot,
-                    .cell = C,
-                    .pos = verify_pos,
-                    .n_tokens = W,
-                    .drafts = window,
-                    .source = round.source,
-                    .tokens = s.tokens,
-                    .rts = rts};
+
+    std::vector<TargetStep> steps(n_seqs_sz);
+    for (int i = 0; i < n_seqs; ++i) {
+        const Sequence& s = *batch[size_t(i)];
+        const int n_i = seq_draft_counts[size_t(i)];
+        steps[size_t(i)] = {
+            .kind = TargetStep::Kind::Accepted,
+            .seq = s.draft_slot,
+            .state_slot = s.slot,
+            .cell = s.n_done,
+            .pos = s.next_pos,
+            .n_tokens = W,
+            .row = i,
+            .batch_rows = n_seqs,
+            .drafts = std::span<const int32_t>(spec_drafts_host + size_t(i) * size_t(g), size_t(n_i)),
+            .source = rounds[size_t(i)].source,
+            .tokens = s.tokens,
+            .rts = rts,
+        };
+    }
+
     double verify_ms = 0.0;
-    auto res = run_verify_step(
-        s, window,
-        [&](int accepted) {
-            step.n_accepted = accepted;
-            drafts.after_step(step);
+    auto res = run_verify_batch(
+        batch, W, seq_draft_counts,
+        [&](std::span<const int> accepted) {
+            for (int i = 0; i < n_seqs; ++i)
+                steps[size_t(i)].n_accepted = accepted[size_t(i)];
+            drafts.after_step_batch(steps);
         },
         verify_ms);
     if (!res) {
         log_error("engine: verify step failed: {}", res.error().message);
-        finish(s, FinishReason::Error, res.error().message);
+        for (Sequence* s : batch)
+            finish(*s, FinishReason::Error, res.error().message);
         return;
     }
-    const int L = res.value();
-    s.n_done += L;
-    s.next_pos = s.pos4_of_cell(s.n_done)[0];
-    // Roll back any excess tail KV pages allocated for rejected draft positions.
-    s.pages.trim(kv_layout, s.n_done, [&](size_t t, int32_t page) { release_kv_page(t, page); });
-    step.kind = TargetStep::Kind::Verify;
-    step.kv_pages = s.pages.spans();
-    drafts.after_step(step);
-    reclaim_kv_pages(s);
-    note_decode(s, L, drafts.end_round(round, W, L, verify_ms, s.spec_stats));
 
-    for (int j = 0; j < L && !s.done; ++j)
-        take_token(s, spec_out_tokens_host[j]);
+    const std::vector<int>& Ls = res.value();
+    for (int i = 0; i < n_seqs; ++i) {
+        Sequence& s = *batch[size_t(i)];
+        const int L = Ls[size_t(i)];
+        s.n_done += L;
+        s.next_pos = s.pos4_of_cell(s.n_done)[0];
+        // Roll back any excess tail KV pages allocated for rejected draft positions.
+        s.pages.trim(kv_layout, s.n_done, [&](size_t t, int32_t page) { release_kv_page(t, page); });
+        steps[size_t(i)].kind = TargetStep::Kind::Verify;
+        steps[size_t(i)].kv_pages = s.pages.spans();
+    }
+    drafts.after_step_batch(steps);
+
+    for (int i = 0; i < n_seqs; ++i) {
+        Sequence& s = *batch[size_t(i)];
+        const int L = Ls[size_t(i)];
+        reclaim_kv_pages(s);
+        note_decode(s, L, drafts.end_round(rounds[size_t(i)], W, L, verify_ms, s.spec_stats, n_seqs));
+        for (int j = 0; j < L && !s.done; ++j)
+            take_token(s, spec_out_tokens_host[size_t(i) * size_t(W) + size_t(j)]);
+    }
 }
 
 } // namespace am

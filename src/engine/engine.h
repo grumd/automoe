@@ -95,7 +95,7 @@ struct EngineOptions {
     std::vector<int> devices = {};     // 1 or 2 CUDA device ordinals (--gpus); overrides `device` when non-empty
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
-    int max_seqs = 8;                  // the default cap, lowered at startup when the states don't fit
+    int max_seqs = 4;                  // --max-seqs: maximum parallel sequences (no auto-adjustment)
     int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)
     int kv_step_tokens = 16384;        // elastic KV growth/hysteresis step (not a CLI flag)
     int max_chunk = 32768;             // solo prefill chunk ceiling (elastic workspace borrowed from ChunkPool)

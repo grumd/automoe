@@ -215,8 +215,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         // peer add into its next kernel instead of a separate pass. The first context serves every TP prefill
         // reduce; the second only serves the pipeline's half chunks, so it costs VRAM only when the plan can split.
         const int64_t stage_elems = int64_t(m.prefill_max_tokens) * int64_t(sp.n_embd);
+        const int max_dec_tok_req = m.decode_max_tokens(o.max_seqs);
+        const int64_t ll_slot_lines =
+            std::max(TpComm::kLlSlotLines, int64_t(max_dec_tok_req) * std::max<int64_t>(sp.n_embd, 4096));
         // The fixed rank 0 -> rank 1 broadcast slot a drafter sends its hidden rows through (none without one).
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, m.drafts.peer_broadcast_bytes()));
+        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, m.drafts.peer_broadcast_bytes(), ll_slot_lines));
         m.tp.emplace(std::move(comm));
         if (split) {
             AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
@@ -273,13 +276,14 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         tier_capable ? uint64_t(KvPool::tier_host_bytes_for(sp.kv[0], est_max_pages, tp_size)) : 0;
     const uint64_t auto_ram_headroom = 4ull << 30;
     const int min_pf_tok = std::min({plan.max_chunk, est_max_context, 1024});
+    const int min_dec_tok = m.decode_max_tokens(o.max_seqs);
     const size_t min_pf_model_chunks =
-        min_pf_tok > m.verify_max_w
+        min_pf_tok > min_dec_tok
             ? m.r0().model->prefill_chunks_for(m.prefill_limits(min_pf_tok, est_max_context), unit)
             : 0;
     const auto moe_prefill_tokens = [&](int tokens) { return m.r0().model->prefill_moe_tokens(tokens); };
     const size_t min_pf_moe_chunks =
-        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, m.verify_max_w, moe_prefill_tokens(min_pf_tok),
+        has_moe ? MoeExecutor::prefill_chunks_for(*m.r0().store, min_dec_tok, moe_prefill_tokens(min_pf_tok),
                                                   max_cache_req, /*need_stream_buf=*/false, unit)
                 : 0;
     const size_t min_prefill_chunks = (min_pf_model_chunks == SIZE_MAX || min_pf_moe_chunks == SIZE_MAX)
@@ -378,7 +382,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         std::max(1, (std::min({plan.max_chunk, est_max_context, 1024}) + kPageTokens - 1) / kPageTokens);
     const size_t warm_kv_chunks = kv_chunks_for(TablePages(n_kv_tables, warm_kv_pages), table_page_bytes, unit);
     const size_t prefill_fixed = m.r0().model->prefill_fixed_bytes(m.prefill_max_tokens);
-    const size_t verify_scratch_bytes = (m.verify_max_w > 1 && has_state) ? size_t(m.verify_max_w) * state_bytes : 0;
+    const size_t verify_scratch_bytes =
+        (m.verify_max_w > 1 && has_state) ? size_t(o.max_seqs) * size_t(m.verify_max_w) * state_bytes : 0;
     // Free VRAM kept for the per-request image embedding buffers: each admitted sequence may hold the largest image's
     // rows. They are allocated outside the elastic pool, so the plan must not map this headroom.
     const bool has_vision = m.r0().model->vision() != nullptr;
@@ -387,7 +392,7 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         return has_vision ? size_t(n) * vision_max_tokens * size_t(sp.n_embd) * sizeof(float) : 0;
     };
     const auto min_needed_for_seqs = [&](int n) -> int64_t {
-        const int dec_tok = std::max(n, m.verify_max_w);
+        const int dec_tok = m.decode_max_tokens(n);
         const size_t steps = m.r0().model->step_bytes(m.decode_limits(n, est_max_context));
         const size_t ms = has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, dec_tok, max_cache_req) : 0;
         const size_t st_chunks = has_state ? ceil_div(size_t(n) * state_bytes, unit) : 0;
@@ -402,16 +407,14 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
             return std::numeric_limits<int64_t>::max();
         return int64_t(total);
     };
-    int cap = o.max_seqs;
-    while (cap >= 1 && min_needed_for_seqs(cap) > left_after_dense)
-        --cap;
-    if (cap < 1)
-        return make_error("too little memory for the minimum configuration: one sequence needs {:.0f} MiB of VRAM "
-                          "for its step buffers, state, minimal KV and expert cache floor, but {:.0f} MiB of the "
-                          "{:.0f} MiB budget is left after dense weights; lower --keep-free-vram-mib",
-                          mib(min_needed_for_seqs(1)), mib(left_after_dense), mib(int64_t(plan.budget)));
+    const int cap = o.max_seqs;
+    if (min_needed_for_seqs(cap) > left_after_dense)
+        return make_error("too little memory for --max-seqs {}: needs {:.0f} MiB of VRAM for step buffers, state, "
+                          "minimal KV and expert cache floor, but {:.0f} MiB of the {:.0f} MiB budget is left after "
+                          "dense weights; lower --max-seqs or --keep-free-vram-mib",
+                          cap, mib(min_needed_for_seqs(cap)), mib(left_after_dense), mib(int64_t(plan.budget)));
     plan.max_seqs = cap;
-    const int decode_max_tok = std::max(cap, m.verify_max_w);
+    const int decode_max_tok = m.decode_max_tokens(cap);
     // State slots a running sequence holds: its live state and, with the prefix cache, the snapshot at its tip.
     const int seq_slots = has_state ? (use_prefix_cache ? 2 : 1) : 0;
     const size_t moe_scratch = has_moe ? MoeExecutor::scratch_bytes_for(*m.r0().store, decode_max_tok, max_cache_req) : 0;
@@ -433,10 +436,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         AM_TRY(gpu::Event done, gpu::Event::create(rk.device, /*timing=*/false));
         rk.step_done.emplace(std::move(done));
         if (m.verify_max_w > 1 && has_state) {
-            AM_TRY(VerifyScratch vs, VerifyScratch::create(rk.device, sp.state, /*max_seqs=*/1, m.verify_max_w));
+            AM_TRY(VerifyScratch vs, VerifyScratch::create(rk.device, sp.state, cap, m.verify_max_w));
             rk.verify_scratch.emplace(std::move(vs));
             if (r > 0) {
-                AM_TRY(gpu::DeviceBuffer sc, gpu::DeviceBuffer::create(rk.device, 2 * sizeof(int32_t)));
+                AM_TRY(gpu::DeviceBuffer sc,
+                       gpu::DeviceBuffer::create(rk.device, 2 * size_t(cap) * sizeof(int32_t)));
                 rk.spec_commit.emplace(std::move(sc));
             }
         }
@@ -1145,8 +1149,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         log_info("prefix cache: off (--debug prefix-cache=off)");
     }
     if (m.verify_max_w > 1) {
-        log_info("speculative decoding: {}, W={}, scratch {:.0f} MiB/GPU", m.drafts.config_text(), m.verify_max_w,
-                 mib(int64_t(verify_scratch_bytes)));
+        log_info("speculative decoding: {}, W={}, max_seqs={}, scratch {:.0f} MiB/GPU", m.drafts.config_text(),
+                 m.verify_max_w, cap, mib(int64_t(verify_scratch_bytes)));
     } else {
         log_info("speculative decoding: off (--spec not set)");
     }

@@ -411,7 +411,7 @@ const float* Qwen4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, c
     if (!meta.all_logits) {
         if (meta.n_seqs == 1) {
             lm_in = b.x + (T - 1) * c.n_embd;
-        } else {
+        } else if (meta.n_seq_tokens > 1) {
             for (int64_t s_idx = 0; s_idx < meta.n_seqs; ++s_idx) {
                 const int64_t last_t = (s_idx + 1) * meta.n_seq_tokens - 1;
                 gpu::copy_async(b.lm_in + s_idx * c.n_embd, b.x + last_t * c.n_embd, size_t(c.n_embd) * sizeof(float),

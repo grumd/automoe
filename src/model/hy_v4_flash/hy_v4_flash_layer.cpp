@@ -211,10 +211,10 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
                                         b.mla_sel_cnt, T, meta.max_context, page_tokens, n_idx_head, n_idx, kpool,
                                         top_k, c.indexer_kpool_select_tail, ws, stream);
         } else if (T > 1) {
-            if (meta.n_seq_tokens == 1 && T * top_k > TpComm::kLlSlotLines)
-                return make_error("HyV4Flash::forward: batched TP decode ({} tokens x top_k {} = {} floats) exceeds "
-                                  "the graph-capturable LL index exchange slot ({})",
-                                  T, top_k, T * top_k, TpComm::kLlSlotLines);
+            if ((meta.n_seq_tokens == 1 || rt.verify_scratch != nullptr) && T * top_k > rt.tp->ll_slot_lines())
+                return make_error("HyV4Flash::forward: batched TP decode/verify ({} tokens x top_k {} = {} floats) "
+                                  "exceeds the graph-capturable LL index exchange slot ({})",
+                                  T, top_k, T * top_k, rt.tp->ll_slot_lines());
             const int64_t split = (T + 1) / 2;
             const int64_t lo = tp_rank == 0 ? 0 : split;
             const int64_t hi = tp_rank == 0 ? split : T;
@@ -418,7 +418,7 @@ const float* HyV4Flash::Impl::run_head(const StepBuffers& b, const StepMeta& met
         n_out = meta.n_seqs;
         if (meta.n_seqs == 1) {
             lm_in = b.x + (T - 1) * E;
-        } else {
+        } else if (meta.n_seq_tokens > 1) {
             for (int64_t s = 0; s < meta.n_seqs; ++s) {
                 const int64_t last_t = (s + 1) * meta.n_seq_tokens - 1;
                 gpu::copy_async(b.lm_in + s * E, b.x + last_t * E, size_t(E) * sizeof(float), stream);

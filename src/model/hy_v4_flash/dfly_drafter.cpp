@@ -289,7 +289,7 @@ Status DflyDrafter::on_target_step(const TargetStep& step) {
             tap_row = step.row;
             break;
         case TargetStep::Kind::Accepted:
-            tap_row = step.n_accepted - 1;
+            tap_row = step.row * step.n_tokens + (step.n_accepted - 1);
             break;
         case TargetStep::Kind::Verify:
             return {};

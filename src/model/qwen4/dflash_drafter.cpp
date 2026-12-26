@@ -137,6 +137,7 @@ Status DflashDrafter::on_target_step(const TargetStep& step) {
         // Only the committed prefix of the window enters the ring: the rejected rows must never be draft context.
         // It reads rank 0's taps and writes only the ring, so it overlaps the target's rank-1 commit.
         n = step.n_accepted;
+        first_row = int64_t(step.row) * int64_t(step.n_tokens);
         break;
     case TargetStep::Kind::Verify:
         break;

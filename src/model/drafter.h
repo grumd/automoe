@@ -45,11 +45,11 @@ struct DraftRequirements {
 
 // Fixed VRAM sizing, before the sequence-cap fit measures what is left.
 struct DraftCapacity {
-    int max_seqs = 0;           // the requested cap (the final cap may be lower)
+    int max_seqs = 0;           // maximum parallel sequences
     int max_prefill_tokens = 0; // the largest prefill chunk a TargetStep may report
 };
 
-// After the sequence cap is final and the streams exist, before warm-up.
+// After the streams exist, before warm-up.
 struct BoundTarget {
     std::span<gpu::Stream* const> streams = {}; // per TP rank: the engine's step stream
     const TpComm* tp = nullptr;
@@ -157,8 +157,22 @@ public:
     // A sequence takes draft slot `seq`; its first `cached_cells` cells came from the prefix cache.
     virtual Status on_admit(int seq, int64_t cached_cells) = 0;
     virtual Status on_target_step(const TargetStep& step) = 0;
+    // Batched step notification (defaults to per-sequence on_target_step).
+    virtual Status on_target_step_batch(std::span<const TargetStep> steps) {
+        for (const TargetStep& s : steps)
+            AM_CHECK(on_target_step(s));
+        return {};
+    }
+    // Whether this drafter can propose and track state for batched verify steps (n_seqs > 1).
+    virtual bool supports_batched_propose() const { return false; }
     // Writes rows [0, n) of the staging.
     virtual Proposal propose(const DraftQuery& query, const DraftStaging& staging) = 0;
+    // Batched proposal over multiple sequences (defaults to per-sequence propose).
+    virtual void propose_batch(std::span<const DraftQuery> queries, std::span<const DraftStaging> stagings,
+                               std::span<Proposal> out) {
+        for (size_t i = 0; i < queries.size(); ++i)
+            out[i] = propose(queries[i], stagings[i]);
+    }
     virtual void on_finish(int seq) = 0;
 };
 

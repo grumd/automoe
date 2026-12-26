@@ -37,6 +37,7 @@ public:
     Status bind(const BoundTarget& target) override;
     Status on_admit(int seq, int64_t cached_cells) override;
     Status on_target_step(const TargetStep& step) override;
+    bool supports_batched_propose() const override { return true; }
     Proposal propose(const DraftQuery& query, const DraftStaging& staging) override;
     void on_finish(int seq) override;
 

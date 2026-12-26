@@ -44,7 +44,7 @@ Status reduce_full_wide_write(const ModelRuntime& rt, int tp_rank, int tp_size, 
     if (rt.tp == nullptr)
         return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
     const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems <= TpComm::kLlSlotLines) {
+    if (n_elems <= rt.tp->ll_slot_lines()) {
         const TpComm::LlSlot slot = rt.tp->ll_slot(tp_rank);
         kernels::wide_residual_write_allreduce_ll(residual, update, extra_update, write_scale, retention, n_embd,
                                                   n_streams, n_tokens, slot.seq_dev, slot.my_lines, slot.peer_lines,
@@ -73,7 +73,7 @@ Status reduce_full_wide_write_read_norm(const ModelRuntime& rt, int tp_rank, int
     if (rt.tp == nullptr)
         return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
     const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems <= TpComm::kLlSlotLines) {
+    if (n_elems <= rt.tp->ll_slot_lines()) {
         const TpComm::LlSlot slot = rt.tp->ll_slot(tp_rank);
         kernels::wide_residual_write_allreduce_ll_read_norm(residual, update, extra_update, write_scale, retention,
                                                             read_scale, gamma, eps, out, n_embd, n_streams, n_tokens,
@@ -267,10 +267,10 @@ Status Nemochonk::Impl::run_mqa(const NemochonkSparseMqaWeights& qw, const StepB
         // TP prefill/verify: each rank scores half the query tokens, then exchanges the compact top-k indices.
         if (rt.tp == nullptr)
             return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
-        if (meta.n_seq_tokens == 1 && T * top_k > TpComm::kLlSlotLines)
-            return make_error("Nemochonk::forward: batched TP decode ({} tokens x top_k {} = {} floats) exceeds the "
-                              "graph-capturable LL index exchange slot ({})",
-                              T, top_k, T * top_k, TpComm::kLlSlotLines);
+        if ((meta.n_seq_tokens == 1 || rt.verify_scratch != nullptr) && T * top_k > rt.tp->ll_slot_lines())
+            return make_error("Nemochonk::forward: batched TP decode/verify ({} tokens x top_k {} = {} floats) exceeds "
+                              "the graph-capturable LL index exchange slot ({})",
+                              T, top_k, T * top_k, rt.tp->ll_slot_lines());
         const int64_t split = (T + 1) / 2;
         const int64_t lo = tp_rank == 0 ? 0 : split;
         const int64_t hi = tp_rank == 0 ? split : T;
@@ -577,7 +577,7 @@ const float* Nemochonk::Impl::run_head(const StepBuffers& b, const StepMeta& met
         n_out = meta.n_seqs;
         if (meta.n_seqs == 1) {
             lm_in = b.x + (T - 1) * E;
-        } else {
+        } else if (meta.n_seq_tokens > 1) {
             for (int64_t s = 0; s < meta.n_seqs; ++s) {
                 const int64_t last_t = (s + 1) * meta.n_seq_tokens - 1;
                 gpu::copy_async(b.lm_in + s * E, b.x + last_t * E, size_t(E) * sizeof(float), stream);

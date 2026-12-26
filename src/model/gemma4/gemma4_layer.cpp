@@ -160,6 +160,8 @@ const float* Gemma4::Impl::run_head(const StepBuffers& b, const StepMeta& meta, 
         // The last token of each sequence; the norm is per row, so only those rows are normed.
         if (meta.n_seqs == 1) {
             kernels::rms_norm(b.residual + (T - 1) * E, gamma, b.lm_in, 1, E, 1, c.rms_eps, stream);
+        } else if (meta.n_seq_tokens == 1) {
+            kernels::rms_norm(b.residual, gamma, b.lm_in, meta.n_seqs, E, 1, c.rms_eps, stream);
         } else {
             for (int64_t s = 0; s < meta.n_seqs; ++s)
                 gpu::copy_async(b.lm_in + s * E, b.residual + ((s + 1) * meta.n_seq_tokens - 1) * E,

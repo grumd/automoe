@@ -26,6 +26,7 @@ public:
     static Result<DraftArbiter> create(std::vector<std::unique_ptr<Drafter>> family, const DraftConfig* ngram);
 
     bool active() const { return !drafters_.empty(); }
+    bool can_batch() const;
     int verify_width() const; // max(1, max_drafts + 1 over all drafters)
     bool block_verify() const;
     int min_logit_rows() const;
@@ -47,6 +48,7 @@ public:
     void finish(int seq);
     // Every drafter follows the step; a failure is logged and the sequence keeps decoding.
     void after_step(const TargetStep& step);
+    void after_step_batch(std::span<const TargetStep> steps);
 
     struct Round {
         int n = 0;
@@ -56,8 +58,11 @@ public:
     };
     // Asks each drafter in order until one stages drafts, counting attempts and their host time into `stats`.
     Round propose(const DraftQuery& query, const DraftStaging& staging, SpecStats& stats);
+    std::vector<Round> propose_batch(std::span<const DraftQuery> queries, std::span<const DraftStaging> stagings,
+                                     std::span<SpecStats*> stats);
     // Counts a verified round of `width` tokens that committed `n_accepted`; returns the round's time.
-    double end_round(const Round& round, int width, int n_accepted, double verify_ms, SpecStats& stats);
+    double end_round(const Round& round, int width, int n_accepted, double verify_ms, SpecStats& stats,
+                     int batch_size = 1);
     // A served single-sequence plain decode step's time (the n-gram cost model's width 1).
     void observe_plain(double step_ms);
 

@@ -195,22 +195,24 @@ inline bool should_use_vram_resident_experts(const ExpertPlacementInput& in) {
 }
 
 // Proposal candidate rows carried from the draft step into the verify kernel (both device and pinned upload staging).
-inline size_t spec_candidate_bytes(int verify_max_w) {
-    if (verify_max_w <= 1)
+inline size_t spec_candidate_bytes(int max_seqs, int verify_max_w) {
+    if (verify_max_w <= 1 || max_seqs < 1)
         return 0;
-    const size_t n = size_t(verify_max_w - 1) * size_t(kernels::kDraftCandidates);
+    const size_t n = size_t(max_seqs) * size_t(verify_max_w - 1) * size_t(kernels::kDraftCandidates);
     return align_up(n * sizeof(int32_t)) + align_up(n * sizeof(float));
 }
 
 // The sampler's device buffers for up to n_seqs sequences and verify width verify_max_w:
-// params, optional spec meta (drafts, slot, n_accepted, proposal candidates), then the sampler workspace.
+// params, optional spec meta (drafts, slots, n_accepted, proposal candidates), then the sampler workspace.
 inline size_t sampler_bytes(int n_seqs, int verify_max_w, int64_t n_vocab) {
-    const size_t ws =
-        std::max(kernels::sample_workspace_bytes(n_seqs, n_vocab),
-                 verify_max_w > 1 ? kernels::speculative_accept_workspace_bytes(1, verify_max_w, n_vocab) : size_t(0));
-    const size_t spec_meta = verify_max_w > 1 ? align_up(size_t(verify_max_w) * sizeof(int32_t)) +
-                                                    2 * align_up(sizeof(int32_t)) + spec_candidate_bytes(verify_max_w)
-                                              : 0;
+    const size_t ws = std::max(
+        kernels::sample_workspace_bytes(n_seqs, n_vocab),
+        verify_max_w > 1 ? kernels::speculative_accept_workspace_bytes(n_seqs, verify_max_w, n_vocab) : size_t(0));
+    const size_t spec_meta =
+        verify_max_w > 1 ? align_up(size_t(n_seqs) * size_t(verify_max_w) * sizeof(int32_t)) +
+                               2 * align_up(size_t(n_seqs) * sizeof(int32_t)) +
+                               spec_candidate_bytes(n_seqs, verify_max_w)
+                         : 0;
     return align_up(size_t(n_seqs) * sizeof(kernels::SamplingParams)) + spec_meta + align_up(ws);
 }
 
@@ -368,12 +370,12 @@ struct Engine::Impl {
         std::optional<gpu::Stream> stream;
         std::optional<gpu::Stream> stream_b; // two-chunk prefill: the second chunk's stream (TP=2 only)
         std::optional<gpu::Event> step_done;
-        std::vector<gpu::Graph> decode_graphs;                    // plain arm: [bucket * max_seqs + (n - 1)]
-        std::vector<gpu::Graph> decode_split_graphs;              // CPU-split arm (ranks with a pool)
-        std::vector<std::vector<gpu::Graph>> verify_graphs;       // MTP verify plain: [W - 2][bucket]
-        std::vector<std::vector<gpu::Graph>> verify_split_graphs; // MTP verify CPU-split: [W - 2][bucket]
-        std::optional<VerifyScratch> verify_scratch;              // non-mutating verify stash (1 seq x verify_max_w)
-        std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 int32s (slot, n_acc) for StateSlots::commit
+        std::vector<gpu::Graph> decode_graphs;        // plain arm: [bucket * max_seqs + (n - 1)]
+        std::vector<gpu::Graph> decode_split_graphs;  // CPU-split arm (ranks with a pool)
+        std::vector<gpu::Graph> verify_graphs;        // verify plain: [((n - 1) * (W_max - 1) + (W - 2)) * nb + b]
+        std::vector<gpu::Graph> verify_split_graphs;  // verify CPU-split
+        std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (max_seqs x verify_max_w)
+        std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 * max_seqs int32s (slots, n_acc)
     };
 
     // Set by create(), read-only afterwards.
@@ -591,8 +593,11 @@ struct Engine::Impl {
             rts.push_back(runtime(r, 0, /*verify=*/false));
         return rts;
     }
+    int decode_max_tokens(int max_seqs) const {
+        return verify_max_w > 1 ? max_seqs * verify_max_w : max_seqs;
+    }
     StepLimits decode_limits(int max_seqs, int max_context) const {
-        const int max_tok = std::max(max_seqs, verify_max_w);
+        const int max_tok = decode_max_tokens(max_seqs);
         // A drafter may project more rows through the target's LM head than it proposes (a whole draft block).
         const int logit_rows = std::max(max_tok, drafts.min_logit_rows());
         return {.max_tokens = max_tok,
@@ -670,8 +675,12 @@ struct Engine::Impl {
             if (rk.moe)
                 rk.moe->end_decode_step();
     }
-    StepShape verify_shape(int W, int max_context) const {
-        return {.n_seqs = 1, .n_seq_tokens = W, .max_context = max_context, .all_logits = true};
+    size_t verify_graph_index(int n_seqs, int W, size_t bucket) const {
+        const size_t n_w = size_t(verify_max_w - 1);
+        return (size_t(n_seqs - 1) * n_w + size_t(W - 2)) * graph_buckets.size() + bucket;
+    }
+    StepShape verify_shape(int n_seqs, int W, int max_context) const {
+        return {.n_seqs = n_seqs, .n_seq_tokens = W, .max_context = max_context, .all_logits = true};
     }
 
     // step_runner.cpp
@@ -695,11 +704,13 @@ struct Engine::Impl {
     // spec_controller.cpp
     void spec_on_admit(engine_detail::Sequence& s, int cached_tokens);
     void spec_on_finish(engine_detail::Sequence& s);
-    // `window` (the drafts) and their candidate rows are already in the verify staging (draft_staging()).
-    // `on_accepted(L)` runs once L is read, before the other ranks commit.
-    Result<int> run_verify_step(engine_detail::Sequence& s, std::span<const int32_t> window,
-                                const std::function<void(int)>& on_accepted, double& out_ms);
-    void spec_decode_single(engine_detail::Sequence& s);
+    // Drafts and candidate rows for all `batch.size()` sequences are already packed in spec_drafts_host /
+    // spec_cand_*_host (stride W - 1). `on_accepted(Ls)` runs once accepted counts are read, before rank 1 commits.
+    Result<std::vector<int>> run_verify_batch(std::span<engine_detail::Sequence* const> batch, int W,
+                                              std::span<const int> seq_draft_counts,
+                                              const std::function<void(std::span<const int>)>& on_accepted,
+                                              double& out_ms);
+    void spec_decode_batch(std::span<engine_detail::Sequence* const> batch);
 
     // memory_planner.cpp
     struct PrefillChoice {

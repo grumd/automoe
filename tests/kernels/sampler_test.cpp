@@ -787,3 +787,77 @@ TEST_CASE("speculative_accept: block verification keeps the joint target distrib
         check({.temperature = 1.0f, .top_k = 4, .top_p = 0.95f});
     }
 }
+
+TEST_CASE("speculative_accept: multi-sequence uneven drafts padded with -1") {
+    auto stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_vocab = 16;
+    constexpr int64_t n_seqs = 3;
+    constexpr int64_t W = 4; // 3 draft slots per sequence
+    constexpr int64_t g = W - 1;
+
+    // Seq 0: 3 drafts {2, 5, 7}, all match -> L = 4, bonus 9
+    // Seq 1: 1 draft {3, -1, -1}, first matches, slot 1 padded (-1) -> L = 2, bonus 6
+    // Seq 2: 0 drafts {-1, -1, -1}, slot 0 padded (-1) -> L = 1, bonus 4
+    const std::vector<int32_t> argmax_rows = {
+        2, 5, 7, 9, // seq 0
+        3, 6, 8, 1, // seq 1
+        4, 2, 7, 0, // seq 2
+    };
+    const std::vector<int32_t> draft_ids = {
+        2,  5,  7,  // seq 0 (3 drafts)
+        3,  -1, -1, // seq 1 (1 draft + 2 padded)
+        -1, -1, -1, // seq 2 (0 drafts + 3 padded)
+    };
+    std::vector<float> logits;
+    for (int32_t a : argmax_rows) {
+        for (int64_t v = 0; v < n_vocab; ++v)
+            logits.push_back(v == a ? 6.0f : -2.0f - 0.1f * float(v));
+    }
+    std::vector<int32_t> cand_ids(size_t(n_seqs * g), -1);
+    std::vector<float> cand_q(size_t(n_seqs * g), 0.0f);
+    for (size_t i = 0; i < draft_ids.size(); ++i) {
+        if (draft_ids[i] >= 0) {
+            cand_ids[i] = draft_ids[i];
+            cand_q[i] = 1.0f;
+        }
+    }
+    auto d_logits = upload(logits, stream);
+    auto d_drafts = upload(draft_ids, stream);
+    auto d_cand_ids = upload(cand_ids, stream);
+    auto d_cand_q = upload(cand_q, stream);
+    auto d_tokens = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * W) * sizeof(int32_t)));
+    auto d_nacc = must(gpu::DeviceBuffer::create(0, size_t(n_seqs) * sizeof(int32_t)));
+    const size_t ws_bytes = kernels::speculative_accept_workspace_bytes(n_seqs, W, n_vocab);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+
+    for (bool block : {false, true}) {
+        for (const kernels::SamplingParams& p : {kernels::SamplingParams{.temperature = 0.0f},
+                                                 kernels::SamplingParams{.temperature = 0.2f, .seed = 11},
+                                                 kernels::SamplingParams{.temperature = 0.2f, .top_k = 4, .seed = 11}}) {
+            std::vector<kernels::SamplingParams> params(size_t(n_seqs), p);
+            auto d_params = upload(params, stream);
+            kernels::speculative_accept(static_cast<const float*>(d_logits.data()), n_seqs, W, n_vocab,
+                                        static_cast<const kernels::SamplingParams*>(d_params.data()),
+                                        static_cast<const int32_t*>(d_drafts.data()),
+                                        static_cast<int32_t*>(d_cand_ids.data()), static_cast<float*>(d_cand_q.data()),
+                                        1, static_cast<int32_t*>(d_tokens.data()),
+                                        static_cast<int32_t*>(d_nacc.data()), d_ws.data(), ws_bytes, stream.get(),
+                                        block);
+            const auto nacc = download<int32_t>(d_nacc, size_t(n_seqs), stream);
+            const auto toks = download<int32_t>(d_tokens, size_t(n_seqs * W), stream);
+            CAPTURE(block);
+            CAPTURE(p.temperature);
+            CAPTURE(p.top_k);
+            CHECK(nacc[0] == 4);
+            CHECK(toks[0] == 2);
+            CHECK(toks[1] == 5);
+            CHECK(toks[2] == 7);
+            CHECK(toks[3] == 9);
+            CHECK(nacc[1] == 2);
+            CHECK(toks[4] == 3);
+            CHECK(toks[5] == 6);
+            CHECK(nacc[2] == 1);
+            CHECK(toks[8] == 4);
+        }
+    }
+}

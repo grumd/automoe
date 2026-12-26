@@ -15,6 +15,7 @@ namespace am {
 
 struct TpComm::Impl {
     std::array<int, 2> devices = {0, 0};
+    int64_t ll_slot_lines = kLlSlotLines;
     int64_t stage_elems = 0;
     int64_t stage_slot_stride = 0; // 8-element padded stride in uint16_t (16-byte aligned per parity slot)
     struct RankBufs {
@@ -39,7 +40,8 @@ struct TpComm::Impl {
     float* rank0_logits = nullptr;
 };
 
-Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems, size_t broadcast_bytes) {
+Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems, size_t broadcast_bytes,
+                              int64_t ll_slot_lines) {
     if (devices.size() != 2)
         return make_error("TpComm: expected 2 devices, got {}", devices.size());
     if (devices[0] == devices[1])
@@ -48,17 +50,21 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
         return make_error("TpComm: invalid stage size {}", stage_elems);
     if (broadcast_bytes > (size_t(1) << 22))
         return make_error("TpComm: invalid broadcast size {} bytes", broadcast_bytes);
+    if (ll_slot_lines <= 0 || ll_slot_lines > (int64_t(1) << 26))
+        return make_error("TpComm: invalid LL slot size {}", ll_slot_lines);
+    ll_slot_lines = std::max(ll_slot_lines, kLlSlotLines);
 
     AM_CHECK(gpu::enable_peer_access(devices[0], devices[1]));
     AM_CHECK(gpu::enable_peer_access(devices[1], devices[0]));
 
     auto impl = std::make_unique<Impl>();
     impl->devices = {devices[0], devices[1]};
+    impl->ll_slot_lines = ll_slot_lines;
     impl->stage_elems = stage_elems;
     impl->stage_slot_stride = (stage_elems + 7) & ~int64_t(7);
     impl->broadcast_bytes = broadcast_bytes;
 
-    const size_t ll_bytes = size_t(2) * size_t(kLlSlotLines) * sizeof(uint2);
+    const size_t ll_bytes = size_t(2) * size_t(ll_slot_lines) * sizeof(uint2);
     const size_t stage_bytes = size_t(2) * size_t(impl->stage_slot_stride) * sizeof(uint16_t);
     const size_t send_stage_bytes = size_t(impl->stage_slot_stride) * sizeof(uint16_t);
     const size_t flag_bytes = 2 * sizeof(uint2);
@@ -114,16 +120,19 @@ int TpComm::device(int rank) const {
 size_t TpComm::device_bytes() const {
     return impl_->per_gpu_bytes;
 }
+int64_t TpComm::ll_slot_lines() const {
+    return impl_->ll_slot_lines;
+}
 
 const uint16_t* TpComm::reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t stream) const {
     if (n_elems <= 0)
         return nullptr;
     const auto& me = impl_->bufs[size_t(rank)];
     const auto& peer = impl_->bufs[size_t(1 - rank)];
-    if (n_elems <= kLlSlotLines) {
+    if (n_elems <= impl_->ll_slot_lines) {
         kernels::p2p_allreduce_f32_ll(x, n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
                                       static_cast<const uint2*>(me.ll_inbox->data()),
-                                      static_cast<uint2*>(peer.ll_inbox->data()), kLlSlotLines, stream);
+                                      static_cast<uint2*>(peer.ll_inbox->data()), impl_->ll_slot_lines, stream);
         return nullptr;
     }
     if (n_elems > impl_->stage_elems)
@@ -152,10 +161,10 @@ void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t st
     const auto& peer = impl_->bufs[size_t(1 - rank)];
     for (int64_t off = 0; off < n_elems; off += fp32_slot_elems) {
         const int64_t chunk = std::min(fp32_slot_elems, n_elems - off);
-        if (chunk <= kLlSlotLines) {
+        if (chunk <= impl_->ll_slot_lines) {
             kernels::p2p_allreduce_f32_ll(x + off, chunk, static_cast<uint64_t*>(me.ll_seq->data()),
                                           static_cast<const uint2*>(me.ll_inbox->data()),
-                                          static_cast<uint2*>(peer.ll_inbox->data()), kLlSlotLines, stream);
+                                          static_cast<uint2*>(peer.ll_inbox->data()), impl_->ll_slot_lines, stream);
             continue;
         }
         const uint64_t seq = ++impl_->stage_seq[size_t(rank)];
@@ -178,11 +187,11 @@ void TpComm::all_reduce_f32_rms_norm(int rank, float* x, const float* gamma, int
     if (row_size <= 0 || gamma_rows <= 0)
         fatal("TpComm::all_reduce_f32_rms_norm: invalid shape {} x {} (gamma rows {})", n_rows, row_size, gamma_rows);
     const int64_t n_elems = n_rows * row_size;
-    if (n_rows == 1 && n_elems <= kLlSlotLines) {
+    if (n_rows == 1 && n_elems <= impl_->ll_slot_lines) {
         const auto& me = impl_->bufs[size_t(rank)];
         const auto& peer = impl_->bufs[size_t(1 - rank)];
         kernels::rms_norm_allreduce_f32_ll(x, gamma, row_size, eps, static_cast<uint64_t*>(me.ll_seq->data()),
-                                           me.ll_inbox->data(), peer.ll_inbox->data(), kLlSlotLines, stream);
+                                           me.ll_inbox->data(), peer.ll_inbox->data(), impl_->ll_slot_lines, stream);
         return;
     }
     all_reduce_f32(rank, x, n_elems, stream);
@@ -197,7 +206,7 @@ TpComm::LlSlot TpComm::ll_slot(int rank) const {
     return {.seq_dev = static_cast<uint64_t*>(me.ll_seq->data()),
             .my_lines = me.ll_inbox->data(),
             .peer_lines = peer.ll_inbox->data(),
-            .slot_lines = kLlSlotLines};
+            .slot_lines = impl_->ll_slot_lines};
 }
 
 void TpComm::set_rank0_logits(float* ptr) {

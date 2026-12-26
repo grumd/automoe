@@ -20,6 +20,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --keep-free-vram-mib N     VRAM to leave free on each GPU (default 512)
   --keep-free-ram-mib N      RAM to leave free (default 4096)
   --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
+  --max-seqs N               maximum parallel sequences (default 4)
   --max-context N|auto       maximum context length in tokens (default auto: largest that fits VRAM)
   --kv-cache-type TYPE       KV cache storage type: f16 or q8_0 (default f16)
   --kv-ram-offload MODE      sparse-attention K/V RAM tier: auto, on, or off (default auto)
@@ -279,6 +280,11 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             if (!p || *p < 0.0f || *p > 1.0f)
                 return make_error("--spec-mtp-p-min {}: expected a float in [0, 1]", value);
             spec_mtp.p_min = *p;
+        } else if (arg == "--max-seqs") {
+            const std::optional<int> n = to_number<int>(value);
+            if (!n || *n < 1 || *n > 64)
+                return make_error("--max-seqs {}: expected an integer in [1, 64]", value);
+            cfg.engine.max_seqs = *n;
         } else if (arg == "--debug") {
             AM_CHECK(parse_debug(value, cfg.engine));
         } else {
