@@ -38,11 +38,12 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 |---|---|---|
 | `--model PATH` | *(required)* | GGUF model path. Repeat to add companion files (engram PLE, MTP, DFlash2, DFly2.1, or vision `mmproj`). Splits (`-0000X-of-0000Y.gguf`) are discovered automatically. |
 | `--gpus LIST` | `0` | Comma-separated CUDA device ordinals (1 or 2 GPUs; 2 GPUs run tensor-parallel). |
+| `--max-seqs N` | `4` | Maximum parallel sequences (`1..64`, no auto-adjustment; also sets the speculative verify batch size). |
 | `--max-context N\|auto` | `auto` | Maximum context length in tokens (`auto` picks the largest that fits). |
 | `--kv-cache-type TYPE` | `f16` | KV cache type: `f16` or `q8_0`. |
 | `--kv-ram-offload MODE` | `auto` | Offload KV cache to system RAM behind a VRAM cache (`auto`, `on`, or `off`). |
 | `--keep-free-vram-mib N` | `512` | VRAM headroom to leave free on each GPU (MiB). |
-| `--keep-free-ram-mib N` | `2048` | System RAM headroom to leave free (MiB). |
+| `--keep-free-ram-mib N` | `4096` | System RAM headroom to leave free (MiB). |
 | `--prefix-cache-ram-mib N\|auto` | `8192` | System RAM cap for cached past sessions and rewind points in MiB (`0` = VRAM-only, `auto` = follow `--keep-free-ram-mib`). |
 | `--spec LIST` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, `dflash`, `dfly`, or `dfly,ngram`. |
 | `--spec-mtp-n-max N` | `2` | MTP drafts per round (`1..8`). |

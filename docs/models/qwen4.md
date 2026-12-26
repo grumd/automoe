@@ -58,16 +58,6 @@ Measured at automoe `0.3.3` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL`
 | Prefill 4k | 0.68 s (6,096 tok/s) |
 | Prefill 16k | 2.54 s (6,473 tok/s) |
 
-### Concurrent MTP (`0.3.3`)
-
-Measured at automoe `0.3.3` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL` + `engram-BF16`, `--spec mtp --spec-mtp-n-max 3` (with `--max-seqs 4` default; aggregate tok/s over the overlapping decode window):
-
-| Workload | N=1 | N=2 aggregate |
-|---|---:|---:|
-| Code / repo prompt (~2k prompt, 2 GPUs, VRAM-resident) | 276.5 tok/s | **339.5 tok/s** |
-| Long context (~16k prompt, 2 GPUs, VRAM-resident) | 251.8 tok/s | **308.0 tok/s** |
-| Short prose (1 GPU + CPU expert split, 75% residency) | 131.4 tok/s | **229.7 tok/s** |
-
 ## Speed vs Strata & Basalt-Ampere
 
 Measured at automoe `0.1.0` (`67b5494`) on 2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same `UD-Q6_K_XL`.
