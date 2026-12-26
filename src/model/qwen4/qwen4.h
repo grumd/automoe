@@ -75,6 +75,7 @@ public:
     uint64_t lookahead_hits() const; // prefill steps prepare() served from a read-ahead (rank 0)
     const float* residual_ptr() const;        // device residual [T, hc, n_embd] from the last eager forward/enqueue
     const float* decode_residual_ptr() const; // fixed decode/verify residual buffer (valid after graph replay)
+    int64_t reserved_max_context() const;     // max_context of the current fixed decode reservation (0 if unreserved)
     uint64_t pipelined_steps_for_test() const; // steps served by the two-chunk prefill pipeline
 
     // Allocates the step buffers for steps up to `limits`, replacing an earlier reservation. Call it before the
@@ -127,6 +128,11 @@ public:
     // Marks the work enqueued on `stream` so far (enqueue, or a graph launch of it) as reading the staging: the next
     // prepare() waits for it.
     void fence_staging(cudaStream_t stream) override;
+
+    // Split prepare + capturable enqueue for the MTP block (CUDA-graphable for fixed-VA decode buffers).
+    Result<StepShape> prepare_mtp(const StepPlan& plan, const ModelRuntime& rt, bool need_logits = true);
+    Result<const float*> enqueue_mtp(const StepShape& shape, const float* h_dev, const ModelRuntime& rt,
+                                     cudaStream_t stream, bool need_logits = true, float* h_out_dev = nullptr);
 
     // Runs the MTP block (blk.<n_layer>) on `plan`'s tokens and trunk/prev-draft residual `h_dev` [T, hc, n_embd].
     // Writes the MTP layer's output residual [T, hc, n_embd] to `h_out_dev` when non-null.

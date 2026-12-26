@@ -52,10 +52,10 @@ Status MtpDraft::bind(const BoundTarget& target) {
         return make_error("MtpDraft::bind: max_seqs {} must be positive", target.max_seqs);
     if (target.max_step_tokens < 1)
         return make_error("MtpDraft::bind: max_step_tokens {} must be positive", target.max_step_tokens);
-    const int max_seqs = target.max_seqs;
+    max_seqs_ = target.max_seqs;
     short_tokens_ = target.max_step_tokens;
     shared_rounds_ = target.shared_rounds;
-    slots_.assign(size_t(max_seqs), {});
+    slots_.assign(size_t(max_seqs_), {});
     const size_t h_bytes = size_t(h_embd_) * sizeof(float);
     ranks_.clear();
     ranks_.reserve(models_.size());
@@ -63,10 +63,10 @@ Status MtpDraft::bind(const BoundTarget& target) {
         const Rank& rank = models_[r];
         gpu::Stream& stream = *target.streams[r];
         gpu::set_device(rank.device);
-        AM_TRY(gpu::DeviceBuffer seq_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs) * h_bytes));
-        AM_TRY(gpu::DeviceBuffer prev_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs) * h_bytes));
-        AM_TRY(gpu::DeviceBuffer draft_in_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
-        AM_TRY(gpu::DeviceBuffer draft_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
+        AM_TRY(gpu::DeviceBuffer seq_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs_) * h_bytes));
+        AM_TRY(gpu::DeviceBuffer prev_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs_) * h_bytes));
+        AM_TRY(gpu::DeviceBuffer draft_in_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs_) * h_bytes));
+        AM_TRY(gpu::DeviceBuffer draft_h, gpu::DeviceBuffer::create(rank.device, size_t(max_seqs_) * h_bytes));
         AM_TRY(gpu::DeviceBuffer zero_h, gpu::DeviceBuffer::create(rank.device, h_bytes));
         AM_TRY(gpu::DeviceBuffer short_h, gpu::DeviceBuffer::create(rank.device, size_t(short_tokens_) * h_bytes));
         gpu::memset_async(zero_h.data(), 0, h_bytes, stream);
@@ -83,18 +83,14 @@ Status MtpDraft::bind(const BoundTarget& target) {
     }
     graph_key_ = {};
     graph_buckets_.clear();
-    AM_TRY(gpu::PinnedBuffer draft_id, gpu::PinnedBuffer::create(sizeof(int32_t)));
+    AM_TRY(gpu::PinnedBuffer draft_id, gpu::PinnedBuffer::create(size_t(max_seqs_) * sizeof(int32_t)));
     draft_id_.emplace(std::move(draft_id));
-    AM_TRY(gpu::PinnedBuffer draft_p, gpu::PinnedBuffer::create(sizeof(float)));
+    AM_TRY(gpu::PinnedBuffer draft_p, gpu::PinnedBuffer::create(size_t(max_seqs_) * sizeof(float)));
     draft_p_.emplace(std::move(draft_p));
-    AM_TRY(gpu::PinnedBuffer draft_params, gpu::PinnedBuffer::create(sizeof(kernels::SamplingParams)));
+    AM_TRY(gpu::PinnedBuffer draft_params,
+           gpu::PinnedBuffer::create(size_t(max_seqs_) * sizeof(kernels::SamplingParams)));
     draft_params_.emplace(std::move(draft_params));
-    const size_t n_cand = size_t(n_cand_);
-    AM_TRY(gpu::PinnedBuffer draft_cands,
-           gpu::PinnedBuffer::create(size_t(max_drafts_) * n_cand * (sizeof(int32_t) + sizeof(float))));
-    cand_ids_ = static_cast<int32_t*>(draft_cands.host());
-    cand_q_ = reinterpret_cast<float*>(cand_ids_ + size_t(max_drafts_) * n_cand);
-    draft_cands_.emplace(std::move(draft_cands));
+    const size_t n_cand = size_t(max_seqs_) * size_t(n_cand_);
     AM_TRY(gpu::PinnedBuffer step_cands, gpu::PinnedBuffer::create(n_cand * (sizeof(int32_t) + sizeof(float))));
     step_cand_ids_host_ = static_cast<const int32_t*>(step_cands.host());
     step_cand_q_host_ = reinterpret_cast<const float*>(step_cand_ids_host_ + n_cand);
@@ -102,20 +98,16 @@ Status MtpDraft::bind(const BoundTarget& target) {
     step_cand_q_dev_ = reinterpret_cast<float*>(step_cand_ids_dev_ + n_cand);
     step_cands_.emplace(std::move(step_cands));
     AM_TRY(gpu::DeviceBuffer draft_ws,
-           gpu::DeviceBuffer::create(models_[0].device, kernels::draft_sample_workspace_bytes(1, n_vocab_)));
+           gpu::DeviceBuffer::create(models_[0].device, kernels::draft_sample_workspace_bytes(max_seqs_, n_vocab_)));
     draft_ws_.emplace(std::move(draft_ws));
-    drafted_.reserve(size_t(max_drafts_));
     return {};
 }
 
 Status MtpDraft::warm_up(WarmPhase phase, const WarmInputs& in, std::span<const ModelRuntime> rts) {
-    // Prefill warms the MTP block's dense MMQ (T > 8) while the prefill workspace is mapped; decode warms MMVQ
-    // (T = 1) and the draft sampler.
     const bool prefill = phase == WarmPhase::Prefill;
     const int n = prefill ? std::min(in.max_tokens, 32) : 1;
     StepPlan mp;
     mp.tokens = in.tokens.first(size_t(n));
-    // NemoChonk's one KV page table: the warm step is at most one page long.
     const std::span<const int32_t> first_page = in.kv_pages[0].first(1);
     mp.seqs = {
         {.state_slot = 0, .first_token = 0, .n_tokens = n, .start_pos = 0, .kv_pages = KvPageTables(&first_page, 1)}};
@@ -135,54 +127,31 @@ void MtpDraft::on_finish(int seq) {
 }
 
 Status MtpDraft::on_target_step(const TargetStep& step) {
-    switch (step.kind) {
-    case TargetStep::Kind::Prefill:
-        return after_prefill(step.seq, *step.plan, step.cell, step.n_tokens, step.rts);
-    case TargetStep::Kind::Decode:
-        if (step.batch_rows > 1) {
-            invalidate(step.seq);
-        } else if (shared_rounds_ && ready(step.seq)) {
-            return after_plain(step.seq, step.cell, step.pos, step.tokens, step.kv_pages, step.state_slot, step.rts);
-        } else {
-            after_decode(step.seq, step.rts);
-        }
+    return on_target_step_batch(std::span(&step, 1));
+}
+
+Status MtpDraft::on_target_step_batch(std::span<const TargetStep> steps) {
+    if (steps.empty())
         return {};
+    switch (steps.front().kind) {
+    case TargetStep::Kind::Prefill:
+        for (const TargetStep& step : steps)
+            AM_CHECK(after_prefill(step.seq, *step.plan, step.cell, step.n_tokens, step.rts));
+        return {};
+    case TargetStep::Kind::Decode:
+        return after_decode_batch(steps);
     case TargetStep::Kind::Accepted:
-        return {}; // the replay reads the committed target
+        return {}; // replay reads the committed target in Verify
     case TargetStep::Kind::Verify:
-        return after_verify(step.seq, step.n_accepted, step.cell, step.pos, step.tokens, step.drafts,
-                            /*replay=*/step.source != this, step.kv_pages, step.state_slot, step.rts);
+        return after_verify_batch(steps);
     }
     return {};
 }
 
 Proposal MtpDraft::propose(const DraftQuery& query, const DraftStaging& staging) {
-    if (!ready(query.seq))
-        return {.n = 0, .outcome = DraftOutcome::NotReady};
-    const int k = std::min(max_drafts_, query.max_k);
-    if (k < 1)
-        return {};
-    const KvPageTables pages = query.map_cells(query.n_done + k + 1);
-    if (pages.empty())
-        return {};
-    if (!draft(query.seq, query.n_done, query.next_pos, k, query.tokens, pages, query.state_slot, query.sampling,
-               drafted_, query.rts))
-        return {.n = 0, .outcome = DraftOutcome::Failed};
-    if (drafted_.empty())
-        return {.n = 0, .outcome = DraftOutcome::Gated};
-    const int n = int(drafted_.size());
-    for (int j = 0; j < n; ++j) {
-        const size_t row = size_t(j) * size_t(n_cand_);
-        stage_draft(staging, j, drafted_[size_t(j)], cand_ids_ + row, cand_q_ + row, n_cand_);
-    }
-    return {.n = n, .outcome = DraftOutcome::Proposed};
-}
-
-void MtpDraft::invalidate(int slot) {
-    if (!valid(slot))
-        return;
-    slots_[size_t(slot)].has_h = false;
-    slots_[size_t(slot)].has_prev = false;
+    Proposal out{};
+    propose_batch(std::span(&query, 1), std::span(&staging, 1), std::span(&out, 1));
+    return out;
 }
 
 void MtpDraft::sync_graph_key(std::span<const ModelRuntime> rts) {
@@ -209,22 +178,23 @@ void MtpDraft::sync_graph_key(std::span<const ModelRuntime> rts) {
         graph_buckets_.push_back(key.max_context);
     for (RankState& rk : ranks_) {
         rk.graphs.clear();
-        rk.graphs.resize(graph_buckets_.size());
+        rk.graphs.resize(size_t(max_seqs_) * graph_buckets_.size());
     }
 }
 
-Status MtpDraft::ensure_graph(size_t bucket_idx, bool need_logits, std::span<const ModelRuntime> rts) {
+Status MtpDraft::ensure_graph(int n_seqs, size_t bucket_idx, bool need_logits, std::span<const ModelRuntime> rts) {
     StepShape bucket_shape{};
-    bucket_shape.n_seqs = 1;
+    bucket_shape.n_seqs = n_seqs;
     bucket_shape.n_seq_tokens = 1;
     bucket_shape.max_context = graph_buckets_[bucket_idx];
     bucket_shape.all_logits = false;
     bucket_shape.position_table = false;
     bucket_shape.max_position = graph_buckets_[bucket_idx];
     float* const p_dev = p_min_ > 0.0f ? static_cast<float*>(draft_p_->device_ptr()) : nullptr;
+    const size_t gidx = size_t(n_seqs - 1) * graph_buckets_.size() + bucket_idx;
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RankState& rk = ranks_[r];
-        std::optional<gpu::Graph>& slot = need_logits ? rk.graphs[bucket_idx].draft : rk.graphs[bucket_idx].catchup;
+        std::optional<gpu::Graph>& slot = need_logits ? rk.graphs[gidx].draft : rk.graphs[gidx].catchup;
         if (slot.has_value())
             continue;
         gpu::set_device(rk.rank.device);
@@ -233,7 +203,7 @@ Status MtpDraft::ensure_graph(size_t bucket_idx, bool need_logits, std::span<con
                                                    rts[r], rk.stream->get(), need_logits,
                                                    need_logits ? static_cast<float*>(rk.draft_h.data()) : nullptr);
         if (enqueued && r == 0 && need_logits) {
-            kernels::sample_draft(enqueued.value(), 1, n_vocab_,
+            kernels::sample_draft(enqueued.value(), n_seqs, n_vocab_,
                                   static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
                                   static_cast<int32_t*>(draft_id_->device_ptr()), p_dev, step_cand_ids_dev_,
                                   step_cand_q_dev_, n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.stream->get());
@@ -249,7 +219,7 @@ Status MtpDraft::ensure_graph(size_t bucket_idx, bool need_logits, std::span<con
 }
 
 Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bool need_logits, bool write_draft_h,
-                          int32_t* out_token, const SampleTarget* sample, std::span<const ModelRuntime> rts,
+                          int32_t* out_tokens, const SampleTarget* sample, std::span<const ModelRuntime> rts,
                           bool allow_graph) {
     if (!valid_rts(rts))
         return make_error("MtpDraft::run_step: {} runtimes for {} ranks", rts.size(), ranks_.size());
@@ -261,15 +231,18 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
     if (sample != nullptr && (sample->params == nullptr || sample->cand_ids == nullptr || sample->cand_q == nullptr))
         return make_error("MtpDraft::run_step: a sample target is missing params or candidate buffers");
 
-    // The MTP block's MoE runs through the target's executors on the GPU-resident cache path; CPU offload and
-    // streamed prefill brackets belong to target steps, not to draft interleaving.
-    std::array<StepShape, 2> shapes{};
-    bool graph_eligible = allow_graph && plan.tokens.size() == 1 && plan.seqs.size() == 1 &&
-                          plan.seqs[0].n_tokens == 1 && !plan.all_logits &&
-                          (!need_logits || (out_token != nullptr && sample != nullptr &&
+    const int n_seqs = int(plan.seqs.size());
+    const bool uniform_one = n_seqs >= 1 && n_seqs <= max_seqs_ && int(plan.tokens.size()) == n_seqs &&
+                             !plan.all_logits &&
+                             std::ranges::all_of(plan.seqs, [](const SeqSlice& s) { return s.n_tokens == 1; });
+    bool graph_eligible = allow_graph && uniform_one &&
+                          (!need_logits || (out_tokens != nullptr && sample != nullptr &&
                                             sample->params == draft_params_->device_ptr() &&
+                                            sample->cand_ids == step_cand_ids_dev_ &&
+                                            sample->cand_q == step_cand_q_dev_ &&
                                             (sample->p == nullptr || sample->p == draft_p_->device_ptr()) &&
                                             (sample->p != nullptr) == (p_min_ > 0.0f)));
+    std::array<StepShape, 2> shapes{};
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
@@ -285,29 +258,26 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
         sync_graph_key(rts);
         const size_t bucket_idx =
             (graph_buckets_.size() > 1 && shapes[0].max_context > graph_buckets_[0]) ? size_t(1) : size_t(0);
-        AM_CHECK(ensure_graph(bucket_idx, need_logits, rts));
-        const size_t h_bytes = size_t(h_embd_) * sizeof(float);
+        AM_CHECK(ensure_graph(n_seqs, bucket_idx, need_logits, rts));
+        const size_t h_bytes = size_t(n_seqs) * size_t(h_embd_) * sizeof(float);
+        const size_t gidx = size_t(n_seqs - 1) * graph_buckets_.size() + bucket_idx;
         for (size_t r = 0; r < ranks_.size(); ++r) {
             RankState& rk = ranks_[r];
             gpu::set_device(rk.rank.device);
             if (h_in[r] != rk.draft_in_h.data())
                 gpu::copy_async(rk.draft_in_h.data(), h_in[r], h_bytes, *rk.stream);
-            gpu::Graph& graph = need_logits ? *rk.graphs[bucket_idx].draft : *rk.graphs[bucket_idx].catchup;
+            gpu::Graph& graph = need_logits ? *rk.graphs[gidx].draft : *rk.graphs[gidx].catchup;
             graph.launch(*rk.stream, 1);
             rk.rank.model->fence_staging(rk.stream->get());
         }
-        if (need_logits && out_token != nullptr) {
+        if (need_logits && out_tokens != nullptr) {
             for (RankState& rk : ranks_)
                 rk.stream->sync();
-            *out_token = *static_cast<const int32_t*>(draft_id_->host());
-            std::copy_n(step_cand_ids_host_, size_t(n_cand_), sample->cand_ids);
-            std::copy_n(step_cand_q_host_, size_t(n_cand_), sample->cand_q);
+            std::copy_n(static_cast<const int32_t*>(draft_id_->host()), size_t(n_seqs), out_tokens);
         }
         return {};
     }
 
-    // Eager fallback (T > 1 after_prefill, position tables, non-zero staging set, or greedy sample == nullptr).
-    // On TP=2, run both ranks concurrently: MoeExecutor::run_streamed can sync a copy stream behind all_reduce_f32.
     auto launch_eager = [&](size_t r) -> Status {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
@@ -317,13 +287,13 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
             rk.rank.model->fence_staging(rk.stream->get());
             return logits.error();
         }
-        if (r == 0 && need_logits && out_token != nullptr) {
+        if (r == 0 && need_logits && out_tokens != nullptr) {
             auto* id = static_cast<int32_t*>(draft_id_->device_ptr());
             if (sample != nullptr)
-                kernels::sample_draft(logits.value(), 1, n_vocab_, sample->params, id, sample->p, sample->cand_ids,
+                kernels::sample_draft(logits.value(), n_seqs, n_vocab_, sample->params, id, sample->p, sample->cand_ids,
                                       sample->cand_q, n_cand_, draft_ws_->data(), draft_ws_->bytes(), rk.stream->get());
             else
-                kernels::sample_greedy(logits.value(), 1, n_vocab_, id, rk.stream->get());
+                kernels::sample_greedy(logits.value(), n_seqs, n_vocab_, id, rk.stream->get());
         }
         rk.rank.model->fence_staging(rk.stream->get());
         return {};
@@ -339,12 +309,12 @@ Status MtpDraft::run_step(const StepPlan& plan, std::span<const float*> h_in, bo
     } else {
         first_err = launch_eager(0);
     }
-    if (need_logits && out_token != nullptr)
+    if (need_logits && out_tokens != nullptr)
         for (RankState& rk : ranks_)
             rk.stream->sync();
     AM_CHECK(first_err);
-    if (need_logits && out_token != nullptr)
-        *out_token = *static_cast<const int32_t*>(draft_id_->host());
+    if (need_logits && out_tokens != nullptr)
+        std::copy_n(static_cast<const int32_t*>(draft_id_->host()), size_t(n_seqs), out_tokens);
     return {};
 }
 
@@ -386,8 +356,6 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
         }
     }
 
-    // The trunk chunk's cells and positions: text has one equal position per cell; a position table (image-like
-    // prefill) is sliced with each piece, and each piece carries the trunk's history.
     const SeqSlice& src = chunk.seqs[0];
     const int64_t start_tok = src.start_tok < 0 ? start : src.start_tok;
     const auto pos_at = [&](int64_t off) {
@@ -410,7 +378,6 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
     AM_CHECK(run_step(p1, h_first, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
 
     if (n > 1) {
-        // One post-prefill pass per the largest step the model's currently mapped buffers can serve.
         const int64_t capacity = std::max<int64_t>(1, ranks_[0].rank.model->prefill_step_capacity());
         for (int64_t off = 1; off < n;) {
             const int64_t len = std::min(capacity, n - off);
@@ -427,7 +394,8 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
             std::vector<const float*> h_piece(ranks_.size());
             for (size_t r = 0; r < ranks_.size(); ++r)
                 h_piece[r] = h_rest[r] + size_t(off - 1) * size_t(h_embd_);
-            AM_CHECK(run_step(p2, h_piece, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+            AM_CHECK(run_step(p2, h_piece, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts,
+                              /*allow_graph=*/false));
             off += len;
         }
     }
@@ -439,242 +407,409 @@ Status MtpDraft::after_prefill(int slot, const StepPlan& chunk, int64_t start, i
     return {};
 }
 
-void MtpDraft::after_decode(int slot, std::span<const ModelRuntime> rts) {
-    if (!valid(slot) || !valid_rts(rts))
-        return;
-    Slot& st = slots_[size_t(slot)];
+Status MtpDraft::after_decode_batch(std::span<const TargetStep> steps) {
+    const std::span<const ModelRuntime> rts = steps.front().rts;
+    if (!valid_rts(rts))
+        return make_error("MtpDraft::after_decode_batch: {} runtimes for {} ranks", rts.size(), ranks_.size());
     const size_t h_bytes = size_t(h_embd_) * sizeof(float);
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RankState& rk = ranks_[r];
-        gpu::set_device(rk.rank.device);
-        const float* target_h = rk.rank.model->decode_h_ptr();
-        if (target_h == nullptr)
-            return;
-        if (st.has_h)
-            gpu::copy_async(prev_h(r, slot), h(r, slot), h_bytes, *rk.stream);
-        gpu::copy_async(h(r, slot), target_h, h_bytes, *rk.stream);
-    }
-    st.has_prev = st.has_h;
-    st.has_h = true;
-}
 
-Status MtpDraft::after_plain(int slot, int64_t p, int64_t pos, std::span<const int32_t> tokens, KvPageTables pages,
-                             int state_slot, std::span<const ModelRuntime> rts) {
-    if (!valid(slot) || !valid_rts(rts))
-        return make_error("MtpDraft::after_plain: slot {} or {} runtimes for {} ranks", slot, rts.size(),
-                          ranks_.size());
-    Slot& st = slots_[size_t(slot)];
-    const size_t h_bytes = size_t(h_embd_) * sizeof(float);
-    // Preserve the trunk hidden at cell p before an MTP step overwrites the shared fixed decode buffers.
+    // Preserve trunk hidden rows before any MTP step overwrites the shared fixed decode buffers.
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RankState& rk = ranks_[r];
         gpu::set_device(rk.rank.device);
-        const float* target_h = rk.rank.model->decode_h_ptr();
-        if (target_h == nullptr)
-            return make_error("MtpDraft::after_plain: rank {} has no trunk hidden buffer", r);
-        gpu::copy_async(rk.short_h.data(), target_h, h_bytes, *rk.stream);
+        const float* base = rk.rank.model->decode_h_ptr();
+        if (base == nullptr)
+            return make_error("MtpDraft::after_decode_batch: rank {} has no trunk hidden buffer", r);
+        auto* dst = static_cast<float*>(rk.short_h.data());
+        for (size_t i = 0; i < steps.size(); ++i)
+            gpu::copy_async(dst + i * size_t(h_embd_), base + size_t(steps[i].row) * size_t(h_embd_), h_bytes,
+                            *rk.stream);
     }
-    // A verify round that accepted every draft leaves the chain one position short (the last committed token has no
-    // MTP KV yet); catch that up first, exactly as draft() does, then run the plain step's own token.
-    if (st.has_h && st.has_prev && p >= 1 && st.kv_len + 1 == p) {
-        const int32_t prev = tokens[size_t(p - 1)];
-        std::vector<const float*> h_in(ranks_.size());
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            h_in[r] = prev_h(r, slot);
+
+    // 1. Batched 1-token catch-up for any sequence 1 token behind (kv_len + 1 == cell).
+    std::vector<size_t> catch_idx;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const TargetStep& s = steps[i];
+        if (!valid(s.seq))
+            continue;
+        const Slot& st = slots_[size_t(s.seq)];
+        if (st.has_h && st.has_prev && s.cell >= 1 && st.kv_len + 1 == s.cell)
+            catch_idx.push_back(i);
+    }
+    if (!catch_idx.empty()) {
+        std::vector<int32_t> toks;
+        toks.reserve(catch_idx.size());
         StepPlan sp;
-        sp.tokens = std::span(&prev, 1);
-        sp.seqs = {{.state_slot = state_slot,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = pos - 1,
-                    .start_tok = p - 1,
-                    .kv_pages = pages}};
-        const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
-        if (!caught.ok())
-            return caught;
-        st.kv_len = p;
-    }
-    if (st.has_h && st.kv_len == p) {
-        // h(slot) is the hidden at p-1, the input the trunk's own step for this token used.
-        const int32_t token = tokens[size_t(p)];
+        sp.seqs.reserve(catch_idx.size());
         std::vector<const float*> h_in(ranks_.size());
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            h_in[r] = h(r, slot);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            auto* dst = static_cast<float*>(rk.draft_in_h.data());
+            for (size_t m = 0; m < catch_idx.size(); ++m)
+                gpu::copy_async(dst + m * size_t(h_embd_), prev_h(r, steps[catch_idx[m]].seq), h_bytes, *rk.stream);
+            h_in[r] = dst;
+        }
+        for (size_t m = 0; m < catch_idx.size(); ++m) {
+            const TargetStep& s = steps[catch_idx[m]];
+            toks.push_back(s.tokens[size_t(s.cell - 1)]);
+            sp.seqs.push_back({.state_slot = s.state_slot,
+                               .first_token = int(m),
+                               .n_tokens = 1,
+                               .start_pos = s.pos - 1,
+                               .start_tok = s.cell - 1,
+                               .kv_pages = s.kv_pages});
+        }
+        sp.tokens = toks;
+        AM_CHECK(run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+        for (size_t idx : catch_idx)
+            slots_[size_t(steps[idx].seq)].kv_len = steps[idx].cell;
+    }
+
+    // 2. Batched 1-token MTP advance for any sequence with kv_len == cell.
+    std::vector<size_t> adv_idx;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const TargetStep& s = steps[i];
+        if (!valid(s.seq))
+            continue;
+        const Slot& st = slots_[size_t(s.seq)];
+        if (st.has_h && st.kv_len == s.cell)
+            adv_idx.push_back(i);
+    }
+    if (!adv_idx.empty()) {
+        std::vector<int32_t> toks;
+        toks.reserve(adv_idx.size());
         StepPlan sp;
-        sp.tokens = std::span(&token, 1);
-        sp.seqs = {{.state_slot = state_slot,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = pos,
-                    .start_tok = p,
-                    .kv_pages = pages}};
-        const Status stp = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
-        if (!stp.ok())
-            return stp;
-        st.kv_len = p + 1;
+        sp.seqs.reserve(adv_idx.size());
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            auto* dst = static_cast<float*>(rk.draft_in_h.data());
+            for (size_t m = 0; m < adv_idx.size(); ++m)
+                gpu::copy_async(dst + m * size_t(h_embd_), h(r, steps[adv_idx[m]].seq), h_bytes, *rk.stream);
+            h_in[r] = dst;
+        }
+        for (size_t m = 0; m < adv_idx.size(); ++m) {
+            const TargetStep& s = steps[adv_idx[m]];
+            toks.push_back(s.tokens[size_t(s.cell)]);
+            sp.seqs.push_back({.state_slot = s.state_slot,
+                               .first_token = int(m),
+                               .n_tokens = 1,
+                               .start_pos = s.pos,
+                               .start_tok = s.cell,
+                               .kv_pages = s.kv_pages});
+        }
+        sp.tokens = toks;
+        AM_CHECK(run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+        for (size_t idx : adv_idx)
+            slots_[size_t(steps[idx].seq)].kv_len = steps[idx].cell + 1;
     }
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RankState& rk = ranks_[r];
-        gpu::set_device(rk.rank.device);
-        if (st.has_h)
-            gpu::copy_async(prev_h(r, slot), h(r, slot), h_bytes, *rk.stream);
-        gpu::copy_async(h(r, slot), static_cast<const float*>(rk.short_h.data()), h_bytes, *rk.stream);
+
+    // 3. Move hidden history forward from the preserved snapshot in short_h.
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const TargetStep& s = steps[i];
+        if (!valid(s.seq))
+            continue;
+        Slot& st = slots_[size_t(s.seq)];
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            const float* res = static_cast<const float*>(rk.short_h.data()) + i * size_t(h_embd_);
+            if (st.has_h)
+                gpu::copy_async(prev_h(r, s.seq), h(r, s.seq), h_bytes, *rk.stream);
+            gpu::copy_async(h(r, s.seq), res, h_bytes, *rk.stream);
+        }
+        st.has_prev = st.has_h;
+        st.has_h = true;
     }
-    st.has_prev = st.has_h;
-    st.has_h = true;
     return {};
 }
 
-Status MtpDraft::after_verify(int slot, int L, int64_t C, int64_t pos, std::span<const int32_t> tokens,
-                              std::span<const int32_t> drafts, bool replay, KvPageTables pages, int state_slot,
-                              std::span<const ModelRuntime> rts) {
-    if (!valid(slot) || !valid_rts(rts))
-        return make_error("MtpDraft::after_verify: slot {} or {} runtimes for {} ranks", slot, rts.size(),
-                          ranks_.size());
-    if (L < 1 || L > short_tokens_ || size_t(L) > tokens.size())
-        return make_error("MtpDraft::after_verify: committed {} tokens from cell {} out of range", L, C);
-    Slot& st = slots_[size_t(slot)];
-    const int64_t n_done = C + L;
+Status MtpDraft::after_verify_batch(std::span<const TargetStep> steps) {
+    const std::span<const ModelRuntime> rts = steps.front().rts;
+    if (!valid_rts(rts))
+        return make_error("MtpDraft::after_verify_batch: {} runtimes for {} ranks", rts.size(), ranks_.size());
     const size_t h_bytes = size_t(h_embd_) * sizeof(float);
 
-    // Save the commit rows of the target hidden while the fixed decode buffer still holds them: MTP steps below
-    // reuse that buffer.
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RankState& rk = ranks_[r];
-        gpu::set_device(rk.rank.device);
-        const float* target_h = rk.rank.model->decode_h_ptr();
-        if (target_h == nullptr)
-            return make_error("MtpDraft::after_verify: rank {} has no trunk hidden buffer", r);
-        gpu::copy_async(rk.short_h.data(), target_h, size_t(L) * h_bytes, *rk.stream);
-    }
+    for (size_t r = 0; r < ranks_.size(); ++r)
+        if (ranks_[r].rank.model->decode_h_ptr() == nullptr)
+            return make_error("MtpDraft::after_verify_batch: rank {} has no trunk hidden buffer", r);
 
-    // Another drafter's round (n-gram) commits tokens the MTP block never saw. Replay them through the MTP block
-    // BEFORE the hidden history moves, so its sparse-MQA KV ends exactly at n_done instead of leaving the drafter
-    // behind for the rest of the request: token C is fed the stored h (the hidden at C-1), token C+i (i >= 1) the
-    // verify window's final hidden row i-1. `kv_len == C` means the chain was in sync when the window started; a chain
-    // that is already behind cannot be rebuilt from this window, and the caller then keeps paying plain steps.
-    if (replay && st.has_h && st.has_prev && st.kv_len + 1 == C) {
-        // A one-position deficit: the token at C-1 and the hidden before it are still available.
-        const int32_t tok = tokens[size_t(C - 1)];
-        std::vector<const float*> h_in(ranks_.size());
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            h_in[r] = prev_h(r, slot);
-        StepPlan sp;
-        sp.tokens = std::span(&tok, 1);
-        sp.seqs = {{.state_slot = state_slot,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = pos - 1,
-                    .start_tok = C - 1,
-                    .kv_pages = pages}};
-        const Status caught = run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
-        if (!caught.ok())
-            return make_error("MtpDraft::after_verify: one-token catch-up at {} failed: {}", C - 1,
-                              caught.error().message);
-        st.kv_len = C;
+    const bool any_replay = std::ranges::any_of(steps, [this](const TargetStep& s) {
+        return valid(s.seq) && s.source != this;
+    });
+    if (any_replay) {
+        const int total_rows = steps.front().batch_rows * steps.front().n_tokens;
+        if (total_rows > short_tokens_)
+            return make_error("MtpDraft::after_verify_batch: {} verify rows exceed short_h ({})", total_rows,
+                              short_tokens_);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            gpu::copy_async(rk.short_h.data(), rk.rank.model->decode_h_ptr(), size_t(total_rows) * h_bytes,
+                            *rk.stream);
+        }
     }
-    if (replay && st.has_h && st.kv_len == C) {
-        for (int64_t p = C; p < n_done; ++p) {
-            const int32_t tok = p == C ? tokens[size_t(C)] : drafts[size_t(p - C - 1)];
+    const auto res_base = [&](size_t r) -> const float* {
+        return any_replay ? static_cast<const float*>(ranks_[r].short_h.data())
+                          : ranks_[r].rank.model->decode_h_ptr();
+    };
+
+    for (const TargetStep& s : steps) {
+        if (!valid(s.seq))
+            continue;
+        if (s.source == this)
+            continue;
+        Slot& st = slots_[size_t(s.seq)];
+        const int64_t C = s.cell;
+        const int L = s.n_accepted;
+        const int64_t n_done = C + L;
+        if (st.has_h && st.has_prev && C >= 1 && st.kv_len + 1 == C) {
+            const int32_t tok = s.tokens[size_t(C - 1)];
             std::vector<const float*> h_in(ranks_.size());
-            for (size_t r = 0; r < ranks_.size(); ++r) {
-                RankState& rk = ranks_[r];
-                h_in[r] = p == C ? h(r, slot)
-                                 : static_cast<const float*>(rk.short_h.data()) + size_t(p - C - 1) * size_t(h_embd_);
-            }
+            for (size_t r = 0; r < ranks_.size(); ++r)
+                h_in[r] = prev_h(r, s.seq);
             StepPlan sp;
             sp.tokens = std::span(&tok, 1);
-            sp.seqs = {{.state_slot = state_slot,
+            sp.seqs = {{.state_slot = s.state_slot,
                         .first_token = 0,
                         .n_tokens = 1,
-                        .start_pos = pos + (p - C),
-                        .start_tok = p,
-                        .kv_pages = pages}};
-            const Status synced =
-                run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts);
-            if (!synced.ok())
-                return make_error("MtpDraft::after_verify: n-gram sync at {} failed: {}", p, synced.error().message);
-            st.kv_len = p + 1;
+                        .start_pos = s.pos - 1,
+                        .start_tok = C - 1,
+                        .kv_pages = s.kv_pages}};
+            AM_CHECK(run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+            st.kv_len = C;
+        }
+        if (st.has_h && st.kv_len == C) {
+            const size_t row_off = size_t(s.row) * size_t(s.n_tokens) * size_t(h_embd_);
+            for (int64_t p = C; p < n_done; ++p) {
+                const int32_t tok = p == C ? s.tokens[size_t(C)] : s.drafts[size_t(p - C - 1)];
+                std::vector<const float*> h_in(ranks_.size());
+                for (size_t r = 0; r < ranks_.size(); ++r) {
+                    const float* seq_res = res_base(r) + row_off;
+                    h_in[r] = p == C ? h(r, s.seq) : seq_res + size_t(p - C - 1) * size_t(h_embd_);
+                }
+                StepPlan sp;
+                sp.tokens = std::span(&tok, 1);
+                sp.seqs = {{.state_slot = s.state_slot,
+                            .first_token = 0,
+                            .n_tokens = 1,
+                            .start_pos = s.pos + (p - C),
+                            .start_tok = p,
+                            .kv_pages = s.kv_pages}};
+                AM_CHECK(run_step(sp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts));
+                st.kv_len = p + 1;
+            }
         }
     }
 
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RankState& rk = ranks_[r];
-        gpu::set_device(rk.rank.device);
-        const float* rows = static_cast<const float*>(rk.short_h.data());
-        if (L >= 2)
-            gpu::copy_async(prev_h(r, slot), rows + size_t(L - 2) * size_t(h_embd_), h_bytes, *rk.stream);
-        else if (st.has_h)
-            gpu::copy_async(prev_h(r, slot), h(r, slot), h_bytes, *rk.stream);
-        gpu::copy_async(h(r, slot), rows + size_t(L - 1) * size_t(h_embd_), h_bytes, *rk.stream);
+    for (const TargetStep& s : steps) {
+        if (!valid(s.seq))
+            continue;
+        Slot& st = slots_[size_t(s.seq)];
+        const int L = s.n_accepted;
+        const int64_t n_done = s.cell + L;
+        const size_t row_off = size_t(s.row) * size_t(s.n_tokens) * size_t(h_embd_);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            const float* seq_res = res_base(r) + row_off;
+            if (L >= 2)
+                gpu::copy_async(prev_h(r, s.seq), seq_res + size_t(L - 2) * size_t(h_embd_), h_bytes, *rk.stream);
+            else if (st.has_h)
+                gpu::copy_async(prev_h(r, s.seq), h(r, s.seq), h_bytes, *rk.stream);
+            gpu::copy_async(h(r, s.seq), seq_res + size_t(L - 1) * size_t(h_embd_), h_bytes, *rk.stream);
+        }
+        st.has_prev = (L >= 2 || st.has_h);
+        st.has_h = true;
+        if (st.kv_len > n_done)
+            st.kv_len = n_done;
     }
-    st.has_prev = (L >= 2 || st.has_h);
-    st.has_h = true;
-    if (st.kv_len > n_done)
-        st.kv_len = n_done;
     return {};
 }
 
-bool MtpDraft::draft(int slot, int64_t n_done, int64_t next_pos, int k, std::span<const int32_t> tokens,
-                     KvPageTables pages, int state_slot, const kernels::SamplingParams& sampling,
-                     std::vector<int32_t>& out, std::span<const ModelRuntime> rts) {
-    out.clear();
-    const float p_min = p_min_;
-    if (!valid(slot) || !valid_rts(rts) || k < 1 || k > max_drafts_ || n_done < 1 || size_t(n_done) >= tokens.size())
-        return false;
-    Slot& st = slots_[size_t(slot)];
+void MtpDraft::propose_batch(std::span<const DraftQuery> queries, std::span<const DraftStaging> stagings,
+                             std::span<Proposal> out) {
+    const size_t n = queries.size();
+    for (size_t i = 0; i < n; ++i)
+        out[i] = {};
+    if (n == 0)
+        return;
 
-    // If the previous round accepted every draft (or ran a plain/n-gram step), catch up one MTP KV position.
-    if (st.kv_len == n_done - 1 && st.has_prev) {
-        std::vector<const float*> h_in(ranks_.size());
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            h_in[r] = prev_h(r, slot);
-        StepPlan cp;
-        cp.tokens = tokens.subspan(size_t(n_done - 1), 1);
-        cp.seqs = {{.state_slot = state_slot,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = next_pos - 1,
-                    .start_tok = n_done - 1,
-                    .kv_pages = pages}};
-        if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok())
-            st.kv_len = n_done;
+    const std::span<const ModelRuntime> rts = queries.front().rts;
+    if (!valid_rts(rts)) {
+        for (size_t i = 0; i < n; ++i)
+            out[i] = {.n = 0, .outcome = DraftOutcome::Failed};
+        return;
     }
-    if (st.kv_len != n_done)
-        return false;
 
-    for (int j = 0; j < k; ++j) {
-        const int32_t tok = (j == 0) ? tokens[size_t(n_done)] : out[size_t(j - 1)];
-        std::vector<const float*> h_in(ranks_.size());
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            h_in[r] = (j == 0) ? h(r, slot) : static_cast<const float*>(ranks_[r].draft_h.data());
-        StepPlan dp;
-        dp.tokens = std::span(&tok, 1);
-        dp.seqs = {{.state_slot = state_slot,
-                    .first_token = 0,
-                    .n_tokens = 1,
-                    .start_pos = next_pos + j,
-                    .start_tok = n_done + j,
-                    .kv_pages = pages}};
-        auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
-        *params = sampling;
-        params->step += uint64_t(j);
-        SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
-                            .p = p_min > 0.0f ? static_cast<float*>(draft_p_->device_ptr()) : nullptr,
-                            .cand_ids = cand_ids_ + size_t(j) * size_t(n_cand_),
-                            .cand_q = cand_q_ + size_t(j) * size_t(n_cand_)};
-        int32_t next_tok = 0;
-        if (!run_step(dp, h_in, /*need_logits=*/true, /*write_draft_h=*/j + 1 < k, &next_tok, &sample, rts).ok()) {
-            out.clear();
-            return false;
+    std::vector<size_t> ready_idx;
+    std::vector<int> want_k(n, 0);
+    std::vector<KvPageTables> seq_pages(n);
+    ready_idx.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const DraftQuery& q = queries[i];
+        if (!ready(q.seq)) {
+            out[i] = {.n = 0, .outcome = DraftOutcome::NotReady};
+            continue;
         }
-        st.kv_len = n_done + j + 1;
-        // The MTP KV for this position stays valid even when the proposal is dropped.
-        if (p_min > 0.0f && *static_cast<const float*>(draft_p_->host()) < p_min)
-            break;
-        out.push_back(next_tok);
+        const int k = std::min(max_drafts_, q.max_k);
+        if (k < 1 || q.n_done < 1 || size_t(q.n_done) >= q.tokens.size())
+            continue;
+        const KvPageTables pages = q.map_cells(q.n_done + k + 1);
+        if (pages.empty())
+            continue;
+        want_k[i] = k;
+        seq_pages[i] = pages;
+        ready_idx.push_back(i);
     }
-    return true;
+    if (ready_idx.empty())
+        return;
+
+    const size_t h_bytes = size_t(h_embd_) * sizeof(float);
+
+    std::vector<size_t> catch_idx;
+    for (size_t idx : ready_idx) {
+        const DraftQuery& q = queries[idx];
+        const Slot& st = slots_[size_t(q.seq)];
+        if (st.kv_len == q.n_done - 1 && st.has_prev)
+            catch_idx.push_back(idx);
+    }
+    if (!catch_idx.empty()) {
+        std::vector<int32_t> toks;
+        toks.reserve(catch_idx.size());
+        StepPlan cp;
+        cp.seqs.reserve(catch_idx.size());
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            auto* dst = static_cast<float*>(rk.draft_in_h.data());
+            for (size_t m = 0; m < catch_idx.size(); ++m)
+                gpu::copy_async(dst + m * size_t(h_embd_), prev_h(r, queries[catch_idx[m]].seq), h_bytes, *rk.stream);
+            h_in[r] = dst;
+        }
+        for (size_t m = 0; m < catch_idx.size(); ++m) {
+            const size_t idx = catch_idx[m];
+            const DraftQuery& q = queries[idx];
+            toks.push_back(q.tokens[size_t(q.n_done - 1)]);
+            cp.seqs.push_back({.state_slot = q.state_slot,
+                               .first_token = int(m),
+                               .n_tokens = 1,
+                               .start_pos = q.next_pos - 1,
+                               .start_tok = q.n_done - 1,
+                               .kv_pages = seq_pages[idx]});
+        }
+        cp.tokens = toks;
+        if (run_step(cp, h_in, /*need_logits=*/false, /*write_draft_h=*/false, nullptr, nullptr, rts).ok()) {
+            for (size_t idx : catch_idx)
+                slots_[size_t(queries[idx].seq)].kv_len = queries[idx].n_done;
+        }
+    }
+
+    std::vector<size_t> active;
+    active.reserve(ready_idx.size());
+    int max_k_batch = 0;
+    for (size_t idx : ready_idx) {
+        const DraftQuery& q = queries[idx];
+        if (slots_[size_t(q.seq)].kv_len != q.n_done) {
+            out[idx] = {.n = 0, .outcome = DraftOutcome::Failed};
+            continue;
+        }
+        active.push_back(idx);
+        max_k_batch = std::max(max_k_batch, want_k[idx]);
+    }
+    if (active.empty())
+        return;
+
+    std::vector<std::vector<int32_t>> drafted(n);
+    std::vector<int> prev_row(n, -1);
+    std::vector<size_t> still_active = active;
+    std::vector<size_t> step_seqs;
+    std::vector<size_t> next_active;
+    std::vector<int32_t> step_toks;
+    std::vector<int32_t> sampled_toks;
+    const float p_min = p_min_;
+    auto* params_host = static_cast<kernels::SamplingParams*>(draft_params_->host());
+    const auto* probs_host = static_cast<const float*>(draft_p_->host());
+
+    for (int j = 0; j < max_k_batch && !still_active.empty(); ++j) {
+        step_seqs.clear();
+        for (size_t idx : still_active)
+            if (j < want_k[idx])
+                step_seqs.push_back(idx);
+        if (step_seqs.empty())
+            break;
+
+        const size_t M = step_seqs.size();
+        std::vector<const float*> h_in(ranks_.size());
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RankState& rk = ranks_[r];
+            gpu::set_device(rk.rank.device);
+            auto* dst = static_cast<float*>(rk.draft_in_h.data());
+            const auto* src_draft = static_cast<const float*>(rk.draft_h.data());
+            for (size_t m = 0; m < M; ++m) {
+                const size_t idx = step_seqs[m];
+                const float* src = (j == 0) ? h(r, queries[idx].seq) : src_draft + size_t(prev_row[idx]) * size_t(h_embd_);
+                gpu::copy_async(dst + m * size_t(h_embd_), src, h_bytes, *rk.stream);
+            }
+            h_in[r] = dst;
+        }
+
+        step_toks.resize(M);
+        StepPlan dp;
+        dp.seqs.reserve(M);
+        for (size_t m = 0; m < M; ++m) {
+            const size_t idx = step_seqs[m];
+            const DraftQuery& q = queries[idx];
+            step_toks[m] = (j == 0) ? q.tokens[size_t(q.n_done)] : drafted[idx].back();
+            dp.seqs.push_back({.state_slot = q.state_slot,
+                               .first_token = int(m),
+                               .n_tokens = 1,
+                               .start_pos = q.next_pos + j,
+                               .start_tok = q.n_done + j,
+                               .kv_pages = seq_pages[idx]});
+            params_host[m] = q.sampling;
+            params_host[m].step += uint64_t(j);
+        }
+        dp.tokens = step_toks;
+
+        const SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
+                                  .p = p_min > 0.0f ? static_cast<float*>(draft_p_->device_ptr()) : nullptr,
+                                  .cand_ids = step_cand_ids_dev_,
+                                  .cand_q = step_cand_q_dev_};
+        sampled_toks.resize(M);
+        const bool need_h_out = (j + 1 < max_k_batch);
+        if (!run_step(dp, h_in, /*need_logits=*/true, need_h_out, sampled_toks.data(), &sample, rts).ok()) {
+            for (size_t idx : active)
+                out[idx] = {.n = 0, .outcome = DraftOutcome::Failed};
+            return;
+        }
+
+        next_active.clear();
+        for (size_t m = 0; m < M; ++m) {
+            const size_t idx = step_seqs[m];
+            const DraftQuery& q = queries[idx];
+            slots_[size_t(q.seq)].kv_len = q.n_done + j + 1;
+            prev_row[idx] = int(m);
+            if (p_min > 0.0f && probs_host[m] < p_min)
+                continue;
+            const int32_t tok = sampled_toks[m];
+            drafted[idx].push_back(tok);
+            const size_t cand_off = m * size_t(n_cand_);
+            stage_draft(stagings[idx], j, tok, step_cand_ids_host_ + cand_off, step_cand_q_host_ + cand_off, n_cand_);
+            next_active.push_back(idx);
+        }
+        still_active.swap(next_active);
+    }
+
+    for (size_t idx : active) {
+        if (drafted[idx].empty())
+            out[idx] = {.n = 0, .outcome = DraftOutcome::Gated};
+        else
+            out[idx] = {.n = int(drafted[idx].size()), .outcome = DraftOutcome::Proposed};
+    }
 }
 
 Status MtpDraft::warm(const StepPlan& plan, bool zero_h, bool need_logits, bool write_draft_h,
@@ -682,22 +817,17 @@ Status MtpDraft::warm(const StepPlan& plan, bool zero_h, bool need_logits, bool 
     if (!valid_rts(rts))
         return make_error("MtpDraft::warm: {} runtimes for {} ranks", rts.size(), ranks_.size());
     std::vector<const float*> h_in(ranks_.size());
-    for (size_t r = 0; r < ranks_.size(); ++r) {
+    for (size_t r = 0; r < ranks_.size(); ++r)
         h_in[r] = zero_h ? static_cast<const float*>(ranks_[r].zero_h.data()) : ranks_[r].rank.model->h_nextn_ptr();
-        if (h_in[r] == nullptr)
-            return make_error("MtpDraft::warm: rank {} has no warm trunk hidden", r);
-    }
     int32_t sampled = 0;
     if (!need_logits)
-        return run_step(plan, h_in, /*need_logits=*/false, write_draft_h, nullptr, nullptr, rts,
-                        /*allow_graph=*/false);
+        return run_step(plan, h_in, /*need_logits=*/false, write_draft_h, nullptr, nullptr, rts, /*allow_graph=*/false);
     auto* params = static_cast<kernels::SamplingParams*>(draft_params_->host());
     *params = kernels::SamplingParams{.temperature = 0.0f};
     const SampleTarget sample{.params = static_cast<const kernels::SamplingParams*>(draft_params_->device_ptr()),
-                              .cand_ids = cand_ids_,
-                              .cand_q = cand_q_};
-    return run_step(plan, h_in, /*need_logits=*/true, write_draft_h, &sampled, &sample, rts,
-                    /*allow_graph=*/false);
+                              .cand_ids = step_cand_ids_dev_,
+                              .cand_q = step_cand_q_dev_};
+    return run_step(plan, h_in, /*need_logits=*/true, write_draft_h, &sampled, &sample, rts, /*allow_graph=*/false);
 }
 
 } // namespace am::nemochonk

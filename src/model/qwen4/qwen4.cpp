@@ -687,19 +687,30 @@ void Qwen4::fence_staging(cudaStream_t stream) {
     s.host_staging_pending = true;
 }
 
-Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
+int64_t Qwen4::reserved_max_context() const {
+    return impl_->scratch.limits.max_context;
+}
+
+Result<StepShape> Qwen4::prepare_mtp(const StepPlan& plan, const ModelRuntime& rt, bool need_logits) {
+    if (!impl_->weights.has_mtp)
+        return make_error("Qwen4::prepare_mtp: model was not loaded with MTP weights");
+    if ((!impl_->weights.moe.empty() && rt.moe == nullptr) || rt.kv.size() != 1 || rt.states == nullptr)
+        return make_error("Qwen4::prepare_mtp: ModelRuntime requires one KV pool, states, and (for MoE) moe");
+    return impl_->stage(plan, &rt, need_logits, /*skip_ple=*/true);
+}
+
+Result<const float*> Qwen4::enqueue_mtp(const StepShape& shape, const float* h_dev, const ModelRuntime& rt,
                                         cudaStream_t stream, bool need_logits, float* h_out_dev) {
     if (!impl_->weights.has_mtp)
-        return make_error("Qwen4::mtp_forward: model was not loaded with MTP weights");
+        return make_error("Qwen4::enqueue_mtp: model was not loaded with MTP weights");
     if (h_dev == nullptr)
-        return make_error("Qwen4::mtp_forward: h_dev is null");
+        return make_error("Qwen4::enqueue_mtp: h_dev is null");
     if ((!impl_->weights.moe.empty() && rt.moe == nullptr) || rt.kv.size() != 1 || rt.states == nullptr)
-        return make_error("Qwen4::mtp_forward: ModelRuntime requires one KV pool, states, and (for MoE) moe");
+        return make_error("Qwen4::enqueue_mtp: ModelRuntime requires one KV pool, states, and (for MoE) moe");
 
-    AM_TRY(const StepShape shape, impl_->stage(plan, &rt, need_logits, /*skip_ple=*/true));
     AM_TRY(const StepBuffers* s_ptr, impl_->select_buffers(shape, need_logits));
     if (s_ptr == nullptr)
-        return make_error("Qwen4::mtp_forward: the two-half pipeline shape is not an MTP draft step");
+        return make_error("Qwen4::enqueue_mtp: the two-half pipeline shape is not an MTP draft step");
     gpu::set_device(impl_->device);
     const StepBuffers& s = *s_ptr;
     const StepMeta meta = impl_->upload_meta(s, shape, /*step_seq=*/0, stream);
@@ -738,6 +749,13 @@ Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev
         logits = impl_->run_head(s, meta, s.residual, /*have_pre_norm=*/true, mtp.hc_head_norm, mtp.hc_head_down,
                                  mtp.hc_head_up, &rt, stream, nullptr);
     }
+    return logits;
+}
+
+Result<const float*> Qwen4::mtp_forward(const StepPlan& plan, const float* h_dev, const ModelRuntime& rt,
+                                        cudaStream_t stream, bool need_logits, float* h_out_dev) {
+    AM_TRY(const StepShape shape, prepare_mtp(plan, rt, need_logits));
+    auto logits = enqueue_mtp(shape, h_dev, rt, stream, need_logits, h_out_dev);
     fence_staging(stream);
     return logits;
 }
