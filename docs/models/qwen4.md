@@ -45,6 +45,19 @@ KL divergence against `Qwen4-35B-A3B` BF16, using the same Unsloth GGUFs and BF1
 | `UD-IQ1_M` | 0.4584 | 0.4584 | 1.000x |
 | `UD-IQ1_S` | 0.5356 | 0.5355 | 1.000x |
 
+## Speed
+
+Measured at automoe `0.3.1` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL` + `engram-Q8_0`, plain decode (no MTP/DFlash2):
+
+| Metric | Median |
+|---|---:|
+| Decode @ 0 | 178.7 tok/s |
+| Decode @ 16k | 166.3 tok/s |
+| Prefill 64 (warm) | 0.06 s (1,824 tok/s) |
+| Prefill 512 (warm) | 0.14 s (4,108 tok/s) |
+| Prefill 4k | 0.66 s (6,268 tok/s) |
+| Prefill 16k | 2.56 s (6,419 tok/s) |
+
 ## Speed vs Strata & Basalt-Ampere
 
 Measured at automoe `0.1.0` (`67b5494`) on 2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same `UD-Q6_K_XL`.
