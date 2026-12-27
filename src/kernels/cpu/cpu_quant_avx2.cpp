@@ -508,6 +508,49 @@ void gemm_mxfp4_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, i
         weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
 }
 
+template <int NT>
+void gemm_nvfp4_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 64;
+    const __m128i vmask = _mm_set1_epi8(0x0F);
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, char(-1), char(-2), char(-3), char(-4), char(-6),
+                                      char(-8), char(-12));
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 36;
+            const __m128i q01 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 4));
+            const __m128i lo01 = _mm_and_si128(q01, vmask);
+            const __m128i hi01 = _mm_and_si128(_mm_srli_epi16(q01, 4), vmask);
+            accum_mxfp4_16_avx2<NT>(_mm_unpacklo_epi64(lo01, hi01), _mm256_set1_ps(ue4m3_to_fp32_half_scalar(blk[0])),
+                                    lut, x_ptrs, t0, b * 64 + 0, acc);
+            accum_mxfp4_16_avx2<NT>(_mm_unpackhi_epi64(lo01, hi01), _mm256_set1_ps(ue4m3_to_fp32_half_scalar(blk[1])),
+                                    lut, x_ptrs, t0, b * 64 + 16, acc);
+
+            const __m128i q23 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 20));
+            const __m128i lo23 = _mm_and_si128(q23, vmask);
+            const __m128i hi23 = _mm_and_si128(_mm_srli_epi16(q23, 4), vmask);
+            accum_mxfp4_16_avx2<NT>(_mm_unpacklo_epi64(lo23, hi23), _mm256_set1_ps(ue4m3_to_fp32_half_scalar(blk[2])),
+                                    lut, x_ptrs, t0, b * 64 + 32, acc);
+            accum_mxfp4_16_avx2<NT>(_mm_unpackhi_epi64(lo23, hi23), _mm256_set1_ps(ue4m3_to_fp32_half_scalar(blk[3])),
+                                    lut, x_ptrs, t0, b * 64 + 48, acc);
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+void gemm_nvfp4_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                     const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    dispatch_tiles<gemm_nvfp4_avx2_t<1>, gemm_nvfp4_avx2_t<2>, gemm_nvfp4_avx2_t<3>, gemm_nvfp4_avx2_t<4>>(
+        weights, row_bytes, n_in, row_begin, row_end, x_ptrs, n_tokens, out, out_stride);
+}
+
 void gemm_bf16_avx2(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                     const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     dispatch_tiles<gemm_bf16_avx2_t<1>, gemm_bf16_avx2_t<2>, gemm_bf16_avx2_t<3>, gemm_bf16_avx2_t<4>>(
@@ -970,6 +1013,7 @@ const CpuQuantOps& ops_avx2() {
         .IQ1_M = gemm_iq1_m_avx2,
         .BF16 = gemm_bf16_avx2,
         .MXFP4 = gemm_mxfp4_avx2,
+        .NVFP4 = gemm_nvfp4_avx2,
     };
     return kOps;
 }

@@ -98,6 +98,9 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
                 }
             } else if (type == QuantType::MXFP4) {
                 blk[0] = uint8_t(120 + int(rng() % 9));
+            } else if (type == QuantType::NVFP4) {
+                for (int s = 0; s < 4; ++s)
+                    blk[s] = uint8_t(16 + int(rng() % 32));
             }
         }
     }

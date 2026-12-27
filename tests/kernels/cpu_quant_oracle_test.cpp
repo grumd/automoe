@@ -125,13 +125,22 @@ TEST_CASE("cpu_quant_gemm oracle parity against ggml dequant+fp64 and ggml_mul_m
 
                 const auto ref_deq = ggml_dequant_fp64_reference(type, weights.data(), rb, s.n_in, s.n_out, x, nt);
 
-                const oracle::Input ins[2] = {
+                const float one = 1.0f;
+                const oracle::Input ins[3] = {
                     {.type = ggml_of(type), .ne = {s.n_in, s.n_out, 1, 1}, .data = weights.data()},
                     {.type = GGML_TYPE_F32, .ne = {s.n_in, nt, 1, 1}, .data = x.data()},
+                    {.type = GGML_TYPE_F32, .ne = {1, 1, 1, 1}, .data = &one},
                 };
-                const auto ref_cuda = oracle::run(ins, [](ggml_context* ctx, std::span<ggml_tensor* const> in) {
-                    return ggml_mul_mat(ctx, in[0], in[1]);
-                });
+                const auto ref_cuda =
+                    type == QuantType::NVFP4
+                        ? oracle::run(ins,
+                                      [](ggml_context* ctx, std::span<ggml_tensor* const> in) {
+                                          return ggml_mul_mat_ext(ctx, in[0], in[1], in[2], nullptr);
+                                      })
+                        : oracle::run(std::span<const oracle::Input>(ins, 2),
+                                      [](ggml_context* ctx, std::span<ggml_tensor* const> in) {
+                                          return ggml_mul_mat(ctx, in[0], in[1]);
+                                      });
 
                 for (CpuIsa isa : isas) {
                     std::vector<float> got(size_t(nt * s.n_out));

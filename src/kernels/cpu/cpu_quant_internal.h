@@ -4,6 +4,7 @@
 #include "kernels/quant/quant_codebooks.cuh"
 #include "kernels/quant/quant_types.h"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -61,6 +62,26 @@ inline float e8m0_to_fp32_half_scalar(uint8_t e) {
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
+}
+
+// 0.5 * ue4m3(x): matches ggml's ggml_ue4m3_to_fp32(x), which with doubled E2M1 values (kMxfp4Values) gives the
+// stored value. 0x00 and NaN (0x7F / 0xFF) decode to 0.0f.
+inline float ue4m3_to_fp32_half_scalar(uint8_t x) {
+    static constexpr auto kLut = [] {
+        std::array<float, 128> t{};
+        for (int i = 1; i < 127; ++i) {
+            const int exp = (i >> 3) & 0xF;
+            const int man = i & 0x7;
+            if (exp == 0) {
+                t[size_t(i)] = float(man) * (1.0f / 1024.0f);
+            } else {
+                const uint32_t bits = (uint32_t(exp + 119) << 23) | (uint32_t(man) << 20);
+                t[size_t(i)] = std::bit_cast<float>(bits);
+            }
+        }
+        return t;
+    }();
+    return kLut[x & 0x7Fu];
 }
 
 inline uint16_t load_u16(const uint8_t* p) {

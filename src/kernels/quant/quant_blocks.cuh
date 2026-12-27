@@ -86,6 +86,18 @@ static __device__ __forceinline__ float mxfp4_scale_half(uint8_t e) {
     return __uint_as_float(bits);
 }
 
+// NVFP4 (36 bytes per 64 values): four UE4M3 scales (one per 16-value sub-block) then 32 bytes of nibbles (8 bytes
+// per sub-block). Within sub-block s, low nibble of qs[s*8 + j] is value s*16 + j and high nibble is s*16 + j + 8.
+// Every block is 36 = 9 * 4 bytes, so block and row starts are always 4-byte aligned.
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+struct block_nvfp4 {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // UE4M3 scales (bias 7, 0x7F/0xFF -> 0)
+    uint8_t qs[QK_NVFP4 / 2];
+};
+static_assert(sizeof(block_nvfp4) == (QK_NVFP4 / QK_NVFP4_SUB) + QK_NVFP4 / 2);
+static_assert(sizeof(block_nvfp4) == quant_block_bytes(QuantType::NVFP4));
+
 struct block_q8_0 {
     half d;
     int8_t qs[QK8_0];
