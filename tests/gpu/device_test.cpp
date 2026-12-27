@@ -3,6 +3,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "gpu_test.h"
+#include "test_kernels.h"
 
 #include <doctest.h>
 
@@ -38,8 +39,20 @@ TEST_CASE("current_device_info follows the current device") {
         CHECK(cur.pci_bus_id == d.pci_bus_id);
         CHECK(cur.smem_per_block >= size_t(48) * 1024);
         CHECK(cur.smem_per_block_optin >= cur.smem_per_block);
+        CHECK(cur.l2_cache_bytes >= size_t(512) * 1024);
     }
     set_device(0);
+}
+
+TEST_CASE("kernel_occupancy reports positive resident blocks and decreases with large dynamic smem") {
+    set_device(0);
+    const DeviceInfo& info = current_device_info();
+    const void* fn = am::test::copy_kernel_fn();
+    const KernelOccupancy base = kernel_occupancy(fn, 256, 0);
+    CHECK(base.blocks_per_sm >= 1);
+    const KernelOccupancy heavy = kernel_occupancy(fn, 256, info.smem_per_block);
+    CHECK(heavy.blocks_per_sm >= 1);
+    CHECK(heavy.blocks_per_sm <= base.blocks_per_sm);
 }
 
 TEST_CASE("read_link_now reaches link_max's generation under H2D traffic") {

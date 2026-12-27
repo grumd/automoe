@@ -123,4 +123,8 @@ void consume(cudaStream_t s, const uint64_t* ctr, const uint64_t* out, uint64_t*
     check_launch("k_consume");
 }
 
+const void* copy_kernel_fn() {
+    return reinterpret_cast<const void*>(&k_copy);
+}
+
 } // namespace am::test
