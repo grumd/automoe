@@ -48,7 +48,7 @@ CROSSOVER_ROW_RE = re.compile(
 CTEST_SUMMARY_RE = re.compile(
     r"(\d+)% tests passed,\s+(\d+) tests failed out of (\d+)"
 )
-CTEST_FAILED_RE = re.compile(r"^\s*\d+\s+-\s+(\S+)\s+\(", re.MULTILINE)
+CTEST_FAILED_RE = re.compile(r"^\s*\d+\s+-\s+(\S+)\s+\((?!Not Run\))", re.MULTILINE)
 
 
 @contextlib.contextmanager
@@ -136,7 +136,7 @@ def collect_gpu_metadata() -> dict:
             cand = int(first)
             if 0 <= cand < len(gpus):
                 idx = cand
-    primary = gpus[idx] if gpus else {
+    primary = dict(gpus[idx]) if gpus else {
         "name": "unknown",
         "compute_cap": "unknown",
         "vram": "unknown",
