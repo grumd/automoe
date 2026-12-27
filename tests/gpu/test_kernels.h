@@ -27,4 +27,7 @@ void count_mismatches(cudaStream_t s, const uint32_t* p, size_t words_per_chunk,
 void produce(cudaStream_t s, uint64_t* ctr, uint64_t* in);
 void consume(cudaStream_t s, const uint64_t* ctr, const uint64_t* out, uint64_t* err);
 
+// Device function pointer for gpu::kernel_occupancy() tests.
+const void* copy_kernel_fn();
+
 } // namespace am::test

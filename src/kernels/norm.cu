@@ -7,6 +7,7 @@
 #include "kernels/norm.cuh"
 #include "kernels/norm.h"
 #include "kernels/p2p_ll.cuh"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/quantize.cuh"
 
 #include <cstdint>
@@ -40,6 +41,7 @@ rms_norm_one_row(const float* __restrict__ x, const float* __restrict__ gamma, c
         gr = gamma + int64_t(g_row) * ncols;
     }
 
+    pdl_wait();
     if constexpr (do_vec)
         rms_norm_row_vec<block_size, vpt, do_gamma, do_gate>(xr, dr, ncols, eps, gr, zr, scale_out, smem);
     else
@@ -51,6 +53,7 @@ __global__ void k_rms_norm(const float* x, const float* __restrict__ gamma, cons
                            int ncols, int64_t x_stride, uint3 group_rows_fd, int64_t x_group_stride,
                            int64_t gate_group_stride, uint3 gamma_rows_fd, float eps, float scale_out, void* q8_1,
                            int64_t q8_1_n_in) {
+    pdl_trigger();
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
 
@@ -70,6 +73,7 @@ __global__ void k_rms_norm_pair(const float* x0, const float* x1, const float* _
                                 const float* __restrict__ gate, float* out0, float* out1, int64_t n_rows, int ncols,
                                 int64_t x_stride, uint3 group_rows_fd, int64_t x_group_stride,
                                 int64_t gate_group_stride, uint3 gamma_rows_fd, float eps, float scale_out) {
+    pdl_trigger();
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
 
@@ -102,9 +106,8 @@ void launch_rms_norm(const float* x, const float* gamma, const float* gate, floa
     }
 
 #define AM_LAUNCH_RMS(BS, VPT, VEC)                                                                                    \
-    k_rms_norm<BS, VPT, VEC, do_gamma, do_gate>                                                                        \
-        <<<grid, BS, 0, stream>>>(x, gamma, gate, out, ncols, x_stride, group_rows_fd, x_group_stride,                 \
-                                  gate_group_stride, gamma_rows_fd, eps, scale_out, q8_1.data, q8_1.n_in)
+    launch_pdl(k_rms_norm<BS, VPT, VEC, do_gamma, do_gate>, grid, BS, 0, stream, x, gamma, gate, out, ncols, x_stride, \
+               group_rows_fd, x_group_stride, gate_group_stride, gamma_rows_fd, eps, scale_out, q8_1.data, q8_1.n_in)
 
     const int n4 = ncols / 4;
     if (vec) {
@@ -136,6 +139,7 @@ template <int block_size, int vpt, bool do_vec, bool do_gamma>
 __global__ void k_rms_norm_add(float* __restrict__ residual, const float* __restrict__ add,
                                const float* __restrict__ gamma, float* __restrict__ dst, int ncols, float eps,
                                void* q8_1, int64_t q8_1_n_in) {
+    pdl_trigger();
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
     const int64_t row = blockIdx.x;
@@ -144,6 +148,7 @@ __global__ void k_rms_norm_add(float* __restrict__ residual, const float* __rest
     float* dr = dst + row * ncols;
     const int n4 = ncols / 4;
     const int tid = int(threadIdx.x);
+    pdl_wait();
     if constexpr (do_vec) {
         float4* rw4 = reinterpret_cast<float4*>(rr);
         const float4* ar4 = reinterpret_cast<const float4*>(ar);
@@ -159,8 +164,8 @@ __global__ void k_rms_norm_add(float* __restrict__ residual, const float* __rest
             }
         }
         const float scale = rms_norm_scale_vec<block_size, vpt>(xs, ncols, eps, smem);
-        rms_norm_store_vec<block_size, vpt, do_gamma, false>(
-            xs, dr, ncols, scale, do_gamma ? gamma : nullptr, nullptr, 1.0f);
+        rms_norm_store_vec<block_size, vpt, do_gamma, false>(xs, dr, ncols, scale, do_gamma ? gamma : nullptr, nullptr,
+                                                             1.0f);
     } else {
         float tmp = 0.0f;
         for (int col = tid; col < ncols; col += block_size) {
@@ -187,6 +192,7 @@ template <int block_size, int vpt, bool do_vec>
 __global__ void k_rms_norm_dual(const float* __restrict__ x, const float* __restrict__ gamma0,
                                 const float* __restrict__ gamma1, float* __restrict__ out0, float* __restrict__ out1,
                                 int ncols, float eps, float scale1, uint3 gamma_rows_fd) {
+    pdl_trigger();
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
     const int64_t row = blockIdx.x;
@@ -198,6 +204,7 @@ __global__ void k_rms_norm_dual(const float* __restrict__ x, const float* __rest
     float* o1 = out1 + row * ncols;
     const int n4 = ncols / 4;
     const int tid = int(threadIdx.x);
+    pdl_wait();
     if constexpr (do_vec) {
         const float4* x4 = reinterpret_cast<const float4*>(xr);
         float4 xs[vpt];
@@ -233,8 +240,8 @@ void launch_rms_norm_add(float* residual, const float* add, const float* gamma, 
         vec = vec && is_aligned16(gamma);
 
 #define AM_LAUNCH_RMS_ADD(BS, VPT, VEC)                                                                                \
-    k_rms_norm_add<BS, VPT, VEC, do_gamma><<<grid, BS, 0, stream>>>(residual, add, gamma, out, ncols, eps, q8_1.data,  \
-                                                                   q8_1.n_in)
+    launch_pdl(k_rms_norm_add<BS, VPT, VEC, do_gamma>, grid, BS, 0, stream, residual, add, gamma, out, ncols, eps,     \
+               q8_1.data, q8_1.n_in)
 
     const int n4 = ncols / 4;
     if (vec) {
@@ -265,12 +272,12 @@ void launch_rms_norm_dual(const float* x, const float* gamma0, float* out0, cons
                           int64_t n_rows, int ncols, float eps, float scale1, uint3 gamma_rows_fd,
                           cudaStream_t stream) {
     const dim3 grid(unsigned(n_rows), 1, 1);
-    bool vec = (ncols % 4 == 0) && is_aligned16(x) && is_aligned16(out0) && is_aligned16(out1) && is_aligned16(gamma0) &&
-               is_aligned16(gamma1);
+    bool vec = (ncols % 4 == 0) && is_aligned16(x) && is_aligned16(out0) && is_aligned16(out1) &&
+               is_aligned16(gamma0) && is_aligned16(gamma1);
 
 #define AM_LAUNCH_RMS_DUAL(BS, VPT, VEC)                                                                               \
-    k_rms_norm_dual<BS, VPT, VEC><<<grid, BS, 0, stream>>>(x, gamma0, gamma1, out0, out1, ncols, eps, scale1,          \
-                                                           gamma_rows_fd)
+    launch_pdl(k_rms_norm_dual<BS, VPT, VEC>, grid, BS, 0, stream, x, gamma0, gamma1, out0, out1, ncols, eps, scale1,  \
+               gamma_rows_fd)
 
     const int n4 = ncols / 4;
     if (vec) {
@@ -317,9 +324,9 @@ void launch_rms_norm_pair(const float* x0, const float* x1, const float* gamma, 
     }
 
 #define AM_LAUNCH_RMS_PAIR(BS, VPT, VEC)                                                                               \
-    k_rms_norm_pair<BS, VPT, VEC, do_gamma, do_gate>                                                                   \
-        <<<grid, BS, 0, stream>>>(x0, x1, gamma, gate, out0, out1, n_rows, ncols, x_stride, group_rows_fd,             \
-                                  x_group_stride, gate_group_stride, gamma_rows_fd, eps, scale_out)
+    launch_pdl(k_rms_norm_pair<BS, VPT, VEC, do_gamma, do_gate>, grid, BS, 0, stream, x0, x1, gamma, gate, out0, out1, \
+               n_rows, ncols, x_stride, group_rows_fd, x_group_stride, gate_group_stride, gamma_rows_fd, eps,          \
+               scale_out)
 
     const int n4 = ncols / 4;
     if (vec) {
@@ -348,9 +355,9 @@ void launch_rms_norm_pair(const float* x0, const float* x1, const float* gamma, 
 }
 
 template <int block_size, int vpt, bool do_vec, bool do_gamma>
-__global__ void __launch_bounds__(block_size) k_rms_norm_allreduce_ll(
-    float* __restrict__ x, const float* __restrict__ gamma, int ncols, float eps, uint64_t* seq_dev,
-    const uint2* my_lines, uint2* peer_lines, int64_t slot_lines) {
+__global__ void __launch_bounds__(block_size)
+    k_rms_norm_allreduce_ll(float* __restrict__ x, const float* __restrict__ gamma, int ncols, float eps,
+                            uint64_t* seq_dev, const uint2* my_lines, uint2* peer_lines, int64_t slot_lines) {
     constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
     __shared__ float smem[smem_n];
     const P2pLlCall c = p2p_ll_begin(seq_dev, slot_lines);
@@ -372,8 +379,8 @@ void launch_rms_norm_allreduce_ll(float* x, const float* gamma, int ncols, float
     if constexpr (do_gamma)
         vec = vec && is_aligned16(gamma);
 #define AM_LAUNCH_LL_NORM(BS, VPT, VEC)                                                                                \
-    k_rms_norm_allreduce_ll<BS, VPT, VEC, do_gamma><<<1, BS, 0, stream>>>(x, gamma, ncols, eps, seq_dev, my_lines,     \
-                                                                          peer_lines, slot_lines)
+    k_rms_norm_allreduce_ll<BS, VPT, VEC, do_gamma>                                                                    \
+        <<<1, BS, 0, stream>>>(x, gamma, ncols, eps, seq_dev, my_lines, peer_lines, slot_lines)
     const int n4 = ncols / 4;
     if (vec) {
         if (n4 <= 32)
@@ -470,8 +477,8 @@ void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, in
     rms_norm(x, gamma, out, n_rows, row_size, gamma_rows, eps, RmsNormEpilogue{}, stream, q8_1);
 }
 
-void rms_norm_add(float* residual, const float* add, const float* gamma, float* out, int64_t n_rows,
-                  int64_t row_size, int64_t gamma_rows, float eps, cudaStream_t stream, const Q8_1Out& q8_1) {
+void rms_norm_add(float* residual, const float* add, const float* gamma, float* out, int64_t n_rows, int64_t row_size,
+                  int64_t gamma_rows, float eps, cudaStream_t stream, const Q8_1Out& q8_1) {
     if (n_rows <= 0)
         return;
     if (row_size <= 0 || row_size > INT32_MAX)
@@ -481,8 +488,7 @@ void rms_norm_add(float* residual, const float* add, const float* gamma, float* 
     if (gamma_rows <= 0)
         fatal("rms_norm_add: gamma_rows {} must be >= 1", gamma_rows);
     if (q8_1.data != nullptr &&
-        (q8_1.n_in <= 0 || q8_1.n_in % row_size != 0 || (n_rows * row_size) % q8_1.n_in != 0 ||
-         row_size % QK8_1 != 0))
+        (q8_1.n_in <= 0 || q8_1.n_in % row_size != 0 || (n_rows * row_size) % q8_1.n_in != 0 || row_size % QK8_1 != 0))
         fatal("rms_norm_add: q8_1 row width {} does not tile {} rows of {}", q8_1.n_in, n_rows, row_size);
     if (gamma_rows != 1)
         fatal("rms_norm_add: gamma_rows {} > 1 is not supported", gamma_rows);

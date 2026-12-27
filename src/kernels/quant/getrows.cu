@@ -5,6 +5,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/kernels.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
 
@@ -19,10 +20,12 @@ constexpr int kBlockSize = 256; // CUDA_GET_ROWS_BLOCK_SIZE
 template <QuantType type>
 __global__ void k_get_rows(const char* __restrict__ table, const int32_t* __restrict__ ids, float* __restrict__ dst,
                            const int64_t ne00, const uint64_t row_bytes) {
+    pdl_trigger();
     using Tr = QuantTraits<type>;
     constexpr int qk = Tr::qk, qr = Tr::qr;
     // The x and y dimensions of the grid are swapped because the maximum allowed grid size for x is higher.
     const int i10 = blockIdx.x;
+    pdl_wait();
     const int i01 = ids[i10];
     float* dst_row = dst + int64_t(i10) * ne00;
     const char* src0_row = table + int64_t(i01) * row_bytes;
@@ -73,7 +76,7 @@ void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_c
     switch (type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
-        k_get_rows<QuantType::name><<<block_nums, block_dims, 0, stream>>>(t, ids, out, n_cols, row_bytes);            \
+        launch_pdl(k_get_rows<QuantType::name>, block_nums, block_dims, 0, stream, t, ids, out, n_cols, row_bytes);    \
         break;
         AM_GPU_GATHER_TYPES(AM_CASE_)
 #undef AM_CASE_

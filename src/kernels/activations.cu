@@ -6,6 +6,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/activations.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/quantize.cuh"
 
 #include <cmath>
@@ -53,11 +54,13 @@ template <GluAct act>
 __global__ void k_glu(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
                       int64_t n_total, int64_t row_size, int64_t gate_stride, int64_t up_stride, float clamp,
                       void* q8_1, int64_t q8_1_n_in) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_total)
         return;
     const int64_t row = i / row_size;
     const int64_t col = i - row * row_size;
+    pdl_wait();
     const float v = glu_value<act>(gate[row * gate_stride + col], up[row * up_stride + col], clamp);
     out[i] = v;
     if (q8_1 != nullptr)
@@ -77,9 +80,11 @@ __device__ __forceinline__ float unary_value(float x) {
 
 template <UnaryAct act>
 __global__ void k_unary(const float* x, float* out, int64_t n, void* q8_1, int64_t q8_1_n_in) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
+    pdl_wait();
     const float v = unary_value<act>(x[i]);
     out[i] = v;
     if (q8_1 != nullptr)
@@ -88,9 +93,11 @@ __global__ void k_unary(const float* x, float* out, int64_t n, void* q8_1, int64
 
 __global__ void k_sigmoid_mul_flat(const float* x, const float* __restrict__ gate, float* out, int64_t n, void* q8_1,
                                    int64_t q8_1_n_in) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
+    pdl_wait();
     const float v = x[i] * (1.0f / (1.0f + expf(-gate[i])));
     out[i] = v;
     if (q8_1 != nullptr)
@@ -98,18 +105,23 @@ __global__ void k_sigmoid_mul_flat(const float* x, const float* __restrict__ gat
 }
 
 __global__ void k_add_inplace(float* dst, const float* __restrict__ src, int64_t n) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n)
+    if (i < n) {
+        pdl_wait();
         dst[i] += src[i];
+    }
 }
 
 __global__ void k_sigmoid_mul_strided(const float* x, const float* __restrict__ gate, float* out, int64_t n_total,
                                       int64_t row_size, int64_t gate_stride, void* q8_1, int64_t q8_1_n_in) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_total)
         return;
     const int64_t row = i / row_size;
     const int64_t col = i - row * row_size;
+    pdl_wait();
     const float v = x[i] * (1.0f / (1.0f + expf(-gate[row * gate_stride + col])));
     out[i] = v;
     if (q8_1 != nullptr)
@@ -117,15 +129,21 @@ __global__ void k_sigmoid_mul_strided(const float* x, const float* __restrict__ 
 }
 
 __global__ void k_scale(const float* x, float* out, int64_t n, float s) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n)
+    if (i < n) {
+        pdl_wait();
         out[i] = s * x[i];
+    }
 }
 
 __global__ void k_softcap(const float* x, float* out, int64_t n, float inv_cap, float cap) {
+    pdl_trigger();
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n)
+    if (i < n) {
+        pdl_wait();
         out[i] = tanhf(inv_cap * x[i]) * cap;
+    }
 }
 
 void launch_glu(GluAct act, const float* gate, const float* up, float* out, int64_t n_rows, int64_t row_size,
@@ -139,12 +157,12 @@ void launch_glu(GluAct act, const float* gate, const float* up, float* out, int6
     const unsigned blocks = unsigned((n_total + kActBlockSize - 1) / kActBlockSize);
     switch (act) {
     case GluAct::Silu:
-        k_glu<GluAct::Silu><<<blocks, kActBlockSize, 0, stream>>>(gate, up, out, n_total, row_size, gate_stride,
-                                                                  up_stride, clamp, q8_1.data, q8_1.n_in);
+        launch_pdl(k_glu<GluAct::Silu>, blocks, kActBlockSize, 0, stream, gate, up, out, n_total, row_size, gate_stride,
+                   up_stride, clamp, q8_1.data, q8_1.n_in);
         break;
     case GluAct::GeluTanh:
-        k_glu<GluAct::GeluTanh><<<blocks, kActBlockSize, 0, stream>>>(gate, up, out, n_total, row_size, gate_stride,
-                                                                      up_stride, clamp, q8_1.data, q8_1.n_in);
+        launch_pdl(k_glu<GluAct::GeluTanh>, blocks, kActBlockSize, 0, stream, gate, up, out, n_total, row_size,
+                   gate_stride, up_stride, clamp, q8_1.data, q8_1.n_in);
         break;
     default:
         fatal("glu: unknown activation {}", int(act));
@@ -176,7 +194,8 @@ void unary_act(UnaryAct act, const float* x, float* out, int64_t n, cudaStream_t
     const unsigned blocks = unsigned((n + kActBlockSize - 1) / kActBlockSize);
     switch (act) {
     case UnaryAct::ClampedSqrRelu:
-        k_unary<UnaryAct::ClampedSqrRelu><<<blocks, kActBlockSize, 0, stream>>>(x, out, n, q8_1.data, q8_1.n_in);
+        launch_pdl(k_unary<UnaryAct::ClampedSqrRelu>, blocks, kActBlockSize, 0, stream, x, out, n, q8_1.data,
+                   q8_1.n_in);
         break;
     default:
         fatal("unary_act: unknown activation {}", int(act));
@@ -189,7 +208,7 @@ void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n, cudaS
         return;
     check_q8_1(q8_1, n, "sigmoid_mul");
     const int64_t blocks = (n + kActBlockSize - 1) / kActBlockSize;
-    k_sigmoid_mul_flat<<<unsigned(blocks), kActBlockSize, 0, stream>>>(x, gate, out, n, q8_1.data, q8_1.n_in);
+    launch_pdl(k_sigmoid_mul_flat, unsigned(blocks), kActBlockSize, 0, stream, x, gate, out, n, q8_1.data, q8_1.n_in);
     gpu::check_last_error("sigmoid_mul");
 }
 
@@ -208,8 +227,8 @@ void sigmoid_mul(const float* x, const float* gate, float* out, int64_t n_rows, 
     const int64_t n_total = n_rows * row_size;
     check_q8_1(q8_1, n_total, "sigmoid_mul");
     const int64_t blocks = (n_total + kActBlockSize - 1) / kActBlockSize;
-    k_sigmoid_mul_strided<<<unsigned(blocks), kActBlockSize, 0, stream>>>(x, gate, out, n_total, row_size, gate_stride,
-                                                                          q8_1.data, q8_1.n_in);
+    launch_pdl(k_sigmoid_mul_strided, unsigned(blocks), kActBlockSize, 0, stream, x, gate, out, n_total, row_size,
+               gate_stride, q8_1.data, q8_1.n_in);
     gpu::check_last_error("sigmoid_mul");
 }
 
@@ -217,7 +236,7 @@ void scale(const float* x, float* out, int64_t n, float s, cudaStream_t stream) 
     if (n <= 0)
         return;
     const int64_t blocks = (n + kActBlockSize - 1) / kActBlockSize;
-    k_scale<<<unsigned(blocks), kActBlockSize, 0, stream>>>(x, out, n, s);
+    launch_pdl(k_scale, unsigned(blocks), kActBlockSize, 0, stream, x, out, n, s);
     gpu::check_last_error("scale");
 }
 
@@ -227,7 +246,7 @@ void softcap(const float* x, float* out, int64_t n, float cap, cudaStream_t stre
     if (!(cap > 0.0f))
         fatal("softcap: cap {} must be positive", cap);
     const int64_t blocks = (n + kActBlockSize - 1) / kActBlockSize;
-    k_softcap<<<unsigned(blocks), kActBlockSize, 0, stream>>>(x, out, n, 1.0f / cap, cap);
+    launch_pdl(k_softcap, unsigned(blocks), kActBlockSize, 0, stream, x, out, n, 1.0f / cap, cap);
     gpu::check_last_error("softcap");
 }
 
@@ -235,7 +254,7 @@ void add_inplace(float* dst, const float* src, int64_t n, cudaStream_t stream) {
     if (n <= 0)
         return;
     const int64_t blocks = (n + kActBlockSize - 1) / kActBlockSize;
-    k_add_inplace<<<unsigned(blocks), kActBlockSize, 0, stream>>>(dst, src, n);
+    launch_pdl(k_add_inplace, unsigned(blocks), kActBlockSize, 0, stream, dst, src, n);
     gpu::check_last_error("add_inplace");
 }
 

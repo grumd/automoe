@@ -21,6 +21,7 @@ struct DeviceInfo {
     int sm_count = 0;
     size_t smem_per_block = 0;       // shared memory per block without opting in
     size_t smem_per_block_optin = 0; // max. shared memory per block after opting in (cudaFuncSetAttribute)
+    size_t l2_cache_bytes = 0;       // L2 cache size in bytes (0 if unreported)
     size_t vram_total = 0;
     size_t vram_granularity = 0; // allocations take whole units of this
     std::string pci_bus_id;

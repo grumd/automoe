@@ -4,14 +4,17 @@
 // KSPLIT groups that take turns over the K tiles and add up their partial tiles in a fixed order at the end, so a
 // small output still spreads over enough warps and the result stays deterministic. Each group double-buffers its K
 // tiles: the next tile is loaded into registers while the current one is multiplied from shared memory. Blocks are
-// numbered in groups of kTileGroup token tiles so that the activation tiles of a group stay in L2 while the weight
-// tiles stream past.
+// numbered in groups of token tiles sized from the device's L2 cache so that the activation tiles of a group stay in
+// L2 while the weight tiles stream past.
 
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/float/gemm.cuh"
 #include "kernels/float/packed.cuh"
 #include "kernels/quant/mma.cuh"
+
+#include <algorithm>
+#include <cstdint>
 
 namespace am::kernels {
 
@@ -22,15 +25,26 @@ namespace {
 constexpr int kSmemNoOptIn = 48 * 1024;
 
 // The block's tile of the grid: o_tile, t_tile. Blocks in a group share weight tiles in L2 across the group's token
-// tiles; a group of kTileGroup token tiles keeps the group's activation slice small enough for L2.
-template <int kTileGroup>
-__device__ __forceinline__ int2 tile_of_block(int n_o_tiles, int n_t_tiles) {
-    const int per_group = kTileGroup * n_o_tiles;
+// tiles; tile_group is sized from the device's L2 cache so the group's activation slice stays resident in L2.
+__device__ __forceinline__ int2 tile_of_block(int n_o_tiles, int n_t_tiles, int tile_group) {
+    const int per_group = tile_group * n_o_tiles;
     const int group = int(blockIdx.x) / per_group;
-    const int first_t = group * kTileGroup;
-    const int group_t = min(n_t_tiles - first_t, kTileGroup);
+    const int first_t = group * tile_group;
+    const int group_t = min(n_t_tiles - first_t, tile_group);
     const int local = int(blockIdx.x) % per_group;
     return make_int2(local / group_t, first_t + local % group_t);
+}
+
+int choose_tile_group(int bn, int64_t n_in, size_t elem_bytes, int n_t_tiles, size_t l2_cache_bytes) {
+    if (n_t_tiles <= 1)
+        return 1;
+    // Keep one group's activation tiles within 3/4 of L2 so weight tiles reuse L2 across token tiles without
+    // evicting the activation slice. Fall back to 4 MiB if the driver does not report L2 size.
+    const size_t l2 = l2_cache_bytes > 0 ? l2_cache_bytes : (size_t(4) << 20);
+    const size_t budget = (l2 * 3) / 4;
+    const size_t slice = size_t(bn) * size_t(n_in) * elem_bytes;
+    const int64_t fit = slice > 0 ? int64_t(budget / slice) : 8;
+    return int(std::clamp<int64_t>(fit, 1, std::min<int64_t>(n_t_tiles, 32)));
 }
 
 // Adds the partial tiles of groups 1..KSPLIT-1 into group 0's, in order. acc has n floats per thread; red holds
@@ -81,12 +95,11 @@ static __device__ __forceinline__ void cp_async_wait_group() {
 }
 #endif // CP_ASYNC_AVAILABLE
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int KSPLIT, int STAGES, int MIN_BLOCKS = 1, int TILE_GROUP = 8>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int KSPLIT, int STAGES, int MIN_BLOCKS = 1>
 struct TcConfig {
     static constexpr int bm = BM, bn = BN, warps_m = WARPS_M, warps_n = WARPS_N, ksplit = KSPLIT;
     static constexpr int stages = STAGES;
     static constexpr int min_blocks = MIN_BLOCKS;
-    static constexpr int tile_group = TILE_GROUP;
     static constexpr int group_threads = 32 * WARPS_M * WARPS_N;
     static constexpr int threads = group_threads * KSPLIT;
     static constexpr int stage = (BM + BN) * TC_BK; // T elements per buffer
@@ -121,7 +134,7 @@ template <class C, typename T>
 __launch_bounds__(C::threads, C::min_blocks) __global__
     void gemm_tc(const T* __restrict__ w, const T* __restrict__ x, float* __restrict__ y, const int n_in,
                  const int n_out, const int n_tokens, const int64_t stride_w, const int n_o_tiles,
-                 const int n_t_tiles) {
+                 const int n_t_tiles, const int tile_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
     using namespace mma;
     using T2 = typename Packed2<T>::type;
@@ -143,7 +156,7 @@ __launch_bounds__(C::threads, C::min_blocks) __global__
     const int wm = warp / C::warps_n, wn = warp % C::warps_n;
     T* const sbase = reinterpret_cast<T*>(smem_raw) + group * STAGES * C::stage;
 
-    const int2 blk = tile_of_block<C::tile_group>(n_o_tiles, n_t_tiles);
+    const int2 blk = tile_of_block(n_o_tiles, n_t_tiles, tile_group);
     const int o0 = blk.x * BM, t0 = blk.y * BN;
 
     // Both tiles are copied 16 bytes at a time into swizzled shared memory; out-of-range rows/columns are
@@ -244,9 +257,8 @@ __launch_bounds__(C::threads, C::min_blocks) __global__
             }
 #else
     (void)w, (void)x, (void)y, (void)n_in, (void)n_out, (void)n_tokens, (void)stride_w, (void)n_o_tiles,
-        (void)n_t_tiles;
-    (void)C::warps_m, (void)C::warps_n, (void)C::ksplit, (void)C::stages,
-        (void)C::tile_group; // used only by the Ampere+ body
+        (void)n_t_tiles, (void)tile_group;
+    (void)C::warps_m, (void)C::warps_n, (void)C::ksplit, (void)C::stages; // used only by the Ampere+ body
     NO_DEVICE_CODE;
 #endif
 }
@@ -255,12 +267,10 @@ __launch_bounds__(C::threads, C::min_blocks) __global__
 // fp32 on the SIMT cores: each thread computes TM x TN outputs from tiles in shared memory, stored k-major.
 
 constexpr int SIMT_BK = 16;
-constexpr int kSimtTileGroup = 8;
 
 template <int BM, int BN, int TM, int TN, int KSPLIT>
 struct SimtConfig {
     static constexpr int bm = BM, bn = BN, tm = TM, tn = TN, ksplit = KSPLIT;
-    static constexpr int tile_group = kSimtTileGroup;
     static constexpr int group_threads = (BM / TM) * (BN / TN);
     static constexpr int threads = group_threads * KSPLIT;
     static constexpr int lda = BM + 4, ldb = BN + 4;    // floats per k row
@@ -292,7 +302,7 @@ template <class C, typename T>
 __launch_bounds__(C::threads) __global__
     void gemm_simt(const T* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, const int n_in,
                    const int n_out, const int n_tokens, const int64_t stride_w, const int n_o_tiles,
-                   const int n_t_tiles) {
+                   const int n_t_tiles, const int tile_group) {
     constexpr int BM = C::bm, BN = C::bn, TM = C::tm, TN = C::tn, GT = C::group_threads, KSPLIT = C::ksplit;
     constexpr int A_PER = BM * SIMT_BK / 4 / GT; // 4-value chunks per thread
     constexpr int B_PER = BN * SIMT_BK / 4 / GT;
@@ -306,7 +316,7 @@ __launch_bounds__(C::threads) __global__
     const int tm = gtid / (BN / TN), tn = gtid % (BN / TN);
     float* const sbase = reinterpret_cast<float*>(smem_raw) + group * 2 * C::stage;
 
-    const int2 blk = tile_of_block<C::tile_group>(n_o_tiles, n_t_tiles);
+    const int2 blk = tile_of_block(n_o_tiles, n_t_tiles, tile_group);
     const int o0 = blk.x * BM, t0 = blk.y * BN;
 
     float4 areg[A_PER], breg[B_PER];
@@ -411,10 +421,11 @@ __launch_bounds__(C::threads) __global__
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Configurations, largest tile first. A call takes the largest tile that still gives every SM a block, else the last
-// (smallest, K split over more warps).
+// Configurations, largest tile first. A call takes the largest tile that gives every SM a block and uses more than
+// half of each tile dimension (avoiding padding waste when a smaller tile tier fits), else the last (smallest, K split
+// over more warps).
 
-using TcLarge = TcConfig<128, 128, 2, 4, 1, 2, 2, 8>;
+using TcLarge = TcConfig<128, 128, 2, 4, 1, 2, 2>;
 using TcMedium = TcConfig<64, 64, 2, 2, 2, 2>;
 using TcSmall = TcConfig<32, 32, 1, 1, 4, 2>;
 using SimtLarge = SimtConfig<64, 64, 8, 8, 1>;
@@ -426,23 +437,27 @@ int64_t n_blocks(const GemmArgs& a) {
 }
 
 template <class C, class Kernel, typename T, typename X>
-void launch(Kernel kernel, const T* w, const X* x, const GemmArgs& a, cudaStream_t stream) {
+void launch(Kernel kernel, const T* w, const X* x, const GemmArgs& a, const gpu::DeviceInfo& info,
+            cudaStream_t stream) {
     const int n_o_tiles = int((a.n_out + C::bm - 1) / C::bm);
     const int n_t_tiles = int((a.n_tokens + C::bn - 1) / C::bn);
+    const int tile_group = choose_tile_group(C::bn, a.n_in, sizeof(X), n_t_tiles, info.l2_cache_bytes);
     kernel<<<unsigned(n_o_tiles * n_t_tiles), dim3(WARP_SIZE, C::threads / WARP_SIZE), C::smem, stream>>>(
-        w, x, a.y, int(a.n_in), int(a.n_out), int(a.n_tokens), a.stride_row_w, n_o_tiles, n_t_tiles);
+        w, x, a.y, int(a.n_in), int(a.n_out), int(a.n_tokens), a.stride_row_w, n_o_tiles, n_t_tiles, tile_group);
 }
 
 template <class... Cs>
 struct Configs {};
 
-// Calls f.template operator()<C>() for the first config with at least sm_count blocks, or the last.
+// Calls f.template operator()<C>() for the first config with at least sm_count blocks that uses more than half of each
+// tile dimension (to avoid padding waste when a smaller tile tier fits), or the last.
 template <class C, class... Rest, class F>
 void pick(Configs<C, Rest...>, const GemmArgs& a, int sm_count, F&& f) {
     if constexpr (sizeof...(Rest) == 0) {
         f.template operator()<C>();
     } else {
-        if (n_blocks<C>(a) >= sm_count)
+        const bool tile_fits = a.n_out > C::bm / 2 && a.n_tokens > C::bn / 2;
+        if (tile_fits && n_blocks<C>(a) >= sm_count)
             f.template operator()<C>();
         else
             pick(Configs<Rest...>{}, a, sm_count, f);
@@ -463,7 +478,7 @@ void launch_tc(const T* w, const GemmArgs& a, const gpu::DeviceInfo& info, cudaS
         xr = static_cast<const T*>(a.ws);
     }
     pick(Configs<TcLarge, TcMedium, TcSmall>{}, a, info.sm_count,
-         [&]<class C>() { launch<C>(gemm_tc<C, T>, w, xr, a, stream); });
+         [&]<class C>() { launch<C>(gemm_tc<C, T>, w, xr, a, info, stream); });
 }
 
 } // namespace
@@ -501,7 +516,7 @@ void gemm(const GemmArgs& a, cudaStream_t stream) {
             launch_tc(w, a, info, stream);
         } else {
             pick(Configs<SimtLarge, SimtSmall>{}, a, info.sm_count,
-                 [&]<class C>() { launch<C>(gemm_simt<C, nv_bfloat16>, w, a.x, a, stream); });
+                 [&]<class C>() { launch<C>(gemm_simt<C, nv_bfloat16>, w, a.x, a, info, stream); });
         }
         break;
     }
@@ -511,14 +526,14 @@ void gemm(const GemmArgs& a, cudaStream_t stream) {
             launch_tc(w, a, info, stream);
         } else {
             pick(Configs<SimtLarge, SimtSmall>{}, a, info.sm_count,
-                 [&]<class C>() { launch<C>(gemm_simt<C, __half>, w, a.x, a, stream); });
+                 [&]<class C>() { launch<C>(gemm_simt<C, __half>, w, a.x, a, info, stream); });
         }
         break;
     }
     case QuantType::F32: {
         const auto* w = static_cast<const float*>(a.w);
         pick(Configs<SimtLarge, SimtSmall>{}, a, info.sm_count,
-             [&]<class C>() { launch<C>(gemm_simt<C, float>, w, a.x, a, stream); });
+             [&]<class C>() { launch<C>(gemm_simt<C, float>, w, a.x, a, info, stream); });
         break;
     }
     default:

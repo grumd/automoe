@@ -148,6 +148,7 @@ Result<std::vector<DeviceInfo>> list_devices() {
         info.sm_count = prop.multiProcessorCount;
         info.smem_per_block = prop.sharedMemPerBlock;
         info.smem_per_block_optin = prop.sharedMemPerBlockOptin;
+        info.l2_cache_bytes = prop.l2CacheSize > 0 ? size_t(prop.l2CacheSize) : 0;
         info.vram_total = prop.totalGlobalMem;
         CUmemAllocationProp alloc{};
         alloc.type = CU_MEM_ALLOCATION_TYPE_PINNED;

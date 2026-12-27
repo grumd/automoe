@@ -16,6 +16,9 @@ namespace am::kernels {
 // share each decoded weight tile across a 128-row token tile.
 inline constexpr int64_t kMxfp4RoutedSmallMaxRows = 128;
 
+// Caches per-device kernel occupancy for MXFP4 launches; once per device at startup.
+void mxfp4_init();
+
 // Recomputed on the host and in the workspace query; both must agree.
 size_t mxfp4_matmul_ids_workspace_bytes(int64_t n_matrices, int64_t n_rows);
 

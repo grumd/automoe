@@ -4,6 +4,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/moe_combine.h"
+#include "kernels/pdl.cuh"
 
 #include <cstdint>
 
@@ -23,6 +24,7 @@ __global__ void k_moe_combine_vec(const float* __restrict__ routed, const float*
                                   const float* __restrict__ gate_logits, int64_t gate_stride,
                                   const float* __restrict__ cpu_out, const int32_t* __restrict__ cpu_count,
                                   float* __restrict__ out, int top_k, int64_t n_embd4) {
+    pdl_trigger();
     const int64_t tok = blockIdx.x;
     const int64_t col4 = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
     if (col4 >= n_embd4)
@@ -32,6 +34,7 @@ __global__ void k_moe_combine_vec(const float* __restrict__ routed, const float*
     const int64_t row0 = tok * top_k;
     float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
+    pdl_wait();
     for (int j = 0; j < top_k; ++j) {
         if constexpr (has_ids) {
             if (ids[row0 + j] < 0)
@@ -78,6 +81,7 @@ __global__ void k_moe_combine_scalar(const float* __restrict__ routed, const flo
                                      const float* __restrict__ gate_logits, int64_t gate_stride,
                                      const float* __restrict__ cpu_out, const int32_t* __restrict__ cpu_count,
                                      float* __restrict__ out, int top_k, int64_t n_embd) {
+    pdl_trigger();
     const int64_t tok = blockIdx.x;
     const int64_t col = int64_t(blockIdx.y) * blockDim.x + threadIdx.x;
     if (col >= n_embd)
@@ -86,6 +90,7 @@ __global__ void k_moe_combine_scalar(const float* __restrict__ routed, const flo
     const int64_t row0 = tok * top_k;
     float sum = 0.0f;
 
+    pdl_wait();
     for (int j = 0; j < top_k; ++j) {
         if constexpr (has_ids) {
             if (ids[row0 + j] < 0)
@@ -121,12 +126,12 @@ void launch_moe_combine(const float* routed, const float* weights, const int32_t
     if (vec) {
         const int64_t n_embd4 = n_embd / 4;
         const dim3 grid(unsigned(n_tokens), unsigned((n_embd4 + kCombineBlockSize - 1) / kCombineBlockSize), 1);
-        k_moe_combine_vec<has_ids, has_shared, has_gate><<<grid, kCombineBlockSize, 0, stream>>>(
-            routed, weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd4);
+        launch_pdl(k_moe_combine_vec<has_ids, has_shared, has_gate>, grid, kCombineBlockSize, 0, stream, routed,
+                   weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd4);
     } else {
         const dim3 grid(unsigned(n_tokens), unsigned((n_embd + kCombineBlockSize - 1) / kCombineBlockSize), 1);
-        k_moe_combine_scalar<has_ids, has_shared, has_gate><<<grid, kCombineBlockSize, 0, stream>>>(
-            routed, weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd);
+        launch_pdl(k_moe_combine_scalar<has_ids, has_shared, has_gate>, grid, kCombineBlockSize, 0, stream, routed,
+                   weights, ids, shared, gate_logits, gate_stride, cpu_out, cpu_count, out, top_k, n_embd);
     }
     gpu::check_last_error("moe_combine");
 }

@@ -361,6 +361,7 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
+    mxfp4_init();
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens",

@@ -12,9 +12,13 @@
 #include "kernels/float/mmvf.cuh"
 #include "kernels/quant/quant_types.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <doctest.h>
+#include <initializer_list>
+#include <string_view>
 
 using namespace am;
 using am::test::as;
@@ -99,6 +103,97 @@ void report(const char* op, QuantType type, int64_t n_in, int64_t n_out, int64_t
     std::fflush(stdout);
 }
 
+bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+std::string_view trim_ws(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+        s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+        s.remove_suffix(1);
+    return s;
+}
+
+bool type_enabled(QuantType type) {
+    const char* env = std::getenv("AUTOMOE_BENCH_TYPES");
+    if (env == nullptr || env[0] == '\0')
+        return true;
+    const QuantInfo* info = quant_info(type);
+    if (info == nullptr)
+        return false;
+    std::string_view list(env);
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        const std::string_view token = trim_ws(comma == std::string_view::npos ? list : list.substr(0, comma));
+        if (!token.empty() && iequals(token, info->name))
+            return true;
+        if (comma == std::string_view::npos)
+            break;
+        list.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+void bench_dense(const gpu::Stream& stream, QuantType type, int64_t n_in, int64_t n_out,
+                 std::initializer_list<int64_t> tokens) {
+    const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_out, n_in, 1);
+    const uint64_t row_bytes = q.size() / size_t(n_out);
+    gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+    gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+    const kernels::WeightView w{wd.data(), type, n_in, n_out, row_bytes};
+    for (const int64_t n_tokens : tokens) {
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 2);
+        const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, 1, 1}, q.data()},
+                                    {GGML_TYPE_F32, {n_in, n_tokens, 1, 1}, x.data()}};
+        const double g =
+            oracle::time_op(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
+        test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0,
+                                                     kernels::matmul_workspace_bytes(type, n_in, n_tokens));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        const double o = time_ours(stream, [&] {
+            kernels::matmul(w, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                            stream.get());
+        });
+        report("matmul", type, n_in, n_out, n_tokens, g, o);
+    }
+}
+
+void bench_routed(const gpu::Stream& stream, std::mt19937& rng, QuantType type, int64_t n_in, int64_t n_out,
+                  std::initializer_list<int64_t> tokens) {
+    const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), kExperts * n_out, n_in, 3);
+    const size_t matrix_bytes = q.size() / size_t(kExperts);
+    const uint64_t row_bytes = matrix_bytes / size_t(n_out);
+    gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+    gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+    const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, matrix_bytes, kExperts};
+    for (const int64_t n_tokens : tokens) {
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 4);
+        const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
+        const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, kExperts, 1}, q.data()},
+                                    {GGML_TYPE_F32, {n_in, 1, n_tokens, 1}, x.data()},
+                                    {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
+        const double g = oracle::time_op(
+            in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps, kReps);
+        test::MatmulBuffers b = test::matmul_buffers(
+            x.size(), size_t(n_tokens * kRoutes * n_out), ids.size(),
+            kernels::matmul_ids_workspace_bytes(type, n_in, kExperts, kExperts, n_tokens, kRoutes));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+        const double o = time_ours(stream, [&] {
+            kernels::matmul_ids(bank, kExperts, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens, kRoutes,
+                                as<float>(b.y.data()), {b.ws.data(), b.ws.bytes()}, stream.get());
+        });
+        report("matmul_ids", type, n_in, n_out, n_tokens, g, o);
+    }
+}
+
 } // namespace
 
 TEST_CASE("matmul speed vs ggml") {
@@ -109,6 +204,8 @@ TEST_CASE("matmul speed vs ggml") {
     std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
 
     for (const QuantType type : kTypes) {
+        if (!type_enabled(type))
+            continue;
         for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}}) {
             const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_out, n_in, 1);
             gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
@@ -259,6 +356,8 @@ TEST_CASE("few-row matmul speed vs ggml") {
     std::printf("%-10s %-7s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
 
     for (const QuantType type : kFewTypes) {
+        if (!type_enabled(type))
+            continue;
         {
             constexpr int64_t n_in = 2048, n_out = 2048;
             const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_out, n_in, 1);
@@ -309,5 +408,32 @@ TEST_CASE("few-row matmul speed vs ggml") {
                 report("matmul_ids", type, n_in, n_out, n_tokens, g, o);
             }
         }
+    }
+}
+
+TEST_CASE("mxfp4 matmul speed vs ggml") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    std::mt19937 rng(1);
+    std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}})
+        bench_dense(stream, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 9, 16, 64, 512, 2048});
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}})
+        bench_routed(stream, rng, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 16, 64, 512, 2048});
+}
+
+TEST_CASE("quant matmul crossover") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr QuantType kCrossoverTypes[] = {
+        QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q8_0, QuantType::IQ4_XS,
+    };
+    std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
+    for (const QuantType type : kCrossoverTypes) {
+        if (!type_enabled(type))
+            continue;
+        bench_dense(stream, type, 2048, 4096, {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32});
     }
 }

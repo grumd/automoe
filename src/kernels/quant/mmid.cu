@@ -1,11 +1,20 @@
-// kernels::route_sort: the route compaction of routed MMQ as a counting sort. The tile layout follows ggml's
-// mm_ids_helper (llama.cpp ggml/src/ggml-cuda/mmid.cu at commit c59af87cb91392d754ec61674829e3cd2644682c, MIT
-// license, Copyright (c) 2023-2026 The ggml authors); no code of it is left.
+// kernels::route_sort: counting sort for routed MMQ compaction.
+//
+// Matrices are ranked by each matrix's first route so cached MoE slot permutations produce the exact same tile layout
+// and Stream-K reduction order as zero-copy execution, while each expert's column tiles are placed contiguously in
+// `tile_spec` (at ceil(offset[rk] / tile_width) + rk + t) so multi-tile experts run adjacently in MMQ and reuse
+// weights in L2.
+//
+// Because cached MoE pools can pass n_matrices >> max_used (e.g. 2048 pool slots with <= 256 active experts),
+// ranking happens first and all histograms/scatters are indexed by compact rank (0..used <= max_used), never by raw
+// matrix id. Small batches (n_rows <= kMultiCtaMinRows) complete in a single 1024-thread CTA; larger batches fan out
+// the rank-indexed count and scatter across SMs.
 
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/mmid.cuh"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 
@@ -17,14 +26,21 @@ constexpr int kThreads = 1024;
 constexpr int kWarp = 32;
 constexpr int kWarps = kThreads / kWarp;
 constexpr unsigned kFullMask = 0xffffffffu;
-// Ranks processed per shared-memory histogram pass: 257 covers 256 experts + skipped in one pass (~33 KiB smem).
+// Ranks processed per shared-memory histogram pass in the single-CTA path: 257 covers 256 experts + skipped (~33 KiB).
 constexpr int kRankTile = 257;
 
-// Exclusive prefix sum of one value per thread over the block; `total` gets the sum. Ends with a barrier.
+constexpr int kMultiCtaMinRows = 8192;
+constexpr int kMaxSortBlocks = 64;
+constexpr int kRowsPerBlockTarget = 256;
+constexpr int kPrefixThreads = 256;
+constexpr int kMaxSmemRanks = 4096;
+
+// Exclusive prefix sum of one value per thread over a 1024-thread block; `total` gets the sum. Ends with a barrier.
 __device__ int block_exclusive_sum(int v, int* warp_sums, int& total) {
     const int lane = int(threadIdx.x) % kWarp;
     const int warp = int(threadIdx.x) / kWarp;
     int incl = v;
+#pragma unroll
     for (int off = 1; off < kWarp; off *= 2) {
         const int o = __shfl_up_sync(kFullMask, incl, off);
         if (lane >= off)
@@ -35,6 +51,7 @@ __device__ int block_exclusive_sum(int v, int* warp_sums, int& total) {
     __syncthreads();
     int before = 0;
     total = 0;
+#pragma unroll
     for (int w = 0; w < kWarps; ++w) {
         before += w < warp ? warp_sums[w] : 0;
         total += warp_sums[w];
@@ -43,27 +60,29 @@ __device__ int block_exclusive_sum(int v, int* warp_sums, int& total) {
     return before + incl - v;
 }
 
-// Global workspace: first[M] (the first route of each matrix), count[M], rank[M] (its order among the used
-// matrices), then per rank: matrix[U], offset[U + 1] (offset[n_used] is the first skipped column).
-__global__ void __launch_bounds__(kThreads)
-    k_route_sort(const int32_t* __restrict__ ids, int32_t* __restrict__ ids_src1_inv, int32_t* __restrict__ ids_dst,
-                 MmidTileSpec* __restrict__ tile_spec, int32_t* __restrict__ ws, int n_matrices, int max_used,
-                 int n_rows, int tile_width) {
+// Common ranking + contiguous tile_spec phase (runs inside a 1024-thread block).
+// Workspace layout:
+//   first[n_matrices], count[n_matrices], rank[n_matrices], matrix[max_used], offset[max_used + 1], used_out[1]
+__device__ void rank_and_build_tiles(const int32_t* __restrict__ ids, MmidTileSpec* __restrict__ tile_spec,
+                                     int32_t* __restrict__ ws, int n_matrices, int max_used, int n_rows, int tile_width,
+                                     int* warp_sums, int& s_used) {
     int32_t* first = ws;
     int32_t* count = first + n_matrices;
     int32_t* rank = count + n_matrices;
     int32_t* matrix = rank + n_matrices;
     int32_t* offset = matrix + max_used;
-    __shared__ int warp_sums[kWarps];
-    __shared__ int s_used, s_valid;
-    // Padded by 1 column to eliminate shared-memory bank conflicts in both warp counting and rank prefix sums.
-    __shared__ int32_t warp_hist[kRankTile][kWarps + 1];
+    int32_t* used_out = offset + (max_used + 1);
 
     const int tid = int(threadIdx.x);
     const auto matrix_of = [&](int r) {
         const int m = ids[r];
         return m >= 0 && m < n_matrices ? m : -1;
     };
+
+    const int ntj = (n_rows + tile_width - 1) / tile_width + max_used;
+    for (int i = tid; i < ntj; i += kThreads)
+        tile_spec[i] = {0, 0, 0, 0};
+
     for (int m = tid; m < n_matrices; m += kThreads) {
         first[m] = INT_MAX;
         count[m] = 0;
@@ -78,7 +97,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncthreads();
 
-    // Matrices are ranked by their first route: a scan over the routes that come first for their matrix.
+    // Matrices are ranked by their first route: O(n_rows) scan over routes that come first for their matrix.
     int used = 0;
     for (int r0 = 0; r0 < n_rows; r0 += kThreads) {
         const int r = r0 + tid;
@@ -97,7 +116,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncthreads();
 
-    // Column offsets per rank; the skipped routes come after the last used matrix.
+    // Column offsets per rank; skipped routes start at offset[used].
     int base = 0;
     for (int k0 = 0; k0 < used; k0 += kThreads) {
         const int k = k0 + tid;
@@ -111,43 +130,49 @@ __global__ void __launch_bounds__(kThreads)
     if (tid == 0) {
         offset[used] = base;
         s_used = used;
-        s_valid = base;
+        *used_out = used;
     }
     __syncthreads();
 
-    // Tiles: each matrix's columns in pieces of up to tile_width from its first column. A piece crossing (or starting
-    // at) a multiple of tile_width is the tile there; the last piece, if it crosses none, is the matrix's extra tile.
-    const int n_seam = (n_rows + tile_width - 1) / tile_width;
-    for (int k = tid; k <= max_used; k += kThreads) {
-        const bool skipped = k == max_used; // the skipped routes' seam tiles, written empty
-        if (!skipped && k >= used) {
-            tile_spec[n_seam + k] = {0, 0, 0, 0};
-            continue;
-        }
-        const int e = skipped ? 0 : matrix[k];
-        const int lo0 = skipped ? s_valid : offset[k];
-        const int end = skipped ? n_rows : offset[k + 1];
-        int lo = lo0;
-        int hi = min(lo + tile_width, end);
-        while (hi > (lo + tile_width - 1) / tile_width * tile_width) {
-            tile_spec[(lo + tile_width - 1) / tile_width] = {e, lo, skipped ? lo : hi, 0};
-            lo = hi;
-            hi = min(hi + tile_width, end);
-        }
-        if (!skipped)
-            tile_spec[n_seam + k] = {e, lo, hi, 0};
+    // Contiguous per-expert tile_spec: rank k's tiles occupy [ceil(offset[k]/W) + k, ...).
+    for (int k = tid; k < used; k += kThreads) {
+        const int m = matrix[k];
+        const int lo0 = offset[k];
+        const int end = offset[k + 1];
+        int slot = (lo0 + tile_width - 1) / tile_width + k;
+        for (int lo = lo0; lo < end; lo += tile_width, ++slot)
+            tile_spec[slot] = {m, lo, min(lo + tile_width, end), 0};
     }
     __syncthreads();
+}
 
-    // Parallel deterministic placement in route order across all 32 warps: each warp owns a contiguous slice of
-    // routes, counts per-rank occurrences in shared memory, prefix-sums across warps, then scatters in route order.
+// Single-CTA path (n_rows <= kMultiCtaMinRows): rank, build contiguous tile_spec, and scatter in one launch.
+__global__ void __launch_bounds__(kThreads)
+    k_route_sort_single(const int32_t* __restrict__ ids, int32_t* __restrict__ ids_src1_inv,
+                        int32_t* __restrict__ ids_dst, MmidTileSpec* __restrict__ tile_spec, int32_t* __restrict__ ws,
+                        int n_matrices, int max_used, int n_rows, int tile_width) {
+    __shared__ int warp_sums[kWarps];
+    __shared__ int s_used;
+    __shared__ int32_t warp_hist[kRankTile][kWarps + 1];
+
+    rank_and_build_tiles(ids, tile_spec, ws, n_matrices, max_used, n_rows, tile_width, warp_sums, s_used);
+
+    const int32_t* rank = ws + 2 * n_matrices;
+    const int32_t* offset = rank + n_matrices + max_used;
+    const int tid = int(threadIdx.x);
     const int lane = tid % kWarp;
     const int warp = tid / kWarp;
     const unsigned lt = (1u << lane) - 1;
     const int chunk = (n_rows + kWarps - 1) / kWarps;
     const int w_begin = min(warp * chunk, n_rows);
     const int w_end = min(w_begin + chunk, n_rows);
-    const int total_ranks = s_used + 1; // ranks 0..s_used-1 plus s_used for skipped routes
+    const int used = s_used;
+    const int total_ranks = used + 1; // 0..used-1 plus `used` for skipped routes
+
+    const auto rank_of = [&](int r) {
+        const int m = ids[r];
+        return (m >= 0 && m < n_matrices) ? rank[m] : used;
+    };
 
     for (int rk0 = 0; rk0 < total_ranks; rk0 += kRankTile) {
         const int tile_len = min(kRankTile, total_ranks - rk0);
@@ -155,13 +180,11 @@ __global__ void __launch_bounds__(kThreads)
             (&warp_hist[0][0])[i] = 0;
         __syncthreads();
 
-        // Pass 1: count routes per rank within each warp's contiguous slice.
         for (int r0 = w_begin; r0 < w_end; r0 += kWarp) {
             const int r = r0 + lane;
             int key = -1;
             if (r < w_end) {
-                const int m = matrix_of(r);
-                const int k = (m >= 0 ? rank[m] : s_used) - rk0;
+                const int k = rank_of(r) - rk0;
                 if (k >= 0 && k < tile_len)
                     key = k;
             }
@@ -172,7 +195,6 @@ __global__ void __launch_bounds__(kThreads)
         }
         __syncthreads();
 
-        // Prefix sum across warps for each rank in this tile, seeded from offset[rk0 + k].
         for (int k = tid; k < tile_len; k += kThreads) {
             int acc = offset[rk0 + k];
             for (int w = 0; w < kWarps; ++w) {
@@ -183,13 +205,11 @@ __global__ void __launch_bounds__(kThreads)
         }
         __syncthreads();
 
-        // Pass 2: scatter routes in exact route order using each warp's starting cursor.
         for (int r0 = w_begin; r0 < w_end; r0 += kWarp) {
             const int r = r0 + lane;
             int key = -1;
             if (r < w_end) {
-                const int m = matrix_of(r);
-                const int k = (m >= 0 ? rank[m] : s_used) - rk0;
+                const int k = rank_of(r) - rk0;
                 if (k >= 0 && k < tile_len)
                     key = k;
             }
@@ -211,18 +231,175 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// Multi-CTA Pass 1: rank matrices by first route and write contiguous tile_spec.
+__global__ void __launch_bounds__(kThreads)
+    k_route_rank(const int32_t* __restrict__ ids, MmidTileSpec* __restrict__ tile_spec, int32_t* __restrict__ ws,
+                 int n_matrices, int max_used, int n_rows, int tile_width) {
+    __shared__ int warp_sums[kWarps];
+    __shared__ int s_used;
+    rank_and_build_tiles(ids, tile_spec, ws, n_matrices, max_used, n_rows, tile_width, warp_sums, s_used);
+}
+
+// Multi-CTA Pass 2: each 1-warp CTA counts its slice of `ids` indexed by compact rank (0..used <= max_used).
+template <bool UseSmem>
+__global__ void __launch_bounds__(kWarp)
+    k_route_count_rank(const int32_t* __restrict__ ids, const int32_t* __restrict__ rank,
+                       const int32_t* __restrict__ used_ptr, int32_t* __restrict__ block_hist, int n_matrices,
+                       int rank_stride, int n_rows, int n_blocks) {
+    extern __shared__ int32_t s_hist[];
+    const int lane = int(threadIdx.x);
+    const int b = int(blockIdx.x);
+    const int used = *used_ptr;
+    const int buckets = used + 1;
+    int32_t* hist = UseSmem ? s_hist : (block_hist + int64_t(b) * rank_stride);
+
+    for (int i = lane; i < buckets; i += kWarp)
+        hist[i] = 0;
+    __syncwarp();
+
+    const int chunk = (n_rows + n_blocks - 1) / n_blocks;
+    const int b_begin = min(b * chunk, n_rows);
+    const int b_end = min(b_begin + chunk, n_rows);
+
+    for (int r0 = b_begin; r0 < b_end; r0 += kWarp) {
+        const int r = r0 + lane;
+        int key = -1;
+        if (r < b_end) {
+            const int m = ids[r];
+            key = (m >= 0 && m < n_matrices) ? rank[m] : used;
+        }
+        const unsigned same = __match_any_sync(kFullMask, key);
+        const int leader = __ffs(same) - 1;
+        if (key >= 0 && lane == leader)
+            hist[key] += __popc(same);
+        __syncwarp();
+    }
+
+    if constexpr (UseSmem) {
+        __syncwarp();
+        int32_t* dst = block_hist + int64_t(b) * rank_stride;
+        for (int i = lane; i < buckets; i += kWarp)
+            dst[i] = hist[i];
+    }
+}
+
+// Multi-CTA Pass 3: prefix sum per-block rank histograms seeded from offset[rk].
+__global__ void __launch_bounds__(kPrefixThreads)
+    k_route_prefix_rank(int32_t* __restrict__ block_hist, const int32_t* __restrict__ offset,
+                        const int32_t* __restrict__ used_ptr, int rank_stride, int n_blocks) {
+    const int tid = int(threadIdx.x);
+    const int buckets = *used_ptr + 1;
+    for (int rk = tid; rk < buckets; rk += kPrefixThreads) {
+        int acc = offset[rk];
+        for (int b = 0; b < n_blocks; ++b) {
+            const int64_t idx = int64_t(b) * rank_stride + rk;
+            const int c = block_hist[idx];
+            block_hist[idx] = acc;
+            acc += c;
+        }
+    }
+}
+
+// Multi-CTA Pass 4: each 1-warp CTA scatters its slice in exact route order using its precomputed rank cursors.
+template <bool UseSmem>
+__global__ void __launch_bounds__(kWarp)
+    k_route_scatter_rank(const int32_t* __restrict__ ids, const int32_t* __restrict__ rank,
+                         const int32_t* __restrict__ used_ptr, int32_t* __restrict__ block_hist,
+                         int32_t* __restrict__ ids_src1_inv, int32_t* __restrict__ ids_dst, int n_matrices,
+                         int rank_stride, int n_rows, int n_blocks) {
+    extern __shared__ int32_t s_cur[];
+    const int lane = int(threadIdx.x);
+    const int b = int(blockIdx.x);
+    const int used = *used_ptr;
+    const int buckets = used + 1;
+    int32_t* cur = UseSmem ? s_cur : (block_hist + int64_t(b) * rank_stride);
+
+    if constexpr (UseSmem) {
+        const int32_t* src = block_hist + int64_t(b) * rank_stride;
+        for (int i = lane; i < buckets; i += kWarp)
+            s_cur[i] = src[i];
+        __syncwarp();
+    }
+
+    const unsigned lt = (1u << lane) - 1;
+    const int chunk = (n_rows + n_blocks - 1) / n_blocks;
+    const int b_begin = min(b * chunk, n_rows);
+    const int b_end = min(b_begin + chunk, n_rows);
+
+    for (int r0 = b_begin; r0 < b_end; r0 += kWarp) {
+        const int r = r0 + lane;
+        int key = -1;
+        if (r < b_end) {
+            const int m = ids[r];
+            key = (m >= 0 && m < n_matrices) ? rank[m] : used;
+        }
+        const unsigned same = __match_any_sync(kFullMask, key);
+        const int leader = __ffs(same) - 1;
+        int col = 0;
+        if (key >= 0 && lane == leader) {
+            col = cur[key];
+            cur[key] = col + __popc(same);
+        }
+        col = __shfl_sync(kFullMask, col, leader) + __popc(same & lt);
+        if (key >= 0) {
+            ids_dst[col] = r;
+            ids_src1_inv[r] = col;
+        }
+        __syncwarp();
+    }
+}
+
+size_t rank_state_ints(int64_t n_matrices, int64_t max_used) {
+    return size_t(3) * size_t(n_matrices) + size_t(2) * size_t(max_used) + 2;
+}
+
 } // namespace
 
 size_t route_sort_workspace_bytes(int64_t n_matrices, int64_t max_used) {
-    return size_t(3 * n_matrices + 2 * max_used + 1) * sizeof(int32_t);
+    const size_t state = rank_state_ints(n_matrices, max_used);
+    const size_t hist = size_t(kMaxSortBlocks) * size_t(max_used + 1);
+    return (state + hist) * sizeof(int32_t);
 }
 
 void route_sort(const int32_t* ids, int32_t* ids_src1_inv, int32_t* ids_dst, MmidTileSpec* tile_spec, void* ws,
                 int n_matrices, int max_used, int n_rows, int tile_width, cudaStream_t stream) {
     if (n_matrices < 1 || max_used < 1 || n_rows < 0 || tile_width < 1)
         fatal("route_sort: {} matrices, {} used, {} routes, tile width {}", n_matrices, max_used, n_rows, tile_width);
-    k_route_sort<<<1, kThreads, 0, stream>>>(ids, ids_src1_inv, ids_dst, tile_spec, static_cast<int32_t*>(ws),
-                                             n_matrices, max_used, n_rows, tile_width);
+
+    auto* base = static_cast<int32_t*>(ws);
+    if (n_rows <= kMultiCtaMinRows) {
+        k_route_sort_single<<<1, kThreads, 0, stream>>>(ids, ids_src1_inv, ids_dst, tile_spec, base, n_matrices,
+                                                        max_used, n_rows, tile_width);
+        gpu::check_last_error("route_sort");
+        return;
+    }
+
+    const int sm_cap = std::max(1, gpu::current_device_info().sm_count);
+    const int want_blocks = (n_rows + kRowsPerBlockTarget - 1) / kRowsPerBlockTarget;
+    const int n_blocks = std::clamp(want_blocks, 1, std::min(kMaxSortBlocks, sm_cap));
+    const int rank_stride = max_used + 1;
+    const bool use_smem = rank_stride <= kMaxSmemRanks;
+    const size_t smem = use_smem ? size_t(rank_stride) * sizeof(int32_t) : 0;
+
+    const int32_t* rank = base + 2 * n_matrices;
+    const int32_t* offset = rank + n_matrices + max_used;
+    const int32_t* used_ptr = offset + (max_used + 1);
+    int32_t* block_hist = base + rank_state_ints(n_matrices, max_used);
+
+    k_route_rank<<<1, kThreads, 0, stream>>>(ids, tile_spec, base, n_matrices, max_used, n_rows, tile_width);
+    if (use_smem)
+        k_route_count_rank<true><<<unsigned(n_blocks), kWarp, smem, stream>>>(
+            ids, rank, used_ptr, block_hist, n_matrices, rank_stride, n_rows, n_blocks);
+    else
+        k_route_count_rank<false><<<unsigned(n_blocks), kWarp, 0, stream>>>(ids, rank, used_ptr, block_hist, n_matrices,
+                                                                            rank_stride, n_rows, n_blocks);
+    k_route_prefix_rank<<<1, kPrefixThreads, 0, stream>>>(block_hist, offset, used_ptr, rank_stride, n_blocks);
+    if (use_smem)
+        k_route_scatter_rank<true><<<unsigned(n_blocks), kWarp, smem, stream>>>(
+            ids, rank, used_ptr, block_hist, ids_src1_inv, ids_dst, n_matrices, rank_stride, n_rows, n_blocks);
+    else
+        k_route_scatter_rank<false><<<unsigned(n_blocks), kWarp, 0, stream>>>(
+            ids, rank, used_ptr, block_hist, ids_src1_inv, ids_dst, n_matrices, rank_stride, n_rows, n_blocks);
     gpu::check_last_error("route_sort");
 }
 
