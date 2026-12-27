@@ -158,7 +158,7 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const auto it = shards.find(w);
         const TpShard sh = it != shards.end() ? it->second : TpShard{};
         int64_t n_in = w->tensor->ne[0];
-        int64_t n_out = w->tensor->ne[1];
+        int64_t n_out = w->tensor->ne[1] + (w->second != nullptr ? w->second->ne[1] : 0);
         switch (sh.kind) {
         case TpShardKind::Full:
             break;
@@ -228,14 +228,25 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const uint64_t full_rb = row_bytes(*quant_info(w->tensor->type), w->tensor->ne[0]);
         const uint64_t local_rb = row_bytes(*quant_info(w->tensor->type), w->n_in);
 
-        if (sh.kind == TpShardKind::Full) {
+        if (sh.kind == TpShardKind::Full && w->second == nullptr) {
             AM_CHECK(uploader.upload_range(arena, i, *w->tensor, 0));
-        } else if (sh.kind == TpShardKind::RowRange) {
+        } else if (sh.kind == TpShardKind::RowRange && w->second == nullptr) {
             AM_CHECK(uploader.upload_range(arena, i, *w->tensor, uint64_t(sh.start) * full_rb));
         } else {
-            src_buf.resize(size_t(w->tensor->bytes));
-            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
+            const uint64_t b0 = w->tensor->bytes;
+            const uint64_t b1 = w->second != nullptr ? w->second->bytes : 0;
+            src_buf.resize(size_t(b0 + b1));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf.data(), size_t(b0)));
             drop_tensor_cache(*w->tensor);
+            if (w->second != nullptr) {
+                AM_CHECK(read_tensor_range(*w->second, 0, src_buf.data() + b0, size_t(b1)));
+                drop_tensor_cache(*w->second);
+            }
+            if (sh.kind == TpShardKind::Full) {
+                uploader.upload_bytes(arena, i, src_buf.data());
+                w->data = arena.at(i);
+                continue;
+            }
             dst_buf.resize(size_t(arena.item_bytes(i)));
             const std::byte* src = src_buf.data();
             std::byte* dst = dst_buf.data();

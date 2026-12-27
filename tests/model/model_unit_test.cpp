@@ -208,17 +208,17 @@ TEST_CASE("tensor errors name the tensor") {
         tiny.drop.insert("blk.3.indexer.k_norm.weight");
         check_fails(tiny, {"missing tensor", "blk.3.indexer.k_norm.weight"});
     }
-    SUBCASE("unfused GDN in-projection") {
+    SUBCASE("unfused GDN in-projection loads cleanly") {
         tiny.drop.insert("blk.0.attn_qkv_gate.weight");
         tiny.extra.push_back({"blk.0.attn_qkv.weight", {64, 128}});
         tiny.extra.push_back({"blk.0.attn_gate.weight", {64, 64}});
-        check_fails(tiny, {"blk.0.attn_qkv_gate.weight", "fused"});
+        CHECK(load_error(tiny).empty());
     }
-    SUBCASE("unfused HC down and inject") {
+    SUBCASE("unfused HC down and inject loads cleanly") {
         tiny.drop.insert("blk.2.hc_ffn_down_inject.weight");
         tiny.extra.push_back({"blk.2.hc_ffn_down.weight", {128, 32}});
         tiny.extra.push_back({"blk.2.hc_ffn_inject.weight", {128, 2}});
-        check_fails(tiny, {"blk.2.hc_ffn_down_inject.weight", "fused"});
+        CHECK(load_error(tiny).empty());
     }
     SUBCASE("a norm that isn't F32") {
         tiny.types["blk.0.ssm_norm.weight"] = am::QuantType::F16;
@@ -241,8 +241,8 @@ TEST_CASE("tensor errors name the tensor") {
         CHECK(load_error(tiny).empty());
     }
     SUBCASE("token embeddings of a type without a GPU gather") {
-        tiny.types["token_embd.weight"] = am::QuantType::NVFP4;
-        check_fails(tiny, {"token_embd.weight", "NVFP4", "gather"});
+        tiny.types["token_embd.weight"] = am::QuantType::MXFP4;
+        check_fails(tiny, {"token_embd.weight", "MXFP4", "gather"});
     }
     SUBCASE("token embeddings and PLE accept newly supported gather types") {
         for (am::QuantType q : {am::QuantType::Q4_0, am::QuantType::Q4_1, am::QuantType::Q2_0}) {
@@ -261,10 +261,10 @@ TEST_CASE("tensor errors name the tensor") {
         check_fails(tiny, {"per_layer_token_embd.weight", "40"});
     }
     SUBCASE("the PLE table has a type without a GPU row gather") {
-        tiny.types["per_layer_token_embd.weight"] = am::QuantType::NVFP4;
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::MXFP4;
         tiny.ints["qwen4exp.embedding_length_per_layer_input"] = 64;
         tiny.shapes["per_layer_token_embd.weight"] = {64, 48};
-        check_fails(tiny, {"per_layer_token_embd.weight", "NVFP4", "no GPU row gather"});
+        check_fails(tiny, {"per_layer_token_embd.weight", "MXFP4", "no GPU row gather"});
     }
     SUBCASE("a Q2_0 PLE table narrower than one block is rejected at load") {
         tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q2_0;

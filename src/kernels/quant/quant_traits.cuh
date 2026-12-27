@@ -921,6 +921,38 @@ struct QuantTraits<QuantType::F8_E4M3> {
     }
 };
 
+// Gather only (matmul uses quant/nvfp4.cu): NVFP4 tables (e.g. Qwen4-FP4-Local n-gram PLE table).
+template <>
+struct QuantTraits<QuantType::NVFP4> {
+    static constexpr int qk = QK_NVFP4;
+    static constexpr int qr = 1;
+
+    static __device__ __forceinline__ float ue4m3_half(uint8_t x) {
+        const uint8_t mag = x & 0x7Fu;
+        if (mag == 0u || mag == 0x7Fu)
+            return 0.0f;
+        const int exp = (mag >> 3) & 0x0Fu;
+        const int man = mag & 0x07u;
+        const float raw = exp == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) * 0.125f, exp - 7);
+        return raw * 0.5f;
+    }
+
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_nvfp4& b = static_cast<const block_nvfp4*>(vx)[ib];
+        const int sub = iqs >> 4;
+        const int in_sub = iqs & 15;
+        const float d = ue4m3_half(b.d[sub]);
+        const uint8_t* qs = b.qs + sub * (QK_NVFP4_SUB / 2);
+        if (in_sub < 8) {
+            v.x = float(kMxfp4Values[qs[in_sub + 0] & 0x0Fu]) * d;
+            v.y = float(kMxfp4Values[qs[in_sub + 1] & 0x0Fu]) * d;
+        } else {
+            v.x = float(kMxfp4Values[qs[in_sub - 8] >> 4]) * d;
+            v.y = float(kMxfp4Values[qs[in_sub - 7] >> 4]) * d;
+        }
+    }
+};
+
 // Compile-time completeness checks tying quant_types.h dispatch lists to QuantTraits and gguf::quant_block_*.
 #define AM_ASSERT_GPU_MMQ_TRAITS_(name)                                                                                \
     static_assert(QuantTraits<QuantType::name>::qk == int(quant_block_elems(QuantType::name)),                         \

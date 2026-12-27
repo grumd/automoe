@@ -65,6 +65,7 @@ struct GlobalWeights {
     DenseWeight output;                                       // the LM head
     DenseWeight output_hc_norm, output_hc_down, output_hc_up; // the final HC mixer, which is the output norm
     const TensorInfo* ple_table = nullptr;                    // read by row from the file (PleIo), never uploaded
+    float ple_scale = 1.0f;                                   // optional per_layer_token_embd.scale (F32 scalar)
 };
 
 // MTP draft block (blk.<n_layer>): nextn projections + one QSA + MoE layer, sharing token_embd and output.weight.
