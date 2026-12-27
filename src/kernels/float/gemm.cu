@@ -451,14 +451,14 @@ void launch(Kernel kernel, const T* w, const X* x, const GemmArgs& a, const gpu:
 template <class... Cs>
 struct Configs {};
 
-// Calls f.template operator()<C>() for the first config filling at least kMinSmFillPercent of the SMs (and, for
-// non-K-split large tiles, using more than half of each tile dimension to avoid padding waste), or the last.
+// Calls f.template operator()<C>() for the first config filling at least kMinSmFillPercent of the SMs and using more
+// than half of each tile dimension (to avoid padding waste when a smaller tile tier fits), or the last.
 template <class C, class... Rest, class F>
 void pick(Configs<C, Rest...>, const GemmArgs& a, int sm_count, F&& f) {
     if constexpr (sizeof...(Rest) == 0) {
         f.template operator()<C>();
     } else {
-        const bool tile_fits = C::ksplit > 1 || (a.n_out > C::bm / 2 && a.n_tokens > C::bn / 2);
+        const bool tile_fits = a.n_out > C::bm / 2 && a.n_tokens > C::bn / 2;
         if (tile_fits && n_blocks<C>(a) * 100 >= int64_t(sm_count) * kMinSmFillPercent)
             f.template operator()<C>();
         else
