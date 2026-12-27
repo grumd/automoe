@@ -21,8 +21,13 @@
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
-// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (BF16, F8_E4M3) has no matmul traits here.
-#define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(Q4_K) X(IQ4_NL) X(BF16) X(F8_E4M3) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
+// needs QuantTraits::qr and QuantTraits::dequantize; gather-only types (BF16, F8_E4M3, Q2_0, Q4_1) have no matmul
+// traits here.
+#define AM_GPU_GATHER_TYPES(X)                                                                                         \
+    X(Q8_0)                                                                                                            \
+    X(Q4_K)                                                                                                            \
+    X(IQ4_NL)                                                                                                          \
+    X(BF16) X(F8_E4M3) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K) X(Q4_0) X(Q2_0) X(IQ3_S) X(Q3_K) X(Q2_K) X(IQ4_XS) X(Q4_1)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
 // list. Tied to AM_GPU_QUANT_TYPES so CPU and GPU quant support stay in compile-time lockstep (no silent CPU offload

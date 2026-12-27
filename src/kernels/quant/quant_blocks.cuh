@@ -18,9 +18,15 @@ namespace am::kernels {
 #define QK8_0 32
 #define QR8_0 1
 #define QI8_0 (QK8_0 / (4 * QR8_0))
+#define QK2_0 64
+#define QR2_0 1
+#define QI2_0 (QK2_0 / (4 * QR2_0))
 #define QK4_0 32
 #define QR4_0 2
 #define QI4_0 (QK4_0 / (4 * QR4_0))
+#define QK4_1 32
+#define QR4_1 2
+#define QI4_1 (QK4_1 / (4 * QR4_1))
 #define QK8_1 32
 #define QR8_1 1
 #define QI8_1 (QK8_1 / (4 * QR8_1))
@@ -86,12 +92,26 @@ struct block_q8_0 {
 };
 static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0);
 
-// Matmul only: 4-bit values biased by 8, low nibble first (ggml's block_q4_0).
+// Gather only: 2-bit values in {-1, 0, +1, +2} (stored code c - 1), 4 elements per byte.
+struct block_q2_0 {
+    half d;
+    uint8_t qs[QK2_0 / 4];
+};
+static_assert(sizeof(block_q2_0) == sizeof(half) + QK2_0 / 4);
+
+// Matmul and gathered: 4-bit values biased by 8, low nibble first (ggml's block_q4_0).
 struct block_q4_0 {
     half d;
     uint8_t qs[QK4_0 / 2];
 };
 static_assert(sizeof(block_q4_0) == sizeof(half) + QK4_0 / 2);
+
+// Gather only: 4-bit values with scale and min, low nibble first (ggml's block_q4_1).
+struct block_q4_1 {
+    half2 dm;
+    uint8_t qs[QK4_1 / 2];
+};
+static_assert(sizeof(block_q4_1) == 2 * sizeof(half) + QK4_1 / 2);
 
 // Matmul and gathered (token embeddings): 4-bit indices into kvalues_iq4nl.
 struct block_iq4_nl {
@@ -254,7 +274,9 @@ static_assert(sizeof(block_q6_K) == sizeof(half) + QK_K / 16 + 3 * QK_K / 4);
 // Verify every block struct layout matches the single GGUF quant geometry table in gguf/quant.h.
 static_assert(sizeof(block_q8_0) == quant_block_bytes(QuantType::Q8_0));
 static_assert(sizeof(block_q8_1) == quant_block_bytes(QuantType::Q8_1));
+static_assert(sizeof(block_q2_0) == quant_block_bytes(QuantType::Q2_0));
 static_assert(sizeof(block_q4_0) == quant_block_bytes(QuantType::Q4_0));
+static_assert(sizeof(block_q4_1) == quant_block_bytes(QuantType::Q4_1));
 static_assert(sizeof(block_q5_0) == quant_block_bytes(QuantType::Q5_0));
 static_assert(sizeof(block_q5_1) == quant_block_bytes(QuantType::Q5_1));
 static_assert(sizeof(block_q2_K) == quant_block_bytes(QuantType::Q2_K));

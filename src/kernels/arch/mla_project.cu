@@ -81,7 +81,8 @@ bool mla_weight_supported(QuantType type) {
 
 uint64_t mla_weight_alignment(QuantType type) {
     // Block structs with half2 members need 4-byte alignment; the remaining half/uint16 blocks need 2.
-    if (type == QuantType::F32 || type == QuantType::Q4_K || type == QuantType::Q5_K || type == QuantType::Q5_1)
+    if (type == QuantType::F32 || type == QuantType::Q2_K || type == QuantType::Q4_K || type == QuantType::Q5_K ||
+        type == QuantType::Q4_1 || type == QuantType::Q5_1)
         return 4;
     return 2;
 }

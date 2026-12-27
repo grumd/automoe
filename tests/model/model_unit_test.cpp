@@ -241,16 +241,40 @@ TEST_CASE("tensor errors name the tensor") {
         CHECK(load_error(tiny).empty());
     }
     SUBCASE("token embeddings of a type without a GPU gather") {
-        tiny.types["token_embd.weight"] = am::QuantType::Q4_0;
-        check_fails(tiny, {"token_embd.weight", "Q4_0", "gather"});
+        tiny.types["token_embd.weight"] = am::QuantType::NVFP4;
+        check_fails(tiny, {"token_embd.weight", "NVFP4", "gather"});
+    }
+    SUBCASE("token embeddings and PLE accept newly supported gather types") {
+        for (am::QuantType q : {am::QuantType::Q4_0, am::QuantType::Q4_1, am::QuantType::Q2_0}) {
+            TinyModel ok = tiny;
+            ok.types["token_embd.weight"] = q;
+            CHECK(load_error(ok).empty());
+        }
+        for (am::QuantType q : {am::QuantType::Q4_0, am::QuantType::Q4_1}) {
+            TinyModel ok = tiny;
+            ok.types["per_layer_token_embd.weight"] = q;
+            CHECK(load_error(ok).empty());
+        }
     }
     SUBCASE("the PLE table has fewer rows than the heads address") {
         tiny.shapes["per_layer_token_embd.weight"] = {32, 39};
         check_fails(tiny, {"per_layer_token_embd.weight", "40"});
     }
     SUBCASE("the PLE table has a type without a GPU row gather") {
-        tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q4_0;
-        check_fails(tiny, {"per_layer_token_embd.weight", "Q4_0", "no GPU row gather"});
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::NVFP4;
+        tiny.ints["qwen4exp.embedding_length_per_layer_input"] = 64;
+        tiny.shapes["per_layer_token_embd.weight"] = {64, 48};
+        check_fails(tiny, {"per_layer_token_embd.weight", "NVFP4", "no GPU row gather"});
+    }
+    SUBCASE("a Q2_0 PLE table narrower than one block is rejected at load") {
+        tiny.types["per_layer_token_embd.weight"] = am::QuantType::Q2_0;
+        TempDir dir;
+        std::vector<std::string> paths{tiny.write(dir)};
+        auto m = GgufModel::open(paths);
+        REQUIRE_FALSE(m.ok());
+        const std::string e = m.error().message;
+        for (std::string_view n : {"per_layer_token_embd.weight", "Q2_0", "32", "64"})
+            CHECK_MESSAGE(e.find(n) != std::string::npos, "'", n, "' not in: ", e);
     }
     SUBCASE("the PLE table has an odd row width") {
         // BF16 blocks are single values, so the parser accepts any width; the binder's even-width check is what
