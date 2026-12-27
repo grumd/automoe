@@ -17,7 +17,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 # Model families used by the tools. Paths are relative to the snapshot directory named by `env`; `fixture` is under
-# $AUTOMOE_TEST_DATA/fixtures/, `kld` under $AUTOMOE_TEST_DATA/, and `offsets` under tools/bench/prompts/.
+# $AUTOMOE_TEST_DATA/fixtures/, `kld` under $AUTOMOE_TEST_DATA/kld/ (reference records live under its `ref` symlink,
+# on durable storage), and `offsets` under tools/bench/prompts/.
 MODELS = {
     'qwen4': {
         'env': 'AUTOMOE_TEST_MODEL_DIR',
@@ -26,7 +27,7 @@ MODELS = {
         'bf16': 'BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf',
         'engram': 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file',
         'fixture': 'qwen4-35b-a3b-ud-q4_k_xl',
-        'kld': 'kld',
+        'kld': 'qwen4',
         'offsets': 'offsets.json',
     },
     'gemma4': {
@@ -35,7 +36,7 @@ MODELS = {
         'q4': 'gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf',
         'bf16': 'BF16/gemma-4-26B-A4B-it-BF16-00001-of-00002.gguf',
         'fixture': 'gemma4-26b-a4b-it-ud-q4_k_xl',
-        'kld': 'kld-gemma4',
+        'kld': 'gemma4',
         'offsets': 'offsets_gemma4.json',
     },
     'nemochonk': {
@@ -47,17 +48,18 @@ MODELS = {
         'mmproj': 'mmproj-BF16.gguf',
         'mtp': 'mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf',
         'fixture': 'nemochonk-nano',
-        'kld': 'kld-nemochonk',
+        'kld': 'nemochonk',
         'offsets': 'offsets_nemochonk.json',
     },
     'hy_v4_flash': {
         'env': 'AUTOMOE_TEST_HY_V4_FLASH_DIR',
-        'what': 'the Xylolabs/Hy4.1-flash-GGUF snapshot directory',
-        'q4': 'Hy4.1-flash-IQ3_S-00001-of-00002.gguf',
-        'ref': 'Hy4.1-flash-Q8_0-00001-of-00002.gguf',
-        'mmproj': 'mmproj-Hy4.1-flash-Q8_0.gguf',
+        'what': 'the Serveurperso/Hy4.1-flash-GGUF snapshot directory',
+        'q4': 'Hy4.1-flash-220B-A12B-v1.0-Q3_K_XL.gguf',
+        'ref': 'BF16/Hy4.1-flash-220B-A12B-v1.0-BF16-00001-of-00004.gguf',
+        'mmproj': 'mmproj-Hy4.1-flash-220B-A12B-v1.0-BF16.gguf',
+        'dfly': 'dfly-Hy4.1-flash-220B-A12B-v1.0-Q8_0.gguf',
         'fixture': 'hy-v4-flash',
-        'kld': 'kld-hy-v4-flash',
+        'kld': 'hy_v4_flash',
         'offsets': 'offsets_hy_v4_flash.json',
     },
 }
@@ -87,7 +89,7 @@ def model_dir(name='qwen4'):
     return _required(entry['env'], entry['what'])
 
 
-_FILE_KINDS = ('q4', 'bf16', 'ref', 'engram', 'native', 'mmproj', 'mtp')
+_FILE_KINDS = ('q4', 'bf16', 'ref', 'engram', 'native', 'mmproj', 'mtp', 'dfly')
 
 
 def model_path(name, kind):

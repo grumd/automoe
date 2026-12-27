@@ -6,16 +6,16 @@ Supports `Qwen4-35B-A3B` (`qwen4exp` architecture).
 
 ## KLD vs llama.cpp
 
-### Release check (automoe `0.2.0`, `93a3b83` vs llama.cpp `b13527`)
+### Release check (automoe `0.3.3` vs llama.cpp `b13527`)
 
 KL divergence against `Qwen4-35B-A3B` BF16 (with `engram-Q8_0`), using the same Unsloth GGUFs in both engines.
 
 | Quant | automoe KLD | llama.cpp KLD | Ratio |
 |---|---:|---:|---:|
-| `UD-Q6_K_XL` | 0.1026 | 0.1021 | 1.005x |
-| `UD-Q4_K_XL` | 0.1461 | 0.1459 | 1.002x |
+| `UD-Q6_K_XL` | 0.1001 | 0.0998 | 1.003x |
+| `UD-Q4_K_XL` | 0.1424 | 0.1427 | 0.998x |
 
-**This uses an updated text corpus for KLD, so NOT comparable to the table below.**
+**This uses an updated text corpus for KLD, NOT comparable to the table below.**
 
 ### All quants (automoe `0.1.0`, `67b5494`)
 
