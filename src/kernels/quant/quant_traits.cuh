@@ -105,13 +105,21 @@ struct QuantTraits<QuantType::Q4_0> {
     }
 };
 
-// Gather only (matmul traits come in Phase 3): 4-bit values with scale and min (iqs, iqs + qk/2).
+// Matmuls (mmvq and MMQ) and gathered: 4-bit values with scale and min (iqs, iqs + qk/2).
+// llama.cpp has no few-row kernel for it, so verify widths take mmvq or MMQ.
 template <>
 struct QuantTraits<QuantType::Q4_1> {
     using block = block_q4_1;
     static constexpr int qk = QK4_1;
+    static constexpr int qi = QI4_1;
+    static constexpr int vdr_mmvq = VDR_Q4_1_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_DS4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_1;
     static constexpr int qr = QR4_1;
 
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q4_1_q8_1(vx, y, kbx, iqs);
+    }
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
         const block_q4_1* x = (const block_q4_1*)vx;
         const half* dm = reinterpret_cast<const half*>(&x[ib].dm);
@@ -122,6 +130,14 @@ struct QuantTraits<QuantType::Q4_1> {
         v.y = vui >> 4;
         v.x = (v.x * d) + m;
         v.y = (v.y * d) + m;
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q4_1<QuantType::Q4_1, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q4_1, J, fallback>(x, y, sum, k00);
     }
 };
 

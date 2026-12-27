@@ -106,7 +106,7 @@ struct block_q4_0 {
 };
 static_assert(sizeof(block_q4_0) == sizeof(half) + QK4_0 / 2);
 
-// Gather only: 4-bit values with scale and min, low nibble first (ggml's block_q4_1).
+// Matmul and gathered: 4-bit values with scale and min, low nibble first (ggml's block_q4_1).
 struct block_q4_1 {
     half2 dm;
     uint8_t qs[QK4_1 / 2];

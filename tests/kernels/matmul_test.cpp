@@ -108,6 +108,7 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::Q4_K    ? Layout{256, 144, {0, 2}}
                      : type == QuantType::Q5_K    ? Layout{256, 176, {0, 2}}
                      : type == QuantType::Q4_0    ? Layout{32, 18, {0}}
+                     : type == QuantType::Q4_1    ? Layout{32, 20, {0, 2}}
                      : type == QuantType::Q5_0    ? Layout{32, 22, {0}}
                      : type == QuantType::Q5_1    ? Layout{32, 24, {0, 2}}
                      : type == QuantType::IQ4_NL  ? Layout{32, 18, {0}}
@@ -119,7 +120,7 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ2_S   ? Layout{256, 82, {0}}
                      : type == QuantType::IQ1_S   ? Layout{256, 50, {0}}
                      : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
-                     : type == QuantType::MXFP4  ? Layout{32, 17, {}}
+                     : type == QuantType::MXFP4   ? Layout{32, 17, {}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
@@ -245,8 +246,8 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
 
     auto run_case = [&](const kernels::BankView& bank, const std::vector<float>& x, const std::vector<int32_t>& ids,
                         int64_t n_tokens, int n_routes, bool per_route, bool capture) {
-        const size_t ws_bytes = kernels::matmul_ids_workspace_bytes(
-            QuantType::MXFP4, bank.n_in, bank.n_matrices, bank.n_matrices, n_tokens, n_routes, per_route);
+        const size_t ws_bytes = kernels::matmul_ids_workspace_bytes(QuantType::MXFP4, bank.n_in, bank.n_matrices,
+                                                                    bank.n_matrices, n_tokens, n_routes, per_route);
         std::vector<float> y(size_t(n_tokens * n_routes * bank.n_out), test::kSentinel);
         test::MatmulBuffers b = test::matmul_buffers(x.size(), y.size(), ids.size(), ws_bytes);
         gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
@@ -283,7 +284,7 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
         const uint64_t matrix_bytes = row_bytes * uint64_t(cfg.n_out);
         gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
         gpu::copy_async(wd.data(), q.data(), q.size(), stream);
-        const kernels::BankView bank{wd.data(), QuantType::MXFP4, cfg.n_in, cfg.n_out,
+        const kernels::BankView bank{wd.data(), QuantType::MXFP4, cfg.n_in,  cfg.n_out,
                                      row_bytes, matrix_bytes,     n_matrices};
 
         const size_t extra = cfg.unaligned_offsets ? 19 : 77;
@@ -294,8 +295,8 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
         for (int64_t m = 0; m < n_matrices; ++m) {
             const int64_t bump = cfg.unaligned_offsets ? (m % 4) : 0;
             offsets[size_t(m)] = int64_t(size_t(n_matrices - 1 - m) * stride) + bump;
-            gpu::copy_async(static_cast<char*>(slots.data()) + offsets[size_t(m)],
-                            q.data() + size_t(m) * matrix_bytes, matrix_bytes, stream);
+            gpu::copy_async(static_cast<char*>(slots.data()) + offsets[size_t(m)], q.data() + size_t(m) * matrix_bytes,
+                            matrix_bytes, stream);
         }
         gpu::DeviceBuffer offs = must(gpu::DeviceBuffer::create(0, offsets.size() * sizeof(int64_t)));
         gpu::copy_async(offs.data(), offsets.data(), offs.bytes(), stream);
@@ -351,7 +352,8 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
                 }
             }
             if (n_rows <= 128) {
-                // Small fp32 paths (direct & dedup) match the single-route reference closely (K-split only reorders fp32 sums).
+                // Small fp32 paths (direct & dedup) match the single-route reference closely (K-split only reorders
+                // fp32 sums).
                 CHECK(rel_rms(got_eager, ref) < 1e-6);
             } else {
                 // Prefill path uses fp16 tensor cores.
@@ -359,8 +361,8 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
             }
         };
 
-        for (const int64_t nr : {int64_t(1), int64_t(10), int64_t(20), int64_t(30), int64_t(64), int64_t(128),
-                                 int64_t(160)})
+        for (const int64_t nr :
+             {int64_t(1), int64_t(10), int64_t(20), int64_t(30), int64_t(64), int64_t(128), int64_t(160)})
             check_rows(nr, 1, false, false);
         for (const int64_t nt : {int64_t(1), int64_t(2), int64_t(3)}) {
             check_rows(nt, 10, false, false);
@@ -413,8 +415,8 @@ TEST_CASE("a shared q8_1 buffer is bit-identical to the per-consumer quantize") 
             }
             gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
             gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
-            gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
-                0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
+            gpu::DeviceBuffer ws =
+                must(gpu::DeviceBuffer::create(0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
             gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
             gpu::DeviceBuffer qb = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
             // The comparison below covers the whole buffer, so zero qa once: its tail past the region a path fills
@@ -430,8 +432,7 @@ TEST_CASE("a shared q8_1 buffer is bit-identical to the per-consumer quantize") 
                 gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
                 kernels::matmul(views[size_t(i)], qx, as<float>(yd.data()), n_tokens, wsv, stream.get());
                 // The per-consumer path on the same weight.
-                CHECK(read_f32(yd.data(), size_t(y_floats)) ==
-                      test::run_matmul(views[size_t(i)], x, n_tokens, stream));
+                CHECK(read_f32(yd.data(), size_t(y_floats)) == test::run_matmul(views[size_t(i)], x, n_tokens, stream));
                 // The buffer the consumer used equals one a fresh single-consumer view would fill.
                 kernels::Q8_1Activations fresh(x_dev, qb.data(), qb.bytes());
                 gpu::memset_async(qb.data(), 0, qb.bytes(), stream);
@@ -455,9 +456,9 @@ TEST_CASE("a shared q8_1 buffer is bit-identical to the per-consumer quantize") 
     }
     gpu::DeviceBuffer xd = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
     gpu::copy_async(xd.data(), x.data(), x.size() * sizeof(float), stream);
-    gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
-        0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
-                    kernels::matmul_workspace_bytes(QuantType::Q4_K, n_in, n_tokens))));
+    gpu::DeviceBuffer ws =
+        must(gpu::DeviceBuffer::create(0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
+                                                   kernels::matmul_workspace_bytes(QuantType::Q4_K, n_in, n_tokens))));
     gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
     gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
     const kernels::Workspace wsv{ws.data(), ws.bytes()};
@@ -479,19 +480,18 @@ TEST_CASE("a shared q8_1 buffer is bit-identical to the per-consumer quantize") 
         gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
         copy(wd, q);
         const kernels::WeightView dense{wd.data(), QuantType::Q8_0, n_in, ids_n_out, row_bytes};
-        const kernels::BankView bank{wd.data(), QuantType::Q8_0, n_in, ids_n_out, row_bytes,
-                                     row_bytes * ids_n_out, n_matrices};
+        const kernels::BankView bank{wd.data(), QuantType::Q8_0,       n_in,      ids_n_out,
+                                     row_bytes, row_bytes * ids_n_out, n_matrices};
         const std::vector<int32_t> ids = test::random_ids(ids_n_tokens, n_matrices, n_routes, rng);
-        const std::vector<float> plain =
-            test::run_matmul_ids(bank, xi, ids, ids_n_tokens, n_routes, stream);
+        const std::vector<float> plain = test::run_matmul_ids(bank, xi, ids, ids_n_tokens, n_routes, stream);
         gpu::DeviceBuffer xdi = must(gpu::DeviceBuffer::create(0, xi.size() * sizeof(float)));
         gpu::copy_async(xdi.data(), xi.data(), xi.size() * sizeof(float), stream);
         gpu::DeviceBuffer idsd = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
         gpu::copy_async(idsd.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
         gpu::DeviceBuffer y = must(gpu::DeviceBuffer::create(0, size_t(ids_n_tokens * n_routes * ids_n_out) * 4));
-        gpu::DeviceBuffer wsi = must(gpu::DeviceBuffer::create(
-            0, kernels::matmul_ids_workspace_bytes(QuantType::Q8_0, n_in, n_matrices, n_matrices, ids_n_tokens,
-                                                   n_routes)));
+        gpu::DeviceBuffer wsi =
+            must(gpu::DeviceBuffer::create(0, kernels::matmul_ids_workspace_bytes(QuantType::Q8_0, n_in, n_matrices,
+                                                                                  n_matrices, ids_n_tokens, n_routes)));
         gpu::DeviceBuffer qai = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, ids_n_tokens)));
         const kernels::Workspace wsiv{wsi.data(), wsi.bytes()};
         kernels::Q8_1Activations qxi(as<float>(xdi.data()), qai.data(), qai.bytes());
@@ -523,7 +523,8 @@ TEST_CASE("a shared q8_1 buffer that is too small falls back to a per-consumer q
         gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
         gpu::copy_async(wd.data(), q.data(), q.size(), stream);
         const kernels::WeightView w{wd.data(), type, n_in, n_out, q.size() / size_t(n_out)};
-        gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
+        gpu::DeviceBuffer ws =
+            must(gpu::DeviceBuffer::create(0, kernels::matmul_workspace_bytes(type, n_in, n_tokens)));
         gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
         gpu::memset_async(yd.data(), 0, yd.bytes(), stream);
         kernels::matmul(w, qx, as<float>(yd.data()), n_tokens, {ws.data(), ws.bytes()}, stream.get());
@@ -563,9 +564,9 @@ TEST_CASE("consumers of different types share one D4 q8_1 layout") {
         }
         gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
         gpu::DeviceBuffer yd = must(gpu::DeviceBuffer::create(0, size_t(n_tokens * n_out) * sizeof(float)));
-        gpu::DeviceBuffer ws = must(gpu::DeviceBuffer::create(
-            0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
-                        kernels::matmul_workspace_bytes(QuantType::Q6_K, n_in, n_tokens))));
+        gpu::DeviceBuffer ws = must(
+            gpu::DeviceBuffer::create(0, std::max(kernels::matmul_workspace_bytes(QuantType::Q8_0, n_in, n_tokens),
+                                                  kernels::matmul_workspace_bytes(QuantType::Q6_K, n_in, n_tokens))));
         for (const bool q6_first : {false, true}) {
             INFO("Q6_K first: ", q6_first);
             kernels::Q8_1Activations qx(as<float>(xd.data()), qa.data(), qa.bytes());
@@ -599,8 +600,8 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
     constexpr size_t kTail = 1 << 16;
     std::mt19937 rng(5);
     for (const QuantType type :
-         {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0, QuantType::Q5_0,
-          QuantType::Q5_1, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
+         {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0, QuantType::Q4_1,
+          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
           QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
           QuantType::MXFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
@@ -639,9 +640,8 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
 TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
     for (const QuantType type :
-         {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
-          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
-          QuantType::MXFP4}) {
+         {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::IQ2_XXS,
+          QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M, QuantType::MXFP4}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
@@ -677,8 +677,7 @@ struct FloatMatrix {
         } else {
             const std::vector<uint16_t> b = type == QuantType::BF16 ? test::to_bf16(values) : to_f16(values);
             for (size_t i = 0; i < b.size(); ++i)
-                values[i] = type == QuantType::BF16 ? test::from_bf16(b[i])
-                                                    : __half2float(std::bit_cast<__half>(b[i]));
+                values[i] = type == QuantType::BF16 ? test::from_bf16(b[i]) : __half2float(std::bit_cast<__half>(b[i]));
             gpu::copy_async(device.data(), b.data(), device.bytes(), stream);
             stream.sync();
         }
@@ -723,10 +722,10 @@ TEST_CASE("float matmul has no row-count floor and matches an fp64 reference") {
                 check(w, n_tokens);
         }
     for (const auto& [type, n_out, n_tokens] : {std::tuple{QuantType::BF16, int64_t(257), int64_t(4097)},
-                                               std::tuple{QuantType::BF16, int64_t(1000), int64_t(300)},
-                                               std::tuple{QuantType::F16, int64_t(257), int64_t(4097)},
-                                               std::tuple{QuantType::F16, int64_t(1000), int64_t(300)},
-                                               std::tuple{QuantType::F32, int64_t(257), int64_t(1000)}})
+                                                std::tuple{QuantType::BF16, int64_t(1000), int64_t(300)},
+                                                std::tuple{QuantType::F16, int64_t(257), int64_t(4097)},
+                                                std::tuple{QuantType::F16, int64_t(1000), int64_t(300)},
+                                                std::tuple{QuantType::F32, int64_t(257), int64_t(1000)}})
         check(FloatMatrix(type, n_in, n_out, seed++, stream), n_tokens);
 }
 
@@ -787,7 +786,8 @@ TEST_CASE("matmul_multi fuses same-input float projections and falls back cleanl
             stream.sync();
             for (int m = 0; m < kMatrices; ++m) {
                 const std::vector<float> one(got.begin() + std::ptrdiff_t(off[size_t(m)]),
-                                             got.begin() + std::ptrdiff_t(off[size_t(m)] + size_t(n_tokens * n_outs[m])));
+                                             got.begin() +
+                                                 std::ptrdiff_t(off[size_t(m)] + size_t(n_tokens * n_outs[m])));
                 INFO("matrix ", m, " n_out ", n_outs[m]);
                 CHECK(rel_rms_fp64(one, mats[size_t(m)]->values, x, n_outs[m], n_tokens) <= bound);
             }
@@ -798,8 +798,7 @@ TEST_CASE("matmul_multi fuses same-input float projections and falls back cleanl
     {
         std::vector<std::unique_ptr<FloatMatrix>> mats;
         std::vector<kernels::WeightView> views(5);
-        const QuantType types[5] = {QuantType::BF16, QuantType::BF16, QuantType::BF16, QuantType::BF16,
-                                    QuantType::F32};
+        const QuantType types[5] = {QuantType::BF16, QuantType::BF16, QuantType::BF16, QuantType::BF16, QuantType::F32};
         for (int m = 0; m < 5; ++m) {
             mats.push_back(std::make_unique<FloatMatrix>(types[m], n_in, n_outs[m], seed++, stream));
             views[size_t(m)] = mats.back()->view;
@@ -868,8 +867,8 @@ TEST_CASE("matmul_multi fuses same-input float projections and falls back cleanl
         };
         for (const int64_t n_tokens : {int64_t(1), int64_t(4)}) {
             const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
-            test::MatmulBuffers b = test::matmul_buffers(
-                x.size(), size_t(2 * n_tokens * n_out), 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(2 * n_tokens * n_out), 0,
+                                                         kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             float* y = as<float>(b.y.data());
             float* ys[2] = {y, y + size_t(n_tokens * n_out)};
@@ -895,20 +894,18 @@ TEST_CASE("matmul_multi fuses same-input float projections and falls back cleanl
         const kernels::WeightView views[2] = {w0.view, w1.view};
         const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
         const size_t total = size_t(n_tokens * (29 + 48));
-        test::MatmulBuffers b = test::matmul_buffers(
-            x.size(), total, 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
+        test::MatmulBuffers b =
+            test::matmul_buffers(x.size(), total, 0, kernels::matmul_multi_workspace_bytes(views, 2, n_tokens));
         gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
         float* y = as<float>(b.y.data());
         float* ys[2] = {y, y + size_t(n_tokens * 29)};
-        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
-                              stream.get());
+        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()}, stream.get());
         std::vector<float> eager(total);
         gpu::copy_async(eager.data(), y, total * sizeof(float), stream);
         stream.sync();
         gpu::memset_async(b.y.data(), 0, b.y.bytes(), stream);
         gpu::Graph::begin_capture(stream);
-        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
-                              stream.get());
+        kernels::matmul_multi(views, ys, 2, as<float>(b.x.data()), n_tokens, {b.ws.data(), b.ws.bytes()}, stream.get());
         gpu::Graph graph = must(gpu::Graph::end_capture(stream));
         graph.launch(stream, 1);
         std::vector<float> got(total);
@@ -975,8 +972,8 @@ TEST_CASE("matmul_multi shares q8_1 and fuses quantized mmvq projections bit-ide
     };
 
     // Same-type quantized groups of 2, 5, and 6 matrices across mmvq (1, 2, 3, 8) and few/mmq (16).
-    for (const QuantType type : {QuantType::Q6_K, QuantType::Q8_0, QuantType::Q5_K, QuantType::Q4_K,
-                                 QuantType::IQ3_XXS, QuantType::IQ4_NL, QuantType::Q5_0}) {
+    for (const QuantType type : {QuantType::Q6_K, QuantType::Q8_0, QuantType::Q5_K, QuantType::Q4_K, QuantType::IQ3_XXS,
+                                 QuantType::IQ4_NL, QuantType::Q4_1, QuantType::Q5_0}) {
         std::vector<gpu::DeviceBuffer> bufs;
         std::vector<kernels::WeightView> all_views;
         for (int m = 0; m < 6; ++m) {
@@ -1088,7 +1085,7 @@ TEST_CASE("matmul_pair fuses IQ4_NL and Q5_0 mmvq and falls back on mixed types 
         CHECK(got1 == test::run_matmul(w1, x, n_tokens, stream));
     };
 
-    for (const QuantType type : {QuantType::IQ4_NL, QuantType::Q5_0}) {
+    for (const QuantType type : {QuantType::IQ4_NL, QuantType::Q4_1, QuantType::Q5_0}) {
         auto [b0, w0] = make_quant(type, n_out0, seed++);
         auto [b1, w1] = make_quant(type, n_out1, seed++);
         for (const int64_t n_tokens : {int64_t(1), int64_t(4), int64_t(8), int64_t(16)}) {
@@ -1116,12 +1113,12 @@ TEST_CASE("float matmul and get_rows give the same result when captured in a gra
             INFO(quant_info(type)->name, ", tokens ", n_tokens);
             const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), uint64_t(n_tokens));
             const std::vector<float> eager = test::run_matmul(w.view, x, n_tokens, stream);
-            test::MatmulBuffers b = test::matmul_buffers(
-                x.size(), size_t(n_tokens * n_out), 0, kernels::matmul_workspace_bytes(type, n_in, n_tokens));
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0,
+                                                         kernels::matmul_workspace_bytes(type, n_in, n_tokens));
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             gpu::Graph::begin_capture(stream);
-            kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens,
-                            {b.ws.data(), b.ws.bytes()}, stream.get());
+            kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens, {b.ws.data(), b.ws.bytes()},
+                            stream.get());
             gpu::Graph graph = must(gpu::Graph::end_capture(stream));
             graph.launch(stream, 1);
             std::vector<float> got(eager.size());
@@ -1204,8 +1201,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
     };
 
     for (const QuantType type :
-         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q5_0,
-          QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
+         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q4_1,
+          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
         // Monotonic workspace size across the mmvq -> flat transition.
         size_t prev_ws = 0;
         for (int64_t nt = 1; nt <= 64; ++nt) {
@@ -1245,9 +1242,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
         }
         gpu::DeviceBuffer off_dev = must(gpu::DeviceBuffer::create(0, offsets.size() * sizeof(int64_t)));
         gpu::copy_async(off_dev.data(), offsets.data(), off_dev.bytes(), stream);
-        const kernels::BankView scattered{sd.data(),   type,       n_in,
-                                          n_out,       row_bytes,  matrix_bytes,
-                                          n_matrices,  as<int64_t>(off_dev.data())};
+        const kernels::BankView scattered{sd.data(), type,         n_in,       n_out,
+                                          row_bytes, matrix_bytes, n_matrices, as<int64_t>(off_dev.data())};
 
         for (const int64_t nt : {int64_t(1), int64_t(2), int64_t(3), int64_t(8), int64_t(12)}) {
             const int64_t nr = nt * n_routes;
@@ -1265,10 +1261,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
             for (const bool use_scattered : {false, true}) {
                 const kernels::BankView& bview = use_scattered ? scattered : bank;
                 INFO(quant_info(type)->name, ", nt ", nt, ", scattered ", use_scattered);
-                const std::vector<float> got =
-                    run_per_route(bview, x, ids, nt, true, n_routes, test::kSentinel, false);
-                const std::vector<float> flat =
-                    run_per_route(bview, x, ids, nr, false, 1, test::kSentinel, false);
+                const std::vector<float> got = run_per_route(bview, x, ids, nt, true, n_routes, test::kSentinel, false);
+                const std::vector<float> flat = run_per_route(bview, x, ids, nr, false, 1, test::kSentinel, false);
 
                 // Every skipped route stays strictly equal to the sentinel; every active route is finite.
                 for (int64_t r = 0; r < nr; ++r) {

@@ -4,10 +4,12 @@
 // mmq_tile_width, the MMQ activation layout switch and matmul.cu's dense/routed path gates iterate this list. IQ1_M's
 // MMQ is our own kernel: llama.cpp has no loader for it and ggml_cuda_should_use_mmq excludes it, so ggml's wide-batch
 // reference is its dequant+cuBLAS fallback.
+// clang-format off
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
     X(Q8_0)                                                                                                            \
-    X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_0) X(Q5_1) X(IQ4_NL) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)           \
+    X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(IQ4_NL) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)    \
         X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M)
+// clang-format on
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
@@ -21,8 +23,8 @@
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
-// needs QuantTraits::qr and QuantTraits::dequantize; gather-only types (BF16, F8_E4M3, Q2_0, Q4_1) have no matmul
-// traits here.
+// needs QuantTraits::qr and QuantTraits::dequantize; gather-only types (BF16, F8_E4M3, Q2_0) have no matmul traits
+// here.
 #define AM_GPU_GATHER_TYPES(X)                                                                                         \
     X(Q8_0)                                                                                                            \
     X(Q4_K)                                                                                                            \

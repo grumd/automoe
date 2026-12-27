@@ -53,9 +53,9 @@ constexpr double kMaxRelRms = 1e-5;
 // The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq. Past it, where ggml has no MMQ for a
 // type (IQ1_M) its reference is dequant+cuBLAS: the weights round to fp16 while x stays fp32. Our tile's weights are
 // exact (the one-hot check below reads every dequantized weight back to 1e-7), but it quantizes x to int8 q8_1 per 32
-// values like every MMQ, which is what the 4e-3 difference is; the bound covers that. For dense IQ4_NL with n_in >= 2048
-// and 4..8 tokens, ggml runs few-row MMQ (fp32 activation scales) while automoe runs mmvq (fp16 block_q8_1 scales),
-// which differs by ~2e-4. Every other case runs matching precision on both sides.
+// values like every MMQ, which is what the 4e-3 difference is; the bound covers that. For dense IQ4_NL with n_in >=
+// 2048 and 4..8 tokens, ggml runs few-row MMQ (fp32 activation scales) while automoe runs mmvq (fp16 block_q8_1
+// scales), which differs by ~2e-4. Every other case runs matching precision on both sides.
 double max_rel_rms(QuantType type, int64_t n_tokens, int64_t n_in = 0) {
     if (type == QuantType::IQ1_M && n_tokens > 8)
         return 6e-3;
@@ -480,15 +480,15 @@ struct TailCase {
     QuantType type;
     Shape shape;
 };
-constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}},  {QuantType::Q8_0, {2112, 2816}},
-                                   {QuantType::Q4_0, {704, 1024}},  {QuantType::Q4_K, {2816, 2112}},
-                                   {QuantType::Q5_0, {704, 2816}},  {QuantType::Q5_0, {2816, 704}},
-                                   {QuantType::Q5_1, {704, 2816}},  {QuantType::Q5_1, {2816, 704}},
-                                   {QuantType::IQ4_NL, {704, 1024}}};
-constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}},   {QuantType::Q4_K, {2816, 512}},
-                                   {QuantType::Q5_0, {704, 2816}},   {QuantType::Q5_0, {2816, 704}},
-                                   {QuantType::Q5_1, {704, 2816}},   {QuantType::Q5_1, {2816, 704}},
-                                   {QuantType::IQ4_NL, {704, 1024}}};
+constexpr TailCase kTailDense[] = {
+    {QuantType::Q8_0, {704, 2816}}, {QuantType::Q8_0, {2112, 2816}}, {QuantType::Q4_0, {704, 1024}},
+    {QuantType::Q4_1, {704, 2816}}, {QuantType::Q4_1, {2816, 704}},  {QuantType::Q4_K, {2816, 2112}},
+    {QuantType::Q5_0, {704, 2816}}, {QuantType::Q5_0, {2816, 704}},  {QuantType::Q5_1, {704, 2816}},
+    {QuantType::Q5_1, {2816, 704}}, {QuantType::IQ4_NL, {704, 1024}}};
+constexpr TailCase kTailBanks[] = {
+    {QuantType::Q8_0, {704, 1024}}, {QuantType::Q4_1, {704, 2816}}, {QuantType::Q4_1, {2816, 704}},
+    {QuantType::Q4_K, {2816, 512}}, {QuantType::Q5_0, {704, 2816}}, {QuantType::Q5_0, {2816, 704}},
+    {QuantType::Q5_1, {704, 2816}}, {QuantType::Q5_1, {2816, 704}}, {QuantType::IQ4_NL, {704, 1024}}};
 constexpr int64_t kTailTokens[] = {1, 2, 3, 4, 8, 9, 16, 17, 32, 64, 512, 2048, 4096};
 constexpr uint64_t kPoisonBytes = 512;
 
