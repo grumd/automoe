@@ -121,6 +121,7 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ1_S   ? Layout{256, 50, {0}}
                      : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
                      : type == QuantType::MXFP4   ? Layout{32, 17, {}}
+                     : type == QuantType::NVFP4   ? Layout{64, 36, {}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
@@ -132,6 +133,10 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
             std::memcpy(data.data() + at + s, &d, sizeof(d));
         if (type == QuantType::MXFP4)
             data[at] = 0x7c; // E8M0 2^-3, small finite E2M1 values
+        if (type == QuantType::NVFP4) {
+            for (int s = 0; s < 4; ++s)
+                data[at + s] = 0x20; // UE4M3 2^-3, small finite E2M1 values
+        }
     }
     if (type == QuantType::IQ1_M) {
         // No separate d: its four nibbles are the top nibbles of the four scale words (bytes 1, 3, 5 and 7 of the
@@ -603,7 +608,7 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0, QuantType::Q4_1,
           QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
           QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
-          QuantType::MXFP4}) {
+          QuantType::MXFP4, QuantType::NVFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto& [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
@@ -641,7 +646,8 @@ TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::IQ2_XXS,
-          QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M, QuantType::MXFP4}) {
+          QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M, QuantType::MXFP4,
+          QuantType::NVFP4}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
@@ -1202,7 +1208,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
 
     for (const QuantType type :
          {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q4_1,
-          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
+          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::NVFP4,
+          QuantType::BF16}) {
         // Monotonic workspace size across the mmvq -> flat transition.
         size_t prev_ws = 0;
         for (int64_t nt = 1; nt <= 64; ++nt) {
@@ -1275,8 +1282,9 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
                     }
                 }
 
-                if (is_bf16 || type == QuantType::MXFP4 || nt > 8) {
-                    // Float, MXFP4, and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1) call.
+                if (is_bf16 || type == QuantType::MXFP4 || type == QuantType::NVFP4 || nt > 8) {
+                    // Float, MXFP4, NVFP4, and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1)
+                    // call.
                     CHECK(got == flat);
                 } else {
                     // Compare against one-row (1, 1) mmvq calls so each route uses its exact own x row.

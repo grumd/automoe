@@ -150,10 +150,18 @@ void bench_dense(const gpu::Stream& stream, QuantType type, int64_t n_in, int64_
     const kernels::WeightView w{wd.data(), type, n_in, n_out, row_bytes};
     for (const int64_t n_tokens : tokens) {
         const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 2);
+        const float one = 1.0f;
         const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, 1, 1}, q.data()},
-                                    {GGML_TYPE_F32, {n_in, n_tokens, 1, 1}, x.data()}};
+                                    {GGML_TYPE_F32, {n_in, n_tokens, 1, 1}, x.data()},
+                                    {GGML_TYPE_F32, {1, 1, 1, 1}, &one}};
         const double g =
-            oracle::time_op(in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
+            type == QuantType::NVFP4
+                ? oracle::time_op(
+                      in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_ext(ctx, t[0], t[1], t[2], nullptr); },
+                      kOps, kReps)
+                : oracle::time_op(
+                      std::span<const oracle::Input>(in, 2),
+                      [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
         test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0,
                                                      kernels::matmul_workspace_bytes(type, n_in, n_tokens));
         gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
@@ -173,14 +181,25 @@ void bench_routed(const gpu::Stream& stream, std::mt19937& rng, QuantType type, 
     gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
     gpu::copy_async(wd.data(), q.data(), q.size(), stream);
     const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, matrix_bytes, kExperts};
+    const std::vector<float> ones(size_t(kExperts), 1.0f);
     for (const int64_t n_tokens : tokens) {
         const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 4);
         const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
         const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, kExperts, 1}, q.data()},
                                     {GGML_TYPE_F32, {n_in, 1, n_tokens, 1}, x.data()},
-                                    {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
-        const double g = oracle::time_op(
-            in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps, kReps);
+                                    {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()},
+                                    {GGML_TYPE_F32, {kExperts, 1, 1, 1}, ones.data()}};
+        const double g =
+            type == QuantType::NVFP4
+                ? oracle::time_op(
+                      in,
+                      [](ggml_context* ctx, auto t) {
+                          return ggml_mul_mat_id_ext(ctx, t[0], t[1], t[2], t[3], nullptr);
+                      },
+                      kOps, kReps)
+                : oracle::time_op(
+                      std::span<const oracle::Input>(in, 3),
+                      [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps, kReps);
         test::MatmulBuffers b = test::matmul_buffers(
             x.size(), size_t(n_tokens * kRoutes * n_out), ids.size(),
             kernels::matmul_ids_workspace_bytes(type, n_in, kExperts, kExperts, n_tokens, kRoutes));
@@ -421,6 +440,18 @@ TEST_CASE("mxfp4 matmul speed vs ggml") {
         bench_dense(stream, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 9, 16, 64, 512, 2048});
     for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}})
         bench_routed(stream, rng, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 16, 64, 512, 2048});
+}
+
+TEST_CASE("nvfp4 matmul speed vs ggml") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    std::mt19937 rng(1);
+    std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}})
+        bench_dense(stream, QuantType::NVFP4, n_in, n_out, {1, 4, 8, 9, 16, 64, 512, 2048});
+    for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}})
+        bench_routed(stream, rng, QuantType::NVFP4, n_in, n_out, {1, 4, 8, 16, 64, 512, 2048});
 }
 
 TEST_CASE("quant matmul crossover") {
