@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #if CUDART_VERSION >= 12080
@@ -1016,20 +1017,38 @@ __global__ void k_nvfp4_probe_native(int* out) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Opt-in Blackwell (sm_120+) native W4A4 NVFP4 tensor-core GEMM (m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3).
-// Quantizes FP32 activations on the fly into 16-element UE4M3 + E2M1 sub-blocks in shared memory, matching
-// block_nvfp4's split-half nibble layout so weights copy directly from global memory with zero repacking.
-
-constexpr int kFp4Pitch = 12; // 8 uint32 data + 4 uint32 pad = 48 B (16 B aligned for ldmatrix)
+// Pre-quantizes FP32 activations once per matmul into 16-element UE4M3 + E2M1 sub-blocks matching block_nvfp4's
+// split-half nibble layout (zero shared memory, zero barriers), then processes 4 K-steps (256 elements) per
+// __syncthreads() using 64x32 (4-warp narrow) or 64x128 (8-warp wide) tiles.
 
 #if AM_BLACKWELL_FP4_MMA
 constexpr int kFp4K = 64;
+#endif
 
-__device__ __forceinline__ uint8_t quantize_nvfp4_subblock_sm120(const float vals[kSubQk], float inv_col_scale,
-                                                                 uint32_t& q0, uint32_t& q1) {
-    float amax = 0.0f;
-#pragma unroll
-    for (int k = 0; k < kSubQk; ++k)
-        amax = fmaxf(amax, fabsf(vals[k]));
+// Grid: (ceil_div(n_in, 256), n_tokens), Block: 256 threads (8 warps = 8 x 32 elems = 4 K-steps of 64).
+// Zero shared memory and zero __syncthreads(): each warp handles 32 elements (2 sub-blocks of 16) independently.
+__global__ void k_nvfp4_quantize_x(const float* __restrict__ x, int64_t n_in, int64_t n_steps, float inv_col_scale,
+                                   uint32_t* __restrict__ xq_qs, uint16_t* __restrict__ xq_sc16) {
+#if AM_BLACKWELL_FP4_MMA
+    const int64_t t = blockIdx.y;
+    const int warp = int(threadIdx.x) >> 5; // 0..7 (each warp = 32 elems = half of a 64-elem K-step)
+    const int lane = int(threadIdx.x) & 31; // 0..31
+    const int64_t half_step = int64_t(blockIdx.x) * 8 + warp;
+    const int64_t step = half_step >> 1;
+    if (step >= n_steps)
+        return;
+    const int half = int(half_step & 1); // 0 -> sub-blocks 0,1; 1 -> sub-blocks 2,3
+    const int sub_in_warp = lane >> 4;   // 0 or 1
+    const int idx = lane & 15;           // 0..15
+    const int base = sub_in_warp * 16;
+
+    const float v = __ldg(x + t * n_in + half_step * 32 + lane);
+    float amax = fabsf(v);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+
     const float raw_scale = (amax * inv_col_scale) * (1.0f / 6.0f);
     uint8_t fp8_code = 0;
     if (raw_scale > 0.0f) {
@@ -1038,147 +1057,156 @@ __device__ __forceinline__ uint8_t quantize_nvfp4_subblock_sm120(const float val
     }
     const float sub_scale = nvfp4_scale_f32(fp8_code);
     const float s = sub_scale > 0.0f ? (inv_col_scale / sub_scale) : 0.0f;
+    const float sv = v * s;
 
-    const __nv_fp4x4_e2m1 q0_lo(make_float4(vals[0] * s, vals[8] * s, vals[1] * s, vals[9] * s));
-    const __nv_fp4x4_e2m1 q0_hi(make_float4(vals[2] * s, vals[10] * s, vals[3] * s, vals[11] * s));
-    const __nv_fp4x4_e2m1 q1_lo(make_float4(vals[4] * s, vals[12] * s, vals[5] * s, vals[13] * s));
-    const __nv_fp4x4_e2m1 q1_hi(make_float4(vals[6] * s, vals[14] * s, vals[7] * s, vals[15] * s));
+    const int pair = idx & 3;
+    const float v0 = __shfl_sync(0xffffffff, sv, base + pair * 2 + 0);
+    const float v1 = __shfl_sync(0xffffffff, sv, base + pair * 2 + 8);
+    const float v2 = __shfl_sync(0xffffffff, sv, base + pair * 2 + 1);
+    const float v3 = __shfl_sync(0xffffffff, sv, base + pair * 2 + 9);
+    const __nv_fp4x4_e2m1 p(make_float4(v0, v1, v2, v3));
+    const uint16_t h = *reinterpret_cast<const uint16_t*>(&p);
+    const uint32_t other = __shfl_xor_sync(0xffffffff, uint32_t(h), 1);
 
-    const uchar2 c0 = *reinterpret_cast<const uchar2*>(&q0_lo);
-    const uchar2 c1 = *reinterpret_cast<const uchar2*>(&q0_hi);
-    const uchar2 c2 = *reinterpret_cast<const uchar2*>(&q1_lo);
-    const uchar2 c3 = *reinterpret_cast<const uchar2*>(&q1_hi);
-    q0 = uint32_t(c0.x) | (uint32_t(c0.y) << 8) | (uint32_t(c1.x) << 16) | (uint32_t(c1.y) << 24);
-    q1 = uint32_t(c2.x) | (uint32_t(c2.y) << 8) | (uint32_t(c3.x) << 16) | (uint32_t(c3.y) << 24);
-    return fp8_code;
-}
+    if (idx < 4 && (idx & 1) == 0) {
+        const int sub = half * 2 + sub_in_warp;
+        xq_qs[(t * n_steps + step) * 8 + sub * 2 + (idx >> 1)] = uint32_t(h) | (other << 16);
+    }
 
-__device__ __forceinline__ uint32_t load_u32_any(const uint8_t* p) {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-    if ((addr & 3u) == 0u)
-        return __ldg(reinterpret_cast<const uint32_t*>(addr));
-    const uint32_t* a = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-    return __funnelshift_rc(__ldg(a), __ldg(a + 1), 8u * (unsigned(addr) & 3u));
-}
+    const uint32_t sc_other = __shfl_xor_sync(0xffffffff, uint32_t(fp8_code), 16);
+    if (lane == 0)
+        xq_sc16[(t * n_steps + step) * 2 + half] = uint16_t(uint32_t(fp8_code) | (sc_other << 8));
+#else
+    (void)x, (void)n_in, (void)n_steps, (void)inv_col_scale, (void)xq_qs, (void)xq_sc16;
+    NO_DEVICE_CODE;
 #endif
+}
 
-template <bool Routed>
+template <bool Routed, int kTileN, int kWarps, int kStepBlocks>
 __device__ __forceinline__ void
 nvfp4_tc_fp4_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n_in, int64_t n_out, int64_t n_tokens,
-                  const float* __restrict__ x, const int32_t* __restrict__ entries, int n_routes, int64_t start,
-                  int64_t end, int64_t t0, int o0, float out_scale, float input_scale, float* __restrict__ y,
-                  uint32_t (&ws_qs)[kTcStages][kTcRows * kFp4Pitch], uint32_t (&ws_sc)[kTcStages][kTcRows],
-                  uint32_t (&xs_qs)[kTcStages][kTcPairs * kFp4Pitch], uint32_t (&xs_sc)[kTcStages][kTcPairs]) {
+                  const uint32_t* __restrict__ xq_qs, const uint32_t* __restrict__ xq_sc,
+                  const int32_t* __restrict__ entries, int n_routes, int64_t start, int64_t end, int64_t t0, int o0,
+                  float total_scale, float* __restrict__ y, uint32_t (&ws_qs)[kTcRows * (kStepBlocks * 8 + 4)],
+                  uint32_t (&ws_sc)[kTcRows * kStepBlocks], uint32_t (&xs_qs)[kTileN * (kStepBlocks * 8 + 4)],
+                  uint32_t (&xs_sc)[kTileN * kStepBlocks]) {
 #if AM_BLACKWELL_FP4_MMA
+    static_assert(kWarps == 4 || kWarps == 8);
+    static_assert(kTileN == 16 || kTileN == 32 || kTileN == 128);
+    static_assert(kStepBlocks == 4);
+    constexpr int kStride = kStepBlocks * 8 + 4;
+    constexpr int kThreads = kWarps * 32;
+    constexpr int kWarpsM = (kTileN == 16) ? 4 : 2;
+    constexpr int kWarpsN = kWarps / kWarpsM;
+    constexpr int kWarpM = (kTcRows / 16) / kWarpsM; // 1 for 64x16, 2 for 64x32/128
+    constexpr int kWarpN = (kTileN / 8) / kWarpsN;   // 2 for 64x16/32, 4 for 64x128
     const int warp = int(threadIdx.y);
     const int lane = int(threadIdx.x);
     const int tid = warp * 32 + lane;
-    const int wm = warp & 1;
-    const int wn = warp >> 1;
-    const int own = tid >> 2;     // 0..63 output row
-    const int sub = tid & 3;      // 0..3 sub-block of 64-elem weight block
-    const int arow = tid >> 1;    // 0..127 token row
-    const int ahalf = tid & 1;    // 0 -> sub-blocks 0,1; 1 -> sub-blocks 2,3
+    const int wm = warp & (kWarpsM - 1);
+    const int wn = warp / kWarpsM;
     const int nb = int(n_in / kFp4K);
     const int64_t rows_left = n_out - int64_t(o0);
     const int valid_rows = int(rows_left < int64_t(kTcRows) ? rows_left : int64_t(kTcRows));
-    const uint8_t* wrow = mat + uint64_t(o0 + min(own, valid_rows - 1)) * row_bytes;
-
-    const float* xrow = nullptr;
-    if constexpr (Routed) {
-        if (start + arow < end)
-            xrow = x + int64_t(entries[start + arow] / n_routes) * n_in;
-    } else {
-        if (t0 + arow < n_tokens)
-            xrow = x + (t0 + arow) * n_in;
-    }
-
-    const float col_scale = input_scale > 0.0f ? input_scale : 1.0f;
-    const float inv_col_scale = input_scale > 0.0f ? (1.0f / input_scale) : 1.0f;
-
-    auto load_stage = [&](int stage, int step) {
-        const uint8_t* blk = wrow + uint64_t(step) * kBlockBytes;
-        ws_qs[stage][own * kFp4Pitch + 2 * sub + 0] = load_u32_any(blk + 4 + sub * 8 + 0);
-        ws_qs[stage][own * kFp4Pitch + 2 * sub + 1] = load_u32_any(blk + 4 + sub * 8 + 4);
-        if (sub == 0)
-            ws_sc[stage][own] = load_u32_any(blk);
-
-        uint32_t sc_pair = 0u;
-#pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            const int asub = ahalf * 2 + s;
-            float vals[kSubQk] = {};
-            if (xrow != nullptr) {
-                const float* src = xrow + int64_t(step) * kFp4K + asub * kSubQk;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const float4 v = *reinterpret_cast<const float4*>(src + k * 4);
-                    vals[k * 4 + 0] = v.x;
-                    vals[k * 4 + 1] = v.y;
-                    vals[k * 4 + 2] = v.z;
-                    vals[k * 4 + 3] = v.w;
-                }
-            }
-            uint32_t q0 = 0u, q1 = 0u;
-            const uint8_t sc = quantize_nvfp4_subblock_sm120(vals, inv_col_scale, q0, q1);
-            xs_qs[stage][arow * kFp4Pitch + 2 * asub + 0] = q0;
-            xs_qs[stage][arow * kFp4Pitch + 2 * asub + 1] = q1;
-            sc_pair |= uint32_t(sc) << (8 * s);
-        }
-        const uint32_t other = __shfl_xor_sync(0xffffffff, sc_pair, 1);
-        if (ahalf == 0)
-            xs_sc[stage][arow] = sc_pair | (other << 16);
-    };
 
     const int tidx_a = (lane >> 2) + (lane & 1) * 8;
     const int tidx_b = lane >> 2;
 
-    load_stage(0, 0);
-    __syncthreads();
+    mma::tile<16, 8, float> acc[kWarpM][kWarpN];
 
-    mma::tile<16, 8, float> acc[2][4];
-    for (int step = 0; step < nb; ++step) {
-        const int cur = step & 1;
-        const int nxt = cur ^ 1;
-        if (step + 1 < nb)
-            load_stage(nxt, step + 1);
+    for (int step0 = 0; step0 < nb; step0 += kStepBlocks) {
+        // Load 64 weight rows x kStepBlocks blocks. Each block is 36 bytes = 9 uint32 (always 4-byte aligned).
+#pragma unroll
+        for (int idx = tid; idx < kTcRows * kStepBlocks; idx += kThreads) {
+            const int own = idx / kStepBlocks;
+            const int bk = idx & (kStepBlocks - 1);
+            const int s = step0 + bk;
+            uint32_t* dst = &ws_qs[own * kStride + bk * 8];
+            if (s < nb) {
+                const uint32_t* blk = reinterpret_cast<const uint32_t*>(
+                    mat + uint64_t(o0 + min(own, valid_rows - 1)) * row_bytes + uint64_t(s) * kBlockBytes);
+                ws_sc[own * kStepBlocks + bk] = __ldg(blk);
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    dst[w] = __ldg(blk + 1 + w);
+            } else {
+                ws_sc[own * kStepBlocks + bk] = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    dst[w] = 0u;
+            }
+        }
 
-        mma::tile<16, 8, int> a[2];
-        mma::tile<8, 8, int> b[4];
-        uint32_t scale_a[2];
-        uint32_t scale_b[4];
+        // Load kTileN token rows x kStepBlocks blocks using 128-bit uint4 loads (2 uint4 per 64-elem block).
+        constexpr int kXChunks = kTileN * kStepBlocks * 2;
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
-            mma::load_ldmatrix(a[m], reinterpret_cast<const int*>(&ws_qs[cur][(32 * wm + 16 * m) * kFp4Pitch]),
-                               kFp4Pitch);
-            scale_a[m] = ws_sc[cur][32 * wm + 16 * m + tidx_a];
+        for (int idx = tid; idx < kXChunks; idx += kThreads) {
+            const int arow = idx / (kStepBlocks * 2);
+            const int bk = (idx >> 1) & (kStepBlocks - 1);
+            const int half = idx & 1;
+            const int s = step0 + bk;
+            int64_t tok = -1;
+            if constexpr (Routed) {
+                if (start + arow < end)
+                    tok = int64_t(entries[start + arow] / n_routes);
+            } else {
+                if (t0 + arow < n_tokens)
+                    tok = t0 + arow;
+            }
+            uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t sc = 0u;
+            if (tok >= 0 && s < nb) {
+                qv = __ldg(reinterpret_cast<const uint4*>(xq_qs + (tok * int64_t(nb) + s) * 8 + half * 4));
+                if (half == 0)
+                    sc = __ldg(xq_sc + tok * int64_t(nb) + s);
+            }
+            *reinterpret_cast<uint4*>(&xs_qs[arow * kStride + bk * 8 + half * 4]) = qv;
+            if (half == 0)
+                xs_sc[arow * kStepBlocks + bk] = sc;
         }
+
+        __syncthreads();
+
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            mma::load_generic(b[n], reinterpret_cast<const int*>(&xs_qs[cur][(32 * wn + 8 * n) * kFp4Pitch]),
-                              kFp4Pitch);
-            scale_b[n] = xs_sc[cur][32 * wn + 8 * n + tidx_b];
+        for (int bk = 0; bk < kStepBlocks; ++bk) {
+            mma::tile<16, 8, int> a[kWarpM];
+            mma::tile<8, 8, int> b[kWarpN];
+            uint32_t scale_a[kWarpM];
+            uint32_t scale_b[kWarpN];
+#pragma unroll
+            for (int m = 0; m < kWarpM; ++m) {
+                mma::load_ldmatrix(a[m],
+                                   reinterpret_cast<const int*>(&ws_qs[(kWarpM * 16 * wm + 16 * m) * kStride + bk * 8]),
+                                   kStride);
+                scale_a[m] = ws_sc[(kWarpM * 16 * wm + 16 * m + tidx_a) * kStepBlocks + bk];
+            }
+#pragma unroll
+            for (int n = 0; n < kWarpN; ++n) {
+                mma::load_generic(b[n],
+                                  reinterpret_cast<const int*>(&xs_qs[(kWarpN * 8 * wn + 8 * n) * kStride + bk * 8]),
+                                  kStride);
+                scale_b[n] = xs_sc[(kWarpN * 8 * wn + 8 * n + tidx_b) * kStepBlocks + bk];
+            }
+#pragma unroll
+            for (int m = 0; m < kWarpM; ++m)
+#pragma unroll
+                for (int n = 0; n < kWarpN; ++n)
+                    mma::mma_nvfp4(acc[m][n], a[m], b[n], scale_a[m], scale_b[n]);
         }
-#pragma unroll
-        for (int m = 0; m < 2; ++m)
-#pragma unroll
-            for (int n = 0; n < 4; ++n)
-                mma::mma_nvfp4(acc[m][n], a[m], b[n], scale_a[m], scale_b[n]);
 
         __syncthreads();
     }
 
-    const float total_scale = out_scale * col_scale;
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
+    for (int m = 0; m < kWarpM; ++m) {
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
+        for (int n = 0; n < kWarpN; ++n) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const int o = o0 + 32 * wm + 16 * m + mma::tile<16, 8, float>::get_i(l);
+                const int o = o0 + kWarpM * 16 * wm + 16 * m + mma::tile<16, 8, float>::get_i(l);
                 if (o >= n_out)
                     continue;
-                const int p = 32 * wn + 8 * n + mma::tile<16, 8, float>::get_j(l);
+                const int p = kWarpN * 8 * wn + 8 * n + mma::tile<16, 8, float>::get_j(l);
                 if constexpr (Routed) {
                     if (start + p < end) {
                         const int32_t route = entries[start + p];
@@ -1193,27 +1221,28 @@ nvfp4_tc_fp4_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n
         }
     }
 #else
-    (void)mat, (void)row_bytes, (void)n_in, (void)n_out, (void)n_tokens, (void)x, (void)entries, (void)n_routes,
-        (void)start, (void)end, (void)t0, (void)o0, (void)out_scale, (void)input_scale, (void)y, (void)ws_qs,
+    (void)mat, (void)row_bytes, (void)n_in, (void)n_out, (void)n_tokens, (void)xq_qs, (void)xq_sc, (void)entries,
+        (void)n_routes, (void)start, (void)end, (void)t0, (void)o0, (void)total_scale, (void)y, (void)ws_qs,
         (void)ws_sc, (void)xs_qs, (void)xs_sc;
     NO_DEVICE_CODE;
 #endif
 }
 
-template <bool Routed>
-__global__ void __launch_bounds__(kTcWarps * 32, 2)
+template <bool Routed, int kTileN, int kWarps, int kStepBlocks>
+__global__ void __launch_bounds__(kWarps * 32, 2)
     k_nvfp4_tc_fp4(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets_mat, uint64_t row_bytes,
-                   uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const float* __restrict__ x, int64_t n_routes,
-                   int64_t n_tokens, float dense_scale, float dense_input_scale, const float* __restrict__ scales,
-                   const float* __restrict__ input_scales, const int32_t* __restrict__ scale_ids, float* __restrict__ y,
+                   uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const uint32_t* __restrict__ xq_qs,
+                   const uint32_t* __restrict__ xq_sc, int64_t n_routes, int64_t n_tokens, float dense_total_scale,
+                   const float* __restrict__ scales, const int32_t* __restrict__ scale_ids, float* __restrict__ y,
                    const int32_t* __restrict__ offsets, const int32_t* __restrict__ entries,
                    const int32_t* __restrict__ used, const int32_t* __restrict__ n_used_ptr) {
-    __shared__ __align__(16) uint32_t ws_qs[kTcStages][kTcRows * kFp4Pitch];
-    __shared__ __align__(16) uint32_t ws_sc[kTcStages][kTcRows];
-    __shared__ __align__(16) uint32_t xs_qs[kTcStages][kTcPairs * kFp4Pitch];
-    __shared__ __align__(16) uint32_t xs_sc[kTcStages][kTcPairs];
-    const int o0 = int(blockIdx.x) * kTcRows;
+    constexpr int kStride = kStepBlocks * 8 + 4;
+    __shared__ __align__(16) uint32_t ws_qs[kTcRows * kStride];
+    __shared__ __align__(16) uint32_t ws_sc[kTcRows * kStepBlocks];
+    __shared__ __align__(16) uint32_t xs_qs[kTileN * kStride];
+    __shared__ __align__(16) uint32_t xs_sc[kTileN * kStepBlocks];
     if constexpr (Routed) {
+        const int o0 = int(blockIdx.x) * kTcRows;
         const int n_used = *n_used_ptr;
         for (int ui = int(blockIdx.y); ui < n_used; ui += int(gridDim.y)) {
             const int m = used[ui];
@@ -1223,30 +1252,83 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
                 continue;
             const int32_t s_id = scale_ids != nullptr ? scale_ids[entries[begin]] : m;
             const float out_scale = scales != nullptr ? scales[s_id] : 1.0f;
-            const float in_scale = input_scales != nullptr ? input_scales[s_id] : 0.0f;
             const uint8_t* mat = data + (offsets_mat != nullptr ? offsets_mat[m] : int64_t(m) * int64_t(matrix_bytes));
-            for (int start = begin; start < end; start += kTcPairs)
-                nvfp4_tc_fp4_tile<true>(mat, row_bytes, n_in, n_out, 0, x, entries, int(n_routes), start, end, 0, o0,
-                                        out_scale, in_scale, y, ws_qs, ws_sc, xs_qs, xs_sc);
+            for (int start = begin; start < end; start += kTileN)
+                nvfp4_tc_fp4_tile<true, kTileN, kWarps, kStepBlocks>(mat, row_bytes, n_in, n_out, 0, xq_qs, xq_sc,
+                                                                     entries, int(n_routes), start, end, 0, o0,
+                                                                     out_scale, y, ws_qs, ws_sc, xs_qs, xs_sc);
         }
         (void)n_tokens;
-        (void)dense_scale;
-        (void)dense_input_scale;
+        (void)dense_total_scale;
     } else {
-        const int64_t t0 = int64_t(blockIdx.y) * kTcPairs;
-        nvfp4_tc_fp4_tile<false>(data, row_bytes, n_in, n_out, n_tokens, x, nullptr, 0, 0, 0, t0, o0, dense_scale,
-                                 dense_input_scale, y, ws_qs, ws_sc, xs_qs, xs_sc);
+        // 8-wide M-tile swizzle keeps weight rows and activation rows warm in L2 on large dense GEMMs.
+        constexpr int kSwizzle = 8;
+        const int num_m = int(gridDim.x);
+        const int num_n = int(gridDim.y);
+        const int linear = int(blockIdx.y) * num_m + int(blockIdx.x);
+        const int group_tiles = kSwizzle * num_n;
+        const int group_id = linear / group_tiles;
+        const int in_group = linear - group_id * group_tiles;
+        const int m_group_size = min(kSwizzle, num_m - group_id * kSwizzle);
+        const int bm = group_id * kSwizzle + (in_group % m_group_size);
+        const int bn = in_group / m_group_size;
+        const int o0 = bm * kTcRows;
+        const int64_t t0 = int64_t(bn) * kTileN;
+        nvfp4_tc_fp4_tile<false, kTileN, kWarps, kStepBlocks>(data, row_bytes, n_in, n_out, n_tokens, xq_qs, xq_sc,
+                                                              nullptr, 0, 0, 0, t0, o0, dense_total_scale, y, ws_qs,
+                                                              ws_sc, xs_qs, xs_sc);
         (void)offsets_mat;
         (void)matrix_bytes;
         (void)n_routes;
         (void)scales;
-        (void)input_scales;
         (void)scale_ids;
         (void)offsets;
         (void)entries;
         (void)used;
         (void)n_used_ptr;
     }
+}
+
+struct Fp4ActScratch {
+    uint32_t* qs = nullptr;
+    uint32_t* sc = nullptr;
+};
+
+constexpr size_t kInitialFp4ScratchBytes = 16u * 1024u * 1024u;
+
+std::vector<std::optional<gpu::DeviceBuffer>>& nvfp4_act_scratch_table() {
+    static auto* g_scratch = new std::vector<std::optional<gpu::DeviceBuffer>>();
+    return *g_scratch;
+}
+
+Fp4ActScratch quantize_nvfp4_act_scratch(const float* x, int64_t n_in, int64_t n_tokens, float inv_col_scale,
+                                         cudaStream_t stream) {
+    auto& scratch = nvfp4_act_scratch_table();
+    const int64_t n_steps = n_in / kQk;
+    const size_t qs_bytes = align256(size_t(n_tokens) * size_t(n_steps) * 8 * sizeof(uint32_t));
+    const size_t sc_bytes = align256(size_t(n_tokens) * size_t(n_steps) * sizeof(uint32_t));
+    const size_t need = qs_bytes + sc_bytes;
+    const int dev = gpu::current_device_info().ordinal;
+    std::byte* base = nullptr;
+    {
+        const std::lock_guard<std::mutex> lock(g_tc_occ_mutex);
+        if (size_t(dev) >= scratch.size())
+            scratch.resize(size_t(dev) + 1);
+        auto& slot = scratch[size_t(dev)];
+        if (!slot || slot->bytes() < need) {
+            auto buf = gpu::DeviceBuffer::create(dev, std::max(need, kInitialFp4ScratchBytes));
+            if (!buf)
+                fatal("nvfp4: failed to allocate {} B FP4 activation scratch: {}", need, buf.error().message);
+            slot = std::move(buf.value());
+        }
+        base = static_cast<std::byte*>(slot->data());
+    }
+    auto* xq_qs = reinterpret_cast<uint32_t*>(base);
+    auto* xq_sc = reinterpret_cast<uint32_t*>(base + qs_bytes);
+    const dim3 qgrid{unsigned(ceil_div(n_steps, 4)), unsigned(n_tokens)};
+    k_nvfp4_quantize_x<<<qgrid, 256, 0, stream>>>(x, n_in, n_steps, inv_col_scale, xq_qs,
+                                                  reinterpret_cast<uint16_t*>(xq_sc));
+    return {xq_qs, xq_sc};
 }
 
 bool use_native_fp4() {
@@ -1324,6 +1406,15 @@ void nvfp4_init() {
     if (size_t(info.ordinal) >= g_native_fp4_avail.size())
         g_native_fp4_avail.resize(size_t(info.ordinal) + 1, 0);
     g_native_fp4_avail[size_t(info.ordinal)] = has_native;
+    if (has_native != 0) {
+        auto& scratch = nvfp4_act_scratch_table();
+        if (size_t(info.ordinal) >= scratch.size())
+            scratch.resize(size_t(info.ordinal) + 1);
+        if (!scratch[size_t(info.ordinal)]) {
+            if (auto buf = gpu::DeviceBuffer::create(info.ordinal, kInitialFp4ScratchBytes); buf)
+                scratch[size_t(info.ordinal)] = std::move(buf.value());
+        }
+    }
 }
 
 size_t nvfp4_matmul_ids_workspace_bytes(int64_t n_matrices, int64_t n_rows) {
@@ -1384,10 +1475,25 @@ void nvfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
             break;
         }
     } else if (use_native_fp4()) {
-        const dim3 grid(unsigned(ceil_div(w.n_out, kTcRows)), unsigned(ceil_div(n_tokens, kTcPairs)));
-        k_nvfp4_tc_fp4<false><<<grid, dim3(32, kTcWarps), 0, stream>>>(
-            weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, x, 0, n_tokens, w.scale, w.input_scale, nullptr, nullptr,
-            nullptr, y, nullptr, nullptr, nullptr, nullptr);
+        const float col_scale = w.input_scale > 0.0f ? w.input_scale : 1.0f;
+        const float inv_col_scale = w.input_scale > 0.0f ? (1.0f / w.input_scale) : 1.0f;
+        const Fp4ActScratch xq = quantize_nvfp4_act_scratch(x, w.n_in, n_tokens, inv_col_scale, stream);
+        if (n_tokens <= 16) {
+            const dim3 grid(unsigned(ceil_div(w.n_out, 64)), unsigned(ceil_div(n_tokens, 16)));
+            k_nvfp4_tc_fp4<false, 16, 4, 4><<<grid, dim3(32, 4), 0, stream>>>(
+                weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, xq.qs, xq.sc, 0, n_tokens, w.scale * col_scale,
+                nullptr, nullptr, y, nullptr, nullptr, nullptr, nullptr);
+        } else if (n_tokens <= 64) {
+            const dim3 grid(unsigned(ceil_div(w.n_out, 64)), unsigned(ceil_div(n_tokens, 32)));
+            k_nvfp4_tc_fp4<false, 32, 4, 4><<<grid, dim3(32, 4), 0, stream>>>(
+                weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, xq.qs, xq.sc, 0, n_tokens, w.scale * col_scale,
+                nullptr, nullptr, y, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            const dim3 grid(unsigned(ceil_div(w.n_out, 64)), unsigned(ceil_div(n_tokens, 128)));
+            k_nvfp4_tc_fp4<false, 128, 8, 4><<<grid, dim3(32, 8), 0, stream>>>(
+                weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, xq.qs, xq.sc, 0, n_tokens, w.scale * col_scale,
+                nullptr, nullptr, y, nullptr, nullptr, nullptr, nullptr);
+        }
     } else if (n_tokens <= 64) {
         const dim3 grid(unsigned(ceil_div(w.n_out, kTcRows)), unsigned(ceil_div(n_tokens, kTcNarrowPairs)));
         k_nvfp4_tc_narrow<false><<<grid, dim3(32, kTcNarrowWarps), 0, stream>>>(
@@ -1488,10 +1594,17 @@ void nvfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
     const dim3 grid(unsigned(row_tiles), unsigned(std::max(grid_y, 1)));
     // When average routes per expert is small (<= 48), the 32-token narrow TC tile avoids wasted N-padding and
     // doubles SM occupancy.
-    if (use_native_fp4()) {
-        k_nvfp4_tc_fp4<true><<<grid, dim3(32, kTcWarps), 0, stream>>>(
-            data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, n_routes, 0, 1.0f, 0.0f, bank.scales,
-            bank.input_scales, bank.scale_ids, y, offsets, entries, used, n_used);
+    if (use_native_fp4() && bank.input_scales == nullptr) {
+        const Fp4ActScratch xq = quantize_nvfp4_act_scratch(x, bank.n_in, n_tokens, 1.0f, stream);
+        if (n_rows <= bank.n_matrices * 48) {
+            k_nvfp4_tc_fp4<true, 32, 4, 4><<<grid, dim3(32, 4), 0, stream>>>(
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, xq.qs, xq.sc, n_routes, 0, 1.0f,
+                bank.scales, bank.scale_ids, y, offsets, entries, used, n_used);
+        } else {
+            k_nvfp4_tc_fp4<true, 128, 8, 4><<<grid, dim3(32, 8), 0, stream>>>(
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, xq.qs, xq.sc, n_routes, 0, 1.0f,
+                bank.scales, bank.scale_ids, y, offsets, entries, used, n_used);
+        }
     } else if (n_rows <= bank.n_matrices * 48) {
         k_nvfp4_tc_narrow<true><<<grid, dim3(32, kTcNarrowWarps), 0, stream>>>(
             data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, n_routes, 0, 1.0f, bank.scales,
