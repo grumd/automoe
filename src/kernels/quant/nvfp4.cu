@@ -93,8 +93,7 @@ __device__ __forceinline__ float2 pair_of(unsigned bits) {
     return {__uint_as_float(bits << 16), __uint_as_float(bits & 0xffff0000u)};
 }
 
-#if __CUDA_ARCH__ < CC_AMPERE
-// Four E2M1 codes as two FP16 pairs (used on Turing where BF16 MMA is unavailable).
+// Four E2M1 codes as two FP16 pairs. Every E2M1 value's FP16 low byte is zero, so only the high byte is looked up.
 __device__ __forceinline__ void codes_half(unsigned codes, int shift, unsigned& a, unsigned& b) {
     codes >>= shift;
     unsigned pick = codes & 0x07070707u;
@@ -103,7 +102,6 @@ __device__ __forceinline__ void codes_half(unsigned codes, int shift, unsigned& 
     a = __byte_perm(0, high, 0x5040);
     b = __byte_perm(0, high, 0x7060);
 }
-#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Small-batch fp32 kernels
@@ -448,15 +446,17 @@ __global__ void __launch_bounds__(kSmallTile * 4)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tensor-core tiles: BF16 m16n8k16 on sm_80+ (zero activation overflow risk, exact for E2M1 * UE4M3), FP16 on sm_75.
+// Tensor-core tiles: clamped FP16 m16n8k16 with FP32 accumulation (Turing..Blackwell).
+// Every E2M1 * UE4M3 product fits exactly in FP16 ([2^-10, 2688], <= 5 mantissa bits); FP16 gives 10-bit activation
+// mantissa (8x higher precision than BF16) at identical Tensor Core throughput, and clamping x to [-65504, 65504]
+// prevents any FP16 overflow on outlier activations.
 
-#if __CUDA_ARCH__ >= CC_AMPERE
-using TcElem = nv_bfloat16;
-using TcPair = nv_bfloat162;
-#else
 using TcElem = __half;
 using TcPair = __half2;
-#endif
+
+__device__ __forceinline__ float clamp_f16(float v) {
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
 
 struct HalfBlockCodes {
     unsigned codes = 0;
@@ -492,18 +492,10 @@ __device__ __forceinline__ unsigned tc_pair_scale(unsigned bits, TcPair s) {
 __device__ __forceinline__ void unpack_half_block(const HalfBlockCodes& c, int quarter, TcElem* __restrict__ ws,
                                                   int own) {
     unsigned lo_a, lo_b, hi_a, hi_b;
-#if __CUDA_ARCH__ >= CC_AMPERE
-    codes_bf16(c.codes, 0, lo_a, lo_b);
-    codes_bf16(c.codes, 4, hi_a, hi_b);
-    const uint32_t sbits = __float_as_uint(nvfp4_scale_f32(c.scale));
-    const nv_bfloat16 sb = __ushort_as_bfloat16(uint16_t(sbits >> 16));
-    const TcPair s2 = __halves2bfloat162(sb, sb);
-#else
     codes_half(c.codes, 0, lo_a, lo_b);
     codes_half(c.codes, 4, hi_a, hi_b);
     const __half sh = __float2half(nvfp4_scale_f32(c.scale));
     const TcPair s2 = __halves2half2(sh, sh);
-#endif
     const int sub_base = (quarter >> 1) * 4;
     const int word_off = quarter & 1;
     uint2* row = reinterpret_cast<uint2*>(ws + own * kTcPitch);
@@ -522,13 +514,8 @@ __device__ __forceinline__ void store_act_step(const float4 (&v)[4], TcElem* __r
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
         const float4 a = v[p];
-#if __CUDA_ARCH__ >= CC_AMPERE
-        const TcPair h0 = __floats2bfloat162_rn(a.x, a.y);
-        const TcPair h1 = __floats2bfloat162_rn(a.z, a.w);
-#else
-        const TcPair h0 = __floats2half2_rn(a.x, a.y);
-        const TcPair h1 = __floats2half2_rn(a.z, a.w);
-#endif
+        const TcPair h0 = __floats2half2_rn(clamp_f16(a.x), clamp_f16(a.y));
+        const TcPair h1 = __floats2half2_rn(clamp_f16(a.z), clamp_f16(a.w));
         uint2* row = reinterpret_cast<uint2*>(xs + (act_row + 32 * p) * kTcPitch);
         row[act_chunk] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
     }
@@ -592,22 +579,12 @@ __device__ __forceinline__ void fetch_narrow_subblock(NarrowHalfBlock& c, const 
 __device__ __forceinline__ void unpack_narrow_subblock(const NarrowHalfBlock& c, int sub_in_half,
                                                        TcElem* __restrict__ ws, int own) {
     unsigned lo0_a, lo0_b, hi0_a, hi0_b, lo1_a, lo1_b, hi1_a, hi1_b;
-#if __CUDA_ARCH__ >= CC_AMPERE
-    codes_bf16(c.q0, 0, lo0_a, lo0_b);
-    codes_bf16(c.q0, 4, hi0_a, hi0_b);
-    codes_bf16(c.q1, 0, lo1_a, lo1_b);
-    codes_bf16(c.q1, 4, hi1_a, hi1_b);
-    const uint32_t sbits = __float_as_uint(nvfp4_scale_f32(c.scale));
-    const nv_bfloat16 sb = __ushort_as_bfloat16(uint16_t(sbits >> 16));
-    const TcPair s2 = __halves2bfloat162(sb, sb);
-#else
     codes_half(c.q0, 0, lo0_a, lo0_b);
     codes_half(c.q0, 4, hi0_a, hi0_b);
     codes_half(c.q1, 0, lo1_a, lo1_b);
     codes_half(c.q1, 4, hi1_a, hi1_b);
     const __half sh = __float2half(nvfp4_scale_f32(c.scale));
     const TcPair s2 = __halves2half2(sh, sh);
-#endif
     const int base = sub_in_half * 4;
     uint2* row = reinterpret_cast<uint2*>(ws + own * kTcPitch);
     row[base + 0] = make_uint2(tc_pair_scale(lo0_a, s2), tc_pair_scale(lo0_b, s2));
@@ -658,13 +635,8 @@ nvfp4_tc_narrow_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const float4 a = v[p];
-#if __CUDA_ARCH__ >= CC_AMPERE
-            const TcPair h0 = __floats2bfloat162_rn(a.x, a.y);
-            const TcPair h1 = __floats2bfloat162_rn(a.z, a.w);
-#else
-            const TcPair h0 = __floats2half2_rn(a.x, a.y);
-            const TcPair h1 = __floats2half2_rn(a.z, a.w);
-#endif
+            const TcPair h0 = __floats2half2_rn(clamp_f16(a.x), clamp_f16(a.y));
+            const TcPair h1 = __floats2half2_rn(clamp_f16(a.z), clamp_f16(a.w));
             uint2* row = reinterpret_cast<uint2*>(dst + (act_row + 16 * p) * kTcPitch);
             row[act_chunk] =
                 make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));

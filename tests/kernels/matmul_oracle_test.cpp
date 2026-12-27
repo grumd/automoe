@@ -520,8 +520,8 @@ TEST_CASE("NVFP4 matmul and matmul_ids match ggml dequantized fp64 and ggml CUDA
             const Err e = compare(got, ref);
             summary.add("nvfp4", QuantType::NVFP4, e);
             const bool tc = n_tokens > 8;
-            CHECK(e.rel_rms <= (tc ? 2.5e-3 : 1e-5));
-            CHECK(e.max_abs <= (tc ? 1.5e-1 : 1e-4));
+            CHECK(e.rel_rms <= (tc ? 1e-3 : 1e-5));
+            CHECK(e.max_abs <= (tc ? 2e-2 : 1e-4));
 
             const oracle::Input in[] = {{GGML_TYPE_NVFP4, {s.n_in, s.n_out, 1, 1}, q.data()},
                                         {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()},
@@ -576,8 +576,8 @@ TEST_CASE("NVFP4 matmul and matmul_ids match ggml dequantized fp64 and ggml CUDA
             const Err e = compare(got, ref);
             summary.add("nvfp4_ids", QuantType::NVFP4, e);
             const bool tc = n_tokens * kRoutes > 128;
-            CHECK(e.rel_rms <= (tc ? 2.5e-3 : 1e-5));
-            CHECK(e.max_abs <= (tc ? 1.5e-1 : 1e-4));
+            CHECK(e.rel_rms <= (tc ? 1e-3 : 1e-5));
+            CHECK(e.max_abs <= (tc ? 2e-2 : 1e-4));
 
             const oracle::Input in[] = {{GGML_TYPE_NVFP4, {s.n_in, s.n_out, kMat, 1}, q.data()},
                                         {GGML_TYPE_F32, {s.n_in, 1, n_tokens, 1}, x.data()},
