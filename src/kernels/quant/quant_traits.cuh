@@ -103,10 +103,18 @@ struct QuantTraits<QuantType::Q4_0> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q4_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q4_0<ncg>(x, yf, sum);
+    }
 };
 
-// Matmuls (mmvq and MMQ) and gathered: 4-bit values with scale and min (iqs, iqs + qk/2).
-// llama.cpp has no few-row kernel for it, so verify widths take mmvq or MMQ.
+// Matmuls (mmvq, few-row MMQ, and MMQ) and gathered: 4-bit values with scale and min (iqs, iqs + qk/2).
 template <>
 struct QuantTraits<QuantType::Q4_1> {
     using block = block_q4_1;
@@ -138,6 +146,15 @@ struct QuantTraits<QuantType::Q4_1> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q4_1, J, fallback>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q45_1<QuantType::Q4_1, ncg>(x, yf, sum);
     }
 };
 
@@ -196,6 +213,15 @@ struct QuantTraits<QuantType::Q2_K> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q2_K, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q2_K<ncg>(x, yf, sum);
     }
 };
 
@@ -470,9 +496,8 @@ struct QuantTraits<QuantType::IQ4_XS> {
     }
 };
 
-// Bank and dense matmul: mmvq and MMQ as upstream (mmq_load_tiles_iq3_xxs shares the Q8_0 tile layout and the Q8_0
-// int8 MMA, with one (ls*d + d/2)/2 per 32 values). Upstream has no few-row kernel for IQ3_XXS
-// (ggml_cuda_mmq_few_min_ncols returns 0), so its verify-width matmuls take MMQ and it is not in AM_GPU_FEW_TYPES.
+// Bank and dense matmul: mmvq, few-row MMQ, and MMQ (mmq_load_tiles_iq3_xxs shares the Q8_0 tile layout and the Q8_0
+// int8 MMA, with one (ls*d + d/2)/2 per 32 values).
 template <>
 struct QuantTraits<QuantType::IQ3_XXS> {
     using block = block_iq3_xxs;
@@ -492,6 +517,15 @@ struct QuantTraits<QuantType::IQ3_XXS> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::IQ3_XXS, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq3_xxs<ncg>(x, yf, sum);
     }
 };
 
@@ -544,10 +578,8 @@ struct QuantTraits<QuantType::IQ3_S> {
     }
 };
 
-// Bank and dense matmul: mmvq and MMQ as upstream (mmq_load_tiles_iq2_xxs shares the Q8_0 tile layout and the Q8_0 int8
-// MMA, with one d * (2*ls + 1) / 8 per 32 values). Upstream has no few-row kernel for any IQ2 type
-// (ggml_cuda_mmq_few_min_ncols returns 0 and mmq_few_unit_size is 0), so they are not in AM_GPU_FEW_TYPES and their
-// verify-width matmuls take MMQ.
+// Bank and dense matmul: mmvq, few-row MMQ, and MMQ (mmq_load_tiles_iq2_xxs shares the Q8_0 tile layout and the Q8_0
+// int8 MMA, with one d * (2*ls + 1) / 8 per 32 values).
 template <>
 struct QuantTraits<QuantType::IQ2_XXS> {
     using block = block_iq2_xxs;
@@ -568,10 +600,19 @@ struct QuantTraits<QuantType::IQ2_XXS> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::IQ2_XXS, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq2_xxs<ncg>(x, yf, sum);
+    }
 };
 
-// Bank and dense matmul: mmvq and MMQ as upstream. IQ2_XS scales each 16 values, so its tile uses the Q3_K layout and
-// the 16-value MMA step; no few-row kernel upstream, like IQ2_XXS.
+// Bank and dense matmul: mmvq, few-row MMQ, and MMQ. IQ2_XS scales each 16 values, so its tile uses the Q3_K layout and
+// the 16-value MMA step.
 template <>
 struct QuantTraits<QuantType::IQ2_XS> {
     using block = block_iq2_xs;
@@ -592,10 +633,18 @@ struct QuantTraits<QuantType::IQ2_XS> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_16_q8_1_mma<QuantType::IQ2_XS, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq2_xs<ncg>(x, yf, sum);
+    }
 };
 
-// Bank and dense matmul: mmvq and MMQ as upstream, with the same 16-value scale layout and MMA step as IQ2_XS; no
-// few-row kernel upstream, like IQ2_XXS.
+// Bank and dense matmul: mmvq, few-row MMQ, and MMQ, with the same 16-value scale layout and MMA step as IQ2_XS.
 template <>
 struct QuantTraits<QuantType::IQ2_S> {
     using block = block_iq2_s;
@@ -616,12 +665,19 @@ struct QuantTraits<QuantType::IQ2_S> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_16_q8_1_mma<QuantType::IQ2_S, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq2_s<ncg>(x, yf, sum);
+    }
 };
 
-// Bank and dense matmul: mmvq and MMQ as upstream (mmq_load_tiles_iq1_s shares the Q8_0 tile layout and the Q8_1 MMA
-// with the DS4 scale/sum layout, so the sub-block delta multiplies the activation sum). Upstream has no few-row kernel
-// for IQ1_S (ggml_cuda_mmq_few_min_ncols returns 0), so the routed path uses mmvq up to 8 tokens and MMQ above; it is
-// not in AM_GPU_FEW_TYPES.
+// Bank and dense matmul: mmvq, few-row MMQ, and MMQ (mmq_load_tiles_iq1_s shares the Q8_0 tile layout and the Q8_1 MMA
+// with the DS4 scale/sum layout, so the sub-block delta multiplies the activation sum).
 template <>
 struct QuantTraits<QuantType::IQ1_S> {
     using block = block_iq1_s;
@@ -642,11 +698,20 @@ struct QuantTraits<QuantType::IQ1_S> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::IQ1_S, J, fallback>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq1_s<ncg>(x, yf, sum);
+    }
 };
 
-// Bank and dense matmul: mmvq and our own MMQ (upstream has no loader for IQ1_M and excludes it from MMQ, and it
-// has no few-row kernel). The tile folds the per-8-value delta into the int8 values, leaving one scale per 16 values:
-// the Q3_K tile layout and the 16-value MMA, with the delta not costing an extra term (see mmq_load_tiles_iq1_m).
+// Bank and dense matmul: mmvq, few-row MMQ, and our own MMQ (upstream has no loader for IQ1_M and excludes it from
+// MMQ). The tile folds the per-8-value delta into the int8 values, leaving one scale per 16 values: the Q3_K tile
+// layout and the 16-value MMA, with the delta not costing an extra term (see mmq_load_tiles_iq1_m).
 template <>
 struct QuantTraits<QuantType::IQ1_M> {
     using block = block_iq1_m;
@@ -666,6 +731,15 @@ struct QuantTraits<QuantType::IQ1_M> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_16_q8_1_mma<QuantType::IQ1_M, J, fallback>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq1_m<ncg>(x, yf, sum);
     }
 };
 
@@ -690,6 +764,15 @@ struct QuantTraits<QuantType::IQ4_NL> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::IQ4_NL, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_iq4_nl<ncg>(x, yf, sum);
+    }
 
     // ggml's get_rows dequantizes IQ4_NL with a per-super-block kernel (dequantize_iq4_nl); the values are the same
     // product d * kvalue in either layout.
@@ -703,7 +786,8 @@ struct QuantTraits<QuantType::IQ4_NL> {
 };
 
 // qh bits 0..15 hold the fifth bit of the low values, bits 16..31 of the high values (iqs, iqs + qk/2); the byte
-// assembly is the little-endian load ggml does with memcpy. Matmuls: mmvq and MMQ (subtracts 16 into Q8_0 tiles).
+// assembly is the little-endian load ggml does with memcpy. Matmuls: mmvq, few-row MMQ, and MMQ (subtracts 16 into
+// Q8_0 tiles).
 template <>
 struct QuantTraits<QuantType::Q5_0> {
     using block = block_q5_0;
@@ -725,6 +809,15 @@ struct QuantTraits<QuantType::Q5_0> {
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q5_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
     }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q5_0<ncg>(x, yf, sum);
+    }
 
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
         const block_q5_0* x = (const block_q5_0*)vx;
@@ -740,8 +833,8 @@ struct QuantTraits<QuantType::Q5_0> {
     }
 };
 
-// qh bit j is the fifth bit of value j (low values j < 16, high values 16 + j), as in Q5_0. Matmuls: mmvq and MMQ;
-// llama.cpp has no few-row kernel for it, so verify widths take mmvq or MMQ.
+// qh bit j is the fifth bit of value j (low values j < 16, high values 16 + j), as in Q5_0. Matmuls: mmvq, few-row
+// MMQ, and MMQ.
 template <>
 struct QuantTraits<QuantType::Q5_1> {
     using block = block_q5_1;
@@ -762,6 +855,15 @@ struct QuantTraits<QuantType::Q5_1> {
     template <int J, bool fallback>
     static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
         mmq_vec_dot_q8_1_q8_1_mma<QuantType::Q5_1, J, fallback>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 5;
+    static constexpr bool few_one_unit = true;
+    static constexpr int few_nstages = 3;
+    static constexpr bool few_tall = false;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q45_1<QuantType::Q5_1, ncg>(x, yf, sum);
     }
 
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {

@@ -179,8 +179,8 @@ TEST_CASE("float matmul speed vs ggml") {
                                         {GGML_TYPE_F32, {s.n_in, n_tokens, 1, 1}, x.data()}};
             const double g = oracle::time_op(
                 in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
-            test::MatmulBuffers b = test::matmul_buffers(
-                x.size(), size_t(n_tokens * s.n_out), 0, kernels::matmul_workspace_bytes(s.type, s.n_in, n_tokens));
+            test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * s.n_out), 0,
+                                                         kernels::matmul_workspace_bytes(s.type, s.n_in, n_tokens));
             gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
             const double o = time_ours(stream, [&] {
                 kernels::matmul(w.view, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens,
@@ -230,9 +230,9 @@ TEST_CASE("float matmul crossover") {
             }
             if (s.type == QuantType::BF16 && ampere && kernels::mmf_fits(s.n_in, s.n_out, n_tokens))
                 f = us([&] {
-                    kernels::mul_mat_f({s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in,
-                                        s.n_out},
-                                       stream.get());
+                    kernels::mul_mat_f(
+                        {s.type, w.view.data, xd, yd, s.n_in, s.n_out, int(n_tokens), s.n_in, s.n_in, s.n_out},
+                        stream.get());
                 });
             const double gm = us([&] {
                 kernels::gemm({s.type, w.view.data, xd, yd, s.n_in, s.n_out, n_tokens, s.n_in,
@@ -242,6 +242,72 @@ TEST_CASE("float matmul crossover") {
             std::printf("%-5s %5lld->%-5lld %5lld %10.1f %10.1f %10.1f\n", quant_info(s.type)->name.data(),
                         (long long)s.n_in, (long long)s.n_out, (long long)n_tokens, vf, f, gm);
             std::fflush(stdout);
+        }
+    }
+}
+
+TEST_CASE("few-row matmul speed vs ggml") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    std::mt19937 rng(1);
+    constexpr QuantType kFewTypes[] = {
+        QuantType::IQ4_NL,  QuantType::Q4_0,    QuantType::Q4_1,   QuantType::Q5_0,  QuantType::Q5_1,  QuantType::Q2_K,
+        QuantType::IQ3_XXS, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
+    };
+    constexpr int64_t kFewTokens[] = {4, 8, 12, 16, 24};
+    std::printf("%-10s %-7s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
+
+    for (const QuantType type : kFewTypes) {
+        {
+            constexpr int64_t n_in = 2048, n_out = 2048;
+            const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_out, n_in, 1);
+            gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+            gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+            const kernels::WeightView w{wd.data(), type, n_in, n_out, q.size() / size_t(n_out)};
+            for (const int64_t n_tokens : kFewTokens) {
+                const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 2);
+                const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, 1, 1}, q.data()},
+                                            {GGML_TYPE_F32, {n_in, n_tokens, 1, 1}, x.data()}};
+                const double g = oracle::time_op(
+                    in, [](ggml_context* ctx, auto t) { return ggml_mul_mat(ctx, t[0], t[1]); }, kOps, kReps);
+                test::MatmulBuffers b = test::matmul_buffers(x.size(), size_t(n_tokens * n_out), 0,
+                                                             kernels::matmul_workspace_bytes(type, n_in, n_tokens));
+                gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+                const double o = time_ours(stream, [&] {
+                    kernels::matmul(w, as<float>(b.x.data()), as<float>(b.y.data()), n_tokens,
+                                    {b.ws.data(), b.ws.bytes()}, stream.get());
+                });
+                report("matmul", type, n_in, n_out, n_tokens, g, o);
+            }
+        }
+        {
+            constexpr int64_t n_in = 2048, n_out = 512;
+            const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), kExperts * n_out, n_in, 3);
+            gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+            gpu::copy_async(wd.data(), q.data(), q.size(), stream);
+            const uint64_t row_bytes = q.size() / size_t(kExperts * n_out);
+            const kernels::BankView bank{wd.data(), type, n_in, n_out, row_bytes, row_bytes * uint64_t(n_out),
+                                         kExperts};
+            for (const int64_t n_tokens : kFewTokens) {
+                const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), 4);
+                const std::vector<int32_t> ids = test::random_ids(n_tokens, kExperts, kRoutes, rng);
+                const oracle::Input in[] = {{ggml_of(type), {n_in, n_out, kExperts, 1}, q.data()},
+                                            {GGML_TYPE_F32, {n_in, 1, n_tokens, 1}, x.data()},
+                                            {GGML_TYPE_I32, {kRoutes, n_tokens, 1, 1}, ids.data()}};
+                const double g = oracle::time_op(
+                    in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_id(ctx, t[0], t[1], t[2]); }, kOps, kReps);
+                test::MatmulBuffers b = test::matmul_buffers(
+                    x.size(), size_t(n_tokens * kRoutes * n_out), ids.size(),
+                    kernels::matmul_ids_workspace_bytes(type, n_in, kExperts, kExperts, n_tokens, kRoutes));
+                gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+                gpu::copy_async(b.ids.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+                const double o = time_ours(stream, [&] {
+                    kernels::matmul_ids(bank, kExperts, as<float>(b.x.data()), as<int32_t>(b.ids.data()), n_tokens,
+                                        kRoutes, as<float>(b.y.data()), {b.ws.data(), b.ws.bytes()}, stream.get());
+                });
+                report("matmul_ids", type, n_in, n_out, n_tokens, g, o);
+            }
         }
     }
 }

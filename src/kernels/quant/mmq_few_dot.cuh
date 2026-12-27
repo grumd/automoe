@@ -418,4 +418,488 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char* const (&
     }
 }
 
+// IQ4_NL: a block with its own scale per 32 values, nibbles decoded through kvalues_iq4nl.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq4_nl(const char* const (&x)[2],
+                                                              const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq4_nl* bx = (const block_iq4_nl*)x[r] + s;
+            const int2 v = get_int_from_table_16(get_int_b2(bx->qs, t), kvalues_iq4nl);
+            lo[r] = v.x;
+            hi[r] = v.y;
+            d[r] = __half2float(bx->d);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, d, yf, s, sum);
+    }
+}
+
+// Q4_0: a 32-value block with signed nibbles (minus 8) and DS4 activation layout.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q4_0(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                            float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_q4_0* bx = (const block_q4_0*)x[r] + s;
+            const int qs0 = get_int_b2(bx->qs, t);
+            lo[r] = __vsub4((qs0 >> 0) & 0x0F0F0F0F, 0x08080808);
+            hi[r] = __vsub4((qs0 >> 4) & 0x0F0F0F0F, 0x08080808);
+            d[r] = __half2float(bx->d);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_DS4>(lo, hi, d, yf, s, sum);
+    }
+}
+
+// Q5_0: a 32-value block with 5-bit values minus 16 and D4 activation layout.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q5_0(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                            float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_q5_0* bx = (const block_q5_0*)x[r] + s;
+            const int ql = get_int_b2(bx->qs, t);
+            const int qh = get_int_b2(bx->qh, 0) >> (4 * t);
+
+            int qs0 = (ql >> 0) & 0x0F0F0F0F;
+            qs0 |= (qh << 4) & 0x00000010;
+            qs0 |= (qh << 11) & 0x00001000;
+            qs0 |= (qh << 18) & 0x00100000;
+            qs0 |= (qh << 25) & 0x10000000;
+            lo[r] = __vsub4(qs0, 0x10101010);
+
+            int qs1 = (ql >> 4) & 0x0F0F0F0F;
+            qs1 |= (qh >> 12) & 0x00000010;
+            qs1 |= (qh >> 5) & 0x00001000;
+            qs1 |= (qh << 2) & 0x00100000;
+            qs1 |= (qh << 9) & 0x10000000;
+            hi[r] = __vsub4(qs1, 0x10101010);
+
+            d[r] = __half2float(bx->d);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, d, yf, s, sum);
+    }
+}
+
+// Q4_1 and Q5_1: 32-value blocks with unsigned quants, scale d and additive min m (DS4 activation layout).
+template <QuantType type, int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q45_1(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
+    using block_t = std::conditional_t<type == QuantType::Q4_1, block_q4_1, block_q5_1>;
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float d[2];
+        float m[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_t* bx = (const block_t*)x[r] + s;
+            const int ql = get_int_b4(bx->qs, t);
+            int qs0 = (ql >> 0) & 0x0F0F0F0F;
+            int qs1 = (ql >> 4) & 0x0F0F0F0F;
+            if constexpr (type == QuantType::Q5_1) {
+                const int qh = get_int_b4(bx->qh, 0) >> (4 * t);
+                qs0 |= (qh << 4) & 0x00000010;
+                qs0 |= (qh << 11) & 0x00001000;
+                qs0 |= (qh << 18) & 0x00100000;
+                qs0 |= (qh << 25) & 0x10000000;
+                qs1 |= (qh >> 12) & 0x00000010;
+                qs1 |= (qh >> 5) & 0x00001000;
+                qs1 |= (qh << 2) & 0x00100000;
+                qs1 |= (qh << 9) & 0x10000000;
+            }
+            lo[r] = qs0;
+            hi[r] = qs1;
+            const float2 dm = __half22float2(bx->dm);
+            d[r] = dm.x;
+            m[r] = dm.y;
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_DS4>(lo, hi, d, yf, s, sum);
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            const float2 sm = mmq_few_get_sum(yf[c], s);
+            sum[c][0] += m[0] * sm.x;
+            sum[c][1] += m[0] * sm.y;
+            sum[c][2] += m[1] * sm.x;
+            sum[c][3] += m[1] * sm.y;
+        }
+    }
+}
+
+// Q2_K: 2-bit quants with 16-value scales and mins (D4 activation layout). The 16-value activation sums for the min
+// term are computed directly via k=16 MMA against all-ones fragments.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q2_K(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                            float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const int ones[2] = {0x01010101, 0x01010101};
+
+    float d[2];
+    float dmin[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float2 dm = __half22float2(((const block_q2_K*)x[r])->dm);
+        d[r] = dm.x;
+        dmin[r] = dm.y;
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+    float sum_m[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_q2_K* bx = (const block_q2_K*)x[r];
+            qs[r][0] = get_int_b4(bx->qs + 32 * n, t);
+            qs[r][1] = get_int_b4(bx->qs + 32 * n + 16, t);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4 * n + j;
+            int lo[2];
+            int hi[2];
+            int sc_s[2];
+            int m_lo[2];
+            int m_hi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_q2_K* bx = (const block_q2_K*)x[r];
+                lo[r] = (qs[r][0] >> (2 * j)) & 0x03030303;
+                hi[r] = (qs[r][1] >> (2 * j)) & 0x03030303;
+                const int s0 = bx->scales[2 * s + 0];
+                const int s1 = bx->scales[2 * s + 1];
+                sc_s[r] = (s0 & 0x0F) | ((s1 & 0x0F) << 8);
+                m_lo[r] = s0 >> 4;
+                m_hi[r] = s1 >> 4;
+            }
+            mmq_few_mma_k16_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_s, yf, s, sum_d);
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const int2 b = mmq_few_get_b(yf[c], s);
+                const mma::tile<16, 8, int> C_lo = mmq_few_mma_k16(ones, b.x);
+                const mma::tile<16, 8, int> C_hi = mmq_few_mma_k16(ones, b.y);
+                const float2 dy = mmq_few_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf[c], s);
+                sum_m[c][0] += dy.x * float(C_lo.x[0] * m_lo[0] + C_hi.x[0] * m_hi[0]);
+                sum_m[c][1] += dy.y * float(C_lo.x[1] * m_lo[0] + C_hi.x[1] * m_hi[0]);
+                sum_m[c][2] += dy.x * float(C_lo.x[0] * m_lo[1] + C_hi.x[0] * m_hi[1]);
+                sum_m[c][3] += dy.y * float(C_lo.x[1] * m_lo[1] + C_hi.x[1] * m_hi[1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l] - dmin[l / 2] * sum_m[c][l];
+    }
+}
+
+// IQ3_XXS: 2-byte aligned 98-byte block. Per 32-value sub-block: 8 grid indices and one aux32 word holding four 7-bit
+// sign masks and a 4-bit scale (scale factor d * (2*ls + 1) / 4).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq3_xxs(const char* const (&x)[2],
+                                                               const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const uint32_t smask = (t % 2 == 0) ? 0x08040201u : 0x80402010u;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq3_xxs*)x[r])->d) * 0.25f;
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int ls[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq3_xxs* bx = (const block_iq3_xxs*)x[r];
+            const uint32_t aux32 = get_int_b2(bx->qs, QK_K / 16 + s);
+            const int grid_lo = iq3xxs_grid[bx->qs[8 * s + t]];
+            const int grid_hi = iq3xxs_grid[bx->qs[8 * s + 4 + t]];
+            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7 * (t / 2)));
+            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7 * (2 + t / 2)));
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
+            ls[r] = 2 * int(aux32 >> 28) + 1;
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, ls, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+// IQ2_XXS: 2-byte aligned 66-byte block. Per 32-value sub-block: four 8-value grid indices and one aux32 word holding
+// four 7-bit sign masks and a 4-bit scale (scale factor d * (2*ls + 1) / 8).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xxs(const char* const (&x)[2],
+                                                               const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const uint32_t smask = (t % 2 == 0) ? 0x08040201u : 0x80402010u;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq2_xxs*)x[r])->d) * 0.125f;
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int ls[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_xxs* bx = (const block_iq2_xxs*)x[r];
+            const uint8_t* qs8 = (const uint8_t*)bx->qs + 8 * s;
+            const uint32_t aux32 = get_int_b2(bx->qs, 2 * s + 1);
+            const int val_lo = ((const int*)iq2xxs_grid)[2 * qs8[t / 2] + (t % 2)];
+            const int val_hi = ((const int*)iq2xxs_grid)[2 * qs8[2 + t / 2] + (t % 2)];
+            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7 * (t / 2)));
+            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7 * (2 + t / 2)));
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(val_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(val_hi ^ mask_hi, mask_hi);
+            ls[r] = int((aux32 >> 27) | 1u);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, ls, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+// IQ2_XS: 2-byte aligned 74-byte block. Per 32-value sub-block: four uint16 (9-bit grid index + 7-bit signs) and two
+// 4-bit scales (one per 16 values, factor d * (2*ls + 1) / 8).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char* const (&x)[2],
+                                                              const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const uint32_t smask = (t % 2 == 0) ? 0x08040201u : 0x80402010u;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq2_xs*)x[r])->d) * 0.125f;
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int sc_s[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_xs* bx = (const block_iq2_xs*)x[r];
+            const uint16_t q_lo = bx->qs[4 * s + t / 2];
+            const uint16_t q_hi = bx->qs[4 * s + 2 + t / 2];
+            const int val_lo = ((const int*)iq2xs_grid)[2 * (q_lo & 0x1FF) + (t % 2)];
+            const int val_hi = ((const int*)iq2xs_grid)[2 * (q_hi & 0x1FF) + (t % 2)];
+            const uint32_t signs_lo = unpack_ksigns(q_lo >> 9);
+            const uint32_t signs_hi = unpack_ksigns(q_hi >> 9);
+            const int mask_lo = __vcmpne4(signs_lo & smask, 0);
+            const int mask_hi = __vcmpne4(signs_hi & smask, 0);
+            lo[r] = __vsub4(val_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(val_hi ^ mask_hi, mask_hi);
+            const int ls = bx->scales[s];
+            sc_s[r] = (2 * (ls & 0x0F) + 1) | ((2 * (ls >> 4) + 1) << 8);
+        }
+        mmq_few_mma_k16_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_s, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+// IQ2_S: 2-byte aligned 82-byte block. Per 32-value sub-block: four 8-bit indices + 2 high bits in qh, four full sign
+// bytes in qs[32..63], and two 4-bit scales (one per 16 values, factor d * (2*ls + 1) / 8).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq2_s(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const int l_lo = t / 2;
+    const int l_hi = 2 + t / 2;
+    const int sshift = 4 * (t % 2);
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq2_s*)x[r])->d) * 0.125f;
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int sc_s[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq2_s* bx = (const block_iq2_s*)x[r];
+            const int qh = bx->qh[s];
+            const int idx_lo = bx->qs[4 * s + l_lo] | (((qh >> (2 * l_lo)) & 3) << 8);
+            const int idx_hi = bx->qs[4 * s + l_hi] | (((qh >> (2 * l_hi)) & 3) << 8);
+            const int val_lo = ((const int*)iq2s_grid)[2 * idx_lo + (t % 2)];
+            const int val_hi = ((const int*)iq2s_grid)[2 * idx_hi + (t % 2)];
+            const int sn_lo = (bx->qs[32 + 4 * s + l_lo] >> sshift) & 0x0F;
+            const int sn_hi = (bx->qs[32 + 4 * s + l_hi] >> sshift) & 0x0F;
+            const int mask_lo = __vcmpne4(((sn_lo & 0x03) << 7) | ((sn_lo & 0x0C) << 21), 0);
+            const int mask_hi = __vcmpne4(((sn_hi & 0x03) << 7) | ((sn_hi & 0x0C) << 21), 0);
+            lo[r] = __vsub4(val_lo ^ mask_lo, mask_lo);
+            hi[r] = __vsub4(val_hi ^ mask_hi, mask_hi);
+            const int ls = bx->scales[s];
+            sc_s[r] = (2 * (ls & 0x0F) + 1) | ((2 * (ls >> 4) + 1) << 8);
+        }
+        mmq_few_mma_k16_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_s, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+// IQ1_S: 2-byte aligned 50-byte block (DS4 layout). Per 32-value sub-block: four 11-bit indices into iq1s_grid_gpu,
+// 3-bit scale ls = 2*s + 1, and constant delta (-1 +/- 0.125) applied to the activation sum.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq1_s(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const int l_lo = t / 2;
+    const int l_hi = 2 + t / 2;
+    const int nshift = 4 * (t % 2);
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+        d[r] = __half2float(((const block_iq1_s*)x[r])->d);
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int ls[2];
+        float dl_delta[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq1_s* bx = (const block_iq1_s*)x[r];
+            const int qh = bx->qh[s];
+            const int grid_lo = iq1s_grid_gpu[bx->qs[4 * s + l_lo] | (((qh >> (3 * l_lo)) & 0x07) << 8)];
+            const int grid_hi = iq1s_grid_gpu[bx->qs[4 * s + l_hi] | (((qh >> (3 * l_hi)) & 0x07) << 8)];
+            lo[r] = (grid_lo >> nshift) & 0x0F0F0F0F;
+            hi[r] = (grid_hi >> nshift) & 0x0F0F0F0F;
+            ls[r] = ((qh >> 11) & 0x0E) + 1;
+            const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+            dl_delta[r] = float(ls[r]) * delta;
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_DS4>(lo, hi, ls, yf, s, sum_d);
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            const float2 sm = mmq_few_get_sum(yf[c], s);
+            sum_d[c][0] += dl_delta[0] * sm.x;
+            sum_d[c][1] += dl_delta[0] * sm.y;
+            sum_d[c][2] += dl_delta[1] * sm.x;
+            sum_d[c][3] += dl_delta[1] * sm.y;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+// IQ1_M: 4-byte aligned 56-byte block (D4 layout). Folds per-8-value delta (-1 +/- 0.125) into int8 weights as
+// (grid << 3) - (delta_bit ? 9 : 7), leaving one integer scale (2*sc + 1) per 16 values and d / 8 outside the loop.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq1_m(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                             float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const int nshift = 4 * (t % 2);
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const uint16_t* sc = (const uint16_t*)((const block_iq1_m*)x[r])->scales;
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        d[r] = __half2float(scale.f16) * 0.125f;
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int g_lo = 4 * s + t / 2;
+        const int g_hi = 4 * s + 2 + t / 2;
+        const int sh = 6 * (s % 2);
+        int lo[2];
+        int hi[2];
+        int sc_s[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_iq1_m* bx = (const block_iq1_m*)x[r];
+            const int qhl_lo = bx->qh[g_lo / 2] >> (4 * (g_lo % 2));
+            const int qhl_hi = bx->qh[g_hi / 2] >> (4 * (g_hi % 2));
+            const int grid_lo = iq1s_grid_gpu[bx->qs[g_lo] | ((qhl_lo & 0x07) << 8)];
+            const int grid_hi = iq1s_grid_gpu[bx->qs[g_hi] | ((qhl_hi & 0x07) << 8)];
+            const int d8_lo = (qhl_lo & 0x08) ? 0x09090909 : 0x07070707;
+            const int d8_hi = (qhl_hi & 0x08) ? 0x09090909 : 0x07070707;
+            lo[r] = __vsub4(((grid_lo >> nshift) & 0x0F0F0F0F) << 3, d8_lo);
+            hi[r] = __vsub4(((grid_hi >> nshift) & 0x0F0F0F0F) << 3, d8_hi);
+            const int scw = ((const uint16_t*)bx->scales)[s / 2];
+            const int sc_lo = 2 * ((scw >> (sh + 0)) & 0x07) + 1;
+            const int sc_hi = 2 * ((scw >> (sh + 3)) & 0x07) + 1;
+            sc_s[r] = sc_lo | (sc_hi << 8);
+        }
+        mmq_few_mma_k16_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_s, yf, s, sum_d);
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
 } // namespace am::kernels

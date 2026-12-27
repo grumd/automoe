@@ -17,10 +17,8 @@
 // paths and are not in this list: the float types take the float matmul, MXFP4 the kernels in quant/mxfp4.cu.
 #define AM_GPU_QUANT_TYPES(X) AM_GPU_MMQ_TYPES(X)
 
-// The quant types that have the few-row MMQ (mmq_few.cu). Q4_0, Q5_1, the IQ1 types, IQ3_XXS and the IQ2 types have no
-// few-row kernel in llama.cpp (ggml_cuda_mmq_few_min_ncols returns 0), so their verify-width matmuls take MMQ; the
-// list keeps the few-row dispatch switches from instantiating a kernel that does not exist.
-#define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
+// The quant types that have the few-row MMQ (mmq_few.cu). Every MMQ type has a few-row kernel.
+#define AM_GPU_FEW_TYPES(X) AM_GPU_MMQ_TYPES(X)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
 // needs QuantTraits::qr and QuantTraits::dequantize; gather-only types (BF16, F8_E4M3, Q2_0) have no matmul traits

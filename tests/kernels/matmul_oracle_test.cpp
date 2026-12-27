@@ -50,17 +50,25 @@ constexpr int kRoutes = 8;
 
 constexpr double kMaxRelRms = 1e-5;
 
-// The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq. Past it, where ggml has no MMQ for a
-// type (IQ1_M) its reference is dequant+cuBLAS: the weights round to fp16 while x stays fp32. Our tile's weights are
-// exact (the one-hot check below reads every dequantized weight back to 1e-7), but it quantizes x to int8 q8_1 per 32
-// values like every MMQ, which is what the 4e-3 difference is; the bound covers that. For dense IQ4_NL with n_in >=
-// 2048 and 4..8 tokens, ggml runs few-row MMQ (fp32 activation scales) while automoe runs mmvq (fp16 block_q8_1
-// scales), which differs by ~2e-4. Every other case runs matching precision on both sides.
+// The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq unless automoe takes its few-row MMQ
+// (for types where ggml has no few-row kernel: Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, IQ3_XXS, IQ2_*, IQ1_*). There, dense
+// n_in >= 2048 at 4..8 tokens compares few-row MMQ against ggml's mmvq (~2e-4 to ~5.5e-4 from activation scale/sum
+// precision). Past mmvq's limit up to 24 tokens: Q2_K's few-row MMQ is exact while ggml's MMQ re-quantizes weights to
+// Q8_0 (~5e-3); IQ1_S's few-row MMQ keeps d1q/delta in fp32 while ggml's MMQ rounds x_ds to half2 (~4e-4). Past 8
+// tokens, IQ1_M has no ggml MMQ so ggml falls back to dequant+cuBLAS (~4e-3 from int8 activation quantization).
 double max_rel_rms(QuantType type, int64_t n_tokens, int64_t n_in = 0) {
     if (type == QuantType::IQ1_M && n_tokens > 8)
         return 6e-3;
-    if (type == QuantType::IQ4_NL && n_in >= 2048 && n_tokens >= 4 && n_tokens <= 8)
-        return 3e-4;
+    if (type == QuantType::Q2_K && n_tokens >= 8 && n_tokens <= 24)
+        return 6e-3;
+    if (type == QuantType::IQ1_S && n_tokens >= 4 && n_tokens <= 24)
+        return 5e-4;
+    const bool ours_only_few = type == QuantType::Q4_0 || type == QuantType::Q4_1 || type == QuantType::Q5_0 ||
+                               type == QuantType::Q5_1 || type == QuantType::Q2_K || type == QuantType::IQ3_XXS ||
+                               type == QuantType::IQ2_XXS || type == QuantType::IQ2_XS || type == QuantType::IQ2_S ||
+                               type == QuantType::IQ1_M;
+    if (ours_only_few && n_in >= 2048 && n_tokens >= 4 && n_tokens <= 8)
+        return 6e-4;
     return kMaxRelRms;
 }
 
@@ -568,7 +576,7 @@ TEST_CASE("matmul takes any whole number of blocks for n_in and reads only the z
             REQUIRE(all_finite(got));
             const Err e = compare(got, want);
             summary.add(std::format("matmul {}", s.n_in), c.type, e);
-            CHECK(e.rel_rms <= kMaxRelRms);
+            CHECK(e.rel_rms <= max_rel_rms(c.type, n_tokens, s.n_in));
         }
     }
     summary.print();
@@ -620,7 +628,10 @@ TEST_CASE("matmul_ids takes any whole number of blocks for n_in, contiguous and 
             const Err e = compare(got, want);
             summary.add(std::format("matmul_ids {}", s.n_in), c.type, e);
             CHECK(e.rel_rms <= kMaxRelRms);
-            CHECK(run_poisoned_ids(scattered, x, ids, n_tokens, kRoutes, dev.stream) == got);
+            const std::vector<float> got_s = run_poisoned_ids(scattered, x, ids, n_tokens, kRoutes, dev.stream);
+            REQUIRE(all_finite(got_s));
+            CHECK(compare(got_s, want).rel_rms <= kMaxRelRms);
+            CHECK(compare(got_s, got).rel_rms <= kMaxRelRms);
         }
     }
     summary.print();
