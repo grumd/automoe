@@ -58,6 +58,13 @@ struct Workspace {
 // none. Fails if this build has no device code for the device; the floor is SM 7.5 (int8 tensor cores).
 Status init();
 
+// Opt-in native Blackwell (sm_120+) W4A4 NVFP4 tensor-core activations. Strictly off by default because 4-bit
+// activation quantization can reduce precision relative to the default BF16/FP16 path. On non-Blackwell GPUs or
+// builds without sm_120 device code, native_fp4_available() is false and calls stay on the default path.
+void set_native_fp4(bool enabled);
+bool native_fp4_enabled();
+bool native_fp4_available();
+
 // Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);
 bool cpu_supports(QuantType type);

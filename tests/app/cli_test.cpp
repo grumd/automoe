@@ -103,3 +103,17 @@ TEST_CASE("CLI parses --max-seqs with default 4 and rejects out-of-range values"
         REQUIRE_FALSE(cfg.ok());
     }
 }
+
+TEST_CASE("CLI parses --enable-native-fp4 as opt-in (default off)") {
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK_FALSE(cfg.value().engine.enable_native_fp4);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--enable-native-fp4"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.enable_native_fp4);
+    }
+    CHECK(std::string(am::cli_usage()).find("--enable-native-fp4") != std::string::npos);
+}
