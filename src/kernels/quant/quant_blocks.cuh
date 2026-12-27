@@ -208,7 +208,6 @@ union iq1m_scale_t {
     uint16_t u16;
 };
 
-
 // 5-bit quants, the fifth bit in qh: Q5_0 subtracts 16 (gathered PLE + matmuls), Q5_1 adds a min.
 struct block_q5_0 {
     half d;

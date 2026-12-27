@@ -601,8 +601,8 @@ void gemm_q3_k_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in
 }
 
 template <int NT>
-void gemm_iq4_nl_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin,
-                          int64_t row_end, const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+void gemm_iq4_nl_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                          const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
     const int64_t nb = n_in / 32;
     const __m128i vmask = _mm_set1_epi8(0x0F);
     const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
