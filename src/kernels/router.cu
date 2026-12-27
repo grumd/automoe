@@ -4,6 +4,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/common.cuh"
 #include "kernels/router.h"
 
@@ -20,8 +21,9 @@ constexpr int kMaxExperts = 512;
 template <int experts_per_thread, bool bias_on_logits>
 __launch_bounds__(kRouterRowsPerBlock* WARP_SIZE, 1) __global__
     void k_router_sigmoid_topk(const float* __restrict__ logits, const float* __restrict__ bias,
-                               int32_t* __restrict__ ids, float* __restrict__ weights, int64_t n_tokens,
-                               int n_expert, int top_k, int64_t logits_stride, float routed_scale) {
+                               int32_t* __restrict__ ids, float* __restrict__ weights, int64_t n_tokens, int n_expert,
+                               int top_k, int64_t logits_stride, float routed_scale) {
+    pdl_trigger();
     const int64_t row = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
     if (row >= n_tokens)
         return;
@@ -32,6 +34,7 @@ __launch_bounds__(kRouterRowsPerBlock* WARP_SIZE, 1) __global__
 
     float key[experts_per_thread];
     float score[experts_per_thread];
+    pdl_wait();
 #pragma unroll
     for (int i = 0; i < experts_per_thread; ++i) {
         const int expert = lane + i * WARP_SIZE;
@@ -106,6 +109,7 @@ __launch_bounds__(kRouterRowsPerBlock* WARP_SIZE, 1) __global__
     void k_router_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                        int64_t n_tokens, int n_expert, int top_k, int64_t logits_stride,
                        const float* __restrict__ expert_scale) {
+    pdl_trigger();
     const int64_t row = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
     if (row >= n_tokens)
         return;
@@ -118,6 +122,7 @@ __launch_bounds__(kRouterRowsPerBlock* WARP_SIZE, 1) __global__
     float wt[experts_per_thread];
     float max_logit = -INFINITY;
 
+    pdl_wait();
 #pragma unroll
     for (int i = 0; i < experts_per_thread; ++i) {
         const int expert = lane + i * WARP_SIZE;
@@ -223,20 +228,20 @@ void launch_router(int ept, dim3 grid, dim3 block, cudaStream_t stream, const fl
                    float* weights, int64_t n_tokens, int n_expert, int top_k, int64_t stride,
                    const float* expert_scale) {
     if (ept <= 1)
-        k_router_topk<1, has_scale>
-            <<<grid, block, 0, stream>>>(logits, ids, weights, n_tokens, n_expert, top_k, stride, expert_scale);
+        launch_pdl(k_router_topk<1, has_scale>, grid, block, 0, stream, logits, ids, weights, n_tokens, n_expert, top_k,
+                   stride, expert_scale);
     else if (ept <= 2)
-        k_router_topk<2, has_scale>
-            <<<grid, block, 0, stream>>>(logits, ids, weights, n_tokens, n_expert, top_k, stride, expert_scale);
+        launch_pdl(k_router_topk<2, has_scale>, grid, block, 0, stream, logits, ids, weights, n_tokens, n_expert, top_k,
+                   stride, expert_scale);
     else if (ept <= 4)
-        k_router_topk<4, has_scale>
-            <<<grid, block, 0, stream>>>(logits, ids, weights, n_tokens, n_expert, top_k, stride, expert_scale);
+        launch_pdl(k_router_topk<4, has_scale>, grid, block, 0, stream, logits, ids, weights, n_tokens, n_expert, top_k,
+                   stride, expert_scale);
     else if (ept <= 8)
-        k_router_topk<8, has_scale>
-            <<<grid, block, 0, stream>>>(logits, ids, weights, n_tokens, n_expert, top_k, stride, expert_scale);
+        launch_pdl(k_router_topk<8, has_scale>, grid, block, 0, stream, logits, ids, weights, n_tokens, n_expert, top_k,
+                   stride, expert_scale);
     else
-        k_router_topk<16, has_scale>
-            <<<grid, block, 0, stream>>>(logits, ids, weights, n_tokens, n_expert, top_k, stride, expert_scale);
+        launch_pdl(k_router_topk<16, has_scale>, grid, block, 0, stream, logits, ids, weights, n_tokens, n_expert,
+                   top_k, stride, expert_scale);
 }
 
 } // namespace
@@ -268,8 +273,8 @@ void router_topk(const float* logits, int32_t* ids, float* weights, int64_t n_to
 }
 
 void router_sigmoid_topk(const float* logits, const float* bias, int32_t* ids, float* weights, int64_t n_tokens,
-                         int n_expert, int top_k, int64_t logits_stride, RouterBiasSpace bias_space,
-                         float routed_scale, cudaStream_t stream) {
+                         int n_expert, int top_k, int64_t logits_stride, RouterBiasSpace bias_space, float routed_scale,
+                         cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
     if (logits == nullptr || ids == nullptr || weights == nullptr)
@@ -290,8 +295,8 @@ void router_sigmoid_topk(const float* logits, const float* bias, int32_t* ids, f
 
     auto launch = [&]<bool kLogit>() {
 #define AM_LAUNCH_SIGMOID_EPT(EPT)                                                                                     \
-    k_router_sigmoid_topk<EPT, kLogit><<<grid, block, 0, stream>>>(logits, bias, ids, weights, n_tokens, n_expert,     \
-                                                                   top_k, stride, routed_scale)
+    launch_pdl(k_router_sigmoid_topk<EPT, kLogit>, grid, block, 0, stream, logits, bias, ids, weights, n_tokens,       \
+               n_expert, top_k, stride, routed_scale)
         if (ept <= 1)
             AM_LAUNCH_SIGMOID_EPT(1);
         else if (ept <= 2)

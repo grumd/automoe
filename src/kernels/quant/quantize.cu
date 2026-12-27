@@ -3,6 +3,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/quantize.cuh"
 
 namespace am::kernels {
@@ -12,6 +13,7 @@ namespace {
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) __global__
     void quantize_q8_1(const float* __restrict__ x, void* __restrict__ vy, const int64_t ne00, const int64_t s01,
                        const int64_t ne0) {
+    pdl_trigger();
     const int64_t i0 = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
 
     if (i0 >= ne0) {
@@ -26,6 +28,7 @@ __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) __global__
     const int64_t ib = i_cont / QK8_1;  // block index
     const int64_t iqs = i_cont % QK8_1; // quant index
 
+    pdl_wait();
     const float xi = i0 < ne00 ? x[i1 * s01 + i0] : 0.0f;
     float amax = fabsf(xi);
 
@@ -38,11 +41,9 @@ __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1) __global__
 
     y[ib].qs[iqs] = q;
 
-    if (iqs > 0) {
-        return;
+    if (iqs == 0) {
+        y[ib].ds = make_half2(d, d * sum);
     }
-
-    y[ib].ds = make_half2(d, d * sum);
 }
 
 // scatter: one grid row per token, quantized once and written to all of the token's compact rows.
@@ -50,6 +51,7 @@ template <MmqDsLayout ds_layout, bool scatter>
 __global__ void quantize_mmq_q8_1_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                          void* __restrict__ vy, const int64_t ne00, const int64_t s01,
                                          const int64_t ne0, const int ne1, const int n_routes) {
+    pdl_trigger();
     constexpr int vals_per_scale = QK8_1; // and per partial sum
 
     const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
@@ -67,6 +69,7 @@ __global__ void quantize_mmq_q8_1_kernel(const float* __restrict__ x, const int3
     const int64_t iqs = i0 % QK8_1_MMQ;     // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
+    pdl_wait();
     const float4 xi = i0 < ne00 ? ((const float4*)x)[(base_idx + i00) / 4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
@@ -164,6 +167,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 template <MmqDsLayout ds_layout>
 __global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* __restrict__ vy_ptr, const int64_t ne00,
                                              const int64_t s01, const int ne1) {
+    pdl_trigger();
     int4* __restrict__ vy = (int4*)vy_ptr;
     const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
 
@@ -172,6 +176,7 @@ __global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* 
     }
 
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    pdl_wait();
     if ((int)blockIdx.x < ne1) {
         xi = *(const float4*)(x + blockIdx.x * s01 + i0);
     }
@@ -189,6 +194,7 @@ __global__ void quantize_mmq_few_id_q8_1_kernel(const float* __restrict__ x, con
                                                 void* __restrict__ vy_ptr, int* __restrict__ pairs, const int64_t ne00,
                                                 const int64_t s12, const int n_experts, const int n_expert_used,
                                                 const int npairs_max) {
+    pdl_trigger();
     // per matrix: bit t set if token t uses it, and the index of its first pair; then the total number of pairs
     extern __shared__ unsigned int data_mmq_few_id[];
     unsigned int* tokens = data_mmq_few_id;
@@ -207,6 +213,7 @@ __global__ void quantize_mmq_few_id_q8_1_kernel(const float* __restrict__ x, con
         tokens[e] = 0;
     }
     __syncthreads();
+    pdl_wait();
     for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
         const int e = expert_of(i);
         if (e >= 0) {
@@ -276,12 +283,12 @@ void launch_quantize_mmq(const float* x, const int32_t* ids, void* vy, MmqDsLayo
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     switch (ds_layout) {
     case MMQ_Q8_1_DS_LAYOUT_D4:
-        quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4, scatter>
-            <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, ne0, int(ne1), n_routes);
+        launch_pdl(quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4, scatter>, num_blocks, block_size, 0, stream, x, ids,
+                   vy, ne00, s01, ne0, int(ne1), n_routes);
         break;
     case MMQ_Q8_1_DS_LAYOUT_DS4:
-        quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4, scatter>
-            <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, ne0, int(ne1), n_routes);
+        launch_pdl(quantize_mmq_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4, scatter>, num_blocks, block_size, 0, stream, x, ids,
+                   vy, ne00, s01, ne0, int(ne1), n_routes);
         break;
     }
     gpu::check_last_error("quantize_mmq_q8_1");
@@ -294,7 +301,7 @@ void quantize_row_q8_1(const float* x, void* vy, int64_t ne00, int64_t s01, int6
     const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
     const dim3 num_blocks(unsigned(block_num_x), unsigned(nrows), 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
-    quantize_q8_1<<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, ne0);
+    launch_pdl(quantize_q8_1, num_blocks, block_size, 0, stream, x, vy, ne00, s01, ne0);
     gpu::check_last_error("quantize_row_q8_1");
 }
 
@@ -318,11 +325,11 @@ void quantize_mmq_few_q8_1(const float* x, void* vy, MmqDsLayout ds_layout, int6
     const dim3 num_blocks(unsigned(AM_PAD(ne1, int64_t(MMQ_FEW_NCOLS))), unsigned(block_num_y), 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
-        quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
-            <<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, int(ne1));
+        launch_pdl(quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4>, num_blocks, block_size, 0, stream, x, vy, ne00,
+                   s01, int(ne1));
     else
-        quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>
-            <<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, int(ne1));
+        launch_pdl(quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>, num_blocks, block_size, 0, stream, x, vy, ne00,
+                   s01, int(ne1));
     gpu::check_last_error("quantize_mmq_few_q8_1");
 }
 
@@ -336,11 +343,11 @@ void quantize_mmq_few_id_q8_1(const float* x, const int32_t* ids, void* vy, int*
     const dim3 num_blocks(unsigned(n_tokens * n_routes), unsigned(block_num_y), 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
-        quantize_mmq_few_id_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, nbytes_shared, stream>>>(
-            x, ids, vy, pairs, ne00, stride_token, n_matrices, n_routes, npairs_max);
+        launch_pdl(quantize_mmq_few_id_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4>, num_blocks, block_size, nbytes_shared,
+                   stream, x, ids, vy, pairs, ne00, stride_token, n_matrices, n_routes, npairs_max);
     else
-        quantize_mmq_few_id_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, nbytes_shared, stream>>>(
-            x, ids, vy, pairs, ne00, stride_token, n_matrices, n_routes, npairs_max);
+        launch_pdl(quantize_mmq_few_id_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>, num_blocks, block_size, nbytes_shared,
+                   stream, x, ids, vy, pairs, ne00, stride_token, n_matrices, n_routes, npairs_max);
     gpu::check_last_error("quantize_mmq_few_id_q8_1");
 }
 

@@ -14,6 +14,7 @@
 #include "gpu/device.h"
 #include "kernels/arch/conv_history.cuh"
 #include "kernels/arch/gdn.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/common.cuh"
 #include "kernels/quant/mma.cuh"
 
@@ -58,6 +59,7 @@ __device__ __forceinline__ float softplus_f32(float x) {
 __global__ void k_gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride,
                             const float* __restrict__ ssm_dt, const float* __restrict__ ssm_a, float* beta_out,
                             float* g_out, int64_t n_total, int64_t n_v_heads) {
+    pdl_trigger();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_total)
         return;
@@ -65,6 +67,7 @@ __global__ void k_gdn_gates(const float* beta_in, const float* alpha_in, int64_t
     const int64_t h = idx - t * n_v_heads;
     const int64_t in_off = t * ba_stride + h;
 
+    pdl_wait();
     beta_out[idx] = sigmoid_f32(beta_in[in_off]);
     g_out[idx] = softplus_f32(alpha_in[in_off] + ssm_dt[h]) * ssm_a[h];
 }
@@ -79,17 +82,20 @@ __global__ void k_gdn_conv_silu_short(const float* qkv_in, int64_t qkv_in_stride
                                       const int32_t* __restrict__ slot_ids, float* qkv_out, float* stash_conv_out,
                                       int64_t stash_entry_stride, int64_t stash_max_width, int64_t n_seq_tokens,
                                       int64_t conv_dim) {
+    pdl_trigger();
     const int64_t c = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= conv_dim)
         return;
     const int64_t seq = blockIdx.y;
-    const int64_t slot = int64_t(slot_ids[seq]);
 
     float w[kDConv];
     const float* w_row = weight + c * kDConv;
 #pragma unroll
     for (int j = 0; j < kDConv; ++j)
         w[j] = w_row[j];
+
+    pdl_wait();
+    const int64_t slot = int64_t(slot_ids[seq]);
 
     float* slot_state = conv_state + slot * conv_state_slot_stride;
     float hist[kDConv - 1];
@@ -266,6 +272,7 @@ __global__ void k_gdn_recurrent(const float* q, int64_t q_tok_stride, const floa
         return;
 
     const int64_t h_k = h_v % n_k_heads;
+    pdl_wait();
     const int64_t slot = int64_t(slot_ids[seq]);
     const int64_t head_state_off = h_v * kHeadDim * kHeadDim + int64_t(col) * kHeadDim;
 
@@ -967,6 +974,7 @@ __global__ void __launch_bounds__(kWyThreads, 2)
     const int64_t h_v = int64_t(blockIdx.y);
     const int64_t seq = int64_t(blockIdx.z);
     const int64_t h_k = h_v % n_k_heads;
+    pdl_wait();
     const int64_t slot = int64_t(slot_ids[seq]);
     const int64_t head_idx = seq * n_v_heads + h_v;
     const int64_t o_head_base = head_idx * super_tokens * kHeadDim;
@@ -1497,8 +1505,8 @@ void gdn_gates(const float* beta_in, const float* alpha_in, int64_t ba_stride, c
 
     const int64_t n_total = n_tokens * n_v_heads;
     const int64_t blocks = (n_total + kGdnBlockSize - 1) / kGdnBlockSize;
-    k_gdn_gates<<<unsigned(blocks), kGdnBlockSize, 0, stream>>>(beta_in, alpha_in, stride, ssm_dt, ssm_a, beta_out,
-                                                                g_out, n_total, n_v_heads);
+    launch_pdl(k_gdn_gates, unsigned(blocks), kGdnBlockSize, 0, stream, beta_in, alpha_in, stride, ssm_dt, ssm_a,
+               beta_out, g_out, n_total, n_v_heads);
     gpu::check_last_error("gdn_gates");
 }
 
@@ -1541,9 +1549,9 @@ void gdn_conv_silu(const float* qkv_in, int64_t qkv_in_stride, const float* weig
 
     const dim3 grid(ch_blocks, unsigned(n_seqs));
     if (d_conv == 4) {
-        k_gdn_conv_silu_short<4><<<grid, kConvBlockSize, 0, stream>>>(
-            qkv_in, in_stride, weight, conv_state, conv_state_slot_stride, slot_ids, qkv_out, stash_conv_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, conv_dim);
+        launch_pdl(k_gdn_conv_silu_short<4>, grid, kConvBlockSize, 0, stream, qkv_in, in_stride, weight, conv_state,
+                   conv_state_slot_stride, slot_ids, qkv_out, stash_conv_out, stash_entry_stride, stash_max_width,
+                   n_seq_tokens, conv_dim);
     } else {
         k_gdn_conv_silu_general<<<grid, kConvBlockSize, 0, stream>>>(
             qkv_in, in_stride, weight, conv_state, conv_state_slot_stride, slot_ids, qkv_out, stash_conv_out,
@@ -1586,24 +1594,24 @@ void gdn_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t
 
     switch (head_dim) {
     case 16:
-        k_gdn_recurrent<16, kColsPerWarp><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, stash_state_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, n_v_heads, n_k_heads, scale);
+        launch_pdl(k_gdn_recurrent<16, kColsPerWarp>, grid, block, 0, stream, q, q_s, k, k_s, v, v_s, g, beta, state,
+                   state_slot_stride, slot_ids, out, stash_state_out, stash_entry_stride, stash_max_width, n_seq_tokens,
+                   n_v_heads, n_k_heads, scale);
         break;
     case 32:
-        k_gdn_recurrent<32, kColsPerWarp><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, stash_state_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, n_v_heads, n_k_heads, scale);
+        launch_pdl(k_gdn_recurrent<32, kColsPerWarp>, grid, block, 0, stream, q, q_s, k, k_s, v, v_s, g, beta, state,
+                   state_slot_stride, slot_ids, out, stash_state_out, stash_entry_stride, stash_max_width, n_seq_tokens,
+                   n_v_heads, n_k_heads, scale);
         break;
     case 64:
-        k_gdn_recurrent<64, kColsPerWarp><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, stash_state_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, n_v_heads, n_k_heads, scale);
+        launch_pdl(k_gdn_recurrent<64, kColsPerWarp>, grid, block, 0, stream, q, q_s, k, k_s, v, v_s, g, beta, state,
+                   state_slot_stride, slot_ids, out, stash_state_out, stash_entry_stride, stash_max_width, n_seq_tokens,
+                   n_v_heads, n_k_heads, scale);
         break;
     case 128:
-        k_gdn_recurrent<128, kColsPerWarp><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, stash_state_out,
-            stash_entry_stride, stash_max_width, n_seq_tokens, n_v_heads, n_k_heads, scale);
+        launch_pdl(k_gdn_recurrent<128, kColsPerWarp>, grid, block, 0, stream, q, q_s, k, k_s, v, v_s, g, beta, state,
+                   state_slot_stride, slot_ids, out, stash_state_out, stash_entry_stride, stash_max_width, n_seq_tokens,
+                   n_v_heads, n_k_heads, scale);
         break;
     default:
         fatal("gdn_recurrent: unsupported head_dim {}", head_dim);

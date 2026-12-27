@@ -8,6 +8,7 @@
 #include "gpu/device.h"
 #include "kernels/float/mmvf.cuh"
 #include "kernels/float/packed.cuh"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/common.cuh"
 
 #include <algorithm>
@@ -49,7 +50,7 @@ __device__ __forceinline__ void warp_reduce_halving(float* v, int lane, int& fir
 // ncols_total in all). With rows == 1 this is ggml's kernel, reduction included, and takes all tokens in one chunk.
 // With more rows, the rows share each load of y, which is what limits the one-row kernel past a few tokens; the
 // partial sums then meet with a halving reduction in each warp and across the warps in shared memory.
-template <typename T, int ncols_dst, int block_size, int rows>
+template <typename T, int ncols_dst, int block_size, int rows, bool do_pdl_wait = true>
 __device__ __forceinline__ void mul_mat_vec_f_body(const T* __restrict__ x, const float* __restrict__ y,
                                                    float* __restrict__ dst, const int ncols2, const int64_t stride_row,
                                                    const int64_t stride_col_y2, const int64_t stride_col_dst,
@@ -79,6 +80,8 @@ __device__ __forceinline__ void mul_mat_vec_f_body(const T* __restrict__ x, cons
 
     float sumf[rows][ncols_dst] = {};
 
+    if constexpr (do_pdl_wait)
+        pdl_wait();
     const float2* y2 = (const float2*)y;
     for (int col2 = tid; col2 < ncols2; col2 += block_size) {
         float2 tmpx[rows];
@@ -102,6 +105,7 @@ __device__ __forceinline__ void mul_mat_vec_f_body(const T* __restrict__ x, cons
         }
     }
 
+    pdl_trigger();
     if constexpr (rows == 1) {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
@@ -202,8 +206,7 @@ struct MmvfFusedDesc {
 };
 
 template <typename T, int ncols_dst, int block_size>
-__launch_bounds__(block_size, 1) __global__
-    void mul_mat_vec_f_fused_kernel(const MmvfFusedDesc d) {
+__launch_bounds__(block_size, 1) __global__ void mul_mat_vec_f_fused_kernel(const MmvfFusedDesc d) {
     constexpr int ROWS = kFusedRows;
     constexpr int warp_size = WARP_SIZE;
     const int tid = int(threadIdx.x);
@@ -231,6 +234,7 @@ __launch_bounds__(block_size, 1) __global__
         y2[j] = reinterpret_cast<const float2*>(d.y + int64_t(j) * d.stride_col_y);
 
     float sumf[ROWS][ncols_dst] = {};
+    pdl_wait();
     for (int col2 = tid; col2 < ncols2; col2 += block_size) {
         float2 tmpx[ROWS];
 #pragma unroll
@@ -254,6 +258,7 @@ __launch_bounds__(block_size, 1) __global__
         }
     }
 
+    pdl_trigger();
     extern __shared__ char data_mmv[];
     float* buf_iw = reinterpret_cast<float*>(data_mmv);
     constexpr int n_sums = ROWS * ncols_dst;
@@ -300,8 +305,8 @@ void launch_fused_bs(const MmvfFusedDesc& d, int block_size_best, unsigned grid_
     const dim3 block_nums(grid_x, 1, 1);
     const dim3 block_dims(unsigned(block_size_best), 1, 1);
     const auto go = [&]<int block_size>() {
-        mul_mat_vec_f_fused_kernel<T, ncols_dst, block_size>
-            <<<block_nums, block_dims, nbytes_shared, stream>>>(d);
+        launch_pdl(mul_mat_vec_f_fused_kernel<T, ncols_dst, block_size>, block_nums, block_dims, size_t(nbytes_shared),
+                   stream, d);
     };
     switch (block_size_best) {
     case 32:
@@ -400,8 +405,8 @@ void launch(const MmvfArgs& a, int n_chunks, cudaStream_t stream) {
             else
                 return mul_mat_vec_f_multi_kernel<T, ncols_dst, block_size, rows>;
         }();
-        kernel<<<block_nums, block_dims, nbytes_shared, stream>>>(
-            x, a.y, a.dst, ncols2, a.stride_row_x, a.stride_col_y / 2, a.stride_col_dst, int(a.nrows_x), a.ncols_dst);
+        launch_pdl(kernel, block_nums, block_dims, size_t(nbytes_shared), stream, x, a.y, a.dst, ncols2, a.stride_row_x,
+                   a.stride_col_y / 2, a.stride_col_dst, int(a.nrows_x), a.ncols_dst);
     };
     switch (block_size_best) {
     case 32:
@@ -471,6 +476,7 @@ __launch_bounds__(block_size, 1) __global__
                                   const int ncols2, const int64_t stride_row, const int64_t stride_channel_x,
                                   const int nrows, const int n_routes, const int64_t col0) {
     const int col = int(col0) + int(blockIdx.y);
+    pdl_wait();
     const int e = ids[col];
     if (e < 0)
         return;
@@ -479,8 +485,9 @@ __launch_bounds__(block_size, 1) __global__
                             : x + int64_t(e) * stride_channel_x;
     // ncols_total = blockIdx.y + 1 keeps the body's chunk arithmetic at this one column (it advances y and dst by
     // blockIdx.y * stride_col_y2 / stride_col_dst, both passed as 0).
-    mul_mat_vec_f_body<T, 1, block_size, kMultiRows>(xe, y + int64_t(token) * 2 * ncols2, dst + int64_t(col) * nrows,
-                                                     ncols2, stride_row, 0, 0, nrows, int(blockIdx.y) + 1);
+    mul_mat_vec_f_body<T, 1, block_size, kMultiRows, false>(xe, y + int64_t(token) * 2 * ncols2,
+                                                            dst + int64_t(col) * nrows, ncols2, stride_row, 0, 0, nrows,
+                                                            int(blockIdx.y) + 1);
 }
 
 template <typename T>
@@ -496,9 +503,9 @@ void launch_ids(const MmvfArgs& a, cudaStream_t stream) {
         for (int64_t c0 = 0; c0 < n_cols; c0 += kMaxCols) {
             const int cols = int(std::min(kMaxCols, n_cols - c0));
             const dim3 block_nums(unsigned((a.nrows_x + kMultiRows - 1) / kMultiRows), unsigned(cols), 1);
-            mul_mat_vec_f_ids_kernel<T, block_size><<<block_nums, unsigned(block_size_best), nbytes_shared, stream>>>(
-                x, a.x_offsets, a.y, a.ids, a.dst, int(a.ncols_x / 2), a.stride_row_x, a.stride_channel_x,
-                int(a.nrows_x), int(a.ids_stride), c0);
+            launch_pdl(mul_mat_vec_f_ids_kernel<T, block_size>, block_nums, unsigned(block_size_best),
+                       size_t(nbytes_shared), stream, x, a.x_offsets, a.y, a.ids, a.dst, int(a.ncols_x / 2),
+                       a.stride_row_x, a.stride_channel_x, int(a.nrows_x), int(a.ids_stride), c0);
         }
     };
     switch (block_size_best) {

@@ -5,6 +5,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/common.cuh"
 #include "kernels/rope.h"
 #include "kernels/rope_mrope.cuh"
@@ -26,6 +27,7 @@ template <bool inplace, bool mrope, bool has_ff>
 __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ positions, float* out, int n_heads,
                             int head_dim, int half_rope, float theta_scale, int64_t n_tokens, MropeSections sections,
                             const float* __restrict__ freq_factors) {
+    pdl_trigger();
     const int p = int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x);
     const int half_dim = head_dim / 2;
     if (p >= half_dim)
@@ -36,6 +38,7 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
     const float* xr = x + row * head_dim;
     float* dr = out + row * head_dim;
 
+    pdl_wait();
     if (p < half_rope) {
         const float base = [&] {
             if constexpr (mrope) {
@@ -93,18 +96,18 @@ void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_t
     const int nh = int(n_heads), hd = int(head_dim);
     if (freq_factors == nullptr) {
         if (inplace)
-            k_rope_neox<true, false, false>
-                <<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope, theta_scale, 0, sections, nullptr);
+            launch_pdl(k_rope_neox<true, false, false>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
+                       theta_scale, 0, sections, nullptr);
         else
-            k_rope_neox<false, false, false>
-                <<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope, theta_scale, 0, sections, nullptr);
+            launch_pdl(k_rope_neox<false, false, false>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
+                       theta_scale, 0, sections, nullptr);
     } else {
         if (inplace)
-            k_rope_neox<true, false, true><<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope,
-                                                                         theta_scale, 0, sections, freq_factors);
+            launch_pdl(k_rope_neox<true, false, true>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
+                       theta_scale, 0, sections, freq_factors);
         else
-            k_rope_neox<false, false, true><<<grid, block_x, 0, stream>>>(x, positions, out, nh, hd, half_rope,
-                                                                          theta_scale, 0, sections, freq_factors);
+            launch_pdl(k_rope_neox<false, false, true>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
+                       theta_scale, 0, sections, freq_factors);
     }
 
     gpu::check_last_error("rope_neox");
@@ -139,11 +142,11 @@ void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_
     const dim3 grid(unsigned(n_rows), unsigned(grid_y), 1);
 
     if (inplace)
-        k_rope_neox<true, true, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                                     half_rope, theta_scale, n_tokens, sec, nullptr);
+        launch_pdl(k_rope_neox<true, true, false>, grid, block_x, 0, stream, x, positions, out, int(n_heads),
+                   int(head_dim), half_rope, theta_scale, n_tokens, sec, nullptr);
     else
-        k_rope_neox<false, true, false><<<grid, block_x, 0, stream>>>(x, positions, out, int(n_heads), int(head_dim),
-                                                                      half_rope, theta_scale, n_tokens, sec, nullptr);
+        launch_pdl(k_rope_neox<false, true, false>, grid, block_x, 0, stream, x, positions, out, int(n_heads),
+                   int(head_dim), half_rope, theta_scale, n_tokens, sec, nullptr);
 
     gpu::check_last_error("rope_mrope");
 }

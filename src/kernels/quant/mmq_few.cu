@@ -9,6 +9,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/pdl.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
@@ -142,6 +143,7 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
 
     int ncols = ncols_dst;
     [[maybe_unused]] const int* pair = nullptr;
+    pdl_wait();
     if constexpr (has_ids) {
         pair = pairs + channel_dst * MMQ_FEW_PAIR_INTS;
         ncols = pair[1];
@@ -314,9 +316,9 @@ void launch_mul_mat_q_few(const MmqFewArgs& a, cudaStream_t stream) {
     const int nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS) * nmt * MMQ_FEW_NROWS;
     const dim3 block_nums(unsigned((a.nrows_x + nrows_blk - 1) / nrows_blk), has_ids ? unsigned(a.npairs_max) : 1u, 1);
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    mul_mat_q_few<type, ncg, nmt, has_ids><<<block_nums, block_dims, size_t(nbytes_shared), stream>>>(
-        a.x, a.y, a.dst, nunits, a.nrows_x, a.ncols_dst, a.stride_row_x, a.stride_col_dst, a.stride_channel_x,
-        a.stride_channel_dst, a.pairs);
+    launch_pdl(mul_mat_q_few<type, ncg, nmt, has_ids>, block_nums, block_dims, size_t(nbytes_shared), stream, a.x, a.y,
+               a.dst, nunits, a.nrows_x, a.ncols_dst, a.stride_row_x, a.stride_col_dst, a.stride_channel_x,
+               a.stride_channel_dst, a.pairs);
 }
 
 template <QuantType type>

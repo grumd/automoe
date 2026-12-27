@@ -5,6 +5,7 @@
 #include "kernels/attention.h"
 #include "kernels/attention/attend_mma.cuh"
 #include "kernels/kv_encode.cuh"
+#include "kernels/pdl.cuh"
 
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -33,6 +34,7 @@ __global__ void k_kv_write(const float* __restrict__ k, const float* __restrict_
                            const int32_t* __restrict__ page_table, int64_t page_table_stride, int64_t page_tokens,
                            int64_t n_kv_heads, int64_t head_dim, int64_t row_bytes) {
     const int64_t tok = int64_t(blockIdx.x);
+    pdl_wait();
     const int32_t cell = cells[tok];
     if (cell < 0)
         return;
@@ -211,15 +213,15 @@ void kv_write(const float* k, const float* v, const int32_t* cells, const int32_
     if (kv.type == KvType::F16) {
         if (kv.page_stride_bytes % 2 != 0)
             fatal("kv_write: F16 page strides must be 2-byte aligned");
-        k_kv_write<KvType::F16><<<unsigned(n_tokens), kWriteBlockSize, 0, stream>>>(
-            k, v, cells, seq_ids, kc, vc, kv.page_stride_bytes, kv.page_table, kv.page_table_stride, kv.page_tokens,
-            kv.n_kv_heads, kv.head_dim, row_bytes);
+        launch_pdl(k_kv_write<KvType::F16>, unsigned(n_tokens), kWriteBlockSize, 0, stream, k, v, cells, seq_ids, kc,
+                   vc, kv.page_stride_bytes, kv.page_table, kv.page_table_stride, kv.page_tokens, kv.n_kv_heads,
+                   kv.head_dim, row_bytes);
     } else if (kv.type == KvType::Q8_0) {
         if (kv.head_dim % kKvQ8GroupSize != 0)
             fatal("kv_write: Q8_0 requires head_dim ({}) to be a multiple of {}", kv.head_dim, kKvQ8GroupSize);
-        k_kv_write<KvType::Q8_0><<<unsigned(n_tokens), kWriteBlockSize, 0, stream>>>(
-            k, v, cells, seq_ids, kc, vc, kv.page_stride_bytes, kv.page_table, kv.page_table_stride, kv.page_tokens,
-            kv.n_kv_heads, kv.head_dim, row_bytes);
+        launch_pdl(k_kv_write<KvType::Q8_0>, unsigned(n_tokens), kWriteBlockSize, 0, stream, k, v, cells, seq_ids, kc,
+                   vc, kv.page_stride_bytes, kv.page_table, kv.page_table_stride, kv.page_tokens, kv.n_kv_heads,
+                   kv.head_dim, row_bytes);
     } else {
         fatal("kv_write: unsupported kv type {}", int(kv.type));
     }
