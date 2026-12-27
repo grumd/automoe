@@ -421,11 +421,9 @@ __launch_bounds__(C::threads) __global__
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Configurations, largest tile first. A call takes the largest tile that fills at least kMinSmFillPercent of the
-// SMs, else the last (smallest, K split over more warps). Dropping a tile tier halves arithmetic intensity and adds
-// K-split reduction overhead, which loses when the larger tile already fills most of a wave.
-
-constexpr int kMinSmFillPercent = 75;
+// Configurations, largest tile first. A call takes the largest tile that gives every SM a block and uses more than
+// half of each tile dimension (avoiding padding waste when a smaller tile tier fits), else the last (smallest, K split
+// over more warps).
 
 using TcLarge = TcConfig<128, 128, 2, 4, 1, 2, 2>;
 using TcMedium = TcConfig<64, 64, 2, 2, 2, 2>;
@@ -451,15 +449,15 @@ void launch(Kernel kernel, const T* w, const X* x, const GemmArgs& a, const gpu:
 template <class... Cs>
 struct Configs {};
 
-// Calls f.template operator()<C>() for the first config filling at least kMinSmFillPercent of the SMs and using more
-// than half of each tile dimension (to avoid padding waste when a smaller tile tier fits), or the last.
+// Calls f.template operator()<C>() for the first config with at least sm_count blocks that uses more than half of each
+// tile dimension (to avoid padding waste when a smaller tile tier fits), or the last.
 template <class C, class... Rest, class F>
 void pick(Configs<C, Rest...>, const GemmArgs& a, int sm_count, F&& f) {
     if constexpr (sizeof...(Rest) == 0) {
         f.template operator()<C>();
     } else {
         const bool tile_fits = a.n_out > C::bm / 2 && a.n_tokens > C::bn / 2;
-        if (tile_fits && n_blocks<C>(a) * 100 >= int64_t(sm_count) * kMinSmFillPercent)
+        if (tile_fits && n_blocks<C>(a) >= sm_count)
             f.template operator()<C>();
         else
             pick(Configs<Rest...>{}, a, sm_count, f);
