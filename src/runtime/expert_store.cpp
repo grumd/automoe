@@ -91,6 +91,7 @@ Status read_bank_slice(std::byte* dst, const BankCopy& c) {
 
 struct ExpertStore::Impl {
     std::optional<gpu::PinnedBuffer> buffer;
+    std::optional<gpu::PinnedBuffer> scale_buffer; // tiny pinned buffer for per-expert F32 scales/input_scales
     std::vector<std::optional<LayerBanks>> layers; // indexed by model layer
     std::vector<BankCopy> copies;
     size_t total_bytes = 0;
@@ -112,6 +113,15 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
     impl->layers.resize(size_t(max_layer + 1));
 
     // Lay the banks out back to back; the views get their data pointers if pin() is called.
+    struct ScaleCopy {
+        const TensorInfo* src = nullptr;
+        int64_t n_expert = 0;
+        uint64_t offset = 0;
+        const float** dev_dst = nullptr;
+        const float** host_dst = nullptr;
+    };
+    std::vector<ScaleCopy> scale_copies;
+    uint64_t scale_total = 0;
     uint64_t total = 0;
     for (const MoeLayerDesc& d : layers) {
         if (d.layer < 0 || impl->layers[size_t(d.layer)])
@@ -160,13 +170,18 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
         banks.glu_clamp = d.glu_clamp;
         banks.ungated = d.ungated;
         banks.unary_act = d.unary_act;
-        const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
-            {0, d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {1, d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {2, d.gate_up, &banks.gate_up, tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
-            {3, d.down, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
-        };
-        for (const auto& [part, t, view, kind] : parts) {
+        const std::tuple<int, const TensorInfo*, const TensorInfo*, const TensorInfo*, kernels::BankView*, BankSliceKind>
+            parts[] = {
+                {0, d.gate, d.gate_scale, d.gate_input_scale, &banks.gate,
+                 tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+                {1, d.up, d.up_scale, d.up_input_scale, &banks.up,
+                 tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+                {2, d.gate_up, d.gate_up_scale, d.gate_up_input_scale, &banks.gate_up,
+                 tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
+                {3, d.down, d.down_scale, d.down_input_scale, &banks.down,
+                 tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
+            };
+        for (const auto& [part, t, st, ist, view, kind] : parts) {
             if (t == nullptr)
                 continue;
             if (!kernels::gpu_supports_ids(t->type))
@@ -187,7 +202,48 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
             total = (total + kBankAlign - 1) / kBankAlign * kBankAlign;
             impl->copies.push_back({d.layer, part, t, view, total, kind, tp_rank, tp_size, tail});
             total += shard_total + tail;
+
+            auto plan_scale = [&](const TensorInfo* s, const float** dev_dst, const float** host_dst) -> Status {
+                if (s == nullptr)
+                    return {};
+                if (s->type != QuantType::F32)
+                    return make_error("expert scale '{}' has type {}, expected F32", s->name,
+                                      quant_info(s->type)->name);
+                const bool is_vec = s->ne == std::array<int64_t, 4>{d.n_expert, 1, 1, 1};
+                const bool is_scalar = s->ne == std::array<int64_t, 4>{1, 1, 1, 1};
+                if (!is_vec && !is_scalar)
+                    return make_error("expert scale '{}' has invalid shape, expected [{}] or [1]", s->name, d.n_expert);
+                scale_total = (scale_total + kBankAlign - 1) / kBankAlign * kBankAlign;
+                scale_copies.push_back({s, d.n_expert, scale_total, dev_dst, host_dst});
+                scale_total += uint64_t(d.n_expert) * sizeof(float);
+                return {};
+            };
+            AM_CHECK(plan_scale(st, &view->scales, &banks.host_scales[size_t(part)]));
+            AM_CHECK(plan_scale(ist, &view->input_scales, nullptr));
         }
+    }
+    if (scale_total > 0) {
+        AM_TRY(gpu::PinnedBuffer sbuf, gpu::PinnedBuffer::create(scale_total));
+        auto* host_base = static_cast<std::byte*>(sbuf.host());
+        auto* dev_base = static_cast<std::byte*>(sbuf.device_ptr());
+        for (const ScaleCopy& sc : scale_copies) {
+            auto* dst = reinterpret_cast<float*>(host_base + sc.offset);
+            if (sc.src->ne[0] == 1) {
+                float v = 1.0f;
+                AM_CHECK(read_tensor_range(*sc.src, 0, &v, sizeof(v)));
+                std::fill_n(dst, sc.n_expert, v);
+            } else {
+                AM_CHECK(read_tensor_range(*sc.src, 0, dst, size_t(sc.n_expert) * sizeof(float)));
+            }
+            for (int64_t e = 0; e < sc.n_expert; ++e) {
+                if (!std::isfinite(dst[e]))
+                    return make_error("expert scale '{}' has non-finite value at expert {}", sc.src->name, e);
+            }
+            *sc.dev_dst = reinterpret_cast<const float*>(dev_base + sc.offset);
+            if (sc.host_dst != nullptr)
+                *sc.host_dst = dst;
+        }
+        impl->scale_buffer.emplace(std::move(sbuf));
     }
     impl->total_bytes = size_t(total);
     return ExpertStore(std::move(impl));

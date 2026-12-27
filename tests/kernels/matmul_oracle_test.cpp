@@ -591,6 +591,53 @@ TEST_CASE("NVFP4 matmul and matmul_ids match ggml dequantized fp64 and ggml CUDA
             CHECK(eo.rel_rms <= 1.5e-2);
         }
     }
+
+    // Verify non-unit per-tensor WeightView::scale and per-expert BankView::scales (+ remapped scale_ids).
+    {
+        constexpr int64_t n_in = 768, n_out = 128, kE = 16;
+        constexpr int kR = 4;
+        const std::vector<uint8_t> q = oracle::random_quantized(GGML_TYPE_NVFP4, n_out, n_in, seed++);
+        const uint64_t rb = q.size() / size_t(n_out);
+        gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, q.size()));
+        gpu::copy_async(wd.data(), q.data(), q.size(), dev.stream);
+        const float w_scale = 0.0375f;
+        const kernels::WeightView view{wd.data(), QuantType::NVFP4, n_in, n_out, rb, w_scale};
+        for (const int64_t nt : {1, 4, 16, 80}) {
+            const std::vector<float> x = test::random_floats(size_t(nt * n_in), seed++);
+            const std::vector<float> got = test::run_matmul(view, x, nt, dev.stream);
+            const oracle::Input in[] = {{GGML_TYPE_NVFP4, {n_in, n_out, 1, 1}, q.data()},
+                                        {GGML_TYPE_F32, {n_in, nt, 1, 1}, x.data()},
+                                        {GGML_TYPE_F32, {1, 1, 1, 1}, &w_scale}};
+            const std::vector<float> oracle_out = oracle::run(
+                in, [](ggml_context* ctx, auto t) { return ggml_mul_mat_ext(ctx, t[0], t[1], t[2], nullptr); });
+            CHECK(compare(got, oracle_out).rel_rms <= 1.5e-2);
+        }
+
+        const std::vector<uint8_t> qb = oracle::random_quantized(GGML_TYPE_NVFP4, kE * n_out, n_in, seed++);
+        const size_t mb = qb.size() / size_t(kE);
+        std::vector<float> e_scales(kE);
+        for (int64_t e = 0; e < kE; ++e)
+            e_scales[size_t(e)] = 0.01f * float(e + 1);
+        gpu::DeviceBuffer bd = must(gpu::DeviceBuffer::create(0, qb.size()));
+        gpu::DeviceBuffer sd = must(gpu::DeviceBuffer::create(0, e_scales.size() * sizeof(float)));
+        gpu::copy_async(bd.data(), qb.data(), qb.size(), dev.stream);
+        gpu::copy_async(sd.data(), e_scales.data(), sd.bytes(), dev.stream);
+        kernels::BankView bview{bd.data(), QuantType::NVFP4, n_in, n_out, mb / size_t(n_out), mb, kE, nullptr,
+                                static_cast<const float*>(sd.data())};
+        for (const int64_t nt : {1, 8, 48}) {
+            const std::vector<float> x = test::random_floats(size_t(nt * n_in), seed++);
+            const std::vector<int32_t> ids = test::random_ids(nt, kE, kR, rng);
+            const std::vector<float> got = test::run_matmul_ids(bview, x, ids, nt, kR, dev.stream);
+            const oracle::Input in[] = {{GGML_TYPE_NVFP4, {n_in, n_out, kE, 1}, qb.data()},
+                                        {GGML_TYPE_F32, {n_in, 1, nt, 1}, x.data()},
+                                        {GGML_TYPE_I32, {kR, nt, 1, 1}, ids.data()},
+                                        {GGML_TYPE_F32, {kE, 1, 1, 1}, e_scales.data()}};
+            const std::vector<float> oracle_out = oracle::run(in, [](ggml_context* ctx, auto t) {
+                return ggml_mul_mat_id_ext(ctx, t[0], t[1], t[2], t[3], nullptr);
+            });
+            CHECK(compare(got, oracle_out).rel_rms <= 1.5e-2);
+        }
+    }
     summary.print();
 }
 

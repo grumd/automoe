@@ -36,6 +36,9 @@ public:
                  std::string_view hint = {});
     // An expert bank: bound and checked before ExpertStore pins anything (the banks are most of the file).
     Result<const TensorInfo*> bank(const std::string& name, std::initializer_list<int64_t> shape);
+    // An expert bank plus optional per-expert NVFP4 .scale and .input_scale tensors (nullptr when absent).
+    Status bank(const TensorInfo*& weight, const TensorInfo*& scale, const TensorInfo*& input_scale,
+                const std::string& name, std::initializer_list<int64_t> shape);
 
     // The first tensor neither bound nor `ignored`, or nullptr.
     const TensorInfo* first_unbound(const std::function<bool(const TensorInfo&)>& ignored) const;

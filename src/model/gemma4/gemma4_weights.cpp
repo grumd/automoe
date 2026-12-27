@@ -60,12 +60,16 @@ Status bind_layer(WeightBinder& b, const GgufModel& m, Gemma4LayerWeights& w, st
     d.top_k = c.n_expert_used;
     d.act = kernels::GluAct::GeluTanh;
     if (m.tensor(name("ffn_gate_up_exps.weight")) != nullptr) {
-        AM_TRY(d.gate_up, b.bank(name("ffn_gate_up_exps.weight"), {n_embd, 2 * int64_t(c.expert_ffn), c.n_expert}));
+        AM_CHECK(b.bank(d.gate_up, d.gate_up_scale, d.gate_up_input_scale, name("ffn_gate_up_exps.weight"),
+                        {n_embd, 2 * int64_t(c.expert_ffn), c.n_expert}));
     } else {
-        AM_TRY(d.gate, b.bank(name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
-        AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+        AM_CHECK(b.bank(d.gate, d.gate_scale, d.gate_input_scale, name("ffn_gate_exps.weight"),
+                        {n_embd, c.expert_ffn, c.n_expert}));
+        AM_CHECK(b.bank(d.up, d.up_scale, d.up_input_scale, name("ffn_up_exps.weight"),
+                        {n_embd, c.expert_ffn, c.n_expert}));
     }
-    AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
+    AM_CHECK(b.bank(d.down, d.down_scale, d.down_input_scale, name("ffn_down_exps.weight"),
+                    {c.expert_ffn, n_embd, c.n_expert}));
     moe.push_back(d);
     return {};
 }

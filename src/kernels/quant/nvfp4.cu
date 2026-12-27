@@ -189,7 +189,7 @@ __device__ __forceinline__ void nvfp4_small_reduce(const float (&acc)[NT], float
 template <int NT, int kSplit>
 __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
     k_nvfp4_dense_small(const uint8_t* __restrict__ weights, uint64_t row_bytes, int64_t n_in, int64_t n_out,
-                        const float* __restrict__ x, float* __restrict__ y) {
+                        const float* __restrict__ x, float* __restrict__ y, float out_scale) {
     static_assert(kSplit == 1 || kSplit == 2 || kSplit == 4, "bad K split");
     constexpr int kGroupThreads = kSmallTile * 4;
     const int tid = int(threadIdx.x);
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
         if (row_valid && quarter == 0) {
 #pragma unroll
             for (int t = 0; t < NT; ++t)
-                y[int64_t(t) * n_out + row_idx] = out[t];
+                y[int64_t(t) * n_out + row_idx] = out[t] * out_scale;
         }
     } else {
         __shared__ float partial[kSplit][kSmallTile][4][NT];
@@ -243,7 +243,7 @@ __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
         if (row_valid && quarter == 0) {
 #pragma unroll
             for (int t = 0; t < NT; ++t)
-                y[int64_t(t) * n_out + row_idx] = out[t];
+                y[int64_t(t) * n_out + row_idx] = out[t] * out_scale;
         }
     }
 }
@@ -252,7 +252,8 @@ template <int kSplit>
 __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
     k_nvfp4_routed_small(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets, uint64_t row_bytes,
                          uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const float* __restrict__ x,
-                         const int32_t* __restrict__ ids, int64_t n_rows, int n_routes, float* __restrict__ y) {
+                         const int32_t* __restrict__ ids, const float* __restrict__ scales,
+                         const int32_t* __restrict__ scale_ids, int64_t n_rows, int n_routes, float* __restrict__ y) {
     static_assert(kSplit == 1 || kSplit == 2, "bad K split");
     const int64_t r = int64_t(blockIdx.y);
     if (r >= n_rows)
@@ -274,12 +275,13 @@ __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(mat) | row_bytes) & 3u) == 0;
     const float* xr[1] = {x + int64_t(r / n_routes) * n_in};
     const int nb = int(n_in / kQk);
+    const float out_scale = scales != nullptr ? scales[scale_ids != nullptr ? scale_ids[r] : m] : 1.0f;
     if constexpr (kSplit == 1) {
         float acc[1], out[1];
         nvfp4_small_partial<1>(wrow, 0, nb, xr, quarter, row_lane0, aligned4, acc);
         nvfp4_small_reduce<1>(acc, out);
         if (row_valid && quarter == 0)
-            y[r * n_out + row_idx] = out[0];
+            y[r * n_out + row_idx] = out[0] * out_scale;
     } else {
         __shared__ float partial[kSplit][kSmallTile][4];
         const int group = tid / kGroupThreads;
@@ -296,7 +298,7 @@ __global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
         sum += __shfl_xor_sync(0xffffffff, sum, 1);
         sum += __shfl_xor_sync(0xffffffff, sum, 2);
         if (row_valid && quarter == 0)
-            y[r * n_out + row_idx] = sum;
+            y[r * n_out + row_idx] = sum * out_scale;
     }
 }
 
@@ -367,7 +369,9 @@ template <int NT, bool AlignedFull>
 __device__ __forceinline__ void nvfp4_grouped_eval(const uint8_t* __restrict__ wrow, int nb,
                                                    const float* __restrict__ x, const Nvfp4SmallGroup& g, int n_routes,
                                                    int64_t n_in, int64_t n_out, int row_idx, bool row_valid,
-                                                   int quarter, int row_lane0, bool aligned4, float* __restrict__ y) {
+                                                   int quarter, int row_lane0, bool aligned4,
+                                                   const float* __restrict__ scales,
+                                                   const int32_t* __restrict__ scale_ids, float* __restrict__ y) {
     const float* xr[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t)
@@ -385,8 +389,11 @@ __device__ __forceinline__ void nvfp4_grouped_eval(const uint8_t* __restrict__ w
     nvfp4_small_reduce<NT>(acc, out);
     if (row_valid && quarter == 0) {
 #pragma unroll
-        for (int t = 0; t < NT; ++t)
-            y[int64_t(g.rows[t]) * n_out + row_idx] = out[t];
+        for (int t = 0; t < NT; ++t) {
+            const int32_t route = int32_t(g.rows[t]);
+            const float sc = scales != nullptr ? scales[scale_ids != nullptr ? scale_ids[route] : g.matrix_id] : 1.0f;
+            y[int64_t(route) * n_out + row_idx] = out[t] * sc;
+        }
     }
 }
 
@@ -395,7 +402,8 @@ __global__ void __launch_bounds__(kSmallTile * 4)
     k_nvfp4_routed_grouped_small(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets,
                                  uint64_t row_bytes, uint64_t matrix_bytes, int64_t n_in, int64_t n_out,
                                  const float* __restrict__ x, const Nvfp4SmallGroup* __restrict__ groups,
-                                 const int32_t* __restrict__ n_groups, int n_routes, float* __restrict__ y) {
+                                 const int32_t* __restrict__ n_groups, const float* __restrict__ scales,
+                                 const int32_t* __restrict__ scale_ids, int n_routes, float* __restrict__ y) {
     if (int(blockIdx.y) >= *n_groups)
         return;
     const Nvfp4SmallGroup g = groups[blockIdx.y];
@@ -413,19 +421,19 @@ __global__ void __launch_bounds__(kSmallTile * 4)
     switch (g.count) {
     case 1:
         nvfp4_grouped_eval<1, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
-                                           row_lane0, aligned4, y);
+                                           row_lane0, aligned4, scales, scale_ids, y);
         break;
     case 2:
         nvfp4_grouped_eval<2, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
-                                           row_lane0, aligned4, y);
+                                           row_lane0, aligned4, scales, scale_ids, y);
         break;
     case 3:
         nvfp4_grouped_eval<3, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
-                                           row_lane0, aligned4, y);
+                                           row_lane0, aligned4, scales, scale_ids, y);
         break;
     default:
         nvfp4_grouped_eval<4, AlignedFull>(wrow, nb, x, g, n_routes, n_in, n_out, row_idx, row_valid, quarter,
-                                           row_lane0, aligned4, y);
+                                           row_lane0, aligned4, scales, scale_ids, y);
         break;
     }
 }
@@ -603,7 +611,7 @@ template <bool Routed>
 __device__ __forceinline__ void
 nvfp4_tc_narrow_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n_in, int64_t n_out,
                      int64_t n_tokens, const float* __restrict__ x, const int32_t* __restrict__ entries, int n_routes,
-                     int64_t start, int64_t end, int64_t t0, int o0, float* __restrict__ y,
+                     int64_t start, int64_t end, int64_t t0, int o0, float out_scale, float* __restrict__ y,
                      TcElem (&ws)[kTcStages][kTcRows * kTcPitch], TcElem (&xs)[kTcStages][kTcNarrowPairs * kTcPitch]) {
     const int warp = int(threadIdx.y);
     const int lane = int(threadIdx.x);
@@ -703,12 +711,12 @@ nvfp4_tc_narrow_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_
                 if constexpr (Routed) {
                     if (start + p < end) {
                         const int32_t route = entries[start + p];
-                        y[int64_t(route) * n_out + o] = acc[m][n].x[l];
+                        y[int64_t(route) * n_out + o] = acc[m][n].x[l] * out_scale;
                     }
                 } else {
                     const int64_t t = t0 + p;
                     if (t < n_tokens)
-                        y[t * n_out + o] = acc[m][n].x[l];
+                        y[t * n_out + o] = acc[m][n].x[l] * out_scale;
                 }
             }
         }
@@ -728,7 +736,8 @@ template <bool Routed>
 __global__ void __launch_bounds__(kTcNarrowWarps * 32, 4)
     k_nvfp4_tc_narrow(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets_mat, uint64_t row_bytes,
                       uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const float* __restrict__ x, int64_t n_routes,
-                      int64_t n_tokens, float* __restrict__ y, const int32_t* __restrict__ offsets,
+                      int64_t n_tokens, float dense_scale, const float* __restrict__ scales,
+                      const int32_t* __restrict__ scale_ids, float* __restrict__ y, const int32_t* __restrict__ offsets,
                       const int32_t* __restrict__ entries, const int32_t* __restrict__ used,
                       const int32_t* __restrict__ n_used_ptr) {
     __shared__ __align__(16) TcElem ws[kTcStages][kTcRows * kTcPitch];
@@ -742,18 +751,24 @@ __global__ void __launch_bounds__(kTcNarrowWarps * 32, 4)
             const int end = offsets[m + 1];
             if (begin >= end)
                 continue;
+            const int32_t s_id = scale_ids != nullptr ? scale_ids[entries[begin]] : m;
+            const float out_scale = scales != nullptr ? scales[s_id] : 1.0f;
             const uint8_t* mat = data + (offsets_mat != nullptr ? offsets_mat[m] : int64_t(m) * int64_t(matrix_bytes));
             for (int start = begin; start < end; start += kTcNarrowPairs)
                 nvfp4_tc_narrow_tile<true>(mat, row_bytes, n_in, n_out, 0, x, entries, int(n_routes), start, end, 0, o0,
-                                           y, ws, xs);
+                                           out_scale, y, ws, xs);
         }
         (void)n_tokens;
+        (void)dense_scale;
     } else {
         const int64_t t0 = int64_t(blockIdx.y) * kTcNarrowPairs;
-        nvfp4_tc_narrow_tile<false>(data, row_bytes, n_in, n_out, n_tokens, x, nullptr, 0, 0, 0, t0, o0, y, ws, xs);
+        nvfp4_tc_narrow_tile<false>(data, row_bytes, n_in, n_out, n_tokens, x, nullptr, 0, 0, 0, t0, o0, dense_scale, y,
+                                    ws, xs);
         (void)offsets_mat;
         (void)matrix_bytes;
         (void)n_routes;
+        (void)scales;
+        (void)scale_ids;
         (void)offsets;
         (void)entries;
         (void)used;
@@ -765,8 +780,8 @@ template <bool Routed>
 __device__ __forceinline__ void
 nvfp4_tc_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n_in, int64_t n_out, int64_t n_tokens,
               const float* __restrict__ x, const int32_t* __restrict__ entries, int n_routes, int64_t start,
-              int64_t end, int64_t t0, int o0, float* __restrict__ y, TcElem (&ws)[kTcStages][kTcRows * kTcPitch],
-              TcElem (&xs)[kTcStages][kTcPairs * kTcPitch]) {
+              int64_t end, int64_t t0, int o0, float out_scale, float* __restrict__ y,
+              TcElem (&ws)[kTcStages][kTcRows * kTcPitch], TcElem (&xs)[kTcStages][kTcPairs * kTcPitch]) {
     const int warp = int(threadIdx.y);
     const int lane = int(threadIdx.x);
     const int tid = warp * 32 + lane;
@@ -842,12 +857,12 @@ nvfp4_tc_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n_in,
                 if constexpr (Routed) {
                     if (start + p < end) {
                         const int32_t route = entries[start + p];
-                        y[int64_t(route) * n_out + o] = acc[m][n].x[l];
+                        y[int64_t(route) * n_out + o] = acc[m][n].x[l] * out_scale;
                     }
                 } else {
                     const int64_t t = t0 + p;
                     if (t < n_tokens)
-                        y[t * n_out + o] = acc[m][n].x[l];
+                        y[t * n_out + o] = acc[m][n].x[l] * out_scale;
                 }
             }
         }
@@ -867,7 +882,8 @@ template <bool Routed>
 __global__ void __launch_bounds__(kTcWarps * 32, 2)
     k_nvfp4_tc(const uint8_t* __restrict__ data, const int64_t* __restrict__ offsets_mat, uint64_t row_bytes,
                uint64_t matrix_bytes, int64_t n_in, int64_t n_out, const float* __restrict__ x, int64_t n_routes,
-               int64_t n_tokens, float* __restrict__ y, const int32_t* __restrict__ offsets,
+               int64_t n_tokens, float dense_scale, const float* __restrict__ scales,
+               const int32_t* __restrict__ scale_ids, float* __restrict__ y, const int32_t* __restrict__ offsets,
                const int32_t* __restrict__ entries, const int32_t* __restrict__ used,
                const int32_t* __restrict__ n_used_ptr) {
     __shared__ __align__(16) TcElem ws[kTcStages][kTcRows * kTcPitch];
@@ -881,18 +897,24 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
             const int end = offsets[m + 1];
             if (begin >= end)
                 continue;
+            const int32_t s_id = scale_ids != nullptr ? scale_ids[entries[begin]] : m;
+            const float out_scale = scales != nullptr ? scales[s_id] : 1.0f;
             const uint8_t* mat = data + (offsets_mat != nullptr ? offsets_mat[m] : int64_t(m) * int64_t(matrix_bytes));
             for (int start = begin; start < end; start += kTcPairs)
-                nvfp4_tc_tile<true>(mat, row_bytes, n_in, n_out, 0, x, entries, int(n_routes), start, end, 0, o0, y, ws,
-                                    xs);
+                nvfp4_tc_tile<true>(mat, row_bytes, n_in, n_out, 0, x, entries, int(n_routes), start, end, 0, o0,
+                                    out_scale, y, ws, xs);
         }
         (void)n_tokens;
+        (void)dense_scale;
     } else {
         const int64_t t0 = int64_t(blockIdx.y) * kTcPairs;
-        nvfp4_tc_tile<false>(data, row_bytes, n_in, n_out, n_tokens, x, nullptr, 0, 0, 0, t0, o0, y, ws, xs);
+        nvfp4_tc_tile<false>(data, row_bytes, n_in, n_out, n_tokens, x, nullptr, 0, 0, 0, t0, o0, dense_scale, y, ws,
+                             xs);
         (void)offsets_mat;
         (void)matrix_bytes;
         (void)n_routes;
+        (void)scales;
+        (void)scale_ids;
         (void)offsets;
         (void)entries;
         (void)used;
@@ -1061,12 +1083,13 @@ void nvfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
             constexpr int kThreads = kSmallTile * 4;
             if (k_split == 4)
                 k_nvfp4_dense_small<NT, 4><<<grid, kThreads * 4, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x,
-                                                                              y);
+                                                                              y, w.scale);
             else if (k_split == 2)
                 k_nvfp4_dense_small<NT, 2><<<grid, kThreads * 2, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x,
-                                                                              y);
+                                                                              y, w.scale);
             else
-                k_nvfp4_dense_small<NT, 1><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+                k_nvfp4_dense_small<NT, 1><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y,
+                                                                          w.scale);
         };
         switch (n_tokens) {
         case 1:
@@ -1097,11 +1120,13 @@ void nvfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
     } else if (n_tokens <= 64) {
         const dim3 grid(unsigned(ceil_div(w.n_out, kTcRows)), unsigned(ceil_div(n_tokens, kTcNarrowPairs)));
         k_nvfp4_tc_narrow<false><<<grid, dim3(32, kTcNarrowWarps), 0, stream>>>(
-            weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, x, 0, n_tokens, y, nullptr, nullptr, nullptr, nullptr);
+            weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, x, 0, n_tokens, w.scale, nullptr, nullptr, y, nullptr,
+            nullptr, nullptr, nullptr);
     } else {
         const dim3 grid(unsigned(ceil_div(w.n_out, kTcRows)), unsigned(ceil_div(n_tokens, kTcPairs)));
         k_nvfp4_tc<false><<<grid, dim3(32, kTcWarps), 0, stream>>>(weights, nullptr, w.row_bytes, 0, w.n_in, w.n_out, x,
-                                                                   0, n_tokens, y, nullptr, nullptr, nullptr, nullptr);
+                                                                   0, n_tokens, w.scale, nullptr, nullptr, y, nullptr,
+                                                                   nullptr, nullptr, nullptr);
     }
     gpu::check_last_error("nvfp4_matmul");
 }
@@ -1126,11 +1151,12 @@ void nvfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
         const int64_t split_threshold = int64_t(gpu::current_device_info().sm_count) * 4;
         if (blocks < split_threshold && nb >= 8)
             k_nvfp4_routed_small<2><<<grid, kThreads * 2, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes,
-                                                                       bank.n_in, bank.n_out, x, ids, n_rows, n_routes,
-                                                                       y);
+                                                                       bank.n_in, bank.n_out, x, ids, bank.scales,
+                                                                       bank.scale_ids, n_rows, n_routes, y);
         else
             k_nvfp4_routed_small<1><<<grid, kThreads, 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes,
-                                                                   bank.n_in, bank.n_out, x, ids, n_rows, n_routes, y);
+                                                                   bank.n_in, bank.n_out, x, ids, bank.scales,
+                                                                   bank.scale_ids, n_rows, n_routes, y);
         gpu::check_last_error("nvfp4_matmul_ids");
         return;
     }
@@ -1153,10 +1179,12 @@ void nvfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
                                   ((reinterpret_cast<uintptr_t>(data) | row_bytes | matrix_bytes) & 3u) == 0;
         if (aligned_full)
             k_nvfp4_routed_grouped_small<true><<<grid, kSmallTile * 4, 0, stream>>>(
-                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, n_routes, y);
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, bank.scales,
+                bank.scale_ids, n_routes, y);
         else
             k_nvfp4_routed_grouped_small<false><<<grid, kSmallTile * 4, 0, stream>>>(
-                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, n_routes, y);
+                data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, groups, n_groups, bank.scales,
+                bank.scale_ids, n_routes, y);
         gpu::check_last_error("nvfp4_matmul_ids");
         return;
     }
@@ -1191,12 +1219,12 @@ void nvfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
     // doubles SM occupancy.
     if (n_rows <= bank.n_matrices * 48) {
         k_nvfp4_tc_narrow<true><<<grid, dim3(32, kTcNarrowWarps), 0, stream>>>(
-            data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, n_routes, 0, y, offsets, entries,
-            used, n_used);
+            data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, n_routes, 0, 1.0f, bank.scales,
+            bank.scale_ids, y, offsets, entries, used, n_used);
     } else {
-        k_nvfp4_tc<true><<<grid, dim3(32, kTcWarps), 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes,
-                                                                  bank.n_in, bank.n_out, x, n_routes, 0, y, offsets,
-                                                                  entries, used, n_used);
+        k_nvfp4_tc<true><<<grid, dim3(32, kTcWarps), 0, stream>>>(
+            data, bank.offsets, row_bytes, matrix_bytes, bank.n_in, bank.n_out, x, n_routes, 0, 1.0f, bank.scales,
+            bank.scale_ids, y, offsets, entries, used, n_used);
     }
     gpu::check_last_error("nvfp4_matmul_ids");
 }

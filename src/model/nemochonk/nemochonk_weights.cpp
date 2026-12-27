@@ -122,8 +122,10 @@ Status bind_layer(WeightBinder& b, const GgufModel& model, NemochonkLayerWeights
     d.top_k = c.n_expert_used;
     d.ungated = true;
     d.unary_act = kernels::UnaryAct::ClampedSqrRelu;
-    AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {c.moe_latent, c.expert_ffn, c.n_expert}));
-    AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, c.moe_latent, c.n_expert}));
+    AM_CHECK(b.bank(d.up, d.up_scale, d.up_input_scale, name("ffn_up_exps.weight"),
+                    {c.moe_latent, c.expert_ffn, c.n_expert}));
+    AM_CHECK(b.bank(d.down, d.down_scale, d.down_input_scale, name("ffn_down_exps.weight"),
+                    {c.expert_ffn, c.moe_latent, c.n_expert}));
     moe.push_back(d);
     return {};
 }

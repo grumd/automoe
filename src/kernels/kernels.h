@@ -28,6 +28,8 @@ struct WeightView {
     int64_t n_in = 0;  // ne[0]
     int64_t n_out = 0; // ne[1]
     uint64_t row_bytes = 0;
+    float scale = 1.0f;       // optional per-tensor output scale (NVFP4 weight_scale_2)
+    float input_scale = 0.0f; // optional calibrated input scale for opt-in W4A4 (0 -> dynamic)
 };
 
 // n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
@@ -41,7 +43,10 @@ struct BankView {
     uint64_t row_bytes = 0;
     uint64_t matrix_bytes = 0;
     int64_t n_matrices = 0;
-    const int64_t* offsets = nullptr; // optional device array [n_matrices] of signed byte offsets from `data`
+    const int64_t* offsets = nullptr;    // optional device array [n_matrices] of signed byte offsets from `data`
+    const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (NVFP4)
+    const float* input_scales = nullptr; // optional device array of per-expert FP32 input scales (NVFP4 W4A4)
+    const int32_t* scale_ids = nullptr;  // optional device array [n_rows] indexing scales/input_scales (nullptr -> ids)
 };
 
 struct Workspace {

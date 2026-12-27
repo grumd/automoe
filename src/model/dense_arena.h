@@ -21,6 +21,8 @@ struct DenseWeight {
     const void* data = nullptr;         // device pointer into the dense arena
     int64_t n_in = 0;                   // device columns (0 -> tensor->ne[0]; set when TP-sharded)
     int64_t n_out = 0;                  // device rows (0 -> tensor->ne[1]; set when TP-sharded)
+    float scale = 1.0f;                 // optional per-tensor output scale (NVFP4 .scale)
+    float input_scale = 0.0f;           // optional calibrated input scale (NVFP4 .input_scale)
 
     // A matmul weight in GGUF layout: n_in inputs per row, n_out rows.
     kernels::WeightView view() const;

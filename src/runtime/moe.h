@@ -31,6 +31,15 @@ struct MoeLayerDesc {
     const TensorInfo* up = nullptr;
     const TensorInfo* gate_up = nullptr;
     const TensorInfo* down = nullptr;
+    // Optional per-expert F32 weight scales (<name>.scale) and input scales (<name>.input_scale), e.g. for NVFP4.
+    const TensorInfo* gate_scale = nullptr;
+    const TensorInfo* up_scale = nullptr;
+    const TensorInfo* gate_up_scale = nullptr;
+    const TensorInfo* down_scale = nullptr;
+    const TensorInfo* gate_input_scale = nullptr;
+    const TensorInfo* up_input_scale = nullptr;
+    const TensorInfo* gate_up_input_scale = nullptr;
+    const TensorInfo* down_input_scale = nullptr;
     // The activation on the gate half: act(gate) * up feeds down (SwiGLU unless the model says otherwise).
     kernels::GluAct act = kernels::GluAct::Silu;
     // Upstream ggml_swiglu_clamp limit for the routed experts' SwiGLU; 0.0f disables it, and a positive value is
@@ -71,6 +80,8 @@ public:
         bool ungated = false;                        // MoeLayerDesc::ungated
         kernels::UnaryAct unary_act = kernels::UnaryAct::ClampedSqrRelu;
         kernels::BankView gate, up, gate_up, down; // views into pinned host memory (data == nullptr if not pinned)
+        // Host-readable per-expert output scales (0=gate, 1=up, 2=gate_up, 3=down; nullptr when absent), for CPU MoE.
+        std::array<const float*, 4> host_scales{};
     };
     bool is_pinned() const;
     bool has_layer(int layer) const;
