@@ -4,7 +4,7 @@
 // Usage:
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out <file.json>
 //               [--chunk N] [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
-//   automoe_kld --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --data-dir <kld_dir> --out-dir <dir>
+//   automoe_kld --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref-dir <ref_dir> --out-dir <dir>
 //               [--parts p1,p2,...] [--chunk N] [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
 //   automoe_kld --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] [--chunk N]
 //               [--device D | --gpus 0,1] [--cache-mib N] [--kv-cache-type f16|q8_0]
@@ -156,7 +156,8 @@ bool read_reference(const std::string& prefix, Reference& ref) {
     ref.n_vocab = std::stoi(ref.keys["n_vocab"]);
     ref.k = std::stoi(ref.keys["k"]);
     ref.rec_bytes = std::stoull(ref.keys["record_bytes"]);
-    if (ref.rec_bytes != 8 + 8 * size_t(ref.k) || ref.seqs.size() != std::stoull(ref.keys["n_seq"])) {
+    if ((ref.rec_bytes != 8 + 8 * size_t(ref.k) && ref.rec_bytes != 12 + 8 * size_t(ref.k)) ||
+        ref.seqs.size() != std::stoull(ref.keys["n_seq"])) {
         std::fprintf(stderr, "error: %s.txt: inconsistent header\n", prefix.c_str());
         return false;
     }
@@ -335,7 +336,7 @@ int main(int argc, char** argv) {
     std::string mmproj_path;
     std::string ref_prefix;
     std::string out_path;
-    std::string data_dir;
+    std::string ref_dir;
     std::string out_dir;
     std::string corpus_path;
     std::string parts_csv = "wiki,code,text,chat,long";
@@ -365,8 +366,8 @@ int main(int argc, char** argv) {
             ref_prefix = need("--ref");
         } else if (a == "--out") {
             out_path = need("--out");
-        } else if (a == "--data-dir") {
-            data_dir = need("--data-dir");
+        } else if (a == "--ref-dir") {
+            ref_dir = need("--ref-dir");
         } else if (a == "--out-dir") {
             out_dir = need("--out-dir");
         } else if (a == "--parts") {
@@ -414,7 +415,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref <prefix> --out "
                      "<file.json> [--chunk N]\n"
-                     "       %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --data-dir <kld_dir> "
+                     "       %s --model <gguf> [--ple <engram.gguf>] [--mmproj <mmproj.gguf>] --ref-dir <ref_dir> "
                      "--out-dir <dir> [--parts p1,p2,...] [--chunk N] [--cache-mib N]\n"
                      "       %s --model <gguf> [--ple <engram.gguf>] --corpus <file.ids> --out <prefix> [--k N] "
                      "[--chunk N] [--cache-mib N]\n"
@@ -435,12 +436,12 @@ int main(int argc, char** argv) {
             return 1;
     } else if (!ref_prefix.empty() && !out_path.empty()) {
         jobs.push_back({ref_prefix, out_path, {}});
-    } else if (!data_dir.empty() && !out_dir.empty()) {
+    } else if (!ref_dir.empty() && !out_dir.empty()) {
         for (const std::string& p : split_csv(parts_csv)) {
-            jobs.push_back({data_dir + "/ref/" + p, out_dir + "/" + p + ".json", {}});
+            jobs.push_back({ref_dir + "/" + p, out_dir + "/" + p + ".json", {}});
         }
     } else {
-        std::fprintf(stderr, "error: specify either (--ref and --out), (--data-dir and --out-dir) or (--corpus and "
+        std::fprintf(stderr, "error: specify either (--ref and --out), (--ref-dir and --out-dir) or (--corpus and "
                              "--out)\n");
         return 1;
     }
@@ -535,7 +536,7 @@ int main(int argc, char** argv) {
     if (record_mode) {
         const am::CpuInfo cpu = am::detect_cpu();
         const int n_threads = std::max(1, cpu.logical_cpus);
-        const size_t rec_bytes = 8 + 8 * size_t(record_k);
+        const size_t rec_bytes = 12 + 8 * size_t(record_k);
         std::string part = corpus_path.substr(corpus_path.find_last_of('/') + 1);
         if (const size_t dot = part.find_last_of('.'); dot != std::string::npos)
             part.resize(dot);
@@ -617,6 +618,8 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < record_k; ++j)
                             lp[j] = float(double(l[ix[size_t(j)]]) - lse);
                         lp[record_k] = rest > 0 ? float(std::log(rest / sum)) : -std::numeric_limits<float>::infinity();
+                        const float target_lp = float(double(l[next]) - lse);
+                        std::memcpy(r + 8 + 8 * size_t(record_k), &target_lp, 4);
                     });
                     if (bad_logits)
                         return am::make_error("non-finite logits at pos {}", start_tok);
@@ -650,6 +653,7 @@ int main(int argc, char** argv) {
           << "n_vocab " << n_vocab << "\n"
           << "k " << record_k << "\n"
           << "record_bytes " << rec_bytes << "\n"
+          << "target_lp 1\n"
           << "n_seq " << record_seqs.size() << "\n"
           << "model " << model_path << "\n"
           << "command " << cmd << "\n"
@@ -678,8 +682,8 @@ int main(int argc, char** argv) {
         const std::string part = ref.keys.count("part") ? ref.keys.at("part") : "unknown";
         const int kf = ref.k;
 
-        if (!scorer || scorer_k != kf) {
-            auto sc_r = am::kld::GpuKldScorer::create(gpus[0], scorer_max_batch, n_vocab, kf);
+        if (!scorer || scorer_k != kf || scorer->rec_bytes() != ref.rec_bytes) {
+            auto sc_r = am::kld::GpuKldScorer::create(gpus[0], scorer_max_batch, n_vocab, kf, ref.rec_bytes);
             if (!sc_r) {
                 std::fprintf(stderr, "error: GpuKldScorer::create: %s\n", sc_r.error().message.c_str());
                 return 1;

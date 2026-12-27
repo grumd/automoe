@@ -22,10 +22,11 @@ struct TokenScore {
 // Holds reusable staging buffers so scoring chunks does not reallocate per step.
 class GpuKldScorer {
 public:
-    static Result<GpuKldScorer> create(int device, int max_batch, int n_vocab, int k);
+    static Result<GpuKldScorer> create(int device, int max_batch, int n_vocab, int k, size_t rec_bytes = 0);
 
     // Scores `n_score` consecutive rows at `d_logits` ([n_score, n_vocab] float on device) against packed
-    // automoe-kld records (`rec_bytes = 8 + 8 * k`: int32 next, int32 ids[k], float logp[k], float log_rest).
+    // automoe-kld records (`rec_bytes = 8 + 8 * k`: int32 next, int32 ids[k], float logp[k], float log_rest;
+    // optional trailing float target_lp -> 12 + 8 * k).
     // Writes `n_score` entries into `out` and synchronizes on `stream`.
     Result<void> score(const float* d_logits, int n_score, const uint8_t* h_recs,
                        std::vector<TokenScore>& out, cudaStream_t stream);

@@ -672,7 +672,7 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
             }
         }
     }
-    const size_t rec_bytes = 8 + 8 * (size_t)k;
+    const size_t rec_bytes = 12 + 8 * (size_t)k;
 
     const std::string bin_tmp = prefix + ".bin.tmp";
     std::FILE* bin = std::fopen(bin_tmp.c_str(), "wb");
@@ -738,6 +738,8 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
                     lp[j] = (float)((double)l[ix[j]] - lse);
                 }
                 lp[k] = rest > 0 ? (float)std::log(rest / sum) : -std::numeric_limits<float>::infinity();
+                const float target_lp = (float)((double)l[next] - lse);
+                std::memcpy(r + 8 + 8 * (size_t)k, &target_lp, 4);
             });
             written = written && std::fwrite(out.data(), 1, out.size(), bin) == out.size();
         });
@@ -764,6 +766,7 @@ int record(int argc, char** argv, int first_arg, const std::string& corpus, cons
       << "n_vocab " << n_vocab << "\n"
       << "k " << k << "\n"
       << "record_bytes " << rec_bytes << "\n"
+      << "target_lp 1\n"
       << "n_seq " << seqs.size() << "\n"
       << "model " << m.params.model.path << "\n";
     if (vision) {
@@ -804,6 +807,7 @@ struct Reference {
     int n_vocab = 0;
     int k = 0;
     size_t rec_bytes = 0;
+    bool target_lp = false;
     std::vector<Sequence> seqs;
 };
 
@@ -843,7 +847,9 @@ bool read_reference(const std::string& prefix, Reference& ref) {
     ref.n_vocab = std::stoi(ref.keys["n_vocab"]);
     ref.k = std::stoi(ref.keys["k"]);
     ref.rec_bytes = std::stoull(ref.keys["record_bytes"]);
-    if (ref.rec_bytes != 8 + 8 * (size_t)ref.k || ref.seqs.size() != std::stoull(ref.keys["n_seq"])) {
+    ref.target_lp = ref.rec_bytes == 12 + 8 * (size_t)ref.k;
+    if ((ref.rec_bytes != 8 + 8 * (size_t)ref.k && !ref.target_lp) ||
+        ref.seqs.size() != std::stoull(ref.keys["n_seq"])) {
         LOG_ERR("%s.txt: inconsistent header\n", prefix.c_str());
         return false;
     }
@@ -890,7 +896,7 @@ nlohmann::ordered_json stats(const std::vector<const Score*>& v) {
         sum += s->kld;
         sum2 += s->kld * s->kld;
         same += s->same_top;
-        if (!s->generated) {
+        if (!s->generated && std::isfinite(s->nll)) {
             nll += s->nll;
             ++n_nll;
         }
@@ -902,9 +908,21 @@ nlohmann::ordered_json stats(const std::vector<const Score*>& v) {
     j["kld_stderr"] = std::sqrt(var / (double)n);
     j["kld_median"] = percentile(kld, 0.5);
     j["kld_p90"] = percentile(kld, 0.9);
+    j["kld_p95"] = percentile(kld, 0.95);
     j["kld_p99"] = percentile(kld, 0.99);
     j["kld_p999"] = percentile(kld, 0.999);
     j["kld_max"] = kld.back();
+    auto trimmed_mean = [&](double frac) {
+        const size_t cut = size_t(double(n) * frac);
+        if (n <= 2 * cut)
+            return 0.0;
+        double s = 0.0;
+        for (size_t i = cut; i < n - cut; ++i)
+            s += kld[i];
+        return s / double(n - 2 * cut);
+    };
+    j["kld_trimmed_1pct_mean"] = trimmed_mean(0.01);
+    j["kld_trimmed_5pct_mean"] = trimmed_mean(0.05);
     j["same_top"] = (double)same / (double)n;
     if (n_nll > 0) {
         j["ppl"] = std::exp(nll / (double)n_nll);
@@ -1127,6 +1145,230 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
     return 0;
 }
 
+// ----------------------------------------------------------------------------------------------------- compare
+
+// Scores a recorded candidate top-K file against a recorded reference top-K file. Both sides store only the top-K ids
+// and log-probabilities plus a rest bucket; a candidate id missing from the reference top-K is approximated by the
+// candidate's uniformly distributed rest mass. Different K values are allowed.
+int compare_records(const std::string& ref_prefix, const std::string& cand_prefix, const std::string& out_path) {
+    Reference ref, cand;
+    if (!read_reference(ref_prefix, ref) || !read_reference(cand_prefix, cand)) {
+        return 1;
+    }
+    if (ref.n_vocab != cand.n_vocab) {
+        LOG_ERR("compare: reference n_vocab %d, candidate n_vocab %d\n", ref.n_vocab, cand.n_vocab);
+        return 1;
+    }
+    if (ref.seqs.size() != cand.seqs.size()) {
+        LOG_ERR("compare: reference has %zu sequences, candidate has %zu\n", ref.seqs.size(), cand.seqs.size());
+        return 1;
+    }
+    const int n_vocab = ref.n_vocab;
+    const int Kr = ref.k, Kc = cand.k;
+    if (Kr <= 0 || Kc <= 0 || Kr > n_vocab || Kc > n_vocab) {
+        LOG_ERR("compare: invalid k (reference %d, candidate %d, vocab %d)\n", Kr, Kc, n_vocab);
+        return 1;
+    }
+    std::ifstream ref_bin(ref_prefix + ".bin", std::ios::binary);
+    std::ifstream cand_bin(cand_prefix + ".bin", std::ios::binary);
+    if (!ref_bin || !cand_bin) {
+        LOG_ERR("compare: cannot open the reference or candidate .bin\n");
+        return 1;
+    }
+    const double q_tail_unit_log = Kc < n_vocab ? -std::log(double(n_vocab - Kc))
+                                                  : -std::numeric_limits<double>::infinity();
+    std::vector<std::vector<Score>> seq_scores(ref.seqs.size());
+    std::vector<int32_t> mark(size_t(n_vocab), 0);
+    std::vector<double> qlp(size_t(n_vocab), 0.0);
+    int epoch = 0;
+    int64_t total_rows = 0;
+    for (size_t si = 0; si < ref.seqs.size(); ++si) {
+        const Sequence& rs = ref.seqs[si];
+        const Sequence& cs = cand.seqs[si];
+        if (rs.label != cs.label || rs.tokens != cs.tokens) {
+            LOG_ERR("compare: sequence %zu differs in tokens (reference %s, candidate %s)\n", si,
+                    rs.label.c_str(), cs.label.c_str());
+            return 1;
+        }
+        if (rs.first != cs.first) {
+            LOG_ERR("compare: sequence %s starts at %lld, candidate at %lld\n", rs.label.c_str(),
+                    (long long)rs.first, (long long)cs.first);
+            return 1;
+        }
+        const int64_t nrec = rs.n_records();
+        std::vector<uint8_t> rraw(size_t(nrec) * ref.rec_bytes);
+        std::vector<uint8_t> craw(size_t(nrec) * cand.rec_bytes);
+        ref_bin.seekg((std::streamoff)rs.records_offset());
+        cand_bin.seekg((std::streamoff)cs.records_offset());
+        if (nrec > 0 && (!ref_bin.read(reinterpret_cast<char*>(rraw.data()), (std::streamsize)rraw.size()) ||
+                         !cand_bin.read(reinterpret_cast<char*>(craw.data()), (std::streamsize)craw.size()))) {
+            LOG_ERR("compare: cannot read records of %s\n", rs.label.c_str());
+            return 1;
+        }
+        seq_scores[si].resize(size_t(nrec));
+        for (int64_t j = 0; j < nrec; ++j) {
+            const uint8_t* rr = rraw.data() + size_t(j) * ref.rec_bytes;
+            const uint8_t* cr = craw.data() + size_t(j) * cand.rec_bytes;
+            int32_t rnext = 0, cnext = 0;
+            std::memcpy(&rnext, rr, 4);
+            std::memcpy(&cnext, cr, 4);
+            if (rnext != cnext) {
+                LOG_ERR("compare: target mismatch at %s position %lld (%d vs %d)\n", rs.label.c_str(),
+                        (long long)(rs.first + j), (int)rnext, (int)cnext);
+                return 1;
+            }
+            const int32_t* rids = reinterpret_cast<const int32_t*>(rr + 4);
+            const int32_t* cids = reinterpret_cast<const int32_t*>(cr + 4);
+            const float* rlp = reinterpret_cast<const float*>(rr + 4 + 4 * (size_t)Kr);
+            const float* clp = reinterpret_cast<const float*>(cr + 4 + 4 * (size_t)Kc);
+            if (++epoch == std::numeric_limits<int>::max()) {
+                std::fill(mark.begin(), mark.end(), 0);
+                epoch = 1;
+            }
+            for (int i = 0; i < Kc; ++i) {
+                const int32_t id = cids[i];
+                if (id < 0 || id >= n_vocab) {
+                    LOG_ERR("compare: candidate token id out of range\n");
+                    return 1;
+                }
+                mark[size_t(id)] = epoch;
+                qlp[size_t(id)] = double(clp[i]);
+            }
+            const double crest_log = double(clp[Kc]);
+            const double q_tail_log = crest_log + q_tail_unit_log;
+            double kld = 0.0;
+            double sum_q_ref = 0.0;
+            for (int i = 0; i < Kr; ++i) {
+                const int32_t id = rids[i];
+                if (id < 0 || id >= n_vocab) {
+                    LOG_ERR("compare: reference token id out of range\n");
+                    return 1;
+                }
+                const double logp = double(rlp[i]);
+                const double logq = mark[size_t(id)] == epoch ? qlp[size_t(id)] : q_tail_log;
+                const double p = std::exp(logp);
+                kld += p * (logp - logq);
+                sum_q_ref += std::exp(logq);
+            }
+            const double q_rest_ref = std::max(1.0 - sum_q_ref, std::numeric_limits<double>::min());
+            const double rrest_log = double(rlp[Kr]);
+            const double rrest = std::exp(rrest_log);
+            if (rrest > 0.0) {
+                kld += rrest * (rrest_log - std::log(q_rest_ref));
+            }
+            double nll = std::numeric_limits<double>::quiet_NaN();
+            if (cand.target_lp) {
+                float target_lp = 0.0f;
+                std::memcpy(&target_lp, cr + 8 + 8 * (size_t)Kc, 4);
+                nll = -double(target_lp);
+            } else if (rnext >= 0 && rnext < n_vocab && mark[size_t(rnext)] == epoch) {
+                nll = -qlp[size_t(rnext)];
+            }
+            Score& o = seq_scores[si][size_t(j)];
+            o.kld = kld;
+            o.nll = nll;
+            o.same_top = cids[0] == rids[0];
+            o.pos = rs.first + j;
+            o.generated = o.pos + 1 >= rs.gen;
+            ++total_rows;
+        }
+    }
+
+    nlohmann::ordered_json j;
+    j["part"] = ref.keys.count("part") ? ref.keys.at("part") : "";
+    j["reference"] = ref_prefix;
+    j["reference_model"] = ref.keys.count("model") ? ref.keys.at("model") : "";
+    j["candidate_record"] = cand_prefix;
+    j["model"] = cand.keys.count("model") ? cand.keys.at("model") : "";
+    if (cand.keys.count("engine")) j["engine"] = cand.keys.at("engine");
+    if (cand.keys.count("arch")) j["arch"] = cand.keys.at("arch");
+    if (cand.keys.count("kv_cache_type")) j["kv_cache_type"] = cand.keys.at("kv_cache_type");
+    if (cand.keys.count("command")) j["command"] = cand.keys.at("command");
+    if (cand.keys.count("env")) j["env"] = cand.keys.at("env");
+    if (cand.keys.count("llama.cpp")) j["llama.cpp"] = cand.keys.at("llama.cpp");
+    j["k"] = Kc;
+    j["k_ref"] = Kr;
+    j["k_cand"] = Kc;
+    j["target_lp"] = cand.target_lp ? 1 : 0;
+    j["compare_method"] = "topk-uniform-rest";
+
+    std::vector<const Score*> all, prompt, gen;
+    bool long_seqs = false, vision = false;
+    for (size_t si = 0; si < seq_scores.size(); ++si) {
+        vision = vision || ref.seqs[si].media.has_value();
+        for (const Score& s : seq_scores[si]) {
+            all.push_back(&s);
+            (s.generated ? gen : prompt).push_back(&s);
+        }
+        long_seqs = long_seqs || ref.seqs[si].tokens.size() > 4096;
+    }
+    j["all"] = stats(all);
+    if (!gen.empty()) {
+        j["prompt"] = stats(prompt);
+        j["generated"] = stats(gen);
+    }
+    if (long_seqs) {
+        const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072};
+        for (size_t b = 0; b + 1 < std::size(edges); ++b) {
+            std::vector<const Score*> v;
+            for (const Score* s : all) {
+                if (s->pos >= edges[b] && s->pos < edges[b + 1]) {
+                    v.push_back(s);
+                }
+            }
+            j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] = stats(v);
+        }
+    }
+    for (size_t si = 0; si < seq_scores.size(); ++si) {
+        std::vector<const Score*> v;
+        v.reserve(seq_scores[si].size());
+        for (const Score& s : seq_scores[si]) {
+            v.push_back(&s);
+        }
+        nlohmann::ordered_json js = stats(v);
+        js["label"] = ref.seqs[si].label;
+        j["sequences"].push_back(std::move(js));
+    }
+    if (vision) {
+        std::map<std::string, std::vector<const Score*>> by_image, by_kind;
+        for (size_t si = 0; si < ref.seqs.size(); ++si) {
+            const std::string& label = ref.seqs[si].label;
+            std::vector<std::string> parts;
+            for (size_t begin = 0; begin <= label.size();) {
+                const size_t dot = label.find('.', begin);
+                parts.push_back(label.substr(begin, dot == std::string::npos ? std::string::npos : dot - begin));
+                if (dot == std::string::npos) {
+                    break;
+                }
+                begin = dot + 1;
+            }
+            if (parts.size() != 3 || parts[0] != "vision") {
+                LOG_ERR("%s: a vision label must be vision.<image>.<kind>\n", label.c_str());
+                return 1;
+            }
+            for (const Score& s : seq_scores[si]) {
+                by_image[parts[1]].push_back(&s);
+                by_kind[parts[2]].push_back(&s);
+            }
+        }
+        for (const auto& [name, v] : by_image) {
+            j["groups"]["images"][name] = stats(v);
+        }
+        for (const auto& [name, v] : by_kind) {
+            j["groups"]["kinds"][name] = stats(v);
+        }
+    }
+    if (!write_file(out_path, j.dump(1) + "\n")) {
+        return 1;
+    }
+    const auto& a = j["all"];
+    LOG_INF("compare %s: %lld positions, KLD mean %.6f +/- %.6f, median %.6f, p99 %.6f, max %.4f, same top %.4f\n",
+            j["part"].get<std::string>().c_str(), (long long)total_rows, a["kld_mean"].get<double>(),
+            a["kld_stderr"].get<double>(), a["kld_median"].get<double>(), a["kld_p99"].get<double>(),
+            a["kld_max"].get<double>(), a["same_top"].get<double>());
+    return 0;
+}
+
 // --------------------------------------------------------------------------------------------------- generate
 
 // Fills each entry's BF16 greedy answer (up to max_tokens, EOG included) and writes the rendered prompt, its ids,
@@ -1265,13 +1507,16 @@ int main(int argc, char** argv) {
                               "<llama.cpp args>\n"
                               "       " +
                               argv[0] +
-                              " score --ref PREFIX --out FILE.json [--k K] [--mmproj FILE] -- <llama.cpp args>\n";
+                              " score --ref PREFIX --out FILE.json [--k K] [--mmproj FILE] -- <llama.cpp args>\n"
+                              "       " +
+                              argv[0] +
+                              " compare --ref PREFIX --cand PREFIX --out FILE.json\n";
     if (argc < 2) {
         std::fputs(usage.c_str(), stderr);
         return 1;
     }
     const std::string mode = argv[1];
-    std::string corpus, prefix, out, mmproj, vision_corpus;
+    std::string corpus, prefix, cand, out, mmproj, vision_corpus;
     int k = 0, max_tokens = 256;
     int i = 2;
     for (; i < argc && std::strcmp(argv[i], "--") != 0; i += 2) {
@@ -1288,6 +1533,8 @@ int main(int argc, char** argv) {
             out = v;
         } else if (a == "--ref") {
             prefix = v;
+        } else if (a == "--cand") {
+            cand = v;
         } else if (a == "--k") {
             k = std::stoi(v);
         } else if (a == "--mmproj") {
@@ -1298,6 +1545,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "unknown option %s\n%s", a.c_str(), usage.c_str());
             return 1;
         }
+    }
+    if (mode == "compare") {
+        if (prefix.empty() || cand.empty() || out.empty()) {
+            std::fputs(usage.c_str(), stderr);
+            return 1;
+        }
+        return compare_records(prefix, cand, out);
     }
     if (i >= argc) {
         std::fputs(usage.c_str(), stderr);

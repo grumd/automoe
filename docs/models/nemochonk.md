@@ -7,12 +7,12 @@ Supports Mistral's `NemoChonk-Nano-95B-A7B-Preview` (`nemochonk` architecture; F
 
 ## KLD vs llama.cpp
 
-Measured at automoe `0.2.0` (`93a3b83`) vs llama.cpp `b13527`, against the original `mistralai/NemoChonk-Nano-95B-A7B-Preview` MXFP8/MXFP4 safetensors checkpoint (Mistral's vLLM fork), using the same Unsloth GGUFs in both engines.
+Measured at automoe `0.3.3` vs llama.cpp `b13527`, against the original `mistralai/NemoChonk-Nano-95B-A7B-Preview` MXFP8/MXFP4 safetensors checkpoint (Mistral's vLLM fork on 1xH100), using the same Unsloth GGUFs in both engines.
 
 | Quant | automoe KLD | llama.cpp KLD | Ratio |
 |---|---:|---:|---:|
-| `UD-Q8_K_XL` | 0.0089 | 0.0087 | 1.013x |
-| `UD-IQ3_XXS` | 0.1349 | 0.1357 | 0.994x |
+| `UD-Q8_K_XL` | 0.0089 | 0.0088 | 1.013x |
+| `UD-IQ3_XXS` | 0.1355 | 0.1362 | 0.995x |
 
 ## Speed
 

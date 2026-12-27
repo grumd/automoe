@@ -2,36 +2,44 @@
   "family": "nemochonk",
   "gate": 1.02,
   "absolute_floor": 0.01,
-  "note": "Release KLD baseline (fast + 64k long64k, K=512, 80,605 positions) for Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL against the original MXFP8/MXFP4 safetensors checkpoint (Mistral5-NemoChonk-Preview vLLM on H100).",
+  "frozen_sha256": {
+    "fast.txt": "ae31e926463ccda35f883c227107fafe96d9b56f1efb6fa844de2e8db17371ce",
+    "fast.bin": "d635a8edf56b2aa35fe3b11e9c6f706f8ac730fffc603d6025411b47a590ca07",
+    "long64k.txt": "fb5caa27759521158557ab7e11ea0cd813153d864cf6c817df782af73add5819",
+    "long64k.bin": "cded4f6744878d8828f3f761fb70fb675ef48dde3a904eb367c90f3092d9ffc7",
+    "corpus/fast.ids": "d1bdf602e20c7cd0382c53891343daacb73ddc4667b853f4b14226d870cfdcf5",
+    "corpus/long64k.ids": "e5bc7bf02bc0ad9ed17516fdc2f0d07c3197aabad8dda23985d543d615247041"
+  },
+  "note": "Release KLD baseline (fast + 64k long64k, K=512, 80,605 positions) for Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL against the original MXFP8/MXFP4 safetensors checkpoint (Mistral5-NemoChonk-Preview vLLM on H100); frozen reference/corpus verified by frozen_sha256.",
   "parts": {
     "fast": {
       "n": 15070,
       "llama": {
-        "kld_mean": 0.013160351423612698,
-        "kld_p99": 0.19087510958019782,
+        "kld_mean": 0.013229990770760494,
+        "kld_p99": 0.19237133306729426,
         "same_top": 0.9698739216987392,
-        "ppl": 4.331841423272338
+        "ppl": 4.331841422837274
       },
       "automoe": {
-        "kld_mean": 0.01446914881804652,
-        "kld_p99": 0.21750174484796178,
-        "same_top": 0.9704047777040478,
-        "ppl": 4.329311047946554
+        "kld_mean": 0.014537837903815206,
+        "kld_p99": 0.21919819237571364,
+        "same_top": 0.9703384207033842,
+        "ppl": 4.3283758154016425
       }
     },
     "long64k": {
       "n": 65535,
       "automoe": {
-        "kld_mean": 0.007569992286462805,
-        "kld_p99": 0.06668213381480444,
+        "kld_mean": 0.007570029992731012,
+        "kld_p99": 0.06668213684666925,
         "same_top": 0.9583733882658122,
-        "ppl": 7.969655958292121
+        "ppl": 7.969655959050254
       },
       "llama": {
-        "kld_mean": 0.00773380059832273,
-        "kld_p99": 0.0676590862390955,
+        "kld_mean": 0.007733855824397177,
+        "kld_p99": 0.0676590932417159,
         "same_top": 0.957930876630808,
-        "ppl": 7.969580055165209
+        "ppl": 7.96958005842551
       }
     }
   }

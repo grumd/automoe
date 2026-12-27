@@ -165,16 +165,20 @@ __global__ void kld_score_kernel(const float* __restrict__ logits,
 
 } // namespace
 
-Result<GpuKldScorer> GpuKldScorer::create(int device, int max_batch, int n_vocab, int k) {
+Result<GpuKldScorer> GpuKldScorer::create(int device, int max_batch, int n_vocab, int k, size_t rec_bytes) {
     if (max_batch <= 0 || n_vocab <= 0 || k <= 0 || k > n_vocab)
         return make_error("GpuKldScorer::create: invalid args (max_batch={}, n_vocab={}, k={})",
                           max_batch, n_vocab, k);
+    if (rec_bytes == 0)
+        rec_bytes = 8 + 8 * size_t(k);
+    if (rec_bytes != 8 + 8 * size_t(k) && rec_bytes != 12 + 8 * size_t(k))
+        return make_error("GpuKldScorer::create: invalid rec_bytes {}", rec_bytes);
     GpuKldScorer s;
     s.device_ = device;
     s.max_batch_ = max_batch;
     s.n_vocab_ = n_vocab;
     s.k_ = k;
-    s.rec_bytes_ = 8 + 8 * size_t(k);
+    s.rec_bytes_ = rec_bytes;
     s.mask_words_ = (size_t(n_vocab) + 31u) / 32u;
     const size_t mask_bytes = s.mask_words_ * sizeof(uint32_t);
     s.use_shared_mask_ = (mask_bytes <= kMaxSharedMaskBytes);
