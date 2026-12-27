@@ -19,8 +19,9 @@ struct MmidTileSpec {
 };
 static_assert(sizeof(MmidTileSpec) == 16);
 
-// Sorts the n_rows = n_tokens * n_routes routes in ids into compact columns, matrix by matrix in ascending matrix id
-// order, and each matrix's routes in route order:
+// Sorts the n_rows = n_tokens * n_routes routes in ids into compact columns, matrix by matrix in the order of each
+// matrix's first route (so the layout depends only on which routes share a matrix, not on slot/matrix ids), and each
+// matrix's routes in route order:
 //   ids_src1_inv[r]: the compact column of route r
 //   ids_dst[c]: the route of compact column c
 //   tile_spec: ceil(n_rows / tile_width) + max_used entries; each used matrix's tiles are placed contiguously so
