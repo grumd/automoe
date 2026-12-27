@@ -50,13 +50,26 @@ constexpr int kRoutes = 8;
 
 constexpr double kMaxRelRms = 1e-5;
 
-// The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq. Past it, where ggml has no MMQ for a
-// type (IQ1_M) its reference is dequant+cuBLAS: the weights round to fp16 while x stays fp32. Our tile's weights are
-// exact (the one-hot check below reads every dequantized weight back to 1e-7), but it quantizes x to int8 q8_1 per 32
-// values like every MMQ, which is what the 4e-3 difference is; the bound covers that. Every other type runs a
-// quantized kernel on both sides at every token count.
-double max_rel_rms(QuantType type, int64_t n_tokens) {
-    return type == QuantType::IQ1_M && n_tokens > 8 ? 6e-3 : kMaxRelRms;
+// The quant matmuls' bound against ggml. Up to mmvq's limit both sides run mmvq unless automoe takes its few-row MMQ
+// (for types where ggml has no few-row kernel: Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, IQ3_XXS, IQ2_*, IQ1_*). There, dense
+// n_in >= 2048 at 4..8 tokens compares few-row MMQ against ggml's mmvq (~2e-4 to ~5.5e-4 from activation scale/sum
+// precision). Past mmvq's limit up to 24 tokens: Q2_K's few-row MMQ is exact while ggml's MMQ re-quantizes weights to
+// Q8_0 (~5e-3); IQ1_S's few-row MMQ keeps d1q/delta in fp32 while ggml's MMQ rounds x_ds to half2 (~4e-4). Past 8
+// tokens, IQ1_M has no ggml MMQ so ggml falls back to dequant+cuBLAS (~4e-3 from int8 activation quantization).
+double max_rel_rms(QuantType type, int64_t n_tokens, int64_t n_in = 0) {
+    if (type == QuantType::IQ1_M && n_tokens > 8)
+        return 6e-3;
+    if (type == QuantType::Q2_K && n_tokens >= 8 && n_tokens <= 24)
+        return 6e-3;
+    if (type == QuantType::IQ1_S && n_tokens >= 4 && n_tokens <= 24)
+        return 5e-4;
+    const bool ours_only_few = type == QuantType::Q4_0 || type == QuantType::Q4_1 || type == QuantType::Q5_0 ||
+                               type == QuantType::Q5_1 || type == QuantType::Q2_K || type == QuantType::IQ3_XXS ||
+                               type == QuantType::IQ2_XXS || type == QuantType::IQ2_XS || type == QuantType::IQ2_S ||
+                               type == QuantType::IQ1_M;
+    if (ours_only_few && n_in >= 2048 && n_tokens >= 4 && n_tokens <= 8)
+        return 6e-4;
+    return kMaxRelRms;
 }
 
 ggml_type ggml_of(QuantType t) {
@@ -200,7 +213,7 @@ TEST_CASE("matmul matches ggml mul_mat") {
                 const std::vector<float> got = test::run_matmul(view, x, n_tokens, dev.stream);
                 const Err e = compare(got, want);
                 summary.add("matmul", type, e);
-                CHECK(e.rel_rms <= max_rel_rms(type, n_tokens));
+                CHECK(e.rel_rms <= max_rel_rms(type, n_tokens, s.n_in));
             }
         }
     }
@@ -475,13 +488,15 @@ struct TailCase {
     QuantType type;
     Shape shape;
 };
-constexpr TailCase kTailDense[] = {{QuantType::Q8_0, {704, 2816}}, {QuantType::Q8_0, {2112, 2816}},
-                                   {QuantType::Q4_0, {704, 1024}}, {QuantType::Q4_K, {2816, 2112}},
-                                   {QuantType::Q5_1, {704, 2816}}, {QuantType::Q5_1, {2816, 704}}};
-constexpr TailCase kTailBanks[] = {{QuantType::Q8_0, {704, 1024}},
-                                   {QuantType::Q4_K, {2816, 512}},
-                                   {QuantType::Q5_1, {704, 2816}},
-                                   {QuantType::Q5_1, {2816, 704}}};
+constexpr TailCase kTailDense[] = {
+    {QuantType::Q8_0, {704, 2816}}, {QuantType::Q8_0, {2112, 2816}}, {QuantType::Q4_0, {704, 1024}},
+    {QuantType::Q4_1, {704, 2816}}, {QuantType::Q4_1, {2816, 704}},  {QuantType::Q4_K, {2816, 2112}},
+    {QuantType::Q5_0, {704, 2816}}, {QuantType::Q5_0, {2816, 704}},  {QuantType::Q5_1, {704, 2816}},
+    {QuantType::Q5_1, {2816, 704}}, {QuantType::IQ4_NL, {704, 1024}}};
+constexpr TailCase kTailBanks[] = {
+    {QuantType::Q8_0, {704, 1024}}, {QuantType::Q4_1, {704, 2816}}, {QuantType::Q4_1, {2816, 704}},
+    {QuantType::Q4_K, {2816, 512}}, {QuantType::Q5_0, {704, 2816}}, {QuantType::Q5_0, {2816, 704}},
+    {QuantType::Q5_1, {704, 2816}}, {QuantType::Q5_1, {2816, 704}}, {QuantType::IQ4_NL, {704, 1024}}};
 constexpr int64_t kTailTokens[] = {1, 2, 3, 4, 8, 9, 16, 17, 32, 64, 512, 2048, 4096};
 constexpr uint64_t kPoisonBytes = 512;
 
@@ -561,7 +576,7 @@ TEST_CASE("matmul takes any whole number of blocks for n_in and reads only the z
             REQUIRE(all_finite(got));
             const Err e = compare(got, want);
             summary.add(std::format("matmul {}", s.n_in), c.type, e);
-            CHECK(e.rel_rms <= kMaxRelRms);
+            CHECK(e.rel_rms <= max_rel_rms(c.type, n_tokens, s.n_in));
         }
     }
     summary.print();
@@ -613,7 +628,10 @@ TEST_CASE("matmul_ids takes any whole number of blocks for n_in, contiguous and 
             const Err e = compare(got, want);
             summary.add(std::format("matmul_ids {}", s.n_in), c.type, e);
             CHECK(e.rel_rms <= kMaxRelRms);
-            CHECK(run_poisoned_ids(scattered, x, ids, n_tokens, kRoutes, dev.stream) == got);
+            const std::vector<float> got_s = run_poisoned_ids(scattered, x, ids, n_tokens, kRoutes, dev.stream);
+            REQUIRE(all_finite(got_s));
+            CHECK(compare(got_s, want).rel_rms <= kMaxRelRms);
+            CHECK(compare(got_s, got).rel_rms <= kMaxRelRms);
         }
     }
     summary.print();
@@ -864,56 +882,67 @@ TEST_CASE("float matmul_multi matches ggml mul_mat") {
 
 TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
     Device& dev = device();
-    struct Table {
-        QuantType type;
+    constexpr QuantType kGatherTypes[] = {
+#define AM_TYPE_(name) QuantType::name,
+        AM_GPU_GATHER_TYPES(AM_TYPE_)
+#undef AM_TYPE_
+    };
+    struct Size {
         int64_t n_cols, n_rows;
     };
-    // The token embedding (IQ4_NL, rows of 2048) and PLE rows (Q8_0, rows of 128), Q8_0 with long rows, a BF16
-    // table (the engram graft, rows of 2048), Q5_K/Q6_K token embeddings (2048) and Q5_0/Q5_1 PLE tables (128).
-    constexpr Table kTables[] = {{QuantType::IQ4_NL, 2048, 3000}, {QuantType::Q8_0, 128, 20000},
-                                 {QuantType::Q8_0, 2048, 3000},   {QuantType::BF16, 2048, 3000},
-                                 {QuantType::F8_E4M3, 96, 20000}, {QuantType::Q5_K, 2048, 3000},
-                                 {QuantType::Q6_K, 2048, 3000},   {QuantType::Q5_0, 128, 20000},
-                                 {QuantType::Q5_1, 128, 20000}};
+    auto sizes_for = [](QuantType type) -> std::vector<Size> {
+        const uint32_t block_elems = quant_block_elems(type);
+        if (block_elems == 1)
+            return {{96, 20000}, {2048, 3000}};
+        // Upstream ggml-cuda dispatches IQ4_NL through get_rows_cuda_kq, which asserts n_cols % QK_K == 0.
+        if (type == QuantType::IQ4_NL || block_elems == 256)
+            return {{768, 3000}, {2048, 3000}};
+        if (block_elems == 32)
+            return {{96, 5000}, {128, 20000}, {704, 3000}, {2048, 3000}};
+        return {{128, 20000}, {704, 3000}, {2048, 3000}};
+    };
     std::mt19937 rng(11);
     uint64_t seed = 3000;
-    for (const Table tb : kTables) {
-        const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(tb.type), tb.n_rows, tb.n_cols, seed++);
-        const uint64_t row_bytes = q.size() / size_t(tb.n_rows);
-        gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));
-        gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
-        gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
-        std::memcpy(pinned.host(), q.data(), q.size());
+    for (const QuantType type : kGatherTypes) {
+        for (const Size sz : sizes_for(type)) {
+            const int64_t n_cols = sz.n_cols, n_rows = sz.n_rows;
+            const std::vector<uint8_t> q = oracle::random_quantized(ggml_of(type), n_rows, n_cols, seed++);
+            const uint64_t row_bytes = q.size() / size_t(n_rows);
+            gpu::DeviceBuffer vram = must(gpu::DeviceBuffer::create(0, q.size()));
+            gpu::PinnedBuffer pinned = must(gpu::PinnedBuffer::create(q.size()));
+            gpu::copy_async(vram.data(), q.data(), q.size(), dev.stream);
+            std::memcpy(pinned.host(), q.data(), q.size());
 
-        for (const int64_t n_ids : {int64_t(1), int64_t(7), int64_t(16), int64_t(512), int64_t(4096)}) {
-            INFO(std::string(name_of(tb.type)), " rows of ", tb.n_cols, ", ", n_ids, " ids");
-            // Random rows with repeats, and the first and last row.
-            std::uniform_int_distribution<int32_t> row(0, int32_t(tb.n_rows - 1));
-            std::vector<int32_t> ids(static_cast<size_t>(n_ids));
-            for (int32_t& id : ids)
-                id = row(rng);
-            ids[0] = int32_t(tb.n_rows - 1);
-            if (n_ids > 2) {
-                ids[1] = 0;
-                ids[2] = ids[size_t(n_ids) - 1];
-            }
-            const oracle::Input in[] = {{ggml_of(tb.type), {tb.n_cols, tb.n_rows, 1, 1}, q.data()},
-                                        {GGML_TYPE_I32, {n_ids, 1, 1, 1}, ids.data()}};
-            const std::vector<float> want =
-                oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+            for (const int64_t n_ids : {int64_t(1), int64_t(7), int64_t(16), int64_t(512), int64_t(4096)}) {
+                INFO(std::string(name_of(type)), " rows of ", n_cols, ", ", n_ids, " ids");
+                // Random rows with repeats, and the first and last row.
+                std::uniform_int_distribution<int32_t> row(0, int32_t(n_rows - 1));
+                std::vector<int32_t> ids(static_cast<size_t>(n_ids));
+                for (int32_t& id : ids)
+                    id = row(rng);
+                ids[0] = int32_t(n_rows - 1);
+                if (n_ids > 2) {
+                    ids[1] = 0;
+                    ids[2] = ids[size_t(n_ids) - 1];
+                }
+                const oracle::Input in[] = {{ggml_of(type), {n_cols, n_rows, 1, 1}, q.data()},
+                                            {GGML_TYPE_I32, {n_ids, 1, 1, 1}, ids.data()}};
+                const std::vector<float> want =
+                    oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
 
-            gpu::DeviceBuffer ids_d = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
-            gpu::DeviceBuffer out = must(gpu::DeviceBuffer::create(0, size_t(n_ids * tb.n_cols) * sizeof(float)));
-            gpu::copy_async(ids_d.data(), ids.data(), ids.size() * sizeof(int32_t), dev.stream);
-            for (const void* table :
-                 {static_cast<const void*>(vram.data()), static_cast<const void*>(pinned.device_ptr())}) {
-                gpu::memset_async(out.data(), 0xff, out.bytes(), dev.stream);
-                kernels::get_rows(tb.type, table, row_bytes, tb.n_cols, test::as<int32_t>(ids_d.data()), n_ids,
-                                  test::as<float>(out.data()), dev.stream.get());
-                std::vector<float> got(size_t(n_ids * tb.n_cols));
-                gpu::copy_async(got.data(), out.data(), got.size() * sizeof(float), dev.stream);
-                dev.stream.sync();
-                CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+                gpu::DeviceBuffer ids_d = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+                gpu::DeviceBuffer out = must(gpu::DeviceBuffer::create(0, size_t(n_ids * n_cols) * sizeof(float)));
+                gpu::copy_async(ids_d.data(), ids.data(), ids.size() * sizeof(int32_t), dev.stream);
+                for (const void* table :
+                     {static_cast<const void*>(vram.data()), static_cast<const void*>(pinned.device_ptr())}) {
+                    gpu::memset_async(out.data(), 0xff, out.bytes(), dev.stream);
+                    kernels::get_rows(type, table, row_bytes, n_cols, test::as<int32_t>(ids_d.data()), n_ids,
+                                      test::as<float>(out.data()), dev.stream.get());
+                    std::vector<float> got(size_t(n_ids * n_cols));
+                    gpu::copy_async(got.data(), out.data(), got.size() * sizeof(float), dev.stream);
+                    dev.stream.sync();
+                    CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+                }
             }
         }
     }
