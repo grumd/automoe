@@ -24,7 +24,7 @@ namespace {
 constexpr int kSimtTileK = 16;
 constexpr int kSimtBlockSize = 256; // 8 warps = up to 8 Q heads per CTA
 constexpr int kSimtWarps = kSimtBlockSize / WARP_SIZE;
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 256;
 
 [[maybe_unused]] constexpr int kTcMmaHeads = 8; // Q heads per m16n8k16 n-tile
 [[maybe_unused]] constexpr int kTcTileK = 32;   // KV cells per tile in the Ampere+ tensor-core kernel
