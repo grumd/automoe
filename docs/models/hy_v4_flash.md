@@ -6,7 +6,7 @@ Supports Tencent's `tencent/Hy4.1-flash` (`hy_v4_flash` architecture, 220B total
 
 ## KLD vs llama.cpp
 
-Measured at automoe `0.3.3` against `Serveurperso/Hy4.1-flash-GGUF` BF16 vs `llama.cpp` at `055a5ff6d`:
+Measured at automoe `0.3.3` against `Serveurperso/Hy4.1-flash-GGUF` BF16 vs `llama.cpp` `b13527`:
 
 | Quant | automoe KLD | llama.cpp KLD | Ratio |
 |---|---:|---:|---:|
@@ -14,7 +14,7 @@ Measured at automoe `0.3.3` against `Serveurperso/Hy4.1-flash-GGUF` BF16 vs `lla
 
 ## Speed
 
-Measured at automoe `0.3.4` vs llama.cpp `055a5ff6d` (`--moe-cache-fit --moe-cache-cpu-share 0.95 -fa on -c 32768 -lm dio -ub 8192 -b 8192`, resolved to `-cmoe --moe-cache-mib 21310 -t 8 -tb 8`) on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `Serveurperso/Hy4.1-flash-Q3_K_XL`, plain decode (no DFly2.1):
+Measured at automoe `0.3.4` vs llama.cpp `b13527` (`--moe-cache-fit --moe-cache-cpu-share 0.95 -fa on -c 32768 -lm dio -ub 8192 -b 8192`, resolved to `-cmoe --moe-cache-mib 21310 -t 8 -tb 8`) on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `Serveurperso/Hy4.1-flash-Q3_K_XL`, plain decode (no DFly2.1):
 
 | Metric | automoe | llama.cpp |
 |---|---:|---:|
