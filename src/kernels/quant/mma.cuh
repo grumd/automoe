@@ -259,6 +259,25 @@ static __device__ __forceinline__ void mma_nvfp4(tile<16, 8, float>& D, const ti
 #endif
 }
 
+// Blackwell (sm_120a/sm_120f) block-scaled MXFP4 MMA: m16n8k64 with UE8M0 scales (2 blocks of 32 per 64-element K tile).
+static __device__ __forceinline__ void mma_mxfp4(tile<16, 8, float>& D, const tile<16, 8, int>& A,
+                                                 const tile<8, 8, int>& B, uint32_t a_scale, uint32_t b_scale) {
+#if AM_BLACKWELL_FP4_MMA
+    const int* Axi = (const int*)A.x;
+    const int* Bxi = (const int*)B.x;
+    float* Dxi = (float*)D.x;
+    asm volatile("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+                 "%10, {0, 0}, %11, {0, 0};"
+                 : "+f"(Dxi[0]), "+f"(Dxi[1]), "+f"(Dxi[2]), "+f"(Dxi[3])
+                 : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]), "r"(a_scale),
+                   "r"(b_scale));
+#else
+    (void)D, (void)A, (void)B, (void)a_scale, (void)b_scale;
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Packs an fp32 tile into half2 pairs, keeping the f16 C layout: KQ's fp32 accumulator becomes the VKQ B tile.
 template <int I, int J>
 static __device__ __forceinline__ tile<I, J / 2, __half2> get_half2(const tile<I, J, float>& t) {

@@ -58,7 +58,7 @@ struct Workspace {
 // none. Fails if this build has no device code for the device; the floor is SM 7.5 (int8 tensor cores).
 Status init();
 
-// Opt-in native Blackwell (sm_120+) W4A4 NVFP4 tensor-core activations. Strictly off by default because 4-bit
+// Opt-in native Blackwell (sm_120+) W4A4 NVFP4/MXFP4 tensor-core activations. Strictly off by default because 4-bit
 // activation quantization can reduce precision relative to the default BF16/FP16 path. On non-Blackwell GPUs or
 // builds without sm_120 device code, native_fp4_available() is false and calls stay on the default path.
 void set_native_fp4(bool enabled);
