@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace am::kernels {
 
@@ -743,7 +745,29 @@ __global__ void k_mxfp4_scatter(int32_t* __restrict__ cursor, const int32_t* __r
     }
 }
 
+// Resident blocks per SM of k_mxfp4_tc<true>, per device ordinal; filled by mxfp4_init().
+std::mutex g_tc_occ_mutex;
+std::vector<int> g_tc_blocks_per_sm;
+
+int tc_blocks_per_sm(int dev) {
+    const std::lock_guard<std::mutex> lock(g_tc_occ_mutex);
+    if (size_t(dev) < g_tc_blocks_per_sm.size() && g_tc_blocks_per_sm[size_t(dev)] > 0)
+        return g_tc_blocks_per_sm[size_t(dev)];
+    return 2; // __launch_bounds__(256, 2) default if called without kernels::init()
+}
+
 } // namespace
+
+void mxfp4_init() {
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    const int bps =
+        std::max(1, gpu::kernel_occupancy(reinterpret_cast<const void*>(&k_mxfp4_tc<true>), kTcWarps * 32, 0)
+                        .blocks_per_sm);
+    const std::lock_guard<std::mutex> lock(g_tc_occ_mutex);
+    if (size_t(info.ordinal) >= g_tc_blocks_per_sm.size())
+        g_tc_blocks_per_sm.resize(size_t(info.ordinal) + 1, 0);
+    g_tc_blocks_per_sm[size_t(info.ordinal)] = bps;
+}
 
 struct SmallRoutedWorkspace {
     size_t groups = 0;
@@ -891,7 +915,9 @@ void mxfp4_matmul_ids(const BankView& bank, const float* x, const int32_t* ids, 
     k_mxfp4_scatter<<<unsigned(route_blocks), 256, 0, stream>>>(cursor, ids, entries, n_rows);
 
     const int row_tiles = int(ceil_div(bank.n_out, kTcRows));
-    const int grid_y = int(std::min<int64_t>(std::min<int64_t>(bank.n_matrices, n_rows), 256));
+    const gpu::DeviceInfo& info = gpu::current_device_info();
+    const int64_t max_grid_y = std::max<int64_t>(256, int64_t(info.sm_count) * tc_blocks_per_sm(info.ordinal) * 2);
+    const int grid_y = int(std::min<int64_t>(std::min<int64_t>(bank.n_matrices, n_rows), max_grid_y));
     const dim3 grid(unsigned(row_tiles), unsigned(std::max(grid_y, 1)));
     k_mxfp4_tc<true><<<grid, dim3(32, kTcWarps), 0, stream>>>(data, bank.offsets, row_bytes, matrix_bytes, bank.n_in,
                                                               bank.n_out, x, n_routes, 0, y, offsets, entries, used,
