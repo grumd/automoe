@@ -16,13 +16,13 @@ Measured at automoe `0.3.3` vs llama.cpp `b13527`, against the original `mistral
 
 ## Speed
 
-Measured at automoe `0.3.3` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q8_K_XL`, plain decode (no MTP):
+Measured at automoe `0.3.4` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q8_K_XL`, plain decode (no MTP):
 
 | Metric | Median |
 |---|---:|
-| Decode @ 0 | 99.8 tok/s |
-| Decode @ 16k | 96.3 tok/s |
-| Prefill 64 (warm) | 0.15 s (791 tok/s) |
-| Prefill 512 (warm) | 0.46 s (1,299 tok/s) |
-| Prefill 4k | 1.95 s (2,121 tok/s) |
-| Prefill 16k | 5.21 s (3,152 tok/s) |
+| Decode @ 0 | 98.3 tok/s |
+| Decode @ 16k | 95.3 tok/s |
+| Prefill 64 (warm) | 0.15 s (796 tok/s) |
+| Prefill 512 (warm) | 0.45 s (1,260 tok/s) |
+| Prefill 4k | 2.11 s (1,964 tok/s) |
+| Prefill 16k | 5.26 s (3,121 tok/s) |

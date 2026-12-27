@@ -47,16 +47,16 @@ KL divergence against `Qwen4-35B-A3B` BF16, using the same Unsloth GGUFs and BF1
 
 ## Speed
 
-Measured at automoe `0.3.3` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL` + `engram-Q8_0`, plain decode (no MTP/DFlash2):
+Measured at automoe `0.3.4` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL` + `engram-Q8_0`, plain decode (no MTP/DFlash2):
 
 | Metric | Median |
 |---|---:|
-| Decode @ 0 | 179.7 tok/s |
-| Decode @ 16k | 166.5 tok/s |
-| Prefill 64 (warm) | 0.06 s (1,845 tok/s) |
-| Prefill 512 (warm) | 0.14 s (4,167 tok/s) |
-| Prefill 4k | 0.68 s (6,096 tok/s) |
-| Prefill 16k | 2.54 s (6,473 tok/s) |
+| Decode @ 0 | 179.4 tok/s |
+| Decode @ 16k | 167.6 tok/s |
+| Prefill 64 (warm) | 0.06 s (1,820 tok/s) |
+| Prefill 512 (warm) | 0.14 s (4,159 tok/s) |
+| Prefill 4k | 0.69 s (6,015 tok/s) |
+| Prefill 16k | 2.58 s (6,385 tok/s) |
 
 ## Speed vs Strata & Basalt-Ampere
 
