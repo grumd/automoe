@@ -215,29 +215,65 @@ __device__ __forceinline__ void mxfp4_small_reduce(const float (&acc)[NT], float
     }
 }
 
-template <int NT>
-__global__ void __launch_bounds__(kSmallTile * 4)
+template <int NT, int kSplit>
+__global__ void __launch_bounds__((kSmallTile * 4) * kSplit)
     k_mxfp4_dense_small(const uint8_t* __restrict__ weights, uint64_t row_bytes, int64_t n_in, int64_t n_out,
                         const float* __restrict__ x, float* __restrict__ y) {
+    static_assert(kSplit == 1 || kSplit == 2 || kSplit == 4, "bad K split");
+    constexpr int kGroupThreads = kSmallTile * 4;
     const int tid = int(threadIdx.x);
-    const int row_idx = int(blockIdx.x) * kSmallTile + (tid >> 2);
+    const int local_tid = tid & (kGroupThreads - 1);
+    const int row_local = local_tid >> 2;
+    const int row_idx = int(blockIdx.x) * kSmallTile + row_local;
     const bool row_valid = row_idx < n_out;
     const int row = row_valid ? row_idx : int(n_out) - 1;
-    const int quarter = tid & 3;
-    const int row_lane0 = tid & 28;
+    const int quarter = local_tid & 3;
+    const int row_lane0 = local_tid & 28;
     const uint8_t* wrow = weights + uint64_t(row) * row_bytes;
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(weights) | row_bytes) & 3u) == 0;
     const float* xr[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         xr[t] = x + int64_t(t) * n_in;
-    float acc[NT], out[NT];
-    mxfp4_small_partial<NT>(wrow, 0, int(n_in / kQk), xr, quarter, row_lane0, aligned4, acc);
-    mxfp4_small_reduce<NT>(acc, out);
-    if (row_valid && quarter == 0) {
+    const int nb = int(n_in / kQk);
+    if constexpr (kSplit == 1) {
+        float acc[NT], out[NT];
+        mxfp4_small_partial<NT>(wrow, 0, nb, xr, quarter, row_lane0, aligned4, acc);
+        mxfp4_small_reduce<NT>(acc, out);
+        if (row_valid && quarter == 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                y[int64_t(t) * n_out + row_idx] = out[t];
+        }
+    } else {
+        __shared__ float partial[kSplit][kSmallTile][4][NT];
+        const int group = tid / kGroupThreads;
+        const int chunk = (nb / kSplit) & ~3;
+        const int b_begin = group * chunk;
+        const int b_end = (group + 1 == kSplit) ? nb : b_begin + chunk;
+        float acc[NT];
+        mxfp4_small_partial<NT>(wrow, b_begin, b_end, xr, quarter, row_lane0, aligned4, acc);
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            y[int64_t(t) * n_out + row_idx] = out[t];
+            partial[group][row_local][quarter][t] = acc[t];
+        __syncthreads();
+        if (group != 0)
+            return;
+        float sum[NT], out[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float s = partial[0][row_local][quarter][t];
+#pragma unroll
+            for (int g = 1; g < kSplit; ++g)
+                s += partial[g][row_local][quarter][t];
+            sum[t] = s;
+        }
+        mxfp4_small_reduce<NT>(sum, out);
+        if (row_valid && quarter == 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                y[int64_t(t) * n_out + row_idx] = out[t];
+        }
     }
 }
 
@@ -800,32 +836,46 @@ void mxfp4_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         return;
     const auto* weights = static_cast<const uint8_t*>(w.data);
     if (n_tokens <= 8) {
-        const dim3 grid(unsigned(ceil_div(w.n_out, kSmallTile)));
-        constexpr int kThreads = kSmallTile * 4;
+        const int64_t blocks = ceil_div(w.n_out, kSmallTile);
+        const dim3 grid{unsigned(blocks)};
+        const int64_t nb = w.n_in / kQk;
+        const int64_t sm = std::max(1, gpu::current_device_info().sm_count);
+        const int k_split = (blocks < sm * 2 && nb >= 32) ? 4 : (blocks < sm * 4 && nb >= 16) ? 2 : 1;
+        auto launch = [&]<int NT>() {
+            constexpr int kThreads = kSmallTile * 4;
+            if (k_split == 4)
+                k_mxfp4_dense_small<NT, 4><<<grid, kThreads * 4, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x,
+                                                                              y);
+            else if (k_split == 2)
+                k_mxfp4_dense_small<NT, 2><<<grid, kThreads * 2, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x,
+                                                                              y);
+            else
+                k_mxfp4_dense_small<NT, 1><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+        };
         switch (n_tokens) {
         case 1:
-            k_mxfp4_dense_small<1><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<1>();
             break;
         case 2:
-            k_mxfp4_dense_small<2><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<2>();
             break;
         case 3:
-            k_mxfp4_dense_small<3><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<3>();
             break;
         case 4:
-            k_mxfp4_dense_small<4><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<4>();
             break;
         case 5:
-            k_mxfp4_dense_small<5><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<5>();
             break;
         case 6:
-            k_mxfp4_dense_small<6><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<6>();
             break;
         case 7:
-            k_mxfp4_dense_small<7><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<7>();
             break;
         default:
-            k_mxfp4_dense_small<8><<<grid, kThreads, 0, stream>>>(weights, w.row_bytes, w.n_in, w.n_out, x, y);
+            launch.template operator()<8>();
             break;
         }
     } else {
