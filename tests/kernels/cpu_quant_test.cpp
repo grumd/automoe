@@ -5,8 +5,10 @@
 #include "kernels/quant/quant_types.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <doctest.h>
 #include <random>
@@ -228,4 +230,72 @@ TEST_CASE("cpu_quant_gemm edge cases: empty ranges and zeros") {
         for (float v : out)
             CHECK(v == 0.0f);
     }
+}
+
+TEST_CASE("cpu_quant_gemm AVX-512 vs VNNI benchmark" * doctest::skip(true)) {
+    if (kernels::cpu_quant_isa() < CpuIsa::Avx512Vnni) {
+        std::printf("Host CPU lacks AVX-512 VNNI; skipping benchmark.\n");
+        return;
+    }
+
+    constexpr int64_t kNIn = 2048;
+    constexpr int64_t kNOut = 512;
+    constexpr int kMaxTokens = 4;
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+    std::vector<float> x_buf(size_t(kMaxTokens * kNIn));
+    for (float& v : x_buf)
+        v = x_dist(rng);
+    const float* x_ptrs[kMaxTokens];
+    for (int t = 0; t < kMaxTokens; ++t)
+        x_ptrs[t] = x_buf.data() + size_t(t * kNIn);
+    std::vector<float> out(size_t(kMaxTokens * kNOut), 0.0f);
+
+    auto measure_us = [&](CpuIsa isa, QuantType type, const uint8_t* w, uint64_t rb, int nt) -> double {
+        constexpr int kWarmup = 5;
+        constexpr int kSamples = 7;
+        for (int i = 0; i < kWarmup; ++i)
+            kernels::cpu_quant_gemm_for_isa(isa, type, w, rb, kNIn, 0, kNOut, x_ptrs, nt, out.data(), kNOut);
+
+        // Calibrate inner iteration count to ~15ms per sample.
+        const auto t_cal0 = std::chrono::steady_clock::now();
+        kernels::cpu_quant_gemm_for_isa(isa, type, w, rb, kNIn, 0, kNOut, x_ptrs, nt, out.data(), kNOut);
+        const auto t_cal1 = std::chrono::steady_clock::now();
+        const double single_us = std::chrono::duration<double, std::micro>(t_cal1 - t_cal0).count();
+        const int iters = std::clamp(int(15000.0 / std::max(single_us, 1.0)), 5, 400);
+
+        double samples[kSamples];
+        for (int s = 0; s < kSamples; ++s) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i)
+                kernels::cpu_quant_gemm_for_isa(isa, type, w, rb, kNIn, 0, kNOut, x_ptrs, nt, out.data(), kNOut);
+            const auto t1 = std::chrono::steady_clock::now();
+            samples[s] = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(iters);
+        }
+        std::sort(samples, samples + kSamples);
+        CHECK(std::isfinite(out[0]));
+        return samples[kSamples / 2];
+    };
+
+    std::printf("\nShape: n_in=%lld, n_out=%lld (median us/call)\n", (long long)kNIn, (long long)kNOut);
+    std::printf("%-8s | %10s %10s %8s | %10s %10s %8s\n", "type", "T1 AVX512", "T1 VNNI", "T1 x", "T4 AVX512",
+                "T4 VNNI", "T4 x");
+    std::printf("---------+------------------------------+------------------------------\n");
+
+    for (QuantType type : kCpuTypes) {
+        const QuantInfo* qi = quant_info(type);
+        REQUIRE(qi != nullptr);
+        const uint64_t rb = row_bytes(*qi, kNIn);
+        const auto weights = make_synthetic_weights(type, kNOut, kNIn, uint64_t(type) * 1000 + uint64_t(kNIn));
+
+        const double t1_512 = measure_us(CpuIsa::Avx512, type, weights.data(), rb, 1);
+        const double t1_vnni = measure_us(CpuIsa::Avx512Vnni, type, weights.data(), rb, 1);
+        const double t4_512 = measure_us(CpuIsa::Avx512, type, weights.data(), rb, 4);
+        const double t4_vnni = measure_us(CpuIsa::Avx512Vnni, type, weights.data(), rb, 4);
+
+        std::printf("%-8.*s | %10.1f %10.1f %7.2fx | %10.1f %10.1f %7.2fx\n", int(qi->name.size()), qi->name.data(),
+                    t1_512, t1_vnni, t1_512 / t1_vnni, t4_512, t4_vnni, t4_512 / t4_vnni);
+    }
+    std::printf("\n");
 }
