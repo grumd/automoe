@@ -107,7 +107,10 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::Q3_K    ? Layout{256, 110, {108}}
                      : type == QuantType::Q4_K    ? Layout{256, 144, {0, 2}}
                      : type == QuantType::Q5_K    ? Layout{256, 176, {0, 2}}
+                     : type == QuantType::Q4_0    ? Layout{32, 18, {0}}
+                     : type == QuantType::Q5_0    ? Layout{32, 22, {0}}
                      : type == QuantType::Q5_1    ? Layout{32, 24, {0, 2}}
+                     : type == QuantType::IQ4_NL  ? Layout{32, 18, {0}}
                      : type == QuantType::IQ4_XS  ? Layout{256, 136, {0}}
                      : type == QuantType::IQ3_XXS ? Layout{256, 98, {0}}
                      : type == QuantType::IQ3_S   ? Layout{256, 110, {0}}
@@ -596,9 +599,10 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
     constexpr size_t kTail = 1 << 16;
     std::mt19937 rng(5);
     for (const QuantType type :
-         {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_XS, QuantType::IQ3_XXS,
-          QuantType::IQ3_S, QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S,
-          QuantType::IQ1_M, QuantType::MXFP4}) {
+         {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0, QuantType::Q5_0,
+          QuantType::Q5_1, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
+          QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
+          QuantType::MXFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto& [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
@@ -971,8 +975,8 @@ TEST_CASE("matmul_multi shares q8_1 and fuses quantized mmvq projections bit-ide
     };
 
     // Same-type quantized groups of 2, 5, and 6 matrices across mmvq (1, 2, 3, 8) and few/mmq (16).
-    for (const QuantType type :
-         {QuantType::Q6_K, QuantType::Q8_0, QuantType::Q5_K, QuantType::Q4_K, QuantType::IQ3_XXS}) {
+    for (const QuantType type : {QuantType::Q6_K, QuantType::Q8_0, QuantType::Q5_K, QuantType::Q4_K,
+                                 QuantType::IQ3_XXS, QuantType::IQ4_NL, QuantType::Q5_0}) {
         std::vector<gpu::DeviceBuffer> bufs;
         std::vector<kernels::WeightView> all_views;
         for (int m = 0; m < 6; ++m) {
@@ -1041,6 +1045,63 @@ TEST_CASE("matmul_multi shares q8_1 and fuses quantized mmvq projections bit-ide
         };
         for (const int64_t n_tokens : {int64_t(1), int64_t(4)})
             check_multi(views, n_tokens, false);
+    }
+}
+
+TEST_CASE("matmul_pair fuses IQ4_NL and Q5_0 mmvq and falls back on mixed types or >8 tokens") {
+    gpu::set_device(0);
+    must(kernels::init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 1024, n_out0 = 129, n_out1 = 64;
+    uint64_t seed = 1100;
+
+    const auto make_quant = [&](QuantType type, int64_t n_out, uint64_t s) {
+        const std::vector<uint8_t> bytes = random_blocks(type, size_t(n_out * n_in), s);
+        gpu::DeviceBuffer buf = must(gpu::DeviceBuffer::create(0, bytes.size()));
+        gpu::copy_async(buf.data(), bytes.data(), bytes.size(), stream);
+        const kernels::WeightView view{buf.data(), type, n_in, n_out, bytes.size() / size_t(n_out)};
+        return std::pair{std::move(buf), view};
+    };
+
+    const auto check_pair = [&](const kernels::WeightView& w0, const kernels::WeightView& w1, int64_t n_tokens) {
+        const std::vector<float> x = test::random_floats(size_t(n_tokens * n_in), seed++);
+        const size_t y0_size = size_t(n_tokens * w0.n_out);
+        const size_t y1_size = size_t(n_tokens * w1.n_out);
+        const size_t ws_bytes = std::max(kernels::matmul_workspace_bytes(w0.type, n_in, n_tokens),
+                                         kernels::matmul_workspace_bytes(w1.type, n_in, n_tokens));
+        test::MatmulBuffers b = test::matmul_buffers(x.size(), y0_size + y1_size, 0, ws_bytes);
+        gpu::DeviceBuffer qa = must(gpu::DeviceBuffer::create(0, kernels::q8_1_bytes(n_in, n_tokens)));
+        gpu::copy_async(b.x.data(), x.data(), x.size() * sizeof(float), stream);
+        gpu::memset_async(b.y.data(), 0, b.y.bytes(), stream);
+        gpu::memset_async(qa.data(), 0, qa.bytes(), stream);
+
+        float* y0_dev = as<float>(b.y.data());
+        float* y1_dev = y0_dev + y0_size;
+        kernels::Q8_1Activations qx(as<float>(b.x.data()), qa.data(), qa.bytes());
+        kernels::matmul_pair(w0, w1, qx, y0_dev, y1_dev, n_tokens, {b.ws.data(), b.ws.bytes()}, stream.get());
+
+        std::vector<float> got0(y0_size), got1(y1_size);
+        gpu::copy_async(got0.data(), y0_dev, y0_size * sizeof(float), stream);
+        gpu::copy_async(got1.data(), y1_dev, y1_size * sizeof(float), stream);
+        stream.sync();
+        CHECK(got0 == test::run_matmul(w0, x, n_tokens, stream));
+        CHECK(got1 == test::run_matmul(w1, x, n_tokens, stream));
+    };
+
+    for (const QuantType type : {QuantType::IQ4_NL, QuantType::Q5_0}) {
+        auto [b0, w0] = make_quant(type, n_out0, seed++);
+        auto [b1, w1] = make_quant(type, n_out1, seed++);
+        for (const int64_t n_tokens : {int64_t(1), int64_t(4), int64_t(8), int64_t(16)}) {
+            INFO(quant_info(type)->name, ", tokens ", n_tokens);
+            check_pair(w0, w1, n_tokens);
+        }
+    }
+
+    auto [bi, wi] = make_quant(QuantType::IQ4_NL, n_out0, seed++);
+    auto [bq, wq] = make_quant(QuantType::Q5_0, n_out1, seed++);
+    for (const int64_t n_tokens : {int64_t(1), int64_t(8), int64_t(16)}) {
+        INFO("mixed IQ4_NL + Q5_0, tokens ", n_tokens);
+        check_pair(wi, wq, n_tokens);
     }
 }
 
@@ -1143,8 +1204,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
     };
 
     for (const QuantType type :
-         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q5_1,
-          QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
+         {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q5_0,
+          QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
         // Monotonic workspace size across the mmvq -> flat transition.
         size_t prev_ws = 0;
         for (int64_t nt = 1; nt <= 64; ++nt) {

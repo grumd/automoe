@@ -36,6 +36,7 @@ namespace am::kernels {
 #define QI6_K (QK_K / (4 * QR6_K))
 #define QK4_NL 32
 #define QR4_NL 2
+#define QI4_NL (QK4_NL / (4 * QR4_NL))
 #define QR4_XS 2
 #define QI4_XS (QK_K / (4 * QR4_XS))
 #define QR2_XXS 4
@@ -57,6 +58,7 @@ namespace am::kernels {
 #define IQ1M_DELTA 0.125f
 #define QK5_0 32
 #define QR5_0 2
+#define QI5_0 (QK5_0 / (4 * QR5_0))
 #define QK5_1 32
 #define QR5_1 2
 #define QI5_1 (QK5_1 / (4 * QR5_1))
@@ -91,7 +93,7 @@ struct block_q4_0 {
 };
 static_assert(sizeof(block_q4_0) == sizeof(half) + QK4_0 / 2);
 
-// Gathered only (token embeddings): 4-bit indices into kvalues_iq4nl.
+// Matmul and gathered (token embeddings): 4-bit indices into kvalues_iq4nl.
 struct block_iq4_nl {
     half d;
     uint8_t qs[QK4_NL / 2];
@@ -187,7 +189,7 @@ union iq1m_scale_t {
 };
 
 
-// 5-bit quants, the fifth bit in qh: Q5_0 is gathered only (PLE table), Q5_1 (with a min) also has matmuls.
+// 5-bit quants, the fifth bit in qh: Q5_0 subtracts 16 (gathered PLE + matmuls), Q5_1 adds a min.
 struct block_q5_0 {
     half d;
     uint8_t qh[4];

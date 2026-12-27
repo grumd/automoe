@@ -537,12 +537,27 @@ struct QuantTraits<QuantType::IQ1_M> {
     }
 };
 
-// Gather only: no matmul kernels.
 template <>
 struct QuantTraits<QuantType::IQ4_NL> {
     using block = block_iq4_nl;
     static constexpr int qk = QK4_NL;
+    static constexpr int qi = QI4_NL;
+    static constexpr int vdr_mmvq = VDR_IQ4_NL_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
     static constexpr int qr = QR4_NL;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_iq4_nl_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_iq4_nl<QuantType::IQ4_NL, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::IQ4_NL, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
 
     // ggml's get_rows dequantizes IQ4_NL with a per-super-block kernel (dequantize_iq4_nl); the values are the same
     // product d * kvalue in either layout.
@@ -555,13 +570,29 @@ struct QuantTraits<QuantType::IQ4_NL> {
     }
 };
 
-// Gather only: no matmul kernels. qh bits 0..15 hold the fifth bit of the low values, bits 16..31 of the high
-// values (iqs, iqs + qk/2); the byte assembly is the little-endian load ggml does with memcpy.
+// qh bits 0..15 hold the fifth bit of the low values, bits 16..31 of the high values (iqs, iqs + qk/2); the byte
+// assembly is the little-endian load ggml does with memcpy. Matmuls: mmvq and MMQ (subtracts 16 into Q8_0 tiles).
 template <>
 struct QuantTraits<QuantType::Q5_0> {
     using block = block_q5_0;
     static constexpr int qk = QK5_0;
+    static constexpr int qi = QI5_0;
+    static constexpr int vdr_mmvq = VDR_Q5_0_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
     static constexpr int qr = QR5_0;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q5_0_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q5_0<QuantType::Q5_0, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q5_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
 
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
         const block_q5_0* x = (const block_q5_0*)vx;

@@ -70,9 +70,10 @@ std::vector<uint8_t> make_synthetic_weights(QuantType type, int64_t n_rows, int6
         uint8_t* row = buf.data() + size_t(r) * size_t(rb);
         for (int64_t b = 0; b < nb; ++b) {
             uint8_t* blk = row + size_t(b) * qi->block_bytes;
-            if (type == QuantType::Q8_0 || type == QuantType::Q4_0 || type == QuantType::IQ4_XS ||
-                type == QuantType::IQ3_XXS || type == QuantType::IQ3_S || type == QuantType::IQ2_XXS ||
-                type == QuantType::IQ2_XS || type == QuantType::IQ2_S || type == QuantType::IQ1_S) {
+            if (type == QuantType::Q8_0 || type == QuantType::Q4_0 || type == QuantType::Q5_0 ||
+                type == QuantType::IQ4_NL || type == QuantType::IQ4_XS || type == QuantType::IQ3_XXS ||
+                type == QuantType::IQ3_S || type == QuantType::IQ2_XXS || type == QuantType::IQ2_XS ||
+                type == QuantType::IQ2_S || type == QuantType::IQ1_S) {
                 store_u16(blk, f32_to_f16(scale_dist(rng)));
             } else if (type == QuantType::Q2_K) {
                 store_u16(blk + 80, f32_to_f16(scale_dist(rng)));
@@ -138,7 +139,7 @@ TEST_CASE("cpu_supports covers AM_CPU_QUANT_TYPES only") {
         CHECK(kernels::cpu_supports(t));
     CHECK_FALSE(kernels::cpu_supports(QuantType::F32));
     CHECK_FALSE(kernels::cpu_supports(QuantType::F16));
-    CHECK_FALSE(kernels::cpu_supports(QuantType::IQ4_NL));
+    CHECK_FALSE(kernels::cpu_supports(QuantType::Q1_0));
 }
 
 TEST_CASE("cpu_quant_gemm ISAs agree across types, shapes, token counts, and slices") {

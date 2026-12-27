@@ -6,8 +6,8 @@
 // reference is its dequant+cuBLAS fallback.
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
     X(Q8_0)                                                                                                            \
-    X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_1) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S) X(IQ2_XXS) X(IQ2_XS)         \
-        X(IQ2_S) X(IQ1_S) X(IQ1_M)
+    X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q5_0) X(Q5_1) X(IQ4_NL) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)           \
+        X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M)
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
@@ -21,7 +21,7 @@
 #define AM_GPU_FEW_TYPES(X) X(Q8_0) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ3_S)
 
 // The quant types get_rows dequantizes (gathered tables: token embeddings, PLE rows, DFlash2 selector rows). Each
-// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (IQ4_NL, Q5_0) has nothing else.
+// needs QuantTraits::qr and QuantTraits::dequantize; a gather-only type (BF16, F8_E4M3) has no matmul traits here.
 #define AM_GPU_GATHER_TYPES(X) X(Q8_0) X(Q4_K) X(IQ4_NL) X(BF16) X(F8_E4M3) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
