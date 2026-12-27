@@ -79,7 +79,8 @@ __device__ __forceinline__ float2 pair_of(unsigned bits) {
     return {__uint_as_float(bits << 16), __uint_as_float(bits & 0xffff0000u)};
 }
 
-// Four E2M1 codes as two FP16 pairs. Every E2M1 value's FP16 low byte is zero, so only the high byte is looked up.
+#if __CUDA_ARCH__ < CC_AMPERE
+// Four E2M1 codes as two FP16 pairs (used on Turing where BF16 MMA is unavailable).
 __device__ __forceinline__ void codes_half(unsigned codes, int shift, unsigned& a, unsigned& b) {
     codes >>= shift;
     unsigned pick = codes & 0x07070707u;
@@ -88,6 +89,7 @@ __device__ __forceinline__ void codes_half(unsigned codes, int shift, unsigned& 
     a = __byte_perm(0, high, 0x5040);
     b = __byte_perm(0, high, 0x7060);
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Small-batch fp32 kernels
@@ -462,7 +464,15 @@ __global__ void __launch_bounds__(kSmallTile * 4)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tensor-core (fp16 m16n8k16, fp32 accumulation) tiles
+// Tensor-core tiles: BF16 m16n8k16 on sm_80+ (zero E8M0/activation overflow risk, exact for E2M1 * E8M0), FP16 on sm_75.
+
+#if __CUDA_ARCH__ >= CC_AMPERE
+using TcElem = nv_bfloat16;
+using TcPair = nv_bfloat162;
+#else
+using TcElem = __half;
+using TcPair = __half2;
+#endif
 
 struct WeightCodes {
     unsigned low = 0;
@@ -479,24 +489,32 @@ __device__ __forceinline__ void fetch_weight_block(WeightCodes& c, const uint8_t
     c.high = __ldg(reinterpret_cast<const unsigned*>((at + 3) & ~uintptr_t(3)));
 }
 
-__device__ __forceinline__ unsigned half2_scale(unsigned bits, __half2 s) {
-    const __half2 v = *reinterpret_cast<const __half2*>(&bits);
-    const __half2 r = __hmul2(v, s);
+__device__ __forceinline__ unsigned tc_pair_scale(unsigned bits, TcPair s) {
+    const TcPair v = *reinterpret_cast<const TcPair*>(&bits);
+    const TcPair r = __hmul2(v, s);
     return *reinterpret_cast<const unsigned*>(&r);
 }
 
 __device__ __forceinline__ void unpack_weight_block(const WeightCodes& c, const uint8_t* __restrict__ wrow, int step,
-                                                    int quarter, __half* __restrict__ ws, int own) {
+                                                    int quarter, TcElem* __restrict__ ws, int own) {
     const auto qptr = reinterpret_cast<uintptr_t>(wrow + uint64_t(step) * kBlockBytes + 1 + 4 * quarter);
     const unsigned codes = __funnelshift_rc(c.low, c.high, 8 * (unsigned(qptr) & 3));
     unsigned lo_a, lo_b, hi_a, hi_b;
+#if __CUDA_ARCH__ >= CC_AMPERE
+    codes_bf16(codes, 0, lo_a, lo_b);
+    codes_bf16(codes, 4, hi_a, hi_b);
+    const uint32_t sbits = __float_as_uint(mxfp4_block_scale(c.scale));
+    const nv_bfloat16 sb = __ushort_as_bfloat16(uint16_t(sbits >> 16));
+    const TcPair s2 = __halves2bfloat162(sb, sb);
+#else
     codes_half(codes, 0, lo_a, lo_b);
     codes_half(codes, 4, hi_a, hi_b);
     const __half hs = __float2half(mxfp4_block_scale(c.scale));
-    const __half2 s2 = __halves2half2(hs, hs);
+    const TcPair s2 = __halves2half2(hs, hs);
+#endif
     uint2* row = reinterpret_cast<uint2*>(ws + own * kTcPitch);
-    row[quarter] = make_uint2(half2_scale(lo_a, s2), half2_scale(lo_b, s2));
-    row[4 + quarter] = make_uint2(half2_scale(hi_a, s2), half2_scale(hi_b, s2));
+    row[quarter] = make_uint2(tc_pair_scale(lo_a, s2), tc_pair_scale(lo_b, s2));
+    row[4 + quarter] = make_uint2(tc_pair_scale(hi_a, s2), tc_pair_scale(hi_b, s2));
 }
 
 // Each thread holds four token rows in a step; `act_chunk` selects four consecutive columns of the 32-wide block.
@@ -506,33 +524,38 @@ __device__ __forceinline__ void load_act_step(float4 (&v)[4], const float* const
         v[p] = src[p] != nullptr ? *reinterpret_cast<const float4*>(src[p] + col) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-__device__ __forceinline__ void store_act_step(const float4 (&v)[4], __half* __restrict__ xs, int act_row,
+__device__ __forceinline__ void store_act_step(const float4 (&v)[4], TcElem* __restrict__ xs, int act_row,
                                                int act_chunk) {
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
         const float4 a = v[p];
-        const __half2 h0 = __floats2half2_rn(a.x, a.y);
-        const __half2 h1 = __floats2half2_rn(a.z, a.w);
+#if __CUDA_ARCH__ >= CC_AMPERE
+        const TcPair h0 = __floats2bfloat162_rn(a.x, a.y);
+        const TcPair h1 = __floats2bfloat162_rn(a.z, a.w);
+#else
+        const TcPair h0 = __floats2half2_rn(a.x, a.y);
+        const TcPair h1 = __floats2half2_rn(a.z, a.w);
+#endif
         uint2* row = reinterpret_cast<uint2*>(xs + (act_row + 32 * p) * kTcPitch);
         row[act_chunk] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
     }
 }
 
 // One 32-value block: warp wm owns 32 output rows (two 16-row tiles), wn owns 32 token rows (four 8-row tiles).
-// The block scale was folded into the decoded FP16 weights, so the MMA accumulates directly into the row sums.
-__device__ __forceinline__ void mxfp4_tc_step(const __half* __restrict__ ws, const __half* __restrict__ xs,
+// The block scale was folded into the decoded BF16/FP16 weights, so the MMA accumulates directly into the row sums.
+__device__ __forceinline__ void mxfp4_tc_step(const TcElem* __restrict__ ws, const TcElem* __restrict__ xs,
                                               mma::tile<16, 8, float> (&acc)[2][4], int wm, int wn) {
 #pragma unroll
     for (int kk = 0; kk < kQk; kk += 16) {
-        mma::tile<16, 8, __half2> a[2];
-        mma::tile<8, 8, __half2> b[4];
+        mma::tile<16, 8, TcPair> a[2];
+        mma::tile<8, 8, TcPair> b[4];
 #pragma unroll
         for (int m = 0; m < 2; ++m)
-            mma::load_ldmatrix(a[m], reinterpret_cast<const __half2*>(ws + (32 * wm + 16 * m) * kTcPitch + kk),
+            mma::load_ldmatrix(a[m], reinterpret_cast<const TcPair*>(ws + (32 * wm + 16 * m) * kTcPitch + kk),
                                kTcPitch / 2);
 #pragma unroll
         for (int n = 0; n < 4; ++n)
-            mma::load_ldmatrix(b[n], reinterpret_cast<const __half2*>(xs + (32 * wn + 8 * n) * kTcPitch + kk),
+            mma::load_ldmatrix(b[n], reinterpret_cast<const TcPair*>(xs + (32 * wn + 8 * n) * kTcPitch + kk),
                                kTcPitch / 2);
 #pragma unroll
         for (int m = 0; m < 2; ++m)
@@ -548,8 +571,8 @@ template <bool Routed>
 __device__ __forceinline__ void
 mxfp4_tc_tile(const uint8_t* __restrict__ mat, uint64_t row_bytes, int64_t n_in, int64_t n_out, int64_t n_tokens,
               const float* __restrict__ x, const int32_t* __restrict__ entries, int n_routes, int64_t start,
-              int64_t end, int64_t t0, int o0, float* __restrict__ y, __half (&ws)[kTcStages][kTcRows * kTcPitch],
-              __half (&xs)[kTcStages][kTcPairs * kTcPitch]) {
+              int64_t end, int64_t t0, int o0, float* __restrict__ y, TcElem (&ws)[kTcStages][kTcRows * kTcPitch],
+              TcElem (&xs)[kTcStages][kTcPairs * kTcPitch]) {
     const int warp = int(threadIdx.y);
     const int lane = int(threadIdx.x);
     const int tid = warp * 32 + lane;
@@ -653,8 +676,8 @@ __global__ void __launch_bounds__(kTcWarps * 32, 2)
                int64_t n_tokens, float* __restrict__ y, const int32_t* __restrict__ offsets,
                const int32_t* __restrict__ entries, const int32_t* __restrict__ used,
                const int32_t* __restrict__ n_used_ptr) {
-    __shared__ __align__(16) __half ws[kTcStages][kTcRows * kTcPitch];
-    __shared__ __align__(16) __half xs[kTcStages][kTcPairs * kTcPitch];
+    __shared__ __align__(16) TcElem ws[kTcStages][kTcRows * kTcPitch];
+    __shared__ __align__(16) TcElem xs[kTcStages][kTcPairs * kTcPitch];
     const int o0 = int(blockIdx.x) * kTcRows;
     if constexpr (Routed) {
         const int n_used = *n_used_ptr;
