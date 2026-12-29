@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""KLD reference and quality gates (`fast` + 64k `long64k`, plus Qwen4 `vision`). See README.md.
+"""KLD reference and quality gates (`fast-v4` + `long-v4`, plus Qwen4 `vision`). See README.md.
 
 Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk|hy_v4_flash] <step> [args]
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
-  corpus [part ...]  verify/use corpus/<part>.ids (parts: fast long64k); only the legacy gemma4 family can assemble
-                     the old sources.json recipe, while new-corpus families use their durable corpus/ as-is
+  corpus [part ...]  check that corpus/<part>.ids exist (parts: fast-v4 long-v4; nemochonk: fast long64k)
   vision-generate    writes the vision prompt files from vision_prompts.json, then BF16 answers them (greedy)
   vision-corpus      assembles corpus/vision.json from the answered vision prompt files
   record [part ...]  record the unfused reference into ref/<part>.{txt,bin} (both GPUs, under the lock)
@@ -14,11 +13,11 @@ Steps:
                      record a llama.cpp candidate's top-K extraction and compare it offline into scores/RUN/<part>.json
   automoe [part ...] [options]
                      record automoe's top-K extraction and compare it offline into scores/automoe/<part>.json (default:
-                     fast; overwrites existing scores unless --resume is passed)
-  fast [options]     daily stratified tier (K=2048): corpus, reference, llama.cpp baseline, automoe, and automatic
-                     gate if `fast` exists in baselines/<family>.json
-  release [options]  release gate (`fast` + 64k `long64k`, K=2048): corpus, reference, llama.cpp baseline, automoe,
-                     and pooled gate against baselines/<family>.json
+                     the fast part; overwrites existing scores unless --resume is passed)
+  fast [options]     daily tier, the fast part only: corpus, reference, llama.cpp baseline, automoe, and automatic
+                     gate if the part exists in baselines/<family>.json
+  release [options]  release gate, both parts: corpus, reference, llama.cpp baseline, automoe, and pooled gate against
+                     baselines/<family>.json
   gate [SCORES_DIR] [--parts p1,p2] [--record] [--update-baseline] [--baseline FILE]
                      check a score directory against tools/kld/baselines/<family>.json (exit 0 pass, 1 fail, 2 error)
   compare --gguf PATH [--ple PATH] [--no-ple] [--parts p1,p2|release] [--gpus LIST] [--kv-cache-type f16|q8_0] [--run NAME]
@@ -28,14 +27,10 @@ Steps:
 Options for `automoe`, `fast`, and `release`: --gpus LIST, --kv-cache-type f16|q8_0, --bin PATH, --out-dir DIR,
 --resume, --cache-mib N (plus --record for `fast`/`release` and --update-baseline for `release`).
 
-The active corpus lives in each family's durable `kld-references/<family>/corpus/` and is reused as-is by `corpus`,
-`record`, `score`, and `automoe`. `qwen4` and `hy_v4_flash` use the new balanced corpus (multilingual prose, code,
-math/tech, long prose, and 14 chat prompts; source slices/manifest/build helper in `corpus/sources/`). Only the legacy
-`gemma4` family can still assemble its old ~15k `fast` corpus from `sources.json`; `nemochonk` keeps its frozen legacy
-corpus and official-vLLM H100 reference and is never regenerated. `long64k` is a single 65,536-token prose sequence that
-crosses 16k/32k prefill chunks, tiered-KV paging, sparse top-k eviction, and recurrent state depth. New records use
-K = 2048. `--model` selects the model family (default qwen4). Every step skips what is already done, so a stopped run
-resumes where it left off.
+The active corpus lives in each family's durable `kld-references/<family>/corpus/`. `nemochonk` keeps the frozen `fast` +
+`long64k` corpus of its official-vLLM H100 reference; every other family uses `fast-v4` + `long-v4` (docs/kld-corpus/).
+`--model` selects the model family (default qwen4). Every step skips what is already done, so a stopped run resumes
+where it left off.
 
 KLD is computed from compact top-K `.bin` extractions: each candidate run records `<scores>/<run>/<part>.extract.{txt,bin}`
 once and `kld compare --ref REF --cand CAND --out FILE.json` scores it offline. Mixed-K comparisons are supported
@@ -47,13 +42,12 @@ pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR
 AUTOMOE_TEST_HY_V4_FLASH_DIR (the model snapshot directory); for Qwen4 vision also AUTOMOE_TEST_VISION_IMAGES and
 AUTOMOE_TEST_VISION_Q8_MMPROJ.
 
-Layout under $AUTOMOE_TEST_DATA/kld: shared downloads/; per-family helper directories named by `kld` in dev_env.py
+Layout under $AUTOMOE_TEST_DATA/kld: per-family helper directories named by `kld` in dev_env.py
 (corpus/, scores/, ref/, vision-prompts/, ...). Each family's `ref` is a symlink to its durable reference directory
 (which holds the saved top-K reference files and their synchronized `corpus/`); the family's `corpus` is a symlink to
 that durable `corpus/`.
 """
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -62,7 +56,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -75,29 +68,14 @@ from server_harness import GPU_LOCK  # noqa: E402
 
 TOOL = REPO / 'build' / 'kld' / 'kld'
 DEFAULT_AUTOMOE_BIN = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
-SERVER_PORT = 18094
 
-# Text parts: `fast` and `long64k` (single 65,536-token prose sequence); new records use K = 2048. Only the legacy
-# gemma4 recipe below comes from sources.json; qwen4/hy_v4_flash keep their new balanced corpus in durable storage and
-# nemochonk keeps its frozen legacy corpus/reference.
-FAST = 'fast'
-LONG64K = 'long64k'
-LONG64K_LEN = 65536
-RELEASE_PARTS = (FAST, LONG64K)
-FAST_K = 2048
-TOPK_K = FAST_K
+# Text parts (docs/kld-corpus/), set by configure(). Frozen families keep the corpus their reference was recorded on.
+FAST, LONG = 'fast-v4', 'long-v4'
+FROZEN_PARTS = ('fast', 'long64k')
+RELEASE_PARTS = (FAST, LONG)
+TOPK_K = 2048
 VISION_K = 2048
 FROZEN_FAMILIES = {'nemochonk'}
-LEGACY_CORPUS_FAMILIES = {'gemma4'}
-FAST_PLAN = {
-    # legacy gemma4 fast corpus: part -> [(source label, sequences, tokens per sequence), ...]
-    'wiki': [('wikitext', 2, 2048)],
-    'code': [('cpp', 1, 2048), ('python', 1, 2048)],
-    'text': [('math-calculus', 1, 1024), ('zh-xiyouji', 1, 1024)],
-    'long': [('prose', 1, 4096)],
-}
-FAST_CHAT_PROMPTS = 8
-FAST_CHAT_KEEP = 512
 BATCH = ['-b', '4096', '-ub', '4096']  # added to the model arguments
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
 
@@ -106,7 +84,7 @@ GEMMA4_Q4_FLAGS = ['-fa', 'on', '-t', '8']
 
 VISION_QUESTIONS = HERE / 'vision_prompts.json'
 
-DATA = LLAMA = BIN = BF16 = Q4 = ENGRAM = OUT = REF = CORPUS = CHAT = None
+DATA = LLAMA = BIN = BF16 = Q4 = ENGRAM = OUT = REF = CORPUS = None
 BF16_ARGS = Q4_ARGS = REFERENCE = RUNS = None
 HAS_VISION = False
 VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = VISION_MMPROJS = VISION_RUNS = None
@@ -119,17 +97,19 @@ BASELINE_RUN = None
 
 def configure(name, need_env=True):
     """Resolves the paths and run tables of model family `name`."""
-    global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, REF, CORPUS, CHAT
+    global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, REF, CORPUS
     global BF16_ARGS, Q4_ARGS, REFERENCE, RUNS, HAS_VISION
     global VISION_PROMPTS, VISION_RUN_FLAGS, VISION_ARGS, VISION_MMPROJS, VISION_RUNS
     global AUTOMOE_MODEL, AUTOMOE_PLE, AUTOMOE_MMPROJ, AUTOMOE_CHUNK, AUTOMOE_DIR, BASELINE_RUN
+    global FAST, LONG, RELEASE_PARTS
     MODEL = name
+    if name in FROZEN_FAMILIES:
+        FAST, LONG = RELEASE_PARTS = FROZEN_PARTS
     DATA = data_root()
     entry = model_entry(name)
     OUT = DATA / 'kld' / entry['kld']
     REF = OUT / 'ref'
     CORPUS = OUT / 'corpus'
-    CHAT = CORPUS / 'chat'
     AUTOMOE_DIR = OUT / 'scores' / 'automoe'
     BASELINE_RUN = 'native-fused' if name == 'nemochonk' else 'q4-fused'
     AUTOMOE_CHUNK = 512 if name == 'nemochonk' else 4096
@@ -298,215 +278,20 @@ def step_build():
 # ---------------------------------------------------------------------------------------------------------- corpus
 
 
-def fetch(name, src):
-    """The downloaded file of a source, checked against its SHA-256."""
-    path = DATA / 'kld' / 'downloads' / name / src['url'].rsplit('/', 1)[1]
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        log(f'downloading {src["url"]}')
-        req = urllib.request.Request(src['url'], headers={'User-Agent': 'automoe-kld'})
-        with urllib.request.urlopen(req, timeout=600) as r:
-            write_atomic(path, r.read())
-    digest = sha256(path)
-    if digest != src['sha256']:
-        sys.exit(f'{path}: SHA-256 {digest}, sources.json has "{src["sha256"]}"')
-    return path
-
-
-def source_files(path, patterns):
-    """(name, text) of the files of an archive matching the patterns, in pattern order, sorted within a pattern;
-    the file itself when there are no patterns."""
-    import fnmatch
-    import tarfile
-    import zipfile
-    if not patterns:
-        return [(path.name, path.read_bytes().decode('utf-8'))]
-    if path.suffix == '.zip':
-        z = zipfile.ZipFile(path)
-        names, read = z.namelist(), z.read
-    else:
-        t = tarfile.open(path)
-        members = {m.name: m for m in t.getmembers() if m.isfile()}
-        names, read = list(members), lambda n: t.extractfile(members[n]).read()
-    out = []
-    for pat in patterns:
-        for n in sorted(x for x in names if fnmatch.fnmatchcase(x, pat)):
-            out.append((n.split('/', 1)[1] if '/' in n else n, read(n).decode('utf-8')))
-    if not out:
-        sys.exit(f'{path}: no file matches {patterns}')
-    return out
-
-
-def cut(text, markers):
-    """The text between the line holding the start marker and the line holding the end marker."""
-    start, end = markers
-    i = text.index(start)
-    i = text.index('\n', i) + 1
-    j = text.rindex('\n', 0, text.index(end, i)) + 1
-    return text[i:j].strip('\n') + '\n'
-
-
-def tokenize_file(path):
-    r = subprocess.run([str(BIN / 'llama-tokenize'), '-m', str(BF16), '-f', str(path), '--ids', '--no-bos',
-                        '--no-parse-special', '--log-disable'], capture_output=True, check=True)
-    return json.loads(r.stdout)
-
-
-def write_ids(part, seqs):
-    """corpus/<part>.ids: one sequence per line, `label first gen id ...` (first: first scored position,
-    gen: first generated token, the length if none)."""
-    lines = [f'{label} 0 {gen} ' + ' '.join(map(str, ids)) + '\n' for label, gen, ids in seqs]
-    write_atomic(CORPUS / f'{part}.ids', ''.join(lines).encode())
-    n = sum(len(ids) for _, _, ids in seqs)
-    log(f'corpus {part}: {len(seqs)} sequences, {n} tokens')
-
-
-def corpus_fast():
-    """corpus/fast.ids: a deterministic ~16k-token stratified subset of the five parts. Text parts come from the
-    same source slices as the full corpus; chat uses 8 rendered prompts without generated answers (no BF16
-    generation); the long part is 4096 tokens so the last ~2048 exercise the sparse-MQA/indexer path."""
-    cfg = json.loads((HERE / 'sources.json').read_text(encoding='utf-8'))
-    (CORPUS / 'fast').mkdir(parents=True, exist_ok=True)
-    seqs = []
-    for part, plan in FAST_PLAN.items():
-        by_label = {e['label']: e for e in cfg['parts'][part]}
-        for label, n_seq, length in plan:
-            if label not in by_label:
-                sys.exit(f'fast corpus: no {part} source {label!r}')
-            e = by_label[label]
-            files = source_files(fetch(e['source'], cfg['sources'][e['source']]), e.get('files'))
-            if 'comment' in e:
-                text = ''.join(f'{e["comment"]} {name}\n{body.rstrip()}\n\n' for name, body in files)
-            else:
-                text = ''.join(body for _, body in files)
-            text = text.replace('\r\n', '\n').lstrip('\ufeff')
-            if 'cut' in e:
-                text = cut(text, e['cut'])
-            dst = CORPUS / 'fast' / f'{part}-{label}.txt'
-            write_atomic(dst, text[:8 * n_seq * length].encode('utf-8'))
-            ids = tokenize_file(dst)
-            if len(ids) < n_seq * length:
-                sys.exit(f'{dst}: {len(ids)} tokens, {n_seq} x {length} needed')
-            for s in range(n_seq):
-                seqs.append((f'fast.{part}.{label}.{s}', length, ids[s * length:(s + 1) * length]))
-    prompts = sorted((HERE / 'prompts').glob('*.json'))
-    stride = max(1, len(prompts) // FAST_CHAT_PROMPTS)
-    picks = prompts[::stride][:FAST_CHAT_PROMPTS]
-    if all((CHAT / f'{p.stem}.json').exists() for p in picks):
-        seqs.extend((f'fast.chat.{p.stem}', min(FAST_CHAT_KEEP, len(rec['prompt_ids'])),
-                     rec['prompt_ids'][:FAST_CHAT_KEEP])
-                    for p in picks
-                    for rec in [json.loads((CHAT / f'{p.stem}.json').read_text(encoding='utf-8'))])
-    else:
-        log('corpus fast: rendering chat prompts with llama-server (template and tokenizer only)')
-        CHAT.mkdir(parents=True, exist_ok=True)
-        server = Server(['-m', str(BF16), '-c', '512', '-np', '1', '-ngl', '0', '-fit', 'off'],
-                        CHAT / 'fast-template-server.log')
-        with server:
-            for p in picks:
-                body = json.loads(p.read_text(encoding='utf-8'))
-                if MODEL == 'hy_v4_flash':
-                    kw = body.get('chat_template_kwargs')
-                    if isinstance(kw, dict) and kw.get('reasoning_effort') not in (None, 'no_think', 'high'):
-                        kw['reasoning_effort'] = 'no_think' if kw['reasoning_effort'] in ('low', 'none') else 'high'
-                prompt = post('/apply-template', body)['prompt']
-                ids = post('/tokenize', {'content': prompt, 'add_special': True, 'parse_special': True})['tokens']
-                ids = ids[:FAST_CHAT_KEEP]
-                if len(ids) < 2:
-                    sys.exit(f'fast corpus: rendered prompt {p.stem} has {len(ids)} tokens')
-                seqs.append((f'fast.chat.{p.stem}', len(ids), ids))
-    write_ids('fast', seqs)
-
-
-def corpus_long64k():
-    """corpus/long64k.ids: a single deterministic 65,536-token long-context prose sequence from sources.json
-    (crosses 16k/32k prefill chunks, tiered-KV paging, DSA/QSA sparse top-k, and recurrent state depth)."""
-    cfg = json.loads((HERE / 'sources.json').read_text(encoding='utf-8'))
-    (CORPUS / LONG64K).mkdir(parents=True, exist_ok=True)
-    e = cfg['parts']['long'][0]
-    files = source_files(fetch(e['source'], cfg['sources'][e['source']]), e.get('files'))
-    text = ''.join(body for _, body in files).replace('\r\n', '\n').lstrip('\ufeff')
-    if 'cut' in e:
-        text = cut(text, e['cut'])
-    dst = CORPUS / LONG64K / f'{e["label"]}.txt'
-    write_atomic(dst, text[:8 * LONG64K_LEN].encode('utf-8'))
-    ids = tokenize_file(dst)
-    if len(ids) < LONG64K_LEN:
-        sys.exit(f'{dst}: {len(ids)} tokens, {LONG64K_LEN} needed')
-    write_ids(LONG64K, [(f'{LONG64K}.{e["label"]}.0', LONG64K_LEN, ids[:LONG64K_LEN])])
-
-
 def step_corpus(*parts):
+    """Checks that the tokenized corpus of each part is in the family's durable storage."""
     for part in parts or RELEASE_PARTS:
         if part not in RELEASE_PARTS:
             sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}')
         ids = CORPUS / f'{part}.ids'
         if ids.exists():
             log(f'corpus {part}: done')
-            continue
-        if MODEL in FROZEN_FAMILIES:
+        elif MODEL in FROZEN_FAMILIES:
             sys.exit(f'{ids} is missing: the frozen {MODEL} corpus is never regenerated; restore it in durable '
                      'kld-references storage')
-        if MODEL not in LEGACY_CORPUS_FAMILIES:
-            sys.exit(f'{ids} is missing: populate the durable corpus/ in kld-references for {MODEL} (with its '
-                     'sources/ builder) instead of regenerating the legacy sources.json corpus')
-        if part == FAST:
-            corpus_fast()
-        elif part == LONG64K:
-            corpus_long64k()
-
-
-# ---------------------------------------------------------------------------------------------------------- server
-
-def post(path, body):
-    req = urllib.request.Request(f'http://127.0.0.1:{SERVER_PORT}{path}', data=json.dumps(body).encode(),
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=24 * 3600) as r:
-        return json.loads(r.read())
-
-
-class Server:
-    """llama-server for the lifetime of the `with` block, holding the GPU lock. The server inherits the lock's file
-    descriptor, so the lock lives exactly as long as the server, and it gets SIGTERM if this process dies."""
-
-    def __init__(self, args, logfile):
-        self.cmd = [BIN / 'llama-server', *args, '--host', '127.0.0.1', '--port', str(SERVER_PORT)]
-        self.logfile = logfile
-
-    def __enter__(self):
-        self.lock = open(GPU_LOCK, 'a')
-        log(f'waiting for {GPU_LOCK}')
-        fcntl.flock(self.lock, fcntl.LOCK_EX)
-        log(' '.join(str(c) for c in self.cmd))
-        self.logf = open(self.logfile, 'w')
-        self.proc = subprocess.Popen([str(c) for c in self.cmd], stdout=self.logf, stderr=subprocess.STDOUT,
-                                     pass_fds=(self.lock.fileno(),), preexec_fn=die_with_parent)
-        for _ in range(3600):
-            try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{SERVER_PORT}/health', timeout=10) as r:
-                    if r.status == 200:
-                        return self
-            except OSError:
-                pass
-            if self.proc.poll() is not None:
-                self.__exit__()
-                sys.exit(f'llama-server exited during startup, see {self.logfile}')
-            time.sleep(1)
-        self.__exit__()
-        sys.exit(f'llama-server not healthy on port {SERVER_PORT} after an hour')
-
-    def __exit__(self, *exc):
-        self.proc.terminate()
-        self.proc.wait()
-        self.logf.close()
-        self.lock.close()
-
-
-def die_with_parent():
-    """Runs in the child before exec: PR_SET_PDEATHSIG, so the server cannot outlive the driver."""
-    import ctypes
-    import signal
-    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)
+        else:
+            sys.exit(f'{ids} is missing: tokenize it with kld-references/_corpora/{part}/build.py '
+                     '--tokenizer <a GGUF of the family>')
 
 
 # ------------------------------------------------------------------------------------------------- record, score
@@ -629,7 +414,7 @@ def step_record(*parts):
         ids = CORPUS / f'{part}.ids'
         if not ids.exists():
             sys.exit(f'{ids} is missing: run the corpus step first')
-        tool('record', ['--corpus', ids, '--out', ref / part, '--k', FAST_K], [*args, *BATCH, '-c', context(ids)], env,
+        tool('record', ['--corpus', ids, '--out', ref / part, '--k', TOPK_K], [*args, *BATCH, '-c', context(ids)], env,
              ref / f'{part}.log')
 
 
@@ -756,7 +541,7 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
 def step_automoe(*raw_args):
     """Scores automoe_kld against the recorded reference using the family's candidate model."""
     ap = argparse.ArgumentParser(prog='kld.py automoe', description=step_automoe.__doc__)
-    ap.add_argument('parts', nargs='*', default=[FAST], help='parts to score (default: fast)')
+    ap.add_argument('parts', nargs='*', default=[FAST], help='parts to score (default: the fast part)')
     _add_automoe_args(ap)
     args = ap.parse_args(raw_args)
     _run_automoe_parts(args.parts, ple_path=AUTOMOE_PLE, out_dir=args.out_dir, automoe_bin=args.automoe_bin,
@@ -786,13 +571,13 @@ def step_fast(*raw_args):
 
 
 def step_release(*raw_args):
-    """Runs the release KLD gate (`fast` + 64k `long64k`): corpus, K=512 reference, llama.cpp baseline, automoe,
+    """Runs the release KLD gate (both parts): corpus, reference, llama.cpp baseline, automoe,
     and automatic gate against baselines/<family>.json."""
     ap = argparse.ArgumentParser(prog='kld.py release', description=step_release.__doc__)
     _add_automoe_args(ap)
     ap.add_argument('--record', action='store_true', help='print the gate markdown table')
     ap.add_argument('--update-baseline', action='store_true',
-                    help='record/update fast and long64k metrics in tools/kld/baselines/<family>.json')
+                    help='record/update both parts in tools/kld/baselines/<family>.json')
     args = ap.parse_args(raw_args)
     step_corpus(*RELEASE_PARTS)
     step_record(*RELEASE_PARTS)
@@ -877,7 +662,7 @@ def step_gate(*raw_args):
     ap = argparse.ArgumentParser(prog='kld.py gate', description=step_gate.__doc__)
     ap.add_argument('scores', nargs='?', type=Path, default=None,
                     help='directory of automoe_kld part JSONs (default: <OUT>/scores/automoe)')
-    ap.add_argument('--parts', default='', help='comma-separated subset (default: every JSON present)')
+    ap.add_argument('--parts', default='', help='comma-separated subset (default: the text parts and vision, where present)')
     ap.add_argument('--baseline', type=Path, default=None,
                     help='baseline JSON (default: tools/kld/baselines/<family>.json)')
     ap.add_argument('--record', action='store_true', help='print the markdown table')
@@ -889,7 +674,7 @@ def step_gate(*raw_args):
     if not scores_dir.is_dir():
         print(f'kld gate: {scores_dir} is not a directory', file=sys.stderr)
         sys.exit(2)
-    wanted = [p.strip() for p in args.parts.split(',') if p.strip()] or None
+    wanted = [p.strip() for p in args.parts.split(',') if p.strip()] or [*RELEASE_PARTS, 'vision']
     rows = []
     for path in sorted(scores_dir.glob('*.json')):
         if path.name == 'compare.json':
@@ -900,7 +685,7 @@ def step_gate(*raw_args):
             print(f'kld gate: {path}: {exc}', file=sys.stderr)
             sys.exit(2)
         part = data.get('part', path.stem)
-        if wanted is not None and part not in wanted:
+        if part not in wanted:
             continue
         rows.append((part, data))
     if not rows:
@@ -964,7 +749,7 @@ def step_gate(*raw_args):
             part_failures = []
             notes = []
             part_ext = False
-            # Pooled fast+long64k is the main llama.cpp gate (larger corpus = less tail noise). Individual parts
+            # Pooled over the parts is the main llama.cpp gate (larger corpus = less tail noise). Individual parts
             # ratchet against automoe's baseline when present, and only gate directly against llama.cpp if no
             # automoe baseline exists yet and a single part is being checked.
             if 'llama' in base:
@@ -1095,7 +880,7 @@ def step_compare(*raw_args):
     ap.add_argument('--ple', type=Path, default=None, help='optional PLE GGUF (defaults to family PLE if set)')
     ap.add_argument('--no-ple', action='store_true', help='do not pass a PLE table')
     ap.add_argument('--parts', default=','.join(RELEASE_PARTS),
-                    help='comma-separated parts or "release" (default: fast,long64k)')
+                    help='comma-separated parts or "release" (default: both parts)')
     ap.add_argument('--gpus', default=None, help='comma-separated GPU indices passed to automoe_kld --gpus')
     ap.add_argument('--kv-cache-type', choices=('f16', 'q8_0'), default=None)
     ap.add_argument('--bin', dest='automoe_bin', type=Path, default=DEFAULT_AUTOMOE_BIN)

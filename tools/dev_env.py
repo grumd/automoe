@@ -54,7 +54,7 @@ MODELS = {
     'hy_v4_flash': {
         'env': 'AUTOMOE_TEST_HY_V4_FLASH_DIR',
         'what': 'the Serveurperso/Hy4.1-flash-GGUF snapshot directory',
-        'q4': 'Hy4.1-flash-220B-A12B-v1.0-Q3_K_XL.gguf',
+        'q4': 'Hy4.1-flash-220B-A12B-v1.0-IQ3_XXS_XXL.gguf',
         'ref': 'BF16/Hy4.1-flash-220B-A12B-v1.0-BF16-00001-of-00004.gguf',
         'mmproj': 'mmproj-Hy4.1-flash-220B-A12B-v1.0-BF16.gguf',
         'dfly': 'dfly-Hy4.1-flash-220B-A12B-v1.0-Q8_0.gguf',

@@ -1,8 +1,0 @@
-{
- "messages": [
-  {
-   "role": "user",
-   "content": "Explain how a transformer language model works to a software engineer who knows linear algebra but not machine learning: tokens, embeddings, attention, MLP layers, training and sampling."
-  }
- ]
-}

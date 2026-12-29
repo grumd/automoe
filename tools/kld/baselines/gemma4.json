@@ -1,6 +1,6 @@
 {
   "family": "gemma4",
   "gate": 1.02,
-  "note": "Release KLD baseline (fast + 64k long64k, K=512) for Gemma 4 26B-A4B UD-Q4_K_XL; run `kld.py --model gemma4 release --update-baseline` to populate.",
+  "note": "Release KLD baseline (fast-v4 + long-v4, K=2048) for Gemma 4 26B-A4B UD-Q4_K_XL; run `kld.py --model gemma4 release --update-baseline` to populate.",
   "parts": {}
 }
