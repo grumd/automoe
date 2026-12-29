@@ -688,8 +688,6 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
         sys.exit(f'{automoe_bin} is missing: build the automoe_kld target first')
     out_dir = Path(out_dir) if out_dir is not None else AUTOMOE_DIR
     model_path = Path(model_path) if model_path is not None else AUTOMOE_MODEL
-    if ple_path is None:
-        ple_path = AUTOMOE_PLE
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = cache_mib or os.environ.get('AUTOMOE_KLD_CACHE_MIB')
 
@@ -731,7 +729,7 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
     text_todo = [p for p in todo if p != 'vision']
     for part in text_todo:
         ext = out_dir / f'{part}.extract'
-        if not Path(f'{ext}.txt').exists():
+        if not (resume and Path(f'{ext}.txt').exists()):
             ids = CORPUS / f'{part}.ids'
             if not ids.exists():
                 sys.exit(f'{ids} is missing: run the corpus step first')
@@ -742,6 +740,7 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
             with open(out_dir / f'{part}.extract.log', 'w') as logf:
                 run(['flock', GPU_LOCK, *cmd], stdout=logf, stderr=subprocess.STDOUT)
             log(f'automoe extract {part}: {time.time() - started:.0f} s')
+            (out_dir / f'{part}.json').unlink(missing_ok=True)  # the score of the extraction just replaced
         compare_records(REF / part, ext, out_dir / f'{part}.json', out_dir / f'{part}.compare.log')
 
     if 'vision' in todo:
@@ -760,8 +759,8 @@ def step_automoe(*raw_args):
     ap.add_argument('parts', nargs='*', default=[FAST], help='parts to score (default: fast)')
     _add_automoe_args(ap)
     args = ap.parse_args(raw_args)
-    _run_automoe_parts(args.parts, out_dir=args.out_dir, automoe_bin=args.automoe_bin, gpus=args.gpus,
-                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+    _run_automoe_parts(args.parts, ple_path=AUTOMOE_PLE, out_dir=args.out_dir, automoe_bin=args.automoe_bin,
+                       gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
 
 
 def step_fast(*raw_args):
@@ -774,8 +773,8 @@ def step_fast(*raw_args):
     step_record(FAST)
     step_score(BASELINE_RUN, FAST)
     out_dir = args.out_dir if args.out_dir is not None else AUTOMOE_DIR
-    _run_automoe_parts([FAST], out_dir=out_dir, automoe_bin=args.automoe_bin, gpus=args.gpus,
-                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+    _run_automoe_parts([FAST], ple_path=AUTOMOE_PLE, out_dir=out_dir, automoe_bin=args.automoe_bin,
+                       gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
     baseline_path = BASELINES / f'{MODEL}.json'
     if baseline_path.is_file():
         baseline = _load_baseline(baseline_path, MODEL)
@@ -799,8 +798,8 @@ def step_release(*raw_args):
     step_record(*RELEASE_PARTS)
     step_score(BASELINE_RUN, *RELEASE_PARTS)
     out_dir = args.out_dir if args.out_dir is not None else AUTOMOE_DIR
-    _run_automoe_parts(list(RELEASE_PARTS), out_dir=out_dir, automoe_bin=args.automoe_bin, gpus=args.gpus,
-                       kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
+    _run_automoe_parts(list(RELEASE_PARTS), ple_path=AUTOMOE_PLE, out_dir=out_dir, automoe_bin=args.automoe_bin,
+                       gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
     parts_csv = ','.join(RELEASE_PARTS)
     if args.update_baseline:
         step_gate(str(out_dir), '--parts', parts_csv, '--update-baseline')
