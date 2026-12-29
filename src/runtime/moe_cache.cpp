@@ -160,13 +160,20 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
             MoeExecutor::Impl::Layer& layer = impl->layers[size_t(plan.layers[k])];
             layer.pool = int(pi);
             layer.pool_layer = int(k);
-            const auto lm = matrices(store.host_banks(plan.layers[k]));
+            const ExpertStore::LayerBanks& banks = store.host_banks(plan.layers[k]);
+            const auto lm = matrices(banks);
             std::array<void*, 4> layer_dst{};
             for (size_t i = 0; i < lm.size(); ++i) {
                 if (lm[i]->matrix_bytes == 0)
                     continue;
                 if (lm[i]->data != nullptr)
                     layer.copies[size_t(layer.n_copies++)] = {lm[i]->data, slot_data[i], lm[i]->matrix_bytes};
+                if (banks.host_scales[i] != nullptr) {
+                    const size_t n = size_t(pool.n_expert);
+                    float* scales = reinterpret_cast<float*>(base + off.scales) + (4 * k + i) * n;
+                    gpu::copy_async(scales, banks.host_scales[i], n * sizeof(float), init);
+                    layer.scales[i] = scales;
+                }
                 if (vram_resident && populate_vram)
                     layer_dst[i] = static_cast<std::byte*>(slot_data[i]) +
                                    size_t(k) * size_t(pool.n_expert) * lm[i]->matrix_bytes;

@@ -211,6 +211,7 @@ void MoeExecutor::Impl::run_staged_compute(int layer, int buf_idx, const float* 
             v.data = buf_base + pool.stream_offsets[idx];
             v.offsets = layer_offs + idx * size_t(stream_max_expert);
             v.n_matrices = pool.n_expert;
+            v.scales = l.scales[idx];
         }
         return v;
     };

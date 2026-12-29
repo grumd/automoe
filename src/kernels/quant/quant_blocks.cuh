@@ -102,15 +102,13 @@ struct block_nvfp4 {
 static_assert(sizeof(block_nvfp4) == (QK_NVFP4 / QK_NVFP4_SUB) + QK_NVFP4 / 2);
 static_assert(sizeof(block_nvfp4) == quant_block_bytes(QuantType::NVFP4));
 
-// 0.5 * UE4M3(x): ggml's ggml_cuda_ue4m3_to_fp32(x), which with the doubled E2M1 table gives the stored value.
+// 0.5 * UE4M3(x), ggml's ggml_cuda_ue4m3_to_fp32(x), which with the doubled E2M1 table gives the stored value. The
+// exponent and mantissa in half's place are the value / 256 exactly, subnormals included. The 0x7F -> 0 select is on the
+// bits because on the float it compiles to a branch.
 static __device__ __forceinline__ float nvfp4_scale_half(uint8_t x) {
-    const uint8_t mag = x & 0x7Fu;
-    if (mag == 0u || mag == 0x7Fu)
-        return 0.0f;
-    const int exp = (mag >> 3) & 0x0Fu;
-    const int man = mag & 0x07u;
-    const float raw = exp == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) * 0.125f, exp - 7);
-    return raw * 0.5f;
+    const uint32_t mag = x & 0x7Fu;
+    const uint16_t bits = mag == 0x7Fu ? 0 : uint16_t(mag << 7);
+    return __half2float(__ushort_as_half(bits)) * 128.0f;
 }
 
 struct block_q8_0 {

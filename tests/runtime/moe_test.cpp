@@ -1422,6 +1422,58 @@ TEST_CASE("MoeExecutor and CpuMoePool run ungated MXFP4 experts on cache, stream
                 worst_gpu, worst_cpu);
 }
 
+// Per-expert output scales (NVFP4 .scale): the executor's VRAM copy of them matches the zero-copy kernels on
+// the cached and streamed paths, and the CPU pool applies the same ones.
+TEST_CASE("MoeExecutor applies per-expert NVFP4 scales on cache, streamed and CPU paths") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_embd = 256, n_ff = 256;
+    constexpr int n_expert = 8, top_k = 2, kLayers = 2;
+    constexpr int kStreamTokens = MoeExecutor::kDefaultStreamCutoff + 32;
+    Banks banks(12);
+    for (int l = 0; l < kLayers; ++l) {
+        banks.separate(l, n_expert, top_k, n_embd, n_ff, QuantType::NVFP4, QuantType::NVFP4, 15000 + 10 * uint64_t(l));
+        const auto add_scale = [&](float first) {
+            std::vector<float> v(n_expert);
+            for (int e = 0; e < n_expert; ++e)
+                v[size_t(e)] = first * float(e + 1 + l);
+            std::vector<std::byte> bytes(v.size() * sizeof(float));
+            std::memcpy(bytes.data(), v.data(), bytes.size());
+            return banks.add(std::move(bytes), QuantType::F32, n_expert, 1, 1);
+        };
+        MoeLayerDesc& d = banks.descs.back();
+        d.gate_scale = add_scale(0.01f);
+        d.up_scale = add_scale(0.02f);
+        d.down_scale = add_scale(0.03f);
+    }
+    ExpertStore store = must(ExpertStore::load(banks.descs, detect_cpu(), am::test::default_ram_budget()));
+    CpuMoePool cpu_pool = must(CpuMoePool::create(store, detect_cpu(), 4, kStreamTokens));
+    const size_t floor = MoeExecutor::cache_floor_bytes(store);
+    gpu::ChunkPool pool = must(gpu::ChunkPool::create(0, size_t(256) << 20));
+    MoeExecutor exec = must(MoeExecutor::create(store, pool, /*max_decode=*/4, 2 * floor, floor, kStreamTokens));
+    must(exec.resize_prefill(kStreamTokens, /*need_stream_buf=*/true));
+    DeviceInputs in = device_inputs(kStreamTokens, top_k, n_embd);
+    std::mt19937 rng(124);
+    for (const int64_t T : {int64_t(1), int64_t(4), int64_t(64), int64_t(kStreamTokens)}) {
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            CAPTURE(T);
+            const std::vector<int32_t> ids = routes(T, top_k, n_expert, rng);
+            upload_inputs(in, ids, T, top_k, n_embd, 16000 + uint64_t(T * 4 + l), stream);
+            const auto got = run(exec, l, in, T, false, n_embd, stream);
+            CHECK(rel_rms_of(got, oracle(store.host_banks(l), in, T, false, stream)) <= 5e-4);
+            if (T > 64)
+                continue;
+            const auto hx = download(in.x, size_t(T * n_embd), stream);
+            const auto hw = download(in.w, size_t(T * top_k), stream);
+            std::vector<float> cpu(size_t(T * n_embd));
+            cpu_pool.run_layer_sync(l, hx.data(), ids.data(), hw.data(), int(T), cpu.data());
+            CHECK(rel_rms_of(got, cpu) <= 2e-2); // q8_1 activations against the CPU's fp32 ones
+        }
+    }
+}
+
 TEST_CASE("MoeExecutor + CpuMoePool: hybrid decode parity and plain vs split CUDA graphs") {
     gpu::set_device(0);
     must(kernels::init());

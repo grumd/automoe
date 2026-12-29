@@ -121,6 +121,7 @@ struct ScratchLayout {
         int max_slots = 0;
         size_t slot_of = 0, owner = 0, usage = 0, step = 0, n_slots = 0, policy = 0;
         size_t last_seen_step = 0, fetch_credit_q16 = 0;
+        size_t scales = 0; // [layers][4 matrices][n_expert] floats
     };
     std::vector<moe_detail::PoolPlan> plans;
     std::vector<Pool> pools;
@@ -183,6 +184,9 @@ struct MoeExecutor::Impl {
         int next_moe_layer = -1; // next MoE layer in forward order, or -1 for the last MoE layer
         std::array<kernels::ExpertMatrixCopy, kernels::kMaxExpertMatrices> copies{};
         int n_copies = 0;
+        // Per-expert output scales in VRAM (gate, up, gate_up, down; nullptr when absent): every block of a matmul
+        // reads one, which over PCIe costs more than the block's weights.
+        std::array<const float*, 4> scales{};
     };
 
     const ExpertStore* store = nullptr;

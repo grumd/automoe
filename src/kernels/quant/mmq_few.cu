@@ -1,7 +1,7 @@
 // Ported from llama.cpp (https://github.com/ggml-org/llama.cpp) at commit c59af87cb91392d754ec61674829e3cd2644682c,
 // files ggml/src/ggml-cuda/mmq-few.cu and cp-async.cuh. MIT license, Copyright (c) 2023-2026 The ggml authors.
 // Trimmed to NVIDIA Ampere+ (int8 MMA and cp.async), 8-bit activations and the quant types of quant_types.h. Changes:
-// no RDNA WMMA path, no NVFP4, no DGX Spark L2 prefetch (GB10 takes mmvq and MMQ instead), no PDL.
+// no RDNA WMMA path, no 4-bit activations, no DGX Spark L2 prefetch (GB10 takes mmvq and MMQ instead), no PDL.
 //
 // A block has 16 weight rows per warp tile (32 with 32-row tiles), its warps split K in units of 256 values and copy
 // raw weight rows into their own cp.async ring. Routed: one column group per matrix and block; for short rows the
@@ -324,7 +324,7 @@ void launch_mul_mat_q_few(const MmqFewArgs& a, cudaStream_t stream) {
                a.stride_channel_dst, a.pairs, a.out_scale, a.scales, a.scale_ids);
 }
 
-// Routed NVFP4 is faster on MMQ: the few-row kernel took ~1.3-1.5x as long on Ampere (kernels_matmul_bench).
+// The routed quantizer keeps the natural value order, the NVFP4 decoder needs nvfp4_order (as upstream): MMQ instead.
 template <QuantType type>
 constexpr bool few_routed = type != QuantType::NVFP4;
 

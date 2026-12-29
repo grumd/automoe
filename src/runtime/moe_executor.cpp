@@ -396,16 +396,15 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                 kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };
 
-        const auto with_scales = [&](kernels::BankView slot_view, const kernels::BankView& host_view) {
-            slot_view.scales = host_view.scales;
-            slot_view.input_scales = host_view.input_scales;
-            slot_view.scale_ids = (host_view.scales != nullptr || host_view.input_scales != nullptr) ? ids_t : nullptr;
+        const auto with_scales = [&](kernels::BankView slot_view, size_t part) {
+            slot_view.scales = l.scales[part];
+            slot_view.scale_ids = l.scales[part] != nullptr ? ids_t : nullptr;
             return slot_view;
         };
-        const kernels::BankView gate_s = with_scales(gate, b.gate);
-        const kernels::BankView up_s = with_scales(up, b.up);
-        const kernels::BankView gate_up_s = with_scales(gate_up, b.gate_up);
-        const kernels::BankView down_s = with_scales(down, b.down);
+        const kernels::BankView gate_s = with_scales(gate, 0);
+        const kernels::BankView up_s = with_scales(up, 1);
+        const kernels::BankView gate_up_s = with_scales(gate_up, 2);
+        const kernels::BankView down_s = with_scales(down, 3);
 
         const auto run_expert_mlp = [&](const int32_t* route_slots) {
             if (b.ungated) {
