@@ -863,15 +863,17 @@ int main(int argc, char** argv) {
             j["generated"] = compute_stats(gen);
         }
         if (long_seqs) {
-            const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072};
+            const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072, 262144};
             for (size_t b = 0; b + 1 < std::size(edges); ++b) {
                 std::vector<const Score*> v;
                 for (const Score* s : all) {
                     if (s->pos >= edges[b] && s->pos < edges[b + 1])
                         v.push_back(s);
                 }
-                j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] =
-                    compute_stats(v);
+                if (!v.empty()) {
+                    j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] =
+                        compute_stats(v);
+                }
             }
         }
         for (size_t si = 0; si < scores.size(); ++si) {

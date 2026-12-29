@@ -5,7 +5,7 @@ Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk|hy_v4_flash] 
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
-  corpus [part ...]  check that corpus/<part>.ids exist (parts: fast-v4 long-v4; nemochonk: fast long64k)
+  corpus [part ...]  check that corpus/<part>.ids exist (parts: fast-v4 long-v4)
   vision-generate    writes the vision prompt files from vision_prompts.json, then BF16 answers them (greedy)
   vision-corpus      assembles corpus/vision.json from the answered vision prompt files
   record [part ...]  record the unfused reference into ref/<part>.{txt,bin} (both GPUs, under the lock)
@@ -13,11 +13,10 @@ Steps:
                      record a llama.cpp candidate's top-K extraction and compare it offline into scores/RUN/<part>.json
   automoe [part ...] [options]
                      record automoe's top-K extraction and compare it offline into scores/automoe/<part>.json (default:
-                     the fast part; overwrites existing scores unless --resume is passed)
-  fast [options]     daily tier, the fast part only: corpus, reference, llama.cpp baseline, automoe, and automatic
-                     gate if the part exists in baselines/<family>.json
-  release [options]  release gate, both parts: corpus, reference, llama.cpp baseline, automoe, and pooled gate against
-                     baselines/<family>.json
+                     fast-v4; overwrites existing scores unless --resume is passed)
+  fast [options]     daily tier (`fast-v4`): corpus, reference, llama.cpp baseline, automoe, and automatic gate
+  release [options]  release gate (`fast-v4` + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and pooled
+                     gate against baselines/<family>.json
   gate [SCORES_DIR] [--parts p1,p2] [--record] [--update-baseline] [--baseline FILE]
                      check a score directory against tools/kld/baselines/<family>.json (exit 0 pass, 1 fail, 2 error)
   compare --gguf PATH [--ple PATH] [--no-ple] [--parts p1,p2|release] [--gpus LIST] [--kv-cache-type f16|q8_0] [--run NAME]
@@ -27,202 +26,164 @@ Steps:
 Options for `automoe`, `fast`, and `release`: --gpus LIST, --kv-cache-type f16|q8_0, --bin PATH, --out-dir DIR,
 --resume, --cache-mib N (plus --record for `fast`/`release` and --update-baseline for `release`).
 
-The active corpus lives in each family's durable `kld-references/<family>/corpus/`. `nemochonk` keeps the frozen `fast` +
-`long64k` corpus of its official-vLLM H100 reference; every other family uses `fast-v4` + `long-v4` (docs/kld-corpus/).
-`--model` selects the model family (default qwen4). Every step skips what is already done, so a stopped run resumes
-where it left off.
-
-KLD is computed from compact top-K `.bin` extractions: each candidate run records `<scores>/<run>/<part>.extract.{txt,bin}`
-once and `kld compare --ref REF --cand CAND --out FILE.json` scores it offline. Mixed-K comparisons are supported
-(candidate tail mass is spread uniformly over ids missing from its top-K); the frozen NemoChonk reference is the old
-K=512 record format.
+All families use `fast-v4` + `long-v4` (docs/kld-corpus/, K=2048). Each candidate run records a compact top-K extraction
+`<scores>/<run>/<part>.extract.{txt,bin}` and `kld compare` scores it offline against `ref/<part>.{txt,bin}`.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
 pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR, AUTOMOE_TEST_NEMOCHONK_DIR or
-AUTOMOE_TEST_HY_V4_FLASH_DIR (the model snapshot directory); for Qwen4 vision also AUTOMOE_TEST_VISION_IMAGES and
-AUTOMOE_TEST_VISION_Q8_MMPROJ.
-
-Layout under $AUTOMOE_TEST_DATA/kld: per-family helper directories named by `kld` in dev_env.py
-(corpus/, scores/, ref/, vision-prompts/, ...). Each family's `ref` is a symlink to its durable reference directory
-(which holds the saved top-K reference files and their synchronized `corpus/`); the family's `corpus` is a symlink to
-that durable `corpus/`.
+AUTOMOE_TEST_HY_V4_FLASH_DIR; for Qwen4 vision also AUTOMOE_TEST_VISION_IMAGES and AUTOMOE_TEST_VISION_Q8_MMPROJ.
 """
 import argparse
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
-from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / 'tools' / 'kld'
 BASELINES = HERE / 'baselines'
 sys.path.insert(0, str(REPO / 'tools'))
-from dev_env import data_root, llama_cpp, model_dir, model_entry, vision_images  # noqa: E402
+from dev_env import MODEL_NAMES, data_root, llama_cpp, model_dir, model_entry, vision_images  # noqa: E402
 from server_harness import GPU_LOCK  # noqa: E402
 
 TOOL = REPO / 'build' / 'kld' / 'kld'
 DEFAULT_AUTOMOE_BIN = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
 
-# Text parts (docs/kld-corpus/), set by configure(). Frozen families keep the corpus their reference was recorded on.
-FAST, LONG = 'fast-v4', 'long-v4'
-FROZEN_PARTS = ('fast', 'long64k')
+FAST = 'fast-v4'
+LONG = 'long-v4'
 RELEASE_PARTS = (FAST, LONG)
 TOPK_K = 2048
 VISION_K = 2048
-FROZEN_FAMILIES = {'nemochonk'}
-BATCH = ['-b', '4096', '-ub', '4096']  # added to the model arguments
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
-
-GEMMA4_BF16_FLAGS = ['-fa', 'on', '-t', '8', '-fit', 'on']
-GEMMA4_Q4_FLAGS = ['-fa', 'on', '-t', '8']
-
+METRICS = ('kld_mean', 'kld_p99', 'same_top', 'ppl')
 VISION_QUESTIONS = HERE / 'vision_prompts.json'
 
-DATA = LLAMA = BIN = BF16 = Q4 = ENGRAM = OUT = REF = CORPUS = None
-BF16_ARGS = Q4_ARGS = REFERENCE = RUNS = None
-HAS_VISION = False
-VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = VISION_MMPROJS = VISION_RUNS = None
-MODEL = 'qwen4'
-AUTOMOE_MODEL = AUTOMOE_PLE = AUTOMOE_MMPROJ = None
-AUTOMOE_CHUNK = 4096
-AUTOMOE_DIR = None
-BASELINE_RUN = None
+
+@dataclass
+class FamilyConfig:
+    name: str
+    out: Path
+    ref: Path
+    corpus: Path
+    automoe_dir: Path
+    baseline_run: str
+    automoe_chunk: int
+    batch: list
+    llama_flags: list
+    reference: tuple = ()
+    runs: dict = field(default_factory=dict)
+    automoe_model: Path = None
+    automoe_ple: Path = None
+    automoe_mmproj: Path = None
+    has_vision: bool = False
+    vision_prompts: Path = None
+    vision_run_flags: list = field(default_factory=list)
+    vision_args: list = field(default_factory=list)
+    vision_mmprojs: dict = field(default_factory=dict)
+    vision_runs: dict = field(default_factory=dict)
+
+
+CFG: FamilyConfig = None
 
 
 def configure(name, need_env=True):
-    """Resolves the paths and run tables of model family `name`."""
-    global MODEL, DATA, LLAMA, BIN, BF16, Q4, ENGRAM, OUT, REF, CORPUS
-    global BF16_ARGS, Q4_ARGS, REFERENCE, RUNS, HAS_VISION
-    global VISION_PROMPTS, VISION_RUN_FLAGS, VISION_ARGS, VISION_MMPROJS, VISION_RUNS
-    global AUTOMOE_MODEL, AUTOMOE_PLE, AUTOMOE_MMPROJ, AUTOMOE_CHUNK, AUTOMOE_DIR, BASELINE_RUN
-    global FAST, LONG, RELEASE_PARTS
-    MODEL = name
-    if name in FROZEN_FAMILIES:
-        FAST, LONG = RELEASE_PARTS = FROZEN_PARTS
-    DATA = data_root()
+    """Builds the active FamilyConfig for model family `name`."""
+    global CFG
     entry = model_entry(name)
-    OUT = DATA / 'kld' / entry['kld']
-    REF = OUT / 'ref'
-    CORPUS = OUT / 'corpus'
-    AUTOMOE_DIR = OUT / 'scores' / 'automoe'
-    BASELINE_RUN = 'native-fused' if name == 'nemochonk' else 'q4-fused'
-    AUTOMOE_CHUNK = 512 if name == 'nemochonk' else 4096
+    out = data_root() / 'kld' / entry['kld']
+    is_nemo = name == 'nemochonk'
+    if is_nemo:
+        llama_flags = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
+    elif name == 'hy_v4_flash':
+        llama_flags = ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fa', 'on', '-fit', 'off',
+                       '-t', '8']
+    else:
+        llama_flags = ['-fa', 'on', '-t', '8']
+
+    cfg = FamilyConfig(
+        name=name,
+        out=out,
+        ref=out / 'ref',
+        corpus=out / 'corpus',
+        automoe_dir=out / 'scores' / 'automoe',
+        baseline_run='native-fused' if is_nemo else 'q4-fused',
+        automoe_chunk=512 if is_nemo else 4096,
+        batch=['-b', '2048', '-ub', '2048'] if is_nemo else ['-b', '4096', '-ub', '4096'],
+        llama_flags=llama_flags,
+    )
     if not need_env:
-        return
-    LLAMA = llama_cpp()
-    BIN = LLAMA / 'build' / 'bin'
+        CFG = cfg
+        return cfg
+
     root = model_dir(name)
-    AUTOMOE_MODEL = AUTOMOE_PLE = AUTOMOE_MMPROJ = None
     if name == 'qwen4':
-        BF16 = root / entry['bf16']
-        Q4 = root / entry['q4']
-        ENGRAM = root / entry['engram']
-        BF16_ARGS = ['-m', BF16, '-fa', 'on', '-t', '8']
-        Q4_ARGS = ['-m', Q4, '--ple', ENGRAM, '-fa', 'on', '-t', '8']
-        REFERENCE = (BF16_ARGS, UNFUSED)
-        RUNS = {
-            'bf16-unfused': REFERENCE,
-            'bf16-fused': (BF16_ARGS, {}),
-            'q4-fused': (Q4_ARGS, {}),
-            'q4-unfused': (Q4_ARGS, UNFUSED),
-            'q4-fused-repeat': (Q4_ARGS, {}),
+        bf16_args = ['-m', root / entry['bf16'], *llama_flags]
+        q4_args = ['-m', root / entry['q4'], '--ple', root / entry['engram'], *llama_flags]
+        cfg.reference = (bf16_args, UNFUSED)
+        cfg.runs = {
+            'bf16-unfused': cfg.reference,
+            'bf16-fused': (bf16_args, {}),
+            'q4-fused': (q4_args, {}),
+            'q4-unfused': (q4_args, UNFUSED),
         }
-        HAS_VISION = True
-        VISION_PROMPTS = OUT / 'vision-prompts'
-        VISION_RUN_FLAGS = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
-        VISION_ARGS = [*BF16_ARGS, *VISION_RUN_FLAGS]
-        VISION_MMPROJS = {
+        cfg.has_vision = True
+        cfg.vision_prompts = out / 'vision-prompts'
+        cfg.vision_run_flags = ['-c', '8192', '-b', '4096', '-ub', '1024', '-fit', 'on', '-fitt', '3000']
+        cfg.vision_args = [*bf16_args, *cfg.vision_run_flags]
+        cfg.vision_mmprojs = {
             'bf16': root / 'mmproj-BF16.gguf',
             'f16': root / 'mmproj-F16.gguf',
             'q8_0': Path(os.environ.get('AUTOMOE_TEST_VISION_Q8_MMPROJ', '/nonexistent')),
         }
-        VISION_RUNS = {
-            'bf16-vision-bf16': (*REFERENCE, 'bf16'),
-            'q4-vision-bf16': (Q4_ARGS, {}, 'bf16'),
-            'q4-vision-f16': (Q4_ARGS, {}, 'f16'),
-            'q4-vision-q8_0': (Q4_ARGS, {}, 'q8_0'),
+        cfg.vision_runs = {
+            'bf16-vision-bf16': (*cfg.reference, 'bf16'),
+            'q4-vision-bf16': (q4_args, {}, 'bf16'),
+            'q4-vision-f16': (q4_args, {}, 'f16'),
+            'q4-vision-q8_0': (q4_args, {}, 'q8_0'),
         }
-        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, ENGRAM
-        AUTOMOE_MMPROJ = VISION_MMPROJS['bf16']
-        AUTOMOE_CHUNK = 4096
-        BASELINE_RUN = 'q4-fused'
+        cfg.automoe_model = root / entry['q4']
+        cfg.automoe_ple = root / entry['engram']
+        cfg.automoe_mmproj = cfg.vision_mmprojs['bf16']
     elif name == 'gemma4':
-        BF16 = root / entry['bf16']
-        Q4 = root / entry['q4']
-        ENGRAM = None
-        BF16_ARGS = ['-m', BF16, *GEMMA4_BF16_FLAGS]
-        Q4_ARGS = ['-m', Q4, *GEMMA4_Q4_FLAGS]
-        REFERENCE = (BF16_ARGS, UNFUSED)
-        RUNS = {
-            'bf16-unfused': REFERENCE,
-            'bf16-fused': (BF16_ARGS, {}),
-            'q4-fused': (Q4_ARGS, {}),
-            'q4-unfused': (Q4_ARGS, UNFUSED),
-            'q4-fused-repeat': (Q4_ARGS, {}),
+        bf16_args = ['-m', root / entry['bf16'], *llama_flags, '-fit', 'on']
+        q4_args = ['-m', root / entry['q4'], *llama_flags]
+        cfg.reference = (bf16_args, UNFUSED)
+        cfg.runs = {
+            'bf16-unfused': cfg.reference,
+            'bf16-fused': (bf16_args, {}),
+            'q4-fused': (q4_args, {}),
+            'q4-unfused': (q4_args, UNFUSED),
         }
-        HAS_VISION = False
-        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
-        VISION_MMPROJS = {}
-        VISION_RUNS = {}
-        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, None
-        AUTOMOE_MMPROJ = None
-        AUTOMOE_CHUNK = 4096
-        BASELINE_RUN = 'q4-fused'
+        cfg.automoe_model = root / entry['q4']
     elif name == 'nemochonk':
-        NATIVE_FLAGS = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
-        ENGRAM = None
-        BF16 = root / entry['native']
-        Q4 = BF16
-        BF16_ARGS = ['-m', BF16, *NATIVE_FLAGS]
-        Q4_ARGS = BF16_ARGS
-        REFERENCE = (BF16_ARGS, UNFUSED)
-        RUNS = {
-            'native-unfused': REFERENCE,
-            'native-fused': (BF16_ARGS, {}),
-            'native-fused-repeat': (BF16_ARGS, {}),
+        native_args = ['-m', root / entry['native'], *llama_flags]
+        cfg.reference = (native_args, UNFUSED)
+        cfg.runs = {
+            'native-unfused': cfg.reference,
+            'native-fused': (native_args, {}),
         }
-        HAS_VISION = False
-        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
-        VISION_MMPROJS = {}
-        VISION_RUNS = {}
-        AUTOMOE_MODEL, AUTOMOE_PLE = BF16, None
-        AUTOMOE_MMPROJ = None
-        AUTOMOE_CHUNK = 512
-        BASELINE_RUN = 'native-fused'
-        BATCH[:] = ['-b', '2048', '-ub', '2048']
+        cfg.automoe_model = root / entry['native']
     elif name == 'hy_v4_flash':
-        HY_FLAGS = ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fa', 'on', '-fit', 'off', '-t', '8']
-        ENGRAM = None
-        BF16 = root / entry['ref']
-        Q4 = root / entry['q4']
-        BF16_ARGS = ['-m', BF16, *HY_FLAGS]
-        Q4_ARGS = ['-m', Q4, *HY_FLAGS]
-        REFERENCE = (BF16_ARGS, {**UNFUSED, 'LLAMA_MOE_CACHE_DIRECT_IO': '1'})
-        RUNS = {
-            'bf16-unfused': REFERENCE,
-            'bf16-fused': (BF16_ARGS, {'LLAMA_MOE_CACHE_DIRECT_IO': '1'}),
-            'q4-fused': (Q4_ARGS, {}),
-            'q4-unfused': (Q4_ARGS, UNFUSED),
-            'q4-fused-repeat': (Q4_ARGS, {}),
+        bf16_args = ['-m', root / entry['ref'], *llama_flags]
+        q4_args = ['-m', root / entry['q4'], *llama_flags]
+        ref_env = {'LLAMA_MOE_CACHE_DIRECT_IO': '1'}
+        cfg.reference = (bf16_args, {**UNFUSED, **ref_env})
+        cfg.runs = {
+            'bf16-unfused': cfg.reference,
+            'bf16-fused': (bf16_args, ref_env),
+            'q4-fused': (q4_args, {}),
+            'q4-unfused': (q4_args, UNFUSED),
         }
-        HAS_VISION = False
-        VISION_PROMPTS = VISION_RUN_FLAGS = VISION_ARGS = None
-        VISION_MMPROJS = {}
-        VISION_RUNS = {}
-        AUTOMOE_MODEL, AUTOMOE_PLE = Q4, None
-        AUTOMOE_MMPROJ = None
-        AUTOMOE_CHUNK = 4096
-        BASELINE_RUN = 'q4-fused'
-
-
-def vision_reference_mmproj():
-    return VISION_MMPROJS.get('bf16') or next(iter(VISION_MMPROJS.values()))
+        cfg.automoe_model = root / entry['q4']
+    CFG = cfg
+    return cfg
 
 
 def log(msg):
@@ -242,28 +203,6 @@ def sha256(path):
     return h.hexdigest()
 
 
-_frozen_verified = False
-
-
-def verify_frozen():
-    """Refuses to use a frozen family's reference/corpus if any file differs from the recorded SHA-256 manifest."""
-    global _frozen_verified
-    if MODEL not in FROZEN_FAMILIES or _frozen_verified:
-        return
-    baseline = _load_baseline(BASELINES / f'{MODEL}.json', MODEL)
-    frozen = baseline.get('frozen_sha256')
-    if not isinstance(frozen, dict) or not frozen:
-        sys.exit(f'{MODEL} is marked frozen but its baseline has no frozen_sha256 manifest')
-    for rel, expected in sorted(frozen.items()):
-        path = REF / rel
-        if not path.is_file():
-            sys.exit(f'frozen {MODEL} file is missing: {path}')
-        actual = sha256(path)
-        if actual != expected:
-            sys.exit(f'frozen {MODEL} file changed: {path} ({actual}, expected {expected})')
-    _frozen_verified = True
-
-
 def write_atomic(path, data):
     tmp = path.with_name(path.name + '.tmp')
     tmp.write_bytes(data)
@@ -271,24 +210,21 @@ def write_atomic(path, data):
 
 
 def step_build():
-    run(['cmake', '-S', HERE, '-B', TOOL.parent, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DLLAMA_CPP_DIR={LLAMA}'])
+    run(['cmake', '-S', HERE, '-B', TOOL.parent, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+         f'-DLLAMA_CPP_DIR={llama_cpp()}'])
     run(['cmake', '--build', TOOL.parent])
 
 
 # ---------------------------------------------------------------------------------------------------------- corpus
 
-
 def step_corpus(*parts):
-    """Checks that the tokenized corpus of each part is in the family's durable storage."""
+    """Checks that the tokenized corpus of each part exists in the family's durable storage."""
     for part in parts or RELEASE_PARTS:
         if part not in RELEASE_PARTS:
             sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}')
-        ids = CORPUS / f'{part}.ids'
+        ids = CFG.corpus / f'{part}.ids'
         if ids.exists():
             log(f'corpus {part}: done')
-        elif MODEL in FROZEN_FAMILIES:
-            sys.exit(f'{ids} is missing: the frozen {MODEL} corpus is never regenerated; restore it in durable '
-                     'kld-references storage')
         else:
             sys.exit(f'{ids} is missing: tokenize it with kld-references/_corpora/{part}/build.py '
                      '--tokenizer <a GGUF of the family>')
@@ -300,11 +236,12 @@ def context(ids_or_header):
     """-c for a corpus part: its longest sequence, at least 4096."""
     n = 4096
     for line in ids_or_header.read_text().splitlines():
-        f = line.split(' ', 4)
         if ids_or_header.suffix == '.ids':
             n = max(n, len(line.split()) - 3)
-        elif f[0] == 'seq':
-            n = max(n, int(f[2]))
+        else:
+            f = line.split(' ', 4)
+            if f[0] == 'seq':
+                n = max(n, int(f[2]))
     return str(n)
 
 
@@ -331,15 +268,25 @@ def compare_records(ref_prefix, cand_prefix, out_json, logfile):
 
 # ------------------------------------------------------------------------------------------------- vision
 
+def require_vision(step):
+    if not CFG.has_vision:
+        hint = ('; use tools/fixtures/nemochonk_vision_fixtures.py and nemochonk_vision_parity for vision'
+                if CFG.name == 'nemochonk' else ': only qwen4 has a vision KLD part')
+        sys.exit(f'{step} is not supported for {CFG.name}{hint}')
+
+
+def vision_reference_mmproj():
+    return CFG.vision_mmprojs.get('bf16') or next(iter(CFG.vision_mmprojs.values()))
+
+
 def write_vision_prompts():
-    """vision-prompts/vision-<image>-<kind>.json for each question of vision_prompts.json whose file is missing: the
-    label, the image path and SHA-256 and the OpenAI request; `kld generate` adds the prompt, its ids and the answer."""
+    """Writes vision-prompts/vision-<image>-<kind>.json for each missing question in vision_prompts.json."""
     sys.path.insert(0, str(REPO / 'tools' / 'fixtures'))
     from vision_fixtures import IMAGES  # noqa: E402
     images = {stem: (vision_images() / file, digest) for stem, file, _tokens, _url, digest in IMAGES}
-    VISION_PROMPTS.mkdir(parents=True, exist_ok=True)
+    CFG.vision_prompts.mkdir(parents=True, exist_ok=True)
     for q in json.loads(VISION_QUESTIONS.read_text(encoding='utf-8')):
-        path = VISION_PROMPTS / f'vision-{q["image"]}-{q["kind"]}.json'
+        path = CFG.vision_prompts / f'vision-{q["image"]}-{q["kind"]}.json'
         if path.exists():
             continue
         image, digest = images[q['image']]
@@ -355,102 +302,90 @@ def write_vision_prompts():
         log(f'vision prompt {path.name}')
 
 
-def require_vision(step):
-    if not HAS_VISION:
-        if MODEL == 'gemma4':
-            sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
-        if MODEL == 'nemochonk':
-            sys.exit(f'{step} is not supported for {MODEL}: the KLD gate covers the text parts; use '
-                     'tools/fixtures/nemochonk_vision_fixtures.py and nemochonk_vision_parity for vision')
-        if MODEL == 'hy_v4_flash':
-            sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
-        sys.exit(f'{step} is not supported for {MODEL}: only qwen4 has a vision KLD part')
-
-
 def step_vision_generate():
-    """The BF16 answers of the 12 image prompts, greedy, at most 256 tokens each; fills the prompt JSONs in place."""
+    """Generates BF16 greedy answers (at most 256 tokens each) into the vision prompt JSONs in place."""
     require_vision('vision-generate')
     mmproj = vision_reference_mmproj()
     if not mmproj.is_file():
         sys.exit(f'{mmproj} is missing')
     write_vision_prompts()
-    tool('generate', ['--vision-corpus', VISION_PROMPTS, '--mmproj', mmproj, '--max-tokens', '256'],
-         VISION_ARGS, {}, OUT / 'vision-generate.log')
+    tool('generate', ['--vision-corpus', CFG.vision_prompts, '--mmproj', mmproj, '--max-tokens', '256'],
+         CFG.vision_args, {}, CFG.out / 'vision-generate.log')
 
 
 def step_vision_corpus():
-    """corpus/vision.json: the assembled prompt files, the record input and the manifest entry."""
+    """Assembles corpus/vision.json from the answered vision prompt files."""
     require_vision('vision-corpus')
-    files = sorted(VISION_PROMPTS.glob('vision-*.json'))
+    files = sorted(CFG.vision_prompts.glob('vision-*.json'))
     entries = [json.loads(f.read_text(encoding='utf-8')) for f in files]
     missing = [e.get('label', f.name) for e, f in zip(entries, files) if not e.get('answer_ids')]
     if missing:
         sys.exit(f'no answer for {missing}: run vision-generate first')
-    CORPUS.mkdir(parents=True, exist_ok=True)
-    write_atomic(CORPUS / 'vision.json', (json.dumps(entries, ensure_ascii=False, indent=1) + '\n').encode())
+    CFG.corpus.mkdir(parents=True, exist_ok=True)
+    write_atomic(CFG.corpus / 'vision.json', (json.dumps(entries, ensure_ascii=False, indent=1) + '\n').encode())
     n = sum(len(e['prompt_ids']) + len(e['answer_ids']) for e in entries)
     log(f'corpus vision: {len(entries)} prompts, {n} tokens')
 
 
 def step_record(*parts):
-    ref = REF
-    ref.mkdir(parents=True, exist_ok=True)
-    args, env = REFERENCE
+    CFG.ref.mkdir(parents=True, exist_ok=True)
+    args, env = CFG.reference
     for part in parts or RELEASE_PARTS:
-        if part == 'vision' and not HAS_VISION:
+        if part == 'vision' and not CFG.has_vision:
             require_vision('record vision')
         if part not in (*RELEASE_PARTS, 'vision'):
-            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}{" vision" if HAS_VISION else ""}')
-        if (ref / f'{part}.txt').exists():
+            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}{" vision" if CFG.has_vision else ""}')
+        if (CFG.ref / f'{part}.txt').exists():
             log(f'record {part}: done')
             continue
         if part == 'vision':
-            corpus = CORPUS / 'vision.json'
+            corpus = CFG.corpus / 'vision.json'
             if not corpus.exists():
                 sys.exit(f'{corpus} is missing: run the vision-corpus step first')
-            tool('record', ['--vision-corpus', corpus, '--out', ref / part, '--k', VISION_K,
-                            '--mmproj', vision_reference_mmproj()], VISION_ARGS, env, ref / f'{part}.log')
+            tool('record', ['--vision-corpus', corpus, '--out', CFG.ref / part, '--k', VISION_K,
+                            '--mmproj', vision_reference_mmproj()], CFG.vision_args, env, CFG.ref / f'{part}.log')
             continue
-        ids = CORPUS / f'{part}.ids'
+        ids = CFG.corpus / f'{part}.ids'
         if not ids.exists():
             sys.exit(f'{ids} is missing: run the corpus step first')
-        tool('record', ['--corpus', ids, '--out', ref / part, '--k', TOPK_K], [*args, *BATCH, '-c', context(ids)], env,
-             ref / f'{part}.log')
+        tool('record', ['--corpus', ids, '--out', CFG.ref / part, '--k', TOPK_K],
+             [*args, *CFG.batch, '-c', context(ids)], env, CFG.ref / f'{part}.log')
 
 
 def step_score(name, *parts):
-    if name not in RUNS and name not in VISION_RUNS:
-        runs = [*RUNS, *VISION_RUNS]
-        sys.exit(f'unknown run {name} for {MODEL}; runs: {" ".join(runs)}')
-    out = OUT / 'scores' / name
+    if name not in CFG.runs and name not in CFG.vision_runs:
+        runs = [*CFG.runs, *CFG.vision_runs]
+        sys.exit(f'unknown run {name} for {CFG.name}; runs: {" ".join(runs)}')
+    out = CFG.out / 'scores' / name
     out.mkdir(parents=True, exist_ok=True)
-    if name in VISION_RUNS:
-        args, env, mmproj = VISION_RUNS[name]
+    if name in CFG.vision_runs:
+        args, env, mmproj = CFG.vision_runs[name]
         if (out / 'vision.json').exists():
             log(f'score {name} vision: done')
             return
-        if not VISION_MMPROJS[mmproj].is_file():
-            sys.exit(f'{VISION_MMPROJS[mmproj]} is missing')
-        tool('score', ['--ref', REF / 'vision', '--out', out / 'vision.json',
-                       '--mmproj', VISION_MMPROJS[mmproj]], [*args, *VISION_RUN_FLAGS], env, out / 'vision.log')
+        if not CFG.vision_mmprojs[mmproj].is_file():
+            sys.exit(f'{CFG.vision_mmprojs[mmproj]} is missing')
+        tool('score', ['--ref', CFG.ref / 'vision', '--out', out / 'vision.json',
+                       '--mmproj', CFG.vision_mmprojs[mmproj]], [*args, *CFG.vision_run_flags], env,
+             out / 'vision.log')
         return
-    args, env = RUNS[name]
+    args, env = CFG.runs[name]
     for part in parts or RELEASE_PARTS:
         if part not in RELEASE_PARTS:
             sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}')
         if (out / f'{part}.json').exists():
             log(f'score {name} {part}: done')
             continue
-        prefix = REF / part
+        prefix = CFG.ref / part
         if not Path(f'{prefix}.txt').exists():
             sys.exit(f'{prefix}.txt is missing: run the record step first')
         ext = out / f'{part}.extract'
-        ids = CORPUS / f'{part}.ids'
+        ids = CFG.corpus / f'{part}.ids'
         if not Path(f'{ext}.txt').exists():
             if not ids.exists():
                 sys.exit(f'{ids} is missing: run the corpus step first')
             tool('record', ['--corpus', ids, '--out', ext, '--k', TOPK_K],
-                 [*args, *BATCH, '-c', context(ids)], env, out / f'{part}.extract.log')
+                 [*args, *CFG.batch, '-c', context(ids)], env, out / f'{part}.extract.log')
         compare_records(prefix, ext, out / f'{part}.json', out / f'{part}.compare.log')
 
 
@@ -467,12 +402,12 @@ def _add_automoe_args(ap):
 
 def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, automoe_bin=DEFAULT_AUTOMOE_BIN,
                        gpus=None, kv_cache_type=None, resume=False, cache_mib=None):
-    """Scores requested parts with automoe_kld. Non-vision parts run in one process; vision runs separately."""
+    """Records and scores requested parts with automoe_kld."""
     automoe_bin = Path(automoe_bin)
     if not automoe_bin.is_file():
         sys.exit(f'{automoe_bin} is missing: build the automoe_kld target first')
-    out_dir = Path(out_dir) if out_dir is not None else AUTOMOE_DIR
-    model_path = Path(model_path) if model_path is not None else AUTOMOE_MODEL
+    out_dir = Path(out_dir) if out_dir is not None else CFG.automoe_dir
+    model_path = Path(model_path) if model_path is not None else CFG.automoe_model
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = cache_mib or os.environ.get('AUTOMOE_KLD_CACHE_MIB')
 
@@ -485,16 +420,15 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
     for part in seen:
         if part == 'vision':
             require_vision('automoe vision')
-            if AUTOMOE_MMPROJ is None or not Path(AUTOMOE_MMPROJ).is_file():
-                sys.exit(f'vision requires an mmproj for {MODEL}')
-        prefix = REF / part
+            if CFG.automoe_mmproj is None or not Path(CFG.automoe_mmproj).is_file():
+                sys.exit(f'vision requires an mmproj for {CFG.name}')
+        prefix = CFG.ref / part
         if not Path(f'{prefix}.txt').exists():
             sys.exit(f'{prefix}.txt is missing: run the record step first')
 
     todo = []
     for part in seen:
-        out_file = out_dir / f'{part}.json'
-        if resume and out_file.exists():
+        if resume and (out_dir / f'{part}.json').exists():
             log(f'automoe {part}: done')
         else:
             todo.append(part)
@@ -511,26 +445,25 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
     if cache:
         extra += ['--cache-mib', str(cache)]
 
-    text_todo = [p for p in todo if p != 'vision']
-    for part in text_todo:
+    for part in [p for p in todo if p != 'vision']:
         ext = out_dir / f'{part}.extract'
         if not (resume and Path(f'{ext}.txt').exists()):
-            ids = CORPUS / f'{part}.ids'
+            ids = CFG.corpus / f'{part}.ids'
             if not ids.exists():
                 sys.exit(f'{ids} is missing: run the corpus step first')
             cmd = [automoe_bin, '--model', model_path, '--corpus', ids, '--out', ext, '--k', TOPK_K,
-                   '--chunk', AUTOMOE_CHUNK, *extra]
+                   '--chunk', CFG.automoe_chunk, *extra]
             log(' '.join(str(c) for c in cmd))
             started = time.time()
             with open(out_dir / f'{part}.extract.log', 'w') as logf:
                 run(['flock', GPU_LOCK, *cmd], stdout=logf, stderr=subprocess.STDOUT)
             log(f'automoe extract {part}: {time.time() - started:.0f} s')
-            (out_dir / f'{part}.json').unlink(missing_ok=True)  # the score of the extraction just replaced
-        compare_records(REF / part, ext, out_dir / f'{part}.json', out_dir / f'{part}.compare.log')
+            (out_dir / f'{part}.json').unlink(missing_ok=True)
+        compare_records(CFG.ref / part, ext, out_dir / f'{part}.json', out_dir / f'{part}.compare.log')
 
     if 'vision' in todo:
-        cmd = [automoe_bin, '--model', model_path, '--ref', REF / 'vision',
-               '--out', out_dir / 'vision.json', '--chunk', AUTOMOE_CHUNK, '--mmproj', AUTOMOE_MMPROJ, *extra]
+        cmd = [automoe_bin, '--model', model_path, '--ref', CFG.ref / 'vision',
+               '--out', out_dir / 'vision.json', '--chunk', CFG.automoe_chunk, '--mmproj', CFG.automoe_mmproj, *extra]
         log(' '.join(str(c) for c in cmd))
         started = time.time()
         with open(out_dir / 'vision.log', 'w') as logf:
@@ -541,68 +474,54 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
 def step_automoe(*raw_args):
     """Scores automoe_kld against the recorded reference using the family's candidate model."""
     ap = argparse.ArgumentParser(prog='kld.py automoe', description=step_automoe.__doc__)
-    ap.add_argument('parts', nargs='*', default=[FAST], help='parts to score (default: the fast part)')
+    ap.add_argument('parts', nargs='*', default=[FAST], help=f'parts to score (default: {FAST})')
     _add_automoe_args(ap)
     args = ap.parse_args(raw_args)
-    _run_automoe_parts(args.parts, ple_path=AUTOMOE_PLE, out_dir=args.out_dir, automoe_bin=args.automoe_bin,
+    _run_automoe_parts(args.parts, ple_path=CFG.automoe_ple, out_dir=args.out_dir, automoe_bin=args.automoe_bin,
                        gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
 
 
-def step_fast(*raw_args):
-    """Runs the fast stratified tier: corpus fast, reference record, llama.cpp baseline, automoe, and gate."""
-    ap = argparse.ArgumentParser(prog='kld.py fast', description=step_fast.__doc__)
-    _add_automoe_args(ap)
-    ap.add_argument('--record', action='store_true', help='print the gate markdown table')
-    args = ap.parse_args(raw_args)
-    step_corpus(FAST)
-    step_record(FAST)
-    step_score(BASELINE_RUN, FAST)
-    out_dir = args.out_dir if args.out_dir is not None else AUTOMOE_DIR
-    _run_automoe_parts([FAST], ple_path=AUTOMOE_PLE, out_dir=out_dir, automoe_bin=args.automoe_bin,
+def _run_tier(parts, args, *, update_baseline=False):
+    step_corpus(*parts)
+    step_record(*parts)
+    step_score(CFG.baseline_run, *parts)
+    out_dir = args.out_dir if args.out_dir is not None else CFG.automoe_dir
+    _run_automoe_parts(list(parts), ple_path=CFG.automoe_ple, out_dir=out_dir, automoe_bin=args.automoe_bin,
                        gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
-    baseline_path = BASELINES / f'{MODEL}.json'
-    if baseline_path.is_file():
-        baseline = _load_baseline(baseline_path, MODEL)
-        if FAST in baseline.get('parts', {}):
-            gate_args = [str(out_dir), '--parts', FAST]
-            if args.record:
-                gate_args.append('--record')
-            step_gate(*gate_args)
-
-
-def step_release(*raw_args):
-    """Runs the release KLD gate (both parts): corpus, reference, llama.cpp baseline, automoe,
-    and automatic gate against baselines/<family>.json."""
-    ap = argparse.ArgumentParser(prog='kld.py release', description=step_release.__doc__)
-    _add_automoe_args(ap)
-    ap.add_argument('--record', action='store_true', help='print the gate markdown table')
-    ap.add_argument('--update-baseline', action='store_true',
-                    help='record/update both parts in tools/kld/baselines/<family>.json')
-    args = ap.parse_args(raw_args)
-    step_corpus(*RELEASE_PARTS)
-    step_record(*RELEASE_PARTS)
-    step_score(BASELINE_RUN, *RELEASE_PARTS)
-    out_dir = args.out_dir if args.out_dir is not None else AUTOMOE_DIR
-    _run_automoe_parts(list(RELEASE_PARTS), ple_path=AUTOMOE_PLE, out_dir=out_dir, automoe_bin=args.automoe_bin,
-                       gpus=args.gpus, kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
-    parts_csv = ','.join(RELEASE_PARTS)
-    if args.update_baseline:
+    parts_csv = ','.join(parts)
+    if update_baseline:
         step_gate(str(out_dir), '--parts', parts_csv, '--update-baseline')
         return
-    baseline_path = BASELINES / f'{MODEL}.json'
+    baseline_path = BASELINES / f'{CFG.name}.json'
     if baseline_path.is_file():
-        baseline = _load_baseline(baseline_path, MODEL)
-        if all(p in baseline.get('parts', {}) for p in RELEASE_PARTS):
+        baseline = _load_baseline(baseline_path, CFG.name)
+        if all(p in baseline.get('parts', {}) for p in parts):
             gate_args = [str(out_dir), '--parts', parts_csv]
             if args.record:
                 gate_args.append('--record')
             step_gate(*gate_args)
 
 
+def step_fast(*raw_args):
+    """Runs the daily tier (`fast-v4`): corpus, reference, llama.cpp baseline, automoe, and gate."""
+    ap = argparse.ArgumentParser(prog='kld.py fast', description=step_fast.__doc__)
+    _add_automoe_args(ap)
+    ap.add_argument('--record', action='store_true', help='print the gate markdown table')
+    _run_tier((FAST,), ap.parse_args(raw_args))
+
+
+def step_release(*raw_args):
+    """Runs the release gate (`fast-v4` + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and gate."""
+    ap = argparse.ArgumentParser(prog='kld.py release', description=step_release.__doc__)
+    _add_automoe_args(ap)
+    ap.add_argument('--record', action='store_true', help='print the gate markdown table')
+    ap.add_argument('--update-baseline', action='store_true',
+                    help='record/update both parts in tools/kld/baselines/<family>.json')
+    args = ap.parse_args(raw_args)
+    _run_tier(RELEASE_PARTS, args, update_baseline=args.update_baseline)
+
+
 # ---------------------------------------------------------------------------------------------------------- gate
-
-METRICS = ('kld_mean', 'kld_p99', 'same_top', 'ppl')
-
 
 def _load_baseline(path, family):
     if not path.is_file():
@@ -623,23 +542,13 @@ def _extract_metrics(d):
     return {k: float(d[k]) for k in METRICS if k in d}
 
 
-def _mean_passes(mean, ref, gate, floor, use_slack):
-    if ref > 0.0 and mean / ref <= gate:
-        return True
-    if use_slack and mean <= ref + 0.0005:
-        return True
-    return floor is not None and 0.0 < ref < floor and mean <= ref + floor
+def _mean_passes(actual, ref, gate):
+    return actual <= max(ref * gate, ref + 0.0005)
 
 
-def _check_part_metrics(actual, ref, gate, floor, prefix, is_ratchet):
+def _check_part_metrics(actual, ref, gate, prefix, is_ratchet):
     failures = []
-    has_extended = any(k in ref for k in ('kld_p99', 'same_top', 'ppl'))
-    ref_mean = float(ref['kld_mean'])
-    if is_ratchet:
-        mean_ok = actual['kld_mean'] <= max(ref_mean * gate, ref_mean + 0.0005)
-    else:
-        mean_ok = _mean_passes(actual['kld_mean'], ref_mean, gate, floor, has_extended)
-    if not mean_ok:
+    if not _mean_passes(actual['kld_mean'], float(ref['kld_mean']), gate):
         failures.append(f'{prefix}.mean')
     if 'kld_p99' in ref and 'kld_p99' in actual:
         ref_p99 = float(ref['kld_p99'])
@@ -654,7 +563,7 @@ def _check_part_metrics(actual, ref, gate, floor, prefix, is_ratchet):
         ref_ppl = float(ref['ppl'])
         if abs(actual['ppl'] - ref_ppl) > max(0.005 * abs(ref_ppl), 0.02):
             failures.append(f'{prefix}.ppl')
-    return failures, has_extended
+    return failures
 
 
 def step_gate(*raw_args):
@@ -662,7 +571,7 @@ def step_gate(*raw_args):
     ap = argparse.ArgumentParser(prog='kld.py gate', description=step_gate.__doc__)
     ap.add_argument('scores', nargs='?', type=Path, default=None,
                     help='directory of automoe_kld part JSONs (default: <OUT>/scores/automoe)')
-    ap.add_argument('--parts', default='', help='comma-separated subset (default: the text parts and vision, where present)')
+    ap.add_argument('--parts', default='', help='comma-separated subset (default: fast-v4,long-v4 and vision if present)')
     ap.add_argument('--baseline', type=Path, default=None,
                     help='baseline JSON (default: tools/kld/baselines/<family>.json)')
     ap.add_argument('--record', action='store_true', help='print the markdown table')
@@ -670,7 +579,7 @@ def step_gate(*raw_args):
                     help='update automoe (and llama if scored) metrics in the baseline JSON for gated parts')
     args = ap.parse_args(raw_args)
 
-    scores_dir = args.scores if args.scores is not None else AUTOMOE_DIR
+    scores_dir = args.scores if args.scores is not None else CFG.automoe_dir
     if not scores_dir.is_dir():
         print(f'kld gate: {scores_dir} is not a directory', file=sys.stderr)
         sys.exit(2)
@@ -685,17 +594,15 @@ def step_gate(*raw_args):
             print(f'kld gate: {path}: {exc}', file=sys.stderr)
             sys.exit(2)
         part = data.get('part', path.stem)
-        if part not in wanted:
-            continue
-        rows.append((part, data))
+        if part in wanted:
+            rows.append((part, data))
     if not rows:
         print(f'kld gate: no part JSONs in {scores_dir} (wanted {wanted})', file=sys.stderr)
         sys.exit(2)
 
-    baseline_path = args.baseline if args.baseline is not None else BASELINES / f'{MODEL}.json'
-    baseline = _load_baseline(baseline_path, MODEL)
+    baseline_path = args.baseline if args.baseline is not None else BASELINES / f'{CFG.name}.json'
+    baseline = _load_baseline(baseline_path, CFG.name)
     gate = float(baseline.get('gate', 1.02))
-    floor = baseline.get('absolute_floor')
     base_parts = baseline.get('parts', {})
 
     text_rows = [(p, d) for p, d in rows if p != 'vision']
@@ -707,7 +614,7 @@ def step_gate(*raw_args):
             entry = parts_obj.setdefault(part, {})
             entry['n'] = int(data['all']['n'])
             entry['automoe'] = _extract_metrics(data['all'])
-            llama_file = OUT / 'scores' / BASELINE_RUN / f'{part}.json'
+            llama_file = CFG.out / 'scores' / CFG.baseline_run / f'{part}.json'
             if llama_file.is_file():
                 llama_data = json.loads(llama_file.read_text(encoding='utf-8'))
                 entry['llama'] = _extract_metrics(llama_data['all'])
@@ -719,25 +626,15 @@ def step_gate(*raw_args):
     pooled_n = 0
     pooled_sum = 0.0
     pooled_ref = 0.0
-    all_extended = True
 
     if text_rows:
         unknown = [p for p, _ in text_rows if p not in base_parts]
         if unknown:
-            print(f'kld gate: no {MODEL} baseline entry for {unknown}', file=sys.stderr)
+            print(f'kld gate: no {CFG.name} baseline entry for {unknown}', file=sys.stderr)
             sys.exit(2)
-        any_ext = any(
-            any(k in base_parts[p].get(side, {}) for k in ('kld_p99', 'same_top', 'ppl'))
-            for p, _ in text_rows
-            for side in ('llama', 'automoe')
-        )
         if args.record:
-            if any_ext:
-                print('| part | positions | automoe mean | llama mean | ratio | p99 | same top | PPL | gate |')
-                print('|---|---:|---:|---:|---:|---:|---:|---:|---|')
-            else:
-                print('| part | positions | automoe | llama.cpp | ratio | gate |')
-                print('|---|---:|---:|---:|---:|---|')
+            print('| part | positions | automoe mean | llama mean | ratio | p99 | same top | PPL | gate |')
+            print('|---|---:|---:|---:|---:|---:|---:|---:|---|')
 
         for part, data in text_rows:
             base = base_parts[part]
@@ -748,31 +645,21 @@ def step_gate(*raw_args):
                 sys.exit(2)
             part_failures = []
             notes = []
-            part_ext = False
-            # Pooled over the parts is the main llama.cpp gate (larger corpus = less tail noise). Individual parts
-            # ratchet against automoe's baseline when present, and only gate directly against llama.cpp if no
-            # automoe baseline exists yet and a single part is being checked.
+            # Pooled over parts is the main llama.cpp gate; individual parts ratchet against automoe's baseline
+            # when present, and only gate directly against llama.cpp if no automoe baseline exists yet.
             if 'llama' in base:
-                f, ext = _check_part_metrics(a, base['llama'], gate, floor, 'llama', is_ratchet=False)
+                f = _check_part_metrics(a, base['llama'], gate, 'llama', is_ratchet=False)
                 if len(text_rows) == 1 and 'automoe' not in base:
                     part_failures += f
-                part_ext = part_ext or ext
                 ref_m = float(base['llama']['kld_mean'])
                 ratio = a['kld_mean'] / ref_m if ref_m else 0.0
-                if ext:
-                    notes.append(f'llama mean {ref_m:.6f} ratio {ratio:.4f}, p99 {base["llama"]["kld_p99"]:.6f}, '
-                                 f'same_top {base["llama"]["same_top"]:.4f}, ppl {base["llama"]["ppl"]:.4f}')
-                else:
-                    notes.append(f'{a["kld_mean"]:.6f} / {ref_m:.6f} = {ratio:.4f}x')
+                notes.append(f'llama mean {ref_m:.6f} ratio {ratio:.4f}, p99 {base["llama"]["kld_p99"]:.6f}, '
+                             f'same_top {base["llama"]["same_top"]:.4f}, ppl {base["llama"]["ppl"]:.4f}')
             if 'automoe' in base:
-                f, ext = _check_part_metrics(a, base['automoe'], gate, None, 'ratchet', is_ratchet=True)
-                part_failures += f
-                part_ext = part_ext or ext
+                part_failures += _check_part_metrics(a, base['automoe'], gate, 'ratchet', is_ratchet=True)
                 ref_m = float(base['automoe']['kld_mean'])
                 ratio = a['kld_mean'] / ref_m if ref_m else 0.0
                 notes.append(f'automoe baseline mean {ref_m:.6f} ratio {ratio:.4f}')
-            if not part_ext:
-                all_extended = False
 
             ok = not part_failures
             if not ok:
@@ -782,22 +669,15 @@ def step_gate(*raw_args):
             ratio_str = f'{a["kld_mean"] / ref_mean:.4f}' if ref_mean else '-'
             verdict = 'pass' if ok else 'FAIL'
             if args.record:
-                if any_ext:
-                    p99 = f'{a["kld_p99"]:.6f}' if 'kld_p99' in a else ''
-                    same = f'{100 * a["same_top"]:.2f}%' if 'same_top' in a else ''
-                    ppl = f'{a["ppl"]:.4f}' if 'ppl' in a else ''
-                    print(f'| {part} | {n:,} | {a["kld_mean"]:.6f} | {ref_mean:.6f} | {ratio_str} | '
-                          f'{p99} | {same} | {ppl} | {verdict} |')
-                else:
-                    print(f'| {part} | {n:,} | {a["kld_mean"]:.6f} | {ref_mean:.6f} | {ratio_str} | {verdict} |')
+                p99 = f'{a["kld_p99"]:.6f}' if 'kld_p99' in a else ''
+                same = f'{100 * a["same_top"]:.2f}%' if 'same_top' in a else ''
+                ppl = f'{a["ppl"]:.4f}' if 'ppl' in a else ''
+                print(f'| {part} | {n:,} | {a["kld_mean"]:.6f} | {ref_mean:.6f} | {ratio_str} | '
+                      f'{p99} | {same} | {ppl} | {verdict} |')
             else:
-                if part_ext:
-                    print(f'{part:>6}: mean {a["kld_mean"]:.6f} p99 {a.get("kld_p99", 0.0):.6f} '
-                          f'same_top {100 * a.get("same_top", 0.0):.2f}% ppl {a.get("ppl", 0.0):.4f} '
-                          f'({"; ".join(notes)})' + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
-                else:
-                    print(f'{part:>6}: {a["kld_mean"]:.6f} / {ref_mean:.6f} = {ratio_str}x'
-                          + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
+                print(f'{part:>7}: mean {a["kld_mean"]:.6f} p99 {a.get("kld_p99", 0.0):.6f} '
+                      f'same_top {100 * a.get("same_top", 0.0):.2f}% ppl {a.get("ppl", 0.0):.4f} '
+                      f'({"; ".join(notes)})' + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
             pooled_n += n
             pooled_sum += n * a['kld_mean']
             pooled_ref += n * ref_mean
@@ -805,25 +685,22 @@ def step_gate(*raw_args):
         if pooled_n > 0:
             pooled = pooled_sum / pooled_n
             pooled_ref_mean = pooled_ref / pooled_n
-            ok_pooled = _mean_passes(pooled, pooled_ref_mean, gate, floor, all_extended)
+            ok_pooled = _mean_passes(pooled, pooled_ref_mean, gate)
             if not ok_pooled:
                 failed.append('pooled')
             pratio = f'{pooled / pooled_ref_mean:.4f}' if pooled_ref_mean else '-'
             verdict = 'pass' if ok_pooled else 'FAIL'
             if args.record:
-                if any_ext:
-                    print(f'| **pooled** | {pooled_n:,} | {pooled:.6f} | {pooled_ref_mean:.6f} | '
-                          f'{pratio} | | | | {verdict} |')
-                else:
-                    print(f'| **pooled** | {pooled_n:,} | {pooled:.6f} | {pooled_ref_mean:.6f} | {pratio} | {verdict} |')
+                print(f'| **pooled** | {pooled_n:,} | {pooled:.6f} | {pooled_ref_mean:.6f} | '
+                      f'{pratio} | | | | {verdict} |')
             else:
-                print(f'pooled: {pooled:.6f} / {pooled_ref_mean:.6f} = {pratio}x')
+                print(f' pooled: {pooled:.6f} / {pooled_ref_mean:.6f} = {pratio}x')
 
     vision_base = baseline.get('vision', {})
     for _, data in vision_rows:
         mmproj = Path(data.get('mmproj', '')).name
         if mmproj not in vision_base:
-            print(f'kld gate: no {MODEL} vision reference for mmproj {mmproj!r}', file=sys.stderr)
+            print(f'kld gate: no {CFG.name} vision reference for mmproj {mmproj!r}', file=sys.stderr)
             sys.exit(2)
         vref = vision_base[mmproj]
         ref_n, ref_mean = int(vref['all']['n']), float(vref['all']['kld_mean'])
@@ -861,10 +738,8 @@ def step_gate(*raw_args):
             else:
                 print(f'vision/{image}: {imean:.6f} / {float(iref["kld_mean"]):.6f} = {iratio:.4f}x (recorded)')
 
-    if text_rows and all_extended and not vision_rows:
-        limit = 'baseline bounds (mean/p99/same-top/PPL and automoe ratchet)'
-    else:
-        limit = f'at most {gate:.2f}x llama.cpp, pooled and per part'
+    limit = (f'at most {gate:.2f}x llama.cpp' if vision_rows and not text_rows
+             else 'baseline bounds (mean/p99/same-top/PPL and automoe ratchet)')
     if failed:
         print(f'kld gate: FAIL on {", ".join(failed)} ({limit})')
         sys.exit(1)
@@ -893,13 +768,11 @@ def step_compare(*raw_args):
     if not gguf.is_file():
         print(f'kld compare: model not found: {gguf}', file=sys.stderr)
         sys.exit(2)
-    ple = None if args.no_ple else (args.ple if args.ple is not None else AUTOMOE_PLE)
+    ple = None if args.no_ple else (args.ple if args.ple is not None else CFG.automoe_ple)
     if ple is not None and not Path(ple).is_file():
         print(f'kld compare: PLE table not found: {ple}', file=sys.stderr)
         sys.exit(2)
-    parts = [p.strip() for p in args.parts.split(',') if p.strip()]
-    if args.parts == 'release':
-        parts = list(RELEASE_PARTS)
+    parts = list(RELEASE_PARTS) if args.parts == 'release' else [p.strip() for p in args.parts.split(',') if p.strip()]
     if not parts or any(p not in RELEASE_PARTS for p in parts):
         print(f'kld compare: invalid --parts {args.parts!r}', file=sys.stderr)
         sys.exit(2)
@@ -908,38 +781,30 @@ def step_compare(*raw_args):
     if not run_name:
         stem = re.sub(r'-00001-of-\d+$', '', gguf.stem)
         run_name = re.sub(r'[^A-Za-z0-9._-]', '-', stem) or 'compare'
-    run_dir = OUT / 'scores' / run_name
+    run_dir = CFG.out / 'scores' / run_name
     llama_dir = run_dir / 'llama'
     automoe_dir = run_dir / 'automoe'
     llama_dir.mkdir(parents=True, exist_ok=True)
     automoe_dir.mkdir(parents=True, exist_ok=True)
 
-    llama_base_flags = ['-m', gguf]
-    if ple is not None:
-        llama_base_flags += ['--ple', ple]
-    llama_base_flags += ['-fa', 'on', '-t', '8']
-    if MODEL == 'nemochonk':
-        llama_base_flags += ['-ngl', '99', '-ot', 'exps=CPU', '-fit', 'off']
-    elif MODEL == 'hy_v4_flash':
-        llama_base_flags += ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fit', 'off']
-
+    llama_args = ['-m', gguf, *(['--ple', ple] if ple is not None else []), *CFG.llama_flags]
     for part in parts:
         out_json = llama_dir / f'{part}.json'
         if out_json.exists():
             log(f'compare llama {part}: done')
             continue
-        prefix = REF / part
+        prefix = CFG.ref / part
         if not Path(f'{prefix}.txt').exists():
             print(f'kld compare: missing reference {prefix}.txt', file=sys.stderr)
             sys.exit(2)
         ext = llama_dir / f'{part}.extract'
         if not Path(f'{ext}.txt').exists():
-            ids = CORPUS / f'{part}.ids'
+            ids = CFG.corpus / f'{part}.ids'
             if not ids.exists():
                 print(f'kld compare: missing corpus {ids}', file=sys.stderr)
                 sys.exit(2)
             tool('record', ['--corpus', ids, '--out', ext, '--k', TOPK_K],
-                 [*llama_base_flags, *BATCH, '-c', context(ids)], {}, llama_dir / f'{part}.extract.log')
+                 [*llama_args, *CFG.batch, '-c', context(ids)], {}, llama_dir / f'{part}.extract.log')
         compare_records(prefix, ext, out_json, llama_dir / f'{part}.compare.log')
 
     _run_automoe_parts(parts, model_path=gguf, ple_path=ple, out_dir=automoe_dir,
@@ -947,8 +812,6 @@ def step_compare(*raw_args):
                        kv_cache_type=args.kv_cache_type, resume=args.resume, cache_mib=args.cache_mib)
 
     gate = 1.02
-    baseline_path = BASELINES / f'{MODEL}.json'
-    floor = _load_baseline(baseline_path, MODEL).get('absolute_floor') if baseline_path.is_file() else None
     rows = []
     for part in parts:
         lj = json.loads((llama_dir / f'{part}.json').read_text(encoding='utf-8'))
@@ -959,17 +822,14 @@ def step_compare(*raw_args):
             print(f'kld compare: {part}: incompatible scores (llama n={nl} mean={ml}, automoe n={na} mean={ma})',
                   file=sys.stderr)
             sys.exit(2)
-        ratio = ma / ml
         rows.append({'part': part, 'positions': nl, 'llama_cpp': ml, 'automoe': ma,
-                     'ratio': ratio, 'pass': _mean_passes(ma, ml, gate, floor, use_slack=True)})
+                     'ratio': ma / ml, 'pass': _mean_passes(ma, ml, gate)})
 
     total_n = sum(r['positions'] for r in rows)
     pooled_l = sum(r['positions'] * r['llama_cpp'] for r in rows) / total_n
     pooled_a = sum(r['positions'] * r['automoe'] for r in rows) / total_n
-    pooled_ratio = pooled_a / pooled_l
     pooled = {'positions': total_n, 'llama_cpp': pooled_l, 'automoe': pooled_a,
-              'ratio': pooled_ratio, 'pass': _mean_passes(pooled_a, pooled_l, gate, floor, use_slack=True)}
-    passed = pooled['pass']
+              'ratio': pooled_a / pooled_l, 'pass': _mean_passes(pooled_a, pooled_l, gate)}
 
     print('\n| part | positions | llama.cpp | automoe | ratio | pass |')
     print('|---|---:|---:|---:|---:|---|')
@@ -982,16 +842,16 @@ def step_compare(*raw_args):
     summary_path = run_dir / 'compare.json'
     summary = {
         'run': run_name,
-        'model': MODEL,
+        'model': CFG.name,
         'gate': gate,
         'parts': rows,
         'pooled': pooled,
-        'pass': passed,
+        'pass': pooled['pass'],
         'generated': datetime.now(timezone.utc).isoformat(timespec='seconds'),
     }
     write_atomic(summary_path, (json.dumps(summary, indent=2) + '\n').encode('utf-8'))
     print(f'\nsummary: {summary_path}')
-    if not passed:
+    if not pooled['pass']:
         print(f'kld compare: FAIL (pooled must be at most {gate:.2f}x llama.cpp)')
         sys.exit(1)
     print('kld compare: PASS')
@@ -1012,7 +872,7 @@ def step_table(*names):
         print('| part ' + head.replace('\n', '\n|---'))
         depth = None
         for part in RELEASE_PARTS:
-            f = OUT / 'scores' / name / f'{part}.json'
+            f = CFG.out / 'scores' / name / f'{part}.json'
             if not f.exists():
                 continue
             j = json.loads(f.read_text())
@@ -1022,7 +882,7 @@ def step_table(*names):
             print('\n| long, depth ' + head.replace('\n', '\n|---'))
             for b, s in depth.items():
                 print(f'| {b} ' + fmt_stats(s))
-        vf = OUT / 'scores' / name / 'vision.json'
+        vf = CFG.out / 'scores' / name / 'vision.json'
         if vf.exists():
             j = json.loads(vf.read_text())
             print('| vision ' + fmt_stats(j['all']))
@@ -1047,28 +907,27 @@ def parse_model(argv):
         a = argv[i]
         if a == '--model':
             if i + 1 >= len(argv):
-                sys.exit('--model needs a value (qwen4, gemma4, nemochonk or hy_v4_flash)')
+                sys.exit(f'--model needs a value ({", ".join(MODEL_NAMES)})')
             model, i = argv[i + 1], i + 2
         elif a.startswith('--model='):
             model, i = a.split('=', 1)[1], i + 1
         else:
             rest.append(a)
             i += 1
-    if model not in ('qwen4', 'gemma4', 'nemochonk', 'hy_v4_flash'):
-        sys.exit(f'unknown model {model}; models: qwen4 gemma4 nemochonk hy_v4_flash')
+    if model not in MODEL_NAMES:
+        sys.exit(f'unknown model {model}; models: {" ".join(MODEL_NAMES)}')
     return model, rest
 
 
 def main():
-    raw = sys.argv[1:]
-    model, argv = parse_model(raw)
+    model, argv = parse_model(sys.argv[1:])
     if not argv or argv[0] in ('-h', '--help'):
         print(__doc__)
         return
     if argv[0] not in STEPS:
         sys.exit(__doc__)
-    configure(model, need_env=(argv[0] != 'gate' and '-h' not in argv[1:] and '--help' not in argv[1:]))
-    verify_frozen()
+    need_env = argv[0] not in ('build', 'gate', 'table') and '-h' not in argv[1:] and '--help' not in argv[1:]
+    configure(model, need_env=need_env)
     globals()[f'step_{argv[0].replace("-", "_")}'](*argv[1:])
 
 

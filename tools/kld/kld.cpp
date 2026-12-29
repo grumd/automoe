@@ -1083,7 +1083,7 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
     }
     if (long_seqs) {
         // depth = the position of the predicting token
-        const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072};
+        const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072, 262144};
         for (size_t b = 0; b + 1 < std::size(edges); ++b) {
             std::vector<const Score*> v;
             for (const Score* s : all) {
@@ -1091,7 +1091,10 @@ int score(int argc, char** argv, int first_arg, const std::string& prefix, const
                     v.push_back(s);
                 }
             }
-            j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] = stats(v);
+            if (!v.empty()) {
+                j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] =
+                    stats(v);
+            }
         }
     }
     for (size_t si = 0; si < scores.size(); ++si) {
@@ -1308,7 +1311,7 @@ int compare_records(const std::string& ref_prefix, const std::string& cand_prefi
         j["generated"] = stats(gen);
     }
     if (long_seqs) {
-        const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072};
+        const int64_t edges[] = {0, 4096, 16384, 32768, 65536, 131072, 262144};
         for (size_t b = 0; b + 1 < std::size(edges); ++b) {
             std::vector<const Score*> v;
             for (const Score* s : all) {
@@ -1316,7 +1319,10 @@ int compare_records(const std::string& ref_prefix, const std::string& cand_prefi
                     v.push_back(s);
                 }
             }
-            j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] = stats(v);
+            if (!v.empty()) {
+                j["depth"][std::to_string(edges[b] / 1024) + "k-" + std::to_string(edges[b + 1] / 1024) + "k"] =
+                    stats(v);
+            }
         }
     }
     for (size_t si = 0; si < seq_scores.size(); ++si) {
