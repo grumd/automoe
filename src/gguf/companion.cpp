@@ -1,8 +1,7 @@
 // Split-file expansion and companion resolution (PLE engram table, MTP pack, mmproj vision projector).
-#include "gguf/gguf_internal.h"
-
 #include "base/log.h"
 #include "base/time.h"
+#include "gguf/gguf_internal.h"
 
 #include <cerrno>
 #include <format>
@@ -261,11 +260,18 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
 
     size_t arch_file = parsed.size();
     for (size_t i = 0; i < parsed.size(); ++i) {
-        if (!find(parsed[i].meta, "general.architecture"))
+        const MetaValue* arch_val = find(parsed[i].meta, "general.architecture");
+        if (!arch_val)
             continue;
         if (arch_file < parsed.size()) {
+            // Secondary split shards from community tools sometimes restate the same general.architecture.
+            const MetaValue* first_arch = find(parsed[arch_file].meta, "general.architecture");
+            const bool same_split_arch = i < n_main && first_arch != nullptr && !arch_val->is_array &&
+                                         !first_arch->is_array && arch_val->type == GgufType::Str &&
+                                         first_arch->type == GgufType::Str &&
+                                         as_chars(arch_val->raw) == as_chars(first_arch->raw);
             // A PLE-only companion, an MTP pack, a DFly companion or a mmproj may restate the main arch.
-            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i] || dfly[i]))
+            if (same_split_arch || (i >= n_main && (ple_only[i] || pack[i] || mmproj[i] || dfly[i])))
                 continue;
             return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
         }

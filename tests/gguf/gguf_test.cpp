@@ -300,6 +300,31 @@ TEST_CASE("a numbered split is opened by its first part") {
         REQUIRE_MESSAGE(r.ok(), r.error().message);
         CHECK(r.value().files().size() == 1);
     }
+    SUBCASE("secondary split shards may restate the same general.architecture") {
+        for (int i = 0; i < 2; ++i) {
+            GgufWriter w = minimal();
+            if (i == 0)
+                w.u32("test.block_count", 2);
+            w.scalar<uint16_t>("split.no", GgufType::U16, uint16_t(i));
+            w.scalar<uint16_t>("split.count", GgufType::U16, 2);
+            w.scalar<int32_t>("split.tensors.count", GgufType::I32, 2);
+            w.tensor("t" + std::to_string(i), QuantType::F32, {8});
+            w.write(dir.file("dup-0000" + std::to_string(i + 1) + "-of-00002.gguf"));
+        }
+        auto r = open_files({dir.file("dup-00001-of-00002.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().arch() == "test");
+        CHECK(r.value().u64("test.block_count").value() == 2);
+
+        GgufWriter mismatch;
+        mismatch.str("general.architecture", "other");
+        mismatch.scalar<uint16_t>("split.no", GgufType::U16, 1);
+        mismatch.scalar<uint16_t>("split.count", GgufType::U16, 2);
+        mismatch.scalar<int32_t>("split.tensors.count", GgufType::I32, 2);
+        mismatch.tensor("t1", QuantType::F32, {8});
+        mismatch.write(dir.file("dup-00002-of-00002.gguf"));
+        check_fails(open_files({dir.file("dup-00001-of-00002.gguf")}), {"general.architecture"});
+    }
 }
 
 TEST_CASE("companions") {

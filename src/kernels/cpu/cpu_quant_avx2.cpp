@@ -1011,9 +1011,9 @@ const CpuQuantOps& ops_avx2() {
         .IQ2_S = gemm_iq2_s_avx2,
         .IQ1_S = gemm_iq1_s_avx2,
         .IQ1_M = gemm_iq1_m_avx2,
-        .BF16 = gemm_bf16_avx2,
         .MXFP4 = gemm_mxfp4_avx2,
         .NVFP4 = gemm_nvfp4_avx2,
+        .BF16 = gemm_bf16_avx2,
     };
     return kOps;
 }

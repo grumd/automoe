@@ -59,15 +59,6 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         gpu::set_device(d);
         AM_CHECK(kernels::init());
     }
-    if (o.enable_native_fp4) {
-        kernels::set_native_fp4(true);
-        gpu::set_device(devs[0]);
-        if (kernels::native_fp4_available())
-            log_info("kernels: native Blackwell NVFP4/MXFP4 W4A4 tensor cores enabled (--enable-native-fp4)");
-        else
-            log_warn("kernels: --enable-native-fp4 requested, but this GPU/build does not support sm_120 FP4 MMA; "
-                     "using default BF16/FP16 path");
-    }
     const int tp_size = int(devs.size());
     const size_t unit = devices[size_t(devs[0])].vram_granularity;
     for (int d : devs) {

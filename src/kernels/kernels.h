@@ -29,7 +29,7 @@ struct WeightView {
     int64_t n_out = 0; // ne[1]
     uint64_t row_bytes = 0;
     float scale = 1.0f;       // optional per-tensor output scale (NVFP4 weight_scale_2)
-    float input_scale = 0.0f; // optional calibrated input scale for opt-in W4A4 (0 -> dynamic)
+    float input_scale = 0.0f; // optional calibrated input scale (NVFP4 .input_scale), unused: q8_1 scales every block
 };
 
 // n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
@@ -45,7 +45,7 @@ struct BankView {
     int64_t n_matrices = 0;
     const int64_t* offsets = nullptr;    // optional device array [n_matrices] of signed byte offsets from `data`
     const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (NVFP4)
-    const float* input_scales = nullptr; // optional device array of per-expert FP32 input scales (NVFP4 W4A4)
+    const float* input_scales = nullptr; // optional device array of per-expert FP32 input scales (unused, as above)
     const int32_t* scale_ids = nullptr;  // optional device array [n_rows] indexing scales/input_scales (nullptr -> ids)
 };
 
@@ -57,13 +57,6 @@ struct Workspace {
 // Once per device at startup, with the device current: sets the kernels' launch attributes, so that calls need
 // none. Fails if this build has no device code for the device; the floor is SM 7.5 (int8 tensor cores).
 Status init();
-
-// Opt-in native Blackwell (sm_120+) W4A4 NVFP4/MXFP4 tensor-core activations. Strictly off by default because 4-bit
-// activation quantization can reduce precision relative to the default BF16/FP16 path. On non-Blackwell GPUs or
-// builds without sm_120 device code, native_fp4_available() is false and calls stay on the default path.
-void set_native_fp4(bool enabled);
-bool native_fp4_enabled();
-bool native_fp4_available();
 
 // Whether this build has GPU and CPU matmul kernels for `type`. The loader rejects models with unsupported types.
 bool gpu_supports(QuantType type);

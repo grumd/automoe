@@ -29,6 +29,9 @@ struct MmqFewArgs {
     int64_t stride_channel_x; // routed: bytes between matrices
     int stride_channel_dst;   // routed: floats between tokens
     int npairs_max;           // routed
+    float out_scale = 1.0f;   // dense output multiplier (NVFP4 .scale)
+    const float* scales = nullptr;      // routed per-expert output multipliers
+    const int32_t* scale_ids = nullptr; // optional logical expert ids for `scales`
 };
 
 // Whether the few-row MMQ can multiply this weight with ncols columns (routed: tokens), apart from the device and

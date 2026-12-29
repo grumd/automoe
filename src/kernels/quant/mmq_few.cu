@@ -112,7 +112,8 @@ template <QuantType type, int ncg, int nmt, bool has_ids>
 __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
     void mul_mat_q_few(const char* x, const int4* y_ptr, float* dst, const int nunits, const int nrows_x,
                        const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
-                       const int64_t stride_channel_x, const int stride_channel_dst, const int* pairs) {
+                       const int64_t stride_channel_x, const int stride_channel_dst, const int* pairs,
+                       const float out_scale, const float* __restrict__ scales, const int32_t* __restrict__ scale_ids) {
 #if defined(CP_ASYNC_AVAILABLE)
     using T = QuantTraits<type>;
     constexpr int nwarps = MMQ_FEW_NWARPS;
@@ -287,10 +288,11 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
                 if (i < nrows_x && j < ncols) {
                     if constexpr (has_ids) {
                         const int e = pair[2 + j]; // t * n_routes + j
+                        const float sc = scales ? scales[scale_ids ? scale_ids[e] : pair[0]] : 1.0f;
                         dst[int64_t(e / ncols_dst) * stride_channel_dst + int64_t(e % ncols_dst) * stride_col_dst + i] =
-                            sum[m][c][l];
+                            sum[m][c][l] * sc;
                     } else {
-                        dst[int64_t(j) * stride_col_dst + i] = sum[m][c][l];
+                        dst[int64_t(j) * stride_col_dst + i] = sum[m][c][l] * out_scale;
                     }
                 }
             }
@@ -298,7 +300,8 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
     }
 #else
     (void)x, (void)y_ptr, (void)dst, (void)nunits, (void)nrows_x, (void)ncols_dst, (void)stride_row_x;
-    (void)stride_col_dst, (void)stride_channel_x, (void)stride_channel_dst, (void)pairs;
+    (void)stride_col_dst, (void)stride_channel_x, (void)stride_channel_dst, (void)pairs, (void)out_scale, (void)scales,
+        (void)scale_ids;
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
@@ -318,13 +321,20 @@ void launch_mul_mat_q_few(const MmqFewArgs& a, cudaStream_t stream) {
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
     launch_pdl(mul_mat_q_few<type, ncg, nmt, has_ids>, block_nums, block_dims, size_t(nbytes_shared), stream, a.x, a.y,
                a.dst, nunits, a.nrows_x, a.ncols_dst, a.stride_row_x, a.stride_col_dst, a.stride_channel_x,
-               a.stride_channel_dst, a.pairs);
+               a.stride_channel_dst, a.pairs, a.out_scale, a.scales, a.scale_ids);
 }
+
+// Routed NVFP4 is faster on MMQ: the few-row kernel took ~1.3-1.5x as long on Ampere (kernels_matmul_bench).
+template <QuantType type>
+constexpr bool few_routed = type != QuantType::NVFP4;
 
 template <QuantType type>
 void mul_mat_q_few_type(const MmqFewArgs& a, cudaStream_t stream) {
     if (a.pairs != nullptr) {
-        launch_mul_mat_q_few<type, 1, 1, true>(a, stream);
+        if constexpr (few_routed<type>)
+            launch_mul_mat_q_few<type, 1, 1, true>(a, stream);
+        else
+            fatal("mul_mat_q_few: no routed kernel for this quant type");
         return;
     }
     switch (mmq_few_ncg(a.ncols_dst)) {
@@ -361,7 +371,8 @@ void mmq_few_init_type() {
     if constexpr (QuantTraits<type>::few_tall)
         set_shared_memory_limit<type, 2, 2, false>();
     set_shared_memory_limit<type, 3, 1, false>();
-    set_shared_memory_limit<type, 1, 1, true>();
+    if constexpr (few_routed<type>)
+        set_shared_memory_limit<type, 1, 1, true>();
 }
 
 // The configuration values of `type` that the host needs at run time.
@@ -369,13 +380,17 @@ struct FewInfo {
     int unit_size;
     int block_bytes;
     bool tall;
+    bool routed;
     int nunits_stage[MMQ_FEW_MAX_NCG + 1][3]; // [ncg][nmt]
 };
 
 template <QuantType type>
 FewInfo few_info_of() {
-    FewInfo f{
-        mmq_few_unit_size<type>(), int(sizeof(typename QuantTraits<type>::block)), QuantTraits<type>::few_tall, {}};
+    FewInfo f{mmq_few_unit_size<type>(),
+              int(sizeof(typename QuantTraits<type>::block)),
+              QuantTraits<type>::few_tall,
+              few_routed<type>,
+              {}};
     for (int ncg = 1; ncg <= MMQ_FEW_MAX_NCG; ++ncg)
         for (int nmt = 1; nmt <= 2; ++nmt)
             f.nunits_stage[ncg][nmt] = mmq_few_nunits_stage<type>(ncg, nmt);
@@ -418,6 +433,8 @@ bool mmq_few_fits(QuantType type, int64_t n_in, int64_t n_out, int64_t ncols, bo
     if (!routed && n_in < 8 * QK_K)
         return false;
     const FewInfo f = few_info(type);
+    if (routed && !f.routed)
+        return false;
     const int ncg = routed ? 1 : mmq_few_ncg(ncols);
     const int nmt =
         routed || !f.tall || ncg != 2 || n_out < int64_t(gpu::current_device_info().sm_count) * 2 * 16 ? 1 : 2;

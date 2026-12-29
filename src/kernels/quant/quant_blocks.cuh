@@ -73,6 +73,8 @@ namespace am::kernels {
 // high nibble is value j + 16; values are E2M1 doubled (kvalues_mxfp4). One scale covers the whole 32-value block,
 // so blocks are 17-byte packed and row starts need not be aligned to 4 bytes (e.g. 768 values -> 408 bytes).
 #define QK_MXFP4 32
+#define QR_MXFP4 2
+#define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
 struct block_mxfp4 {
     uint8_t e; // E8M0 scale exponent (bias 127)
     uint8_t qs[QK_MXFP4 / 2];
@@ -91,12 +93,25 @@ static __device__ __forceinline__ float mxfp4_scale_half(uint8_t e) {
 // Every block is 36 = 9 * 4 bytes, so block and row starts are always 4-byte aligned.
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16
+#define QR_NVFP4 2
+#define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 struct block_nvfp4 {
     uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // UE4M3 scales (bias 7, 0x7F/0xFF -> 0)
     uint8_t qs[QK_NVFP4 / 2];
 };
 static_assert(sizeof(block_nvfp4) == (QK_NVFP4 / QK_NVFP4_SUB) + QK_NVFP4 / 2);
 static_assert(sizeof(block_nvfp4) == quant_block_bytes(QuantType::NVFP4));
+
+// 0.5 * UE4M3(x): ggml's ggml_cuda_ue4m3_to_fp32(x), which with the doubled E2M1 table gives the stored value.
+static __device__ __forceinline__ float nvfp4_scale_half(uint8_t x) {
+    const uint8_t mag = x & 0x7Fu;
+    if (mag == 0u || mag == 0x7Fu)
+        return 0.0f;
+    const int exp = (mag >> 3) & 0x0Fu;
+    const int man = mag & 0x07u;
+    const float raw = exp == 0 ? ldexpf(float(man), -9) : ldexpf(1.0f + float(man) * 0.125f, exp - 7);
+    return raw * 0.5f;
+}
 
 struct block_q8_0 {
     half d;

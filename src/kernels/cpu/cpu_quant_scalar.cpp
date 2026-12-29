@@ -853,9 +853,9 @@ const CpuQuantOps& ops_scalar() {
         .IQ2_S = gemm_iq2_s_scalar,
         .IQ1_S = gemm_iq1_s_scalar,
         .IQ1_M = gemm_iq1_m_scalar,
-        .BF16 = gemm_bf16_scalar,
         .MXFP4 = gemm_mxfp4_scalar,
         .NVFP4 = gemm_nvfp4_scalar,
+        .BF16 = gemm_bf16_scalar,
     };
     return kOps;
 }

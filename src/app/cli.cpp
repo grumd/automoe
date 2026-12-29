@@ -32,7 +32,6 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --spec-dflash-p-min P      drop a DFlash2 proposal whose probability is below P (default 0 = off, as llama.cpp)
   --spec-dfly-n-max N        DFly2.1 drafts per round (default 7; range 1..7; verify width is N + 1)
   --spec-dfly-p-min P        drop a DFly2.1 draft whose confidence is below P (default 0 = off)
-  --enable-native-fp4        opt-in Blackwell (sm_120+) W4A4 NVFP4/MXFP4 tensor cores (may trade precision for speed)
   --help                     this text
 )";
 
@@ -149,10 +148,6 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
         std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             cfg.help = true;
-            continue;
-        }
-        if (arg == "--enable-native-fp4") {
-            cfg.engine.enable_native_fp4 = true;
             continue;
         }
         std::string_view value;

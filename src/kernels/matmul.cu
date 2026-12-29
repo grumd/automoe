@@ -11,8 +11,6 @@
 #include "kernels/quant/mmq.cuh"
 #include "kernels/quant/mmq_few.cuh"
 #include "kernels/quant/mmvq.cuh"
-#include "kernels/quant/mxfp4.cuh"
-#include "kernels/quant/nvfp4.cuh"
 #include "kernels/quant/quantize.cuh"
 
 #include <algorithm>
@@ -56,11 +54,7 @@ struct RoutedMmvqLimit {
     int max_tokens;
 };
 constexpr RoutedMmvqLimit routed_mmvq_limits[] = {
-    {QuantType::Q2_K, 7},
-    {QuantType::Q3_K, 5},
-    {QuantType::IQ3_S, 6},
-    {QuantType::IQ3_XXS, 7},
-    {QuantType::IQ2_S, 7},
+    {QuantType::Q2_K, 7}, {QuantType::Q3_K, 5}, {QuantType::IQ3_S, 6}, {QuantType::IQ3_XXS, 7}, {QuantType::IQ2_S, 7},
 };
 
 int mmvq_max_tokens_routed(QuantType type) {
@@ -344,8 +338,8 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
         mul_mat_f({w.type, w.data, x, y, w.n_in, w.n_out, int(n_tokens), stride_row, w.n_in, w.n_out}, stream);
         return;
     case FloatPath::gemm:
-        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row,
-              float_tensor_cores(w.type, device_cc()), ws.data, ws.bytes},
+        gemm({w.type, w.data, x, y, w.n_in, w.n_out, n_tokens, stride_row, float_tensor_cores(w.type, device_cc()),
+              ws.data, ws.bytes},
              stream);
         return;
     }
@@ -362,8 +356,6 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
-    mxfp4_init();
-    nvfp4_init();
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens",
@@ -380,8 +372,6 @@ bool gpu_supports(QuantType type) {
     case QuantType::F32:
     case QuantType::F16:
     case QuantType::BF16:
-    case QuantType::MXFP4:
-    case QuantType::NVFP4:
         return true;
     default:
         return false;
@@ -406,7 +396,7 @@ bool gpu_has_mmq(QuantType type) {
 
 uint64_t matmul_tail_bytes(QuantType type, int64_t n_in) {
     const QuantInfo* q = quant_info(type);
-    if (is_float(type) || type == QuantType::MXFP4 || type == QuantType::NVFP4 || q == nullptr || n_in % MMQ_ITER_K == 0)
+    if (is_float(type) || q == nullptr || n_in % MMQ_ITER_K == 0)
         return 0;
     // MMQ loads MMQ_ITER_K / block_elems blocks per step, so a row's last step reads up to the next multiple of
     // MMQ_ITER_K; a 16-byte chunk that holds the last of those bytes may reach 15 bytes further.
@@ -420,8 +410,6 @@ size_t matmul_workspace_bytes(QuantType type, int64_t n_in, int64_t n_tokens) {
         // The float GEMM rounds x to the weight type once per call on the tensor-core path.
         return gemm_workspace_bytes(type, n_in, n_tokens);
     }
-    if (type == QuantType::MXFP4 || type == QuantType::NVFP4)
-        return 0;
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n) {
         Carver c(nullptr);
@@ -478,6 +466,7 @@ MmvqArgs dense_mmvq(Carver& c, const WeightView& w, int64_t stride_row, const fl
     a.stride_col_y = int(padded(w.n_in) / QK8_1);
     a.stride_col_dst = int(w.n_out);
     a.nchannels_dst = 1;
+    a.out_scale = w.scale;
     return a;
 }
 
@@ -493,14 +482,6 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     if (n_tokens <= 0)
         return;
     check_call(x, ws, w.n_out, "matmul");
-    if (w.type == QuantType::MXFP4) {
-        mxfp4_matmul(w, x, y, n_tokens, stream);
-        return;
-    }
-    if (w.type == QuantType::NVFP4) {
-        nvfp4_matmul(w, x, y, n_tokens, stream);
-        return;
-    }
     const Path path = dense_path(w, n_tokens);
     Carver c(ws.data);
     const int64_t stride_row = blocks(q, w.row_bytes, "matmul");
@@ -516,14 +497,16 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     // A consumer of a shared producer takes the q8_1 the first consumer left; otherwise it quantizes its own.
     void* qy = parts.y;
     bool filled = false;
+    const int layout_key = int(ds_layout(w.type)) + (path == Path::few && w.type == QuantType::NVFP4 ? 2 : 0);
     if (shared != nullptr) {
-        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, int(ds_layout(w.type)), filled); s != nullptr)
+        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, layout_key, filled); s != nullptr)
             qy = s;
     }
 
     if (path == Path::few) {
         if (!filled)
-            quantize_mmq_few_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream);
+            quantize_mmq_few_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream,
+                                  w.type == QuantType::NVFP4);
         MmqFewArgs a{};
         a.type = w.type;
         a.x = static_cast<const char*>(w.data);
@@ -534,6 +517,7 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
         a.ncols_dst = int(n_tokens);
         a.stride_row_x = int64_t(w.row_bytes);
         a.stride_col_dst = int(w.n_out);
+        a.out_scale = w.scale;
         mul_mat_q_few(a, stream);
         return;
     }
@@ -556,6 +540,7 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     a.stride_col_dst = w.n_out;
     a.ntj = (n_tokens + J - 1) / J;
     a.J = J;
+    a.out_scale = w.scale;
     mul_mat_q(a, stream);
 }
 
@@ -616,10 +601,9 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
                  int64_t n_tokens, Workspace ws, cudaStream_t stream) {
     if (n_tokens <= 0)
         return;
-    const bool pairable = w0.type == w1.type && !is_float(w0.type) && w0.type != QuantType::MXFP4 &&
-                          w0.type != QuantType::NVFP4 && w0.n_in == w1.n_in && w0.row_bytes == w1.row_bytes &&
-                          n_tokens <= MMVQ_MAX_BATCH_SIZE && dense_path(w0, n_tokens) == Path::mmvq &&
-                          dense_path(w1, n_tokens) == Path::mmvq;
+    const bool pairable = w0.type == w1.type && !is_float(w0.type) && w0.n_in == w1.n_in &&
+                          w0.row_bytes == w1.row_bytes && n_tokens <= MMVQ_MAX_BATCH_SIZE &&
+                          dense_path(w0, n_tokens) == Path::mmvq && dense_path(w1, n_tokens) == Path::mmvq;
     if (!pairable) {
         matmul(w0, qx, y0, n_tokens, ws, stream);
         matmul(w1, qx, y1, n_tokens, ws, stream);
@@ -636,6 +620,7 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
     b.dst = y1;
     b.nrows_x = int(w1.n_out);
     b.stride_col_dst = int(w1.n_out);
+    b.out_scale = w1.scale;
     check_workspace(c, ws, "matmul_pair");
     if (!mmvq_pair_fits(a, b))
         fatal("matmul_pair: the two calls do not fit the paired kernel");
@@ -646,14 +631,13 @@ namespace {
 
 // Whether a quantized matrix takes the dense mmvq path for n_tokens, as matmul_impl would dispatch it.
 bool quant_mmvq_eligible(const WeightView& w, int64_t n_tokens) {
-    return !is_float(w.type) && w.type != QuantType::MXFP4 && w.type != QuantType::NVFP4 && gpu_supports(w.type) &&
-           n_tokens <= MMVQ_MAX_BATCH_SIZE && dense_path(w, n_tokens) == Path::mmvq;
+    return !is_float(w.type) && gpu_supports(w.type) && n_tokens <= MMVQ_MAX_BATCH_SIZE &&
+           dense_path(w, n_tokens) == Path::mmvq;
 }
 
 // Whether a float matrix takes the small-batch matvec path for n_tokens, as float_matmul would dispatch it.
 bool float_mmvf_eligible(const WeightView& w, int64_t n_tokens) {
-    return n_tokens <= MMVF_ONE_ROW_MAX_BATCH_SIZE && is_float(w.type) &&
-           float_path(w, n_tokens) == FloatPath::mmvf;
+    return n_tokens <= MMVF_ONE_ROW_MAX_BATCH_SIZE && is_float(w.type) && float_path(w, n_tokens) == FloatPath::mmvf;
 }
 
 // Whether a float matrix takes the tensor-core GEMM (the path that rounds x into workspace), as float_matmul would
@@ -702,8 +686,8 @@ size_t matmul_multi_workspace_bytes(const WeightView* w, int n_matrices, int64_t
     return bytes;
 }
 
-void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const float* x, int64_t n_tokens,
-                  Workspace ws, cudaStream_t stream) {
+void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const float* x, int64_t n_tokens, Workspace ws,
+                  cudaStream_t stream) {
     if (n_tokens <= 0 || n_matrices <= 0)
         return;
     if (n_matrices > kMatmulMultiMax)
@@ -760,6 +744,7 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
                     a.dst[k] = y[m];
                     a.nrows_x[k] = int(w[m].n_out);
                     a.stride_col_dst[k] = int(w[m].n_out);
+                    a.out_scale[k] = w[m].scale;
                 }
                 mul_mat_vec_q_multi(a, stream);
             } else {
@@ -777,6 +762,7 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
                 a.stride_col_y = blocks_y;
                 a.stride_col_dst = int(wm.n_out);
                 a.nchannels_dst = 1;
+                a.out_scale = wm.scale;
                 mul_mat_vec_q(a, stream);
             }
         }
@@ -850,10 +836,6 @@ size_t matmul_ids_workspace_bytes(QuantType type, int64_t n_in, int64_t n_matric
                                   int n_routes, bool x_per_route) {
     if (is_float(type))
         return 0; // the routed float kernel has no workspace
-    if (type == QuantType::MXFP4)
-        return n_tokens <= 0 || n_routes <= 0 ? 0 : mxfp4_matmul_ids_workspace_bytes(n_matrices, n_tokens * n_routes);
-    if (type == QuantType::NVFP4)
-        return n_tokens <= 0 || n_routes <= 0 ? 0 : nvfp4_matmul_ids_workspace_bytes(n_matrices, n_tokens * n_routes);
     size_t bytes = 0;
     const auto path_bytes = [&](Path path, int64_t n, int r, bool per_route) {
         Carver c(nullptr);
@@ -921,22 +903,6 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
     if (n_tokens <= 0 || n_routes <= 0)
         return;
     check_call(x, ws, bank.n_out, "matmul_ids");
-    if (bank.type == QuantType::MXFP4) {
-        if (x_per_route) {
-            n_tokens *= n_routes;
-            n_routes = 1;
-        }
-        mxfp4_matmul_ids(bank, x, ids, n_tokens, n_routes, y, ws, stream);
-        return;
-    }
-    if (bank.type == QuantType::NVFP4) {
-        if (x_per_route) {
-            n_tokens *= n_routes;
-            n_routes = 1;
-        }
-        nvfp4_matmul_ids(bank, x, ids, n_tokens, n_routes, y, ws, stream);
-        return;
-    }
     Path path = routed_path(bank, n_tokens);
     if (x_per_route && path != Path::mmvq) {
         // Re-pick path after flattening so few-row MMQ limits apply to n_tokens * n_routes.
@@ -986,6 +952,8 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         a.stride_channel_dst = int(bank.n_out);
         a.ids_stride = n_routes;
         a.stride_channel_y = x_per_route ? blocks_y : 0;
+        a.scales = bank.scales;
+        a.scale_ids = bank.scale_ids;
         mul_mat_vec_q(a, stream);
         return;
     }
@@ -1007,6 +975,8 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         a.stride_channel_x = int64_t(bank.matrix_bytes);
         a.stride_channel_dst = int(n_routes * bank.n_out);
         a.npairs_max = npairs_max;
+        a.scales = bank.scales;
+        a.scale_ids = bank.scale_ids;
         mul_mat_q_few(a, stream);
         return;
     }
@@ -1040,6 +1010,8 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
     a.stride_channel_x = stride_matrix;
     a.ntj = (n_rows + J - 1) / J + n_used;
     a.J = J;
+    a.scales = bank.scales;
+    a.scale_ids = bank.scale_ids;
     mul_mat_q(a, stream);
 }
 

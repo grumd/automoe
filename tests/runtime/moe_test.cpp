@@ -1403,7 +1403,7 @@ TEST_CASE("MoeExecutor and CpuMoePool run ungated MXFP4 experts on cache, stream
         const double e_gpu = rel_rms_of(got, ref), e_cpu = rel_rms_of(cpu, ref);
         worst_gpu = std::max(worst_gpu, e_gpu);
         worst_cpu = std::max(worst_cpu, e_cpu);
-        CHECK(e_gpu <= 5e-3);
+        CHECK(e_gpu <= 1.2e-2); // q8_1 activation error (~4e-3), doubled by the squared ReLU
         CHECK(e_cpu <= 1e-4);
     };
 
@@ -2255,7 +2255,7 @@ TEST_CASE("MoeExecutor streamed prefill at sub-layer floor (max_slots=80 < n_exp
     DeviceInputs in = device_inputs(max_prefill, top_k, n_embd);
     std::mt19937 rng(3026);
     uint64_t seed = 31000;
-    // T=16 hits decode_scratch and T=32 hits prefill_scratch; both exceed MXFP4's 128-row small path (n_rows >= 160).
+    // T=16 hits decode_scratch and T=32 hits prefill_scratch; both flatten to n_rows >= 160.
     for (int64_t T : {int64_t(16), int64_t(32)}) {
         exec.begin_prefill(T, stream.get());
         for (int l : {0, 1}) {

@@ -221,12 +221,12 @@ TEST_CASE("MXFP4 dense and routed matmuls are graph-capturable and honor scatter
     }
 }
 
-TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped ids, offsets, and graph capture") {
+TEST_CASE("MXFP4 matmul_ids handles duplicates, skipped ids, offsets, and graph capture") {
     gpu::set_device(0);
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // Monotonic workspace size across the small-dedup and prefill boundaries, even for a 1-matrix bank.
+    // Monotonic workspace size across the path boundaries, even for a 1-matrix bank.
     for (const int64_t n_matrices : {int64_t(1), int64_t(16)}) {
         size_t prev_ws = 0;
         for (int64_t nr = 1; nr <= 160; ++nr) {
@@ -309,7 +309,7 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
         scattered.data = slots.data();
         scattered.offsets = as<int64_t>(offs.data());
 
-        // Check n_rows across direct, small-dedup (2x/3x/6x duplicates & -1), and prefill TC paths.
+        // Check n_rows across the mmvq, few-row and MMQ paths, with 2x/3x/6x duplicates and -1.
         const auto check_rows = [&](int64_t n_tokens, int n_routes, bool per_route, bool all_skip) {
             const int64_t n_rows = n_tokens * n_routes;
             INFO("n_tokens=", n_tokens, " n_routes=", n_routes, " per_route=", per_route, " all_skip=", all_skip);
@@ -348,22 +348,17 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
             const std::vector<float> got_eager = run_case(bank, x, ids, n_tokens, n_routes, per_route, false);
             const std::vector<float> got_scat = run_case(scattered, x, ids, n_tokens, n_routes, per_route, false);
             const std::vector<float> got_graph = run_case(scattered, x, ids, n_tokens, n_routes, per_route, true);
-            CHECK(got_scat == got_eager);
-            CHECK(got_graph == got_eager);
+            // Scattered banks skip the few-row MMQ, so the contiguous call may take another path.
+            CHECK(rel_rms(got_scat, got_eager) < 5e-4);
+            CHECK(got_graph == got_scat);
             for (int64_t r = 0; r < n_rows; ++r) {
                 if (ids[size_t(r)] < 0) {
                     for (int64_t o = 0; o < cfg.n_out; ++o)
                         CHECK(got_eager[size_t(r * cfg.n_out + o)] == test::kSentinel);
                 }
             }
-            if (n_rows <= 128) {
-                // Small fp32 paths (direct & dedup) match the single-route reference closely (K-split only reorders
-                // fp32 sums).
-                CHECK(rel_rms(got_eager, ref) < 1e-6);
-            } else {
-                // Prefill path uses fp16 tensor cores.
-                CHECK(rel_rms(got_eager, ref) < 2e-2);
-            }
+            // Every path multiplies the same q8_1 activations; only the summation differs.
+            CHECK(rel_rms(got_eager, ref) < 5e-4);
         };
 
         for (const int64_t nr :
@@ -374,7 +369,7 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
             check_rows(nt, 10, true, false);
         }
         check_rows(2, 10, false, true); // all -1 skipped
-        check_rows(30, 1, false, true); // all -1 skipped (dedup path, n_groups == 0)
+        check_rows(30, 1, false, true); // all -1 skipped
     }
 }
 
@@ -1282,9 +1277,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
                     }
                 }
 
-                if (is_bf16 || type == QuantType::MXFP4 || type == QuantType::NVFP4 || nt > 8) {
-                    // Float, MXFP4, NVFP4, and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1)
-                    // call.
+                if (is_bf16 || nt > 8) {
+                    // Float and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1) call.
                     CHECK(got == flat);
                 } else {
                     // Compare against one-row (1, 1) mmvq calls so each route uses its exact own x row.

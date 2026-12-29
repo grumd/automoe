@@ -437,9 +437,9 @@ TEST_CASE("mxfp4 matmul speed vs ggml") {
     std::mt19937 rng(1);
     std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
     for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}})
-        bench_dense(stream, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 9, 16, 64, 512, 2048});
+        bench_dense(stream, QuantType::MXFP4, n_in, n_out, {1, 2, 4, 8, 16, 24, 32, 64, 128, 512, 2048});
     for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}})
-        bench_routed(stream, rng, QuantType::MXFP4, n_in, n_out, {1, 4, 8, 16, 64, 512, 2048});
+        bench_routed(stream, rng, QuantType::MXFP4, n_in, n_out, {1, 2, 4, 8, 16, 24, 32, 64, 128, 512, 2048});
 }
 
 TEST_CASE("nvfp4 matmul speed vs ggml") {
@@ -449,9 +449,9 @@ TEST_CASE("nvfp4 matmul speed vs ggml") {
     std::mt19937 rng(1);
     std::printf("%-10s %-5s %11s %5s %10s %10s %7s\n", "op", "type", "shape", "tok", "ggml us", "ours us", "ratio");
     for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 4096}, {4096, 2048}})
-        bench_dense(stream, QuantType::NVFP4, n_in, n_out, {1, 4, 8, 9, 16, 64, 512, 2048});
+        bench_dense(stream, QuantType::NVFP4, n_in, n_out, {1, 2, 4, 8, 16, 24, 32, 64, 128, 512, 2048});
     for (const auto& [n_in, n_out] : {std::pair<int64_t, int64_t>{2048, 512}, {512, 2048}})
-        bench_routed(stream, rng, QuantType::NVFP4, n_in, n_out, {1, 4, 8, 16, 64, 512, 2048});
+        bench_routed(stream, rng, QuantType::NVFP4, n_in, n_out, {1, 2, 4, 8, 16, 24, 32, 64, 128, 512, 2048});
 }
 
 TEST_CASE("quant matmul crossover") {
