@@ -99,11 +99,8 @@ def configure(name, need_env=True):
     entry = model_entry(name)
     out = data_root() / 'kld' / entry['kld']
     is_nemo = name == 'nemochonk'
-    if is_nemo:
-        llama_flags = ['-ngl', '99', '-ot', 'exps=CPU', '-fa', 'on', '-fit', 'off', '-t', '8']
-    elif name == 'hy_v4_flash':
-        llama_flags = ['-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fa', 'on', '-fit', 'off',
-                       '-t', '8']
+    if is_nemo or name == 'hy_v4_flash':
+        llama_flags = ['-ngl', '99', '--moe-cache-fit', '-lm', 'dio', '-fa', 'on', '-t', '8', '-tb', '8']
     else:
         llama_flags = ['-fa', 'on', '-t', '8']
 

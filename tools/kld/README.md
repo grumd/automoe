@@ -44,5 +44,5 @@ All generated data lives under `$AUTOMOE_TEST_DATA` (default `.temp-data/`) in a
 
 - **Qwen4:** BF16 unfused reference; default candidate `UD-Q4_K_XL` + `engram-Q8_0` (`q4-fused` llama.cpp baseline). `vision` keeps its own reference/corpus.
 - **Gemma 4:** BF16 unfused reference; default candidate `UD-Q4_K_XL` (`q4-fused` llama.cpp baseline).
-- **NemoChonk:** `UD-Q8_K_XL` reference recorded on llama.cpp's precise F32-activation / F32-KV path (`-fa off -ctk f32 -ctv f32`, F64 MXFP4 dot accumulation); default candidate `UD-Q8_K_XL` (`native-fused` stock llama.cpp baseline with `-ot exps=CPU`).
+- **NemoChonk:** `UD-Q8_K_XL` reference recorded on llama.cpp's precise F32-activation / F32-KV path; default candidate `UD-Q8_K_XL` (`native-fused` llama.cpp baseline).
 - **Hy4.1-flash:** Serveurperso `BF16` unfused reference (4-part GGUF, embedded Q8_0 engram); candidate `IQ3_XXS_XXL` (single GGUF, embedded Q8_0 engram).
