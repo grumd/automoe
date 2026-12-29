@@ -263,6 +263,7 @@ Result<ScratchLayout> plan_scratch_layout(const ExpertStore& store, int max_deco
         pool.policy = carve.take(sizeof(int32_t));
         pool.last_seen_step = carve.take(keys * sizeof(uint64_t));
         pool.fetch_credit_q16 = carve.take(lay.plans[pi].layers.size() * sizeof(uint32_t));
+        pool.scales = carve.take(4 * keys * sizeof(float));
     }
     lay.stats = carve.take(checked_mul(size_t(store.layer_end()), 3 * sizeof(uint64_t), "the counters"));
     lay.fetch_share_q16 = carve.take(sizeof(uint32_t));

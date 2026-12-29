@@ -1,36 +1,36 @@
 {
   "family": "qwen4",
   "gate": 1.02,
-  "note": "Release KLD baseline (fast + 64k long64k, new balanced corpus, K=2048, 89,203 positions) for Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 against BF16 unfused reference, plus Qwen4 vision runs.",
+  "note": "Release KLD baseline (fast-v4 + long-v4, K=2048, 327,663 positions) for Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 against BF16 unfused reference, plus Qwen4 vision runs.",
   "parts": {
-    "fast": {
-      "n": 23668,
+    "fast-v4": {
+      "n": 65520,
       "automoe": {
-        "kld_mean": 0.06607128801345719,
-        "kld_p99": 0.7799572362242837,
-        "same_top": 0.9055687003549096,
-        "ppl": 10.484394607000434
+        "kld_mean": 0.026915198767768655,
+        "kld_p99": 0.29935379310057997,
+        "same_top": 0.9171245421245421,
+        "ppl": 6.658167457107577
       },
       "llama": {
-        "kld_mean": 0.06525753019343031,
-        "kld_p99": 0.7963395524635392,
-        "same_top": 0.9055687003549096,
-        "ppl": 10.509913102175167
+        "kld_mean": 0.02661048003355547,
+        "kld_p99": 0.30435987840088136,
+        "same_top": 0.9153083028083028,
+        "ppl": 6.661904927112259
       }
     },
-    "long64k": {
-      "n": 65535,
+    "long-v4": {
+      "n": 262143,
       "automoe": {
-        "kld_mean": 0.1700072602175651,
-        "kld_p99": 2.0217824158392164,
-        "same_top": 0.8930952925917449,
-        "ppl": 2.369845452742543
+        "kld_mean": 0.029359090559743846,
+        "kld_p99": 0.3516622182468291,
+        "same_top": 0.9396665178929058,
+        "ppl": 4.062389467977618
       },
       "llama": {
-        "kld_mean": 0.17069592574839182,
-        "kld_p99": 1.9915633157744899,
-        "same_top": 0.8913557640955215,
-        "ppl": 2.371443569551642
+        "kld_mean": 0.02931423369413146,
+        "kld_p99": 0.3539662796148499,
+        "same_top": 0.9396512590456354,
+        "ppl": 4.0580674085970845
       }
     }
   },

@@ -84,6 +84,12 @@ constexpr uint32_t quant_block_bytes(QuantType type) {
     return 0;
 }
 
+// Formats whose stored values lack a full-range block scale and may carry an external GGUF .scale / .input_scale
+// tensor (matches ggml_needs_scale).
+constexpr bool quant_has_tensor_scale(QuantType type) {
+    return type == QuantType::NVFP4 || type == QuantType::F8_E4M3;
+}
+
 // Bytes of one row of n elements; n must be a multiple of block_elems.
 inline uint64_t row_bytes(const QuantInfo& q, int64_t n) {
     return uint64_t(n) / q.block_elems * q.block_bytes;

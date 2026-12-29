@@ -8,7 +8,7 @@ using namespace qwen4_detail;
 
 namespace {
 
-enum class TpShardKind { Full, RowRange, ColRange, GdnQkvz, GdnConv, GdnBetaAlpha, GdnVec, GdnOut };
+enum class TpShardKind { Full, RowRange, ColRange, GdnQkvz, GdnConv, GdnGate, GdnBetaAlpha, GdnHeadRows, GdnVec, GdnOut };
 
 struct TpShard {
     TpShardKind kind = TpShardKind::Full;
@@ -111,8 +111,18 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                 if (local_k_dim % bs != 0)
                     return make_error("Qwen4::load: '{}' tiled col width {} is not a multiple of block_size {}",
                                       lw.gdn.out.tensor->name, local_k_dim, bs);
-                shards[&lw.gdn.qkv_gate] = {TpShardKind::GdnQkvz, 0, 0};
-                shards[&lw.gdn.beta_alpha] = {TpShardKind::GdnBetaAlpha, 0, 0};
+                if (lw.gdn.qkv_gate.tensor != nullptr) {
+                    shards[&lw.gdn.qkv_gate] = {TpShardKind::GdnQkvz, 0, 0};
+                } else {
+                    shards[&lw.gdn.qkv] = {TpShardKind::GdnConv, 0, 0};
+                    shards[&lw.gdn.gate] = {TpShardKind::GdnGate, 0, 0};
+                }
+                if (lw.gdn.beta_alpha.tensor != nullptr) {
+                    shards[&lw.gdn.beta_alpha] = {TpShardKind::GdnBetaAlpha, 0, 0};
+                } else {
+                    shards[&lw.gdn.beta] = {TpShardKind::GdnHeadRows, 0, 0};
+                    shards[&lw.gdn.alpha] = {TpShardKind::GdnHeadRows, 0, 0};
+                }
                 shards[&lw.gdn.conv1d] = {TpShardKind::GdnConv, 0, 0};
                 shards[&lw.gdn.dt_bias] = {TpShardKind::GdnVec, 0, 0};
                 shards[&lw.gdn.a] = {TpShardKind::GdnVec, 0, 0};
@@ -174,8 +184,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         case TpShardKind::GdnConv:
             n_out = 2 * lk * sd + lv * sd;
             break;
+        case TpShardKind::GdnGate:
+            n_out = lv * sd;
+            break;
         case TpShardKind::GdnBetaAlpha:
             n_out = 2 * lv;
+            break;
+        case TpShardKind::GdnHeadRows:
+            n_out = lv;
             break;
         case TpShardKind::GdnVec:
             n_in = lv;
@@ -253,10 +269,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                     copy_tiled_rows(dst + 2 * k_bytes + v_bytes, src, full_rb, 2 * fk * sd + fv * sd, fk, lk, v_per_k,
                                     sd, tp_rank);
                 }
+            } else if (sh.kind == TpShardKind::GdnGate) {
+                copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, sd, tp_rank);
             } else if (sh.kind == TpShardKind::GdnBetaAlpha) {
                 const uint64_t seg_b = uint64_t(lv) * full_rb;
                 copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, 1, tp_rank);
                 copy_tiled_rows(dst + seg_b, src, full_rb, fv, fk, lk, v_per_k, 1, tp_rank);
+            } else if (sh.kind == TpShardKind::GdnHeadRows) {
+                copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, 1, tp_rank);
             } else if (sh.kind == TpShardKind::GdnVec) {
                 copy_tiled_rows(dst, src, sizeof(float), 0, fk, lk, v_per_k, 1, tp_rank);
             } else if (sh.kind == TpShardKind::GdnOut) {

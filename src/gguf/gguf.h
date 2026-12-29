@@ -80,11 +80,12 @@ public:
     // siblings; the other paths are companions. A sibling other than the first may be absent when another
     // file holds its tensors: the merged model must still reach the split's declared tensor count. Metadata
     // comes from the one file that defines general.architecture. Tensor names must be unique across files,
-    // except that a companion holding only per_layer_token_embd.weight replaces that tensor of the main file
-    // or split set, and an MTP pack companion (its tensors carry .nextn.) replaces the main set's blk tensors
-    // with its own, dropping its token_embd and output replicas. An mmproj companion (general.type = "mmproj"
-    // with a vision encoder) only adds tensors; its metadata is kept apart and its general.architecture is
-    // ignored. At most one may be given.
+    // except that a companion holding only per_layer_token_embd.weight (and maybe its .scale) replaces that
+    // tensor of the main file or split set, and an MTP pack companion (its tensors carry .nextn.) replaces the
+    // main set's blk tensors with its own, dropping its token_embd and output replicas. Whenever a companion
+    // replaces a main-set <stem>.weight, any main-set <stem>.scale / <stem>.input_scale sidecars are replaced or
+    // dropped with it. An mmproj companion (general.type = "mmproj" with a vision encoder) only adds tensors; its
+    // metadata is kept apart and its general.architecture is ignored. At most one may be given.
     static Result<GgufModel> open(std::span<const std::string> paths);
     // Reads a single GGUF file's header and returns its general.architecture (empty string if absent).
     static Result<std::string> peek_arch(const std::string& path);

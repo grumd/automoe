@@ -1,36 +1,36 @@
 {
   "family": "hy_v4_flash",
   "gate": 1.02,
-  "note": "Release KLD baseline (fast + 64k long64k, new balanced corpus, K=2048, 89,213 positions) for Serveurperso Hy4.1-flash Q3_K_XL against Serveurperso BF16 unfused reference (4-part GGUF, Q8_0 engram).",
+  "note": "Release KLD baseline (fast-v4 + long-v4, K=2048, 327,663 positions) for Serveurperso Hy4.1-flash IQ3_XXS_XXL (embedded Q8_0 engram) against Serveurperso BF16 unfused reference (4-part GGUF, Q8_0 engram).",
   "parts": {
-    "fast": {
-      "n": 23678,
+    "fast-v4": {
+      "n": 65520,
       "llama": {
-        "kld_mean": 0.05895591912309778,
-        "kld_p99": 0.7276468569662924,
-        "same_top": 0.9264718303910803,
-        "ppl": 6.801909920319305
+        "kld_mean": 0.23919796194620915,
+        "kld_p99": 6.080626117965048,
+        "same_top": 0.8647435897435898,
+        "ppl": 18.95667240703944
       },
       "automoe": {
-        "kld_mean": 0.05986414796824045,
-        "kld_p99": 0.7264259228344019,
-        "same_top": 0.9265985302812737,
-        "ppl": 6.808855211646109
+        "kld_mean": 0.24139702736588428,
+        "kld_p99": 6.204740002517058,
+        "same_top": 0.8667887667887668,
+        "ppl": 19.033910607156088
       }
     },
-    "long64k": {
-      "n": 65535,
+    "long-v4": {
+      "n": 262143,
       "llama": {
-        "kld_mean": 0.021854596860333506,
-        "kld_p99": 0.3803584198774498,
-        "same_top": 0.9711146715495537,
-        "ppl": 1.6088881288247339
+        "kld_mean": 0.6009522222380926,
+        "kld_p99": 14.261573449509335,
+        "same_top": 0.8390534937038181,
+        "ppl": 42.4876037566258
       },
       "automoe": {
-        "kld_mean": 0.022340283184797798,
-        "kld_p99": 0.38282822897383656,
-        "same_top": 0.9716182192721446,
-        "ppl": 1.6107529160054639
+        "kld_mean": 0.5964076946328378,
+        "kld_p99": 14.04692745000507,
+        "same_top": 0.8380769274785136,
+        "ppl": 43.71795232147568
       }
     }
   }

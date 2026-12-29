@@ -11,14 +11,15 @@
 
 namespace am {
 
-// One hyper-connection mixer: grouped RMS norm, the fused down projection with the inject logits, up.
+// One hyper-connection mixer: grouped RMS norm, down+inject (either one fused matrix or separate `down` + `inject`), up.
 struct HcWeights {
-    DenseWeight norm, down_inject, up;
+    DenseWeight norm, down_inject, down, inject, up;
+    bool fused() const { return down_inject.tensor != nullptr; }
 };
 
 struct GdnWeights {
-    DenseWeight qkv_gate;   // fused: q, k, v (the conv input), then the output gate z
-    DenseWeight beta_alpha; // fused: beta, then alpha
+    DenseWeight qkv_gate, qkv, gate;     // fused `qkv_gate` or separate `qkv` (conv input) + `gate` (output gate z)
+    DenseWeight beta_alpha, beta, alpha; // fused `beta_alpha` or separate `beta` + `alpha`
     DenseWeight conv1d, dt_bias, a, norm, out;
 };
 
@@ -65,6 +66,7 @@ struct GlobalWeights {
     DenseWeight output;                                       // the LM head
     DenseWeight output_hc_norm, output_hc_down, output_hc_up; // the final HC mixer, which is the output norm
     const TensorInfo* ple_table = nullptr;                    // read by row from the file (PleIo), never uploaded
+    float ple_scale = 1.0f;                                   // optional per_layer_token_embd.scale (F32 scalar)
 };
 
 // MTP draft block (blk.<n_layer>): nextn projections + one QSA + MoE layer, sharing token_embd and output.weight.

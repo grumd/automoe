@@ -463,7 +463,7 @@ void Qwen4::embed_tokens(const int32_t* ids_dev, float* out, int n_tokens, cudaS
     const Qwen4Config& c = impl_->config;
     const DenseWeight& e = impl_->weights.global.token_embd;
     const uint64_t row_b = row_bytes(*quant_info(e.tensor->type), c.n_embd);
-    kernels::get_rows(e.tensor->type, e.data, row_b, c.n_embd, ids_dev, n_tokens, out, stream);
+    kernels::get_rows(e.tensor->type, e.data, row_b, c.n_embd, ids_dev, n_tokens, out, stream, e.scale);
 }
 
 Result<const float*> Qwen4::project_logits(const float* h, int n_tokens, const ModelRuntime& rt,
@@ -602,7 +602,7 @@ Result<const float*> Qwen4::enqueue(const StepShape& shape, const ModelRuntime& 
     // 1. Token embeddings -> HC init
     const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
     kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, meta.d_tokens,
-                      meta.T, s.x, stream);
+                      meta.T, s.x, stream, w.global.token_embd.scale);
     if (!impl_->scratch.image_copies.empty()) {
         // Image tokens take the tower's embeddings instead of the token-embedding table rows, which were just
         // gathered for every cell (the image_pad ids only feed PLE hashing). Each copy stays on the device.
@@ -725,7 +725,7 @@ Result<const float*> Qwen4::enqueue_mtp(const StepShape& shape, const float* h_d
     // 1. Token embedding -> enorm; trunk/prev-draft residual -> hnorm; concat [e_norm ; h_norm] -> eh_proj
     const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
     kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, meta.d_tokens, T,
-                      s.x, stream);
+                      s.x, stream, w.global.token_embd.scale);
     kernels::rms_norm(s.x, mtp.enorm.f32(), s.blk_out, T, c.n_embd, 1, c.rms_eps, stream);
     kernels::rms_norm(h_dev, mtp.hnorm.f32(), s.xn, T * hc, c.n_embd, hc, c.rms_eps, stream);
     kernels::mtp_concat_eh(s.blk_out, s.xn, s.mtp_eh, c.n_embd, hc, T, stream);

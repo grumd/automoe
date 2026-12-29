@@ -130,6 +130,25 @@ static __device__ __forceinline__ void mmq_few_mma_k16_add(const int (&lo)[2], c
     }
 }
 
+template <MmqDsLayout ds_layout, int ncg>
+static __device__ __forceinline__ void mmq_few_mma_k16_add_f32(const int (&lo)[2], const int (&hi)[2],
+                                                               const float (&sc_lo)[2], const float (&sc_hi)[2],
+                                                               const mmq_few_y_frag (&yf)[ncg], const int s,
+                                                               float (&sum_d)[ncg][4]) {
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+        const int2 b = mmq_few_get_b(yf[c], s);
+        const mma::tile<16, 8, int> C_lo = mmq_few_mma_k16(lo, b.x);
+        const mma::tile<16, 8, int> C_hi = mmq_few_mma_k16(hi, b.y);
+
+        const float2 d = mmq_few_get_d<ds_layout>(yf[c], s);
+        sum_d[c][0] += d.x * (float(C_lo.x[0]) * sc_lo[0] + float(C_hi.x[0]) * sc_hi[0]);
+        sum_d[c][1] += d.y * (float(C_lo.x[1]) * sc_lo[0] + float(C_hi.x[1]) * sc_hi[0]);
+        sum_d[c][2] += d.x * (float(C_lo.x[2]) * sc_lo[1] + float(C_hi.x[2]) * sc_hi[1]);
+        sum_d[c][3] += d.y * (float(C_lo.x[3]) * sc_lo[1] + float(C_hi.x[3]) * sc_hi[1]);
+    }
+}
+
 // The vec_dots: one unit of 256 values of the 16 rows of a warp, x[0] and x[1] are the rows g and g+8 of lane (g, t).
 // The lane decodes the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of each sub-block, its A fragments.
 
@@ -899,6 +918,66 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq1_m(const char* const (
 #pragma unroll
         for (int l = 0; l < 4; ++l)
             sum[c][l] += d[l / 2] * sum_d[c][l];
+    }
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_mxfp4(const char* const (&x)[2],
+                                                             const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_mxfp4* bx = (const block_mxfp4*)x[r] + s;
+            const int2 v = get_int_from_table_16(get_int_b1(bx->qs, t), kMxfp4Values);
+            lo[r] = v.x;
+            hi[r] = v.y;
+            d[r] = mxfp4_scale_half(bx->e);
+        }
+        mmq_few_mma_add<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, d, yf, s, sum);
+    }
+}
+
+static __device__ __forceinline__ int mmq_few_e2m1_x4(const int q) {
+    const uint32_t* table32 = (const uint32_t*)kMxfp4Values;
+    const uint32_t low = __byte_perm(table32[0], table32[1], q);
+    const uint32_t high = __byte_perm(table32[2], table32[3], q);
+    return __byte_perm(low, high, 0x3210 | ((q & 0x8888) >> 1));
+}
+
+// NVFP4 has a UE4M3 scale per 16 values: one k=16 MMA per half of a sub-block. Byte i of 16 values holds values i and
+// i + 8; lane t takes bytes 2t and 2t + 1, the order of MmqFewLayout::d4_nvfp4.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4(const char* const (&x)[2],
+                                                             const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int ib = 0; ib < QK_K / QK_NVFP4; ++ib) {
+        int q[2][4];
+        float sc[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_nvfp4* bx = (const block_nvfp4*)x[r] + ib;
+#pragma unroll
+            for (int j = 0; j < QK_NVFP4 / QK_NVFP4_SUB; ++j) {
+                q[r][j] = mmq_few_e2m1_x4(*(const uint16_t*)(bx->qs + 8 * j + 2 * t));
+                sc[r][j] = nvfp4_scale_half(bx->d[j]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int lo[2] = {q[0][2 * h + 0], q[1][2 * h + 0]};
+            const int hi[2] = {q[0][2 * h + 1], q[1][2 * h + 1]};
+            const float sc_lo[2] = {sc[0][2 * h + 0], sc[1][2 * h + 0]};
+            const float sc_hi[2] = {sc[0][2 * h + 1], sc[1][2 * h + 1]};
+            mmq_few_mma_k16_add_f32<MMQ_Q8_1_DS_LAYOUT_D4>(lo, hi, sc_lo, sc_hi, yf, 2 * ib + h, sum);
+        }
     }
 }
 

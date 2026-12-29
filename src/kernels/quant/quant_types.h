@@ -8,13 +8,13 @@
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
     X(Q8_0)                                                                                                            \
     X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(IQ4_NL) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)    \
-        X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M)
+        X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M) X(MXFP4) X(NVFP4)
 // clang-format on
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
 // list, so adding a type means a row here and its QuantTraits specialization (quant_traits.cuh) with its ported
-// device functions (ARCHITECTURE.md section 3, variation points). F32, F16, BF16 and MXFP4 have their own matmul
-// paths and are not in this list: the float types take the float matmul, MXFP4 the kernels in quant/mxfp4.cu.
+// device functions (ARCHITECTURE.md section 3, variation points). F32, F16 and BF16 take the
+// float matmul and are not in this list.
 #define AM_GPU_QUANT_TYPES(X) AM_GPU_MMQ_TYPES(X)
 
 // The quant types that have the few-row MMQ (mmq_few.cu). Every MMQ type has a few-row kernel.
@@ -27,10 +27,10 @@
     X(Q8_0)                                                                                                            \
     X(Q4_K)                                                                                                            \
     X(IQ4_NL)                                                                                                          \
-    X(BF16) X(F8_E4M3) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K) X(Q4_0) X(Q2_0) X(IQ3_S) X(Q3_K) X(Q2_K) X(IQ4_XS) X(Q4_1)
+    X(BF16)                                                                                                            \
+    X(F8_E4M3) X(NVFP4) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K) X(Q4_0) X(Q2_0) X(IQ3_S) X(Q3_K) X(Q2_K) X(IQ4_XS) X(Q4_1)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
 // list. Tied to AM_GPU_QUANT_TYPES so CPU and GPU quant support stay in compile-time lockstep (no silent CPU offload
-// disablement when a new GPU quant type is added). BF16 is a float type (widened values, no block layout); MXFP4 has
-// its own GPU path (quant/mxfp4.cu) outside AM_GPU_MMQ_TYPES.
-#define AM_CPU_QUANT_TYPES(X) AM_GPU_QUANT_TYPES(X) X(BF16) X(MXFP4)
+// disablement when a new GPU quant type is added). BF16 is a float type (widened values, no block layout).
+#define AM_CPU_QUANT_TYPES(X) AM_GPU_QUANT_TYPES(X) X(BF16)

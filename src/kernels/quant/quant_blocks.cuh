@@ -73,6 +73,8 @@ namespace am::kernels {
 // high nibble is value j + 16; values are E2M1 doubled (kvalues_mxfp4). One scale covers the whole 32-value block,
 // so blocks are 17-byte packed and row starts need not be aligned to 4 bytes (e.g. 768 values -> 408 bytes).
 #define QK_MXFP4 32
+#define QR_MXFP4 2
+#define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
 struct block_mxfp4 {
     uint8_t e; // E8M0 scale exponent (bias 127)
     uint8_t qs[QK_MXFP4 / 2];
@@ -84,6 +86,29 @@ static_assert(sizeof(block_mxfp4) == quant_block_bytes(QuantType::MXFP4));
 static __device__ __forceinline__ float mxfp4_scale_half(uint8_t e) {
     const uint32_t bits = e < 2 ? (0x00200000u << e) : (uint32_t(e - 1) << 23);
     return __uint_as_float(bits);
+}
+
+// NVFP4 (36 bytes per 64 values): four UE4M3 scales (one per 16-value sub-block) then 32 bytes of nibbles (8 bytes
+// per sub-block). Within sub-block s, low nibble of qs[s*8 + j] is value s*16 + j and high nibble is s*16 + j + 8.
+// Every block is 36 = 9 * 4 bytes, so block and row starts are always 4-byte aligned.
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+#define QR_NVFP4 2
+#define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
+struct block_nvfp4 {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // UE4M3 scales (bias 7, 0x7F/0xFF -> 0)
+    uint8_t qs[QK_NVFP4 / 2];
+};
+static_assert(sizeof(block_nvfp4) == (QK_NVFP4 / QK_NVFP4_SUB) + QK_NVFP4 / 2);
+static_assert(sizeof(block_nvfp4) == quant_block_bytes(QuantType::NVFP4));
+
+// 0.5 * UE4M3(x), ggml's ggml_cuda_ue4m3_to_fp32(x), which with the doubled E2M1 table gives the stored value. The
+// exponent and mantissa in half's place are the value / 256 exactly, subnormals included. The 0x7F -> 0 select is on the
+// bits because on the float it compiles to a branch.
+static __device__ __forceinline__ float nvfp4_scale_half(uint8_t x) {
+    const uint32_t mag = x & 0x7Fu;
+    const uint16_t bits = mag == 0x7Fu ? 0 : uint16_t(mag << 7);
+    return __half2float(__ushort_as_half(bits)) * 128.0f;
 }
 
 struct block_q8_0 {

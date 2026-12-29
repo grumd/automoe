@@ -34,7 +34,7 @@ BENCHES = {
 }
 
 QUICK_ARGS = {
-    'decode': ['--depths', '0,16384', '--tokens', '256', '--repeat', '2'],
+    'decode': ['--depths', '4096,65536', '--tokens', '256', '--repeat', '2'],
     'prefill': ['--sizes', '64,512,4096,16384', '--repeat', '2'],
     'agent': ['--turns', '10', '--repeat', '2'],
 }

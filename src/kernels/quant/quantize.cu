@@ -164,9 +164,11 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 }
 
 // Each thread quantizes 4 values of one column.
-template <MmqDsLayout ds_layout>
+template <MmqFewLayout layout>
 __global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* __restrict__ vy_ptr, const int64_t ne00,
                                              const int64_t s01, const int ne1) {
+    constexpr MmqDsLayout ds_layout =
+        layout == MmqFewLayout::ds4 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
     pdl_trigger();
     int4* __restrict__ vy = (int4*)vy_ptr;
     const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
@@ -178,7 +180,15 @@ __global__ void quantize_mmq_few_q8_1_kernel(const float* __restrict__ x, void* 
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     pdl_wait();
     if ((int)blockIdx.x < ne1) {
-        xi = *(const float4*)(x + blockIdx.x * s01 + i0);
+        const float* xc = x + blockIdx.x * s01;
+        if constexpr (layout == MmqFewLayout::d4_nvfp4) {
+            const int64_t i16 = i0 - i0 % 16 + 2 * ((i0 % 16) / 4);
+            const float2 lo = *(const float2*)(xc + i16);
+            const float2 hi = *(const float2*)(xc + i16 + 8);
+            xi = make_float4(lo.x, hi.x, lo.y, hi.y);
+        } else {
+            xi = *(const float4*)(xc + i0);
+        }
     }
 
     const int g = blockIdx.x % MMQ_FEW_NCOLS; // column in group
@@ -317,19 +327,27 @@ void quantize_scatter_mmq_q8_1(const float* x, const int32_t* ids_inv, void* vy,
                               stream);
 }
 
-void quantize_mmq_few_q8_1(const float* x, void* vy, MmqDsLayout ds_layout, int64_t ne00, int64_t s01, int64_t ne1,
+void quantize_mmq_few_q8_1(const float* x, void* vy, MmqFewLayout layout, int64_t ne00, int64_t s01, int64_t ne1,
                            cudaStream_t stream) {
     if (ne00 % QK_K != 0)
         fatal("quantize_mmq_few_q8_1: {} values per row are not whole units of {}", ne00, QK_K);
     const int64_t block_num_y = (ne00 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(unsigned(AM_PAD(ne1, int64_t(MMQ_FEW_NCOLS))), unsigned(block_num_y), 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4)
-        launch_pdl(quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_D4>, num_blocks, block_size, 0, stream, x, vy, ne00,
-                   s01, int(ne1));
-    else
-        launch_pdl(quantize_mmq_few_q8_1_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>, num_blocks, block_size, 0, stream, x, vy, ne00,
-                   s01, int(ne1));
+    const auto launch = [&](auto* kernel) {
+        launch_pdl(kernel, num_blocks, block_size, 0, stream, x, vy, ne00, s01, int(ne1));
+    };
+    switch (layout) {
+    case MmqFewLayout::d4:
+        launch(quantize_mmq_few_q8_1_kernel<MmqFewLayout::d4>);
+        break;
+    case MmqFewLayout::ds4:
+        launch(quantize_mmq_few_q8_1_kernel<MmqFewLayout::ds4>);
+        break;
+    case MmqFewLayout::d4_nvfp4:
+        launch(quantize_mmq_few_q8_1_kernel<MmqFewLayout::d4_nvfp4>);
+        break;
+    }
     gpu::check_last_error("quantize_mmq_few_q8_1");
 }
 

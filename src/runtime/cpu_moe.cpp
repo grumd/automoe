@@ -232,6 +232,11 @@ struct CpuMoePool::Impl {
                 if (b.ungated) {
                     const uint8_t* up = static_cast<const uint8_t*>(b.up.data) + uint64_t(g.expert) * b.up.matrix_bytes;
                     kernels::cpu_quant_gemm(b.up.type, up, b.up.row_bytes, H, i0, i1, xp, nt, gbuf, rows);
+                    if (!b.scales[1].empty()) {
+                        const float s = b.scales[1][g.expert];
+                        for (int64_t j = 0; j < int64_t(nt) * rows; ++j)
+                            gbuf[j] *= s;
+                    }
                     for (int k = 0; k < nt; ++k) {
                         float* dst = inter_buf.data() + int64_t(g.offset + k) * I + i0;
                         const float* gs = gbuf + int64_t(k) * rows;
@@ -249,12 +254,29 @@ struct CpuMoePool::Impl {
                     kernels::cpu_quant_gemm(b.gate_up.type, ep, b.gate_up.row_bytes, H, i0, i1, xp, nt, gbuf, rows);
                     kernels::cpu_quant_gemm(b.gate_up.type, ep, b.gate_up.row_bytes, H, I + i0, I + i1, xp, nt, ubuf,
                                             rows);
+                    if (!b.scales[2].empty()) {
+                        const float s = b.scales[2][g.expert];
+                        for (int64_t j = 0; j < int64_t(nt) * rows; ++j) {
+                            gbuf[j] *= s;
+                            ubuf[j] *= s;
+                        }
+                    }
                 } else {
                     const uint8_t* gp =
                         static_cast<const uint8_t*>(b.gate.data) + uint64_t(g.expert) * b.gate.matrix_bytes;
                     const uint8_t* up = static_cast<const uint8_t*>(b.up.data) + uint64_t(g.expert) * b.up.matrix_bytes;
                     kernels::cpu_quant_gemm(b.gate.type, gp, b.gate.row_bytes, H, i0, i1, xp, nt, gbuf, rows);
                     kernels::cpu_quant_gemm(b.up.type, up, b.up.row_bytes, H, i0, i1, xp, nt, ubuf, rows);
+                    if (!b.scales[0].empty()) {
+                        const float s = b.scales[0][g.expert];
+                        for (int64_t j = 0; j < int64_t(nt) * rows; ++j)
+                            gbuf[j] *= s;
+                    }
+                    if (!b.scales[1].empty()) {
+                        const float s = b.scales[1][g.expert];
+                        for (int64_t j = 0; j < int64_t(nt) * rows; ++j)
+                            ubuf[j] *= s;
+                    }
                 }
                 for (int k = 0; k < nt; ++k) {
                     float* dst = inter_buf.data() + int64_t(g.offset + k) * I + i0;
@@ -294,9 +316,10 @@ struct CpuMoePool::Impl {
                 const uint8_t* dp = static_cast<const uint8_t*>(b.down.data) + uint64_t(g.expert) * b.down.matrix_bytes;
                 kernels::cpu_quant_gemm(b.down.type, dp, b.down.row_bytes, I, h0, h1, g_ptrs, nt, dbuf, rows);
 
+                const float down_scale = b.scales[3].empty() ? 1.0f : b.scales[3][g.expert];
                 for (int k = 0; k < nt; ++k) {
                     const int tok = route_tok[size_t(g.offset + k)];
-                    const float wt = route_weight[size_t(g.offset + k)];
+                    const float wt = route_weight[size_t(g.offset + k)] * down_scale;
                     float* dst = w.out + int64_t(tok) * H + h0;
                     const float* src = dbuf + int64_t(k) * rows;
                     for (int64_t r = 0; r < rows; ++r)

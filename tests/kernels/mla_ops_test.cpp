@@ -1381,3 +1381,58 @@ TEST_CASE("MLA core ops capture and replay in a CUDA graph") {
     CHECK(download<uint16_t>(d_raw, size_t(n_pages * raw_stride), stream) == eager_raw);
     CHECK(download<uint16_t>(d_pool, size_t(n_pages * pool_stride), stream) == eager_pool);
 }
+
+TEST_CASE("mla_absorb_q and mla_expand_v apply out_scale on decode and prefill TC paths") {
+    gpu::set_device(0);
+    must(kernels::mla_init());
+    gpu::Stream stream = must(gpu::Stream::create(0));
+
+    constexpr int64_t H = 2, n_in = 64, n_out = 64, rope = 16;
+    constexpr float kScale = 0.0625f;
+    const auto wk = make_bank(QuantType::Q8_0, n_in, n_out, H, 950);
+    const auto wv = make_bank(QuantType::Q8_0, n_in, n_out, H, 951);
+    auto d_wk = upload(wk.data, stream);
+    auto d_wv = upload(wv.data, stream);
+    const kernels::BankView wk_b = bank_view(wk, d_wk);
+    const kernels::BankView wv_b = bank_view(wv, d_wv);
+    const size_t ws_bytes = kernels::mla_project_workspace_bytes(H, n_in, n_out);
+    auto d_ws = must(gpu::DeviceBuffer::create(0, ws_bytes));
+
+    for (const int64_t T : {int64_t(2), int64_t(20)}) { // decode + Ampere+ TC prefill
+        const auto q_nope = random_floats(size_t(T * H * n_in), uint64_t(960 + T));
+        const auto q_pe = random_floats(size_t(T * H * rope), uint64_t(970 + T));
+        const auto latent = random_floats(size_t(T * H * n_in), uint64_t(980 + T));
+        const auto gate = random_floats(size_t(T * H * n_out), uint64_t(990 + T));
+        auto d_qn = upload(q_nope, stream);
+        auto d_qp = upload(q_pe, stream);
+        auto d_lat = upload(latent, stream);
+        auto d_gate = upload(gate, stream);
+        auto d_q1 = must(gpu::DeviceBuffer::create(0, size_t(T * H * (n_out + rope)) * sizeof(float)));
+        auto d_qs = must(gpu::DeviceBuffer::create(0, size_t(T * H * (n_out + rope)) * sizeof(float)));
+        auto d_v1 = must(gpu::DeviceBuffer::create(0, size_t(T * H * n_out) * sizeof(float)));
+        auto d_vs = must(gpu::DeviceBuffer::create(0, size_t(T * H * n_out) * sizeof(float)));
+
+        kernels::mla_absorb_q(wk_b, as<float>(d_qn.data()), as<float>(d_qp.data()), as<float>(d_q1.data()), T, rope,
+                              stream.get(), d_ws.data(), ws_bytes, 1.0f);
+        kernels::mla_absorb_q(wk_b, as<float>(d_qn.data()), as<float>(d_qp.data()), as<float>(d_qs.data()), T, rope,
+                              stream.get(), d_ws.data(), ws_bytes, kScale);
+        kernels::mla_expand_v(wv_b, as<float>(d_lat.data()), as<float>(d_gate.data()), as<float>(d_v1.data()), T,
+                              stream.get(), d_ws.data(), ws_bytes, 1.0f);
+        kernels::mla_expand_v(wv_b, as<float>(d_lat.data()), as<float>(d_gate.data()), as<float>(d_vs.data()), T,
+                              stream.get(), d_ws.data(), ws_bytes, kScale);
+
+        const auto q1 = download<float>(d_q1, size_t(T * H * (n_out + rope)), stream);
+        const auto qs = download<float>(d_qs, size_t(T * H * (n_out + rope)), stream);
+        for (int64_t r = 0; r < T * H; ++r) {
+            for (int64_t d = 0; d < n_out; ++d)
+                CHECK(qs[size_t(r * (n_out + rope) + d)] == q1[size_t(r * (n_out + rope) + d)] * kScale);
+            for (int64_t d = 0; d < rope; ++d)
+                CHECK(qs[size_t(r * (n_out + rope) + n_out + d)] == q1[size_t(r * (n_out + rope) + n_out + d)]);
+        }
+
+        const auto v1 = download<float>(d_v1, size_t(T * H * n_out), stream);
+        const auto vs = download<float>(d_vs, size_t(T * H * n_out), stream);
+        for (size_t i = 0; i < v1.size(); ++i)
+            CHECK(vs[i] == doctest::Approx(v1[i] * kScale).epsilon(1e-6));
+    }
+}

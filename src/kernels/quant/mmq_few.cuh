@@ -5,6 +5,7 @@
 // Copyright (c) 2023-2026 The ggml authors.
 
 #include "gguf/quant.h"
+#include "kernels/quant/out_scale.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct MmqFewArgs {
     int64_t stride_channel_x; // routed: bytes between matrices
     int stride_channel_dst;   // routed: floats between tokens
     int npairs_max;           // routed
+    OutScale out_scale;
 };
 
 // Whether the few-row MMQ can multiply this weight with ncols columns (routed: tokens), apart from the device and

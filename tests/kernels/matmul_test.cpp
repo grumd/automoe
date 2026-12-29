@@ -121,6 +121,7 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ1_S   ? Layout{256, 50, {0}}
                      : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
                      : type == QuantType::MXFP4   ? Layout{32, 17, {}}
+                     : type == QuantType::NVFP4   ? Layout{64, 36, {}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);
@@ -132,6 +133,10 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
             std::memcpy(data.data() + at + s, &d, sizeof(d));
         if (type == QuantType::MXFP4)
             data[at] = 0x7c; // E8M0 2^-3, small finite E2M1 values
+        if (type == QuantType::NVFP4) {
+            for (int s = 0; s < 4; ++s)
+                data[at + s] = 0x20; // UE4M3 2^-3, small finite E2M1 values
+        }
     }
     if (type == QuantType::IQ1_M) {
         // No separate d: its four nibbles are the top nibbles of the four scale words (bytes 1, 3, 5 and 7 of the
@@ -216,12 +221,12 @@ TEST_CASE("MXFP4 dense and routed matmuls are graph-capturable and honor scatter
     }
 }
 
-TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped ids, offsets, and graph capture") {
+TEST_CASE("MXFP4 matmul_ids handles duplicates, skipped ids, offsets, and graph capture") {
     gpu::set_device(0);
     must(kernels::init());
     gpu::Stream stream = must(gpu::Stream::create(0));
 
-    // Monotonic workspace size across the small-dedup and prefill boundaries, even for a 1-matrix bank.
+    // Monotonic workspace size across the path boundaries, even for a 1-matrix bank.
     for (const int64_t n_matrices : {int64_t(1), int64_t(16)}) {
         size_t prev_ws = 0;
         for (int64_t nr = 1; nr <= 160; ++nr) {
@@ -304,7 +309,7 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
         scattered.data = slots.data();
         scattered.offsets = as<int64_t>(offs.data());
 
-        // Check n_rows across direct, small-dedup (2x/3x/6x duplicates & -1), and prefill TC paths.
+        // Check n_rows across the mmvq, few-row and MMQ paths, with 2x/3x/6x duplicates and -1.
         const auto check_rows = [&](int64_t n_tokens, int n_routes, bool per_route, bool all_skip) {
             const int64_t n_rows = n_tokens * n_routes;
             INFO("n_tokens=", n_tokens, " n_routes=", n_routes, " per_route=", per_route, " all_skip=", all_skip);
@@ -343,22 +348,17 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
             const std::vector<float> got_eager = run_case(bank, x, ids, n_tokens, n_routes, per_route, false);
             const std::vector<float> got_scat = run_case(scattered, x, ids, n_tokens, n_routes, per_route, false);
             const std::vector<float> got_graph = run_case(scattered, x, ids, n_tokens, n_routes, per_route, true);
-            CHECK(got_scat == got_eager);
-            CHECK(got_graph == got_eager);
+            // Scattered banks skip the few-row MMQ, so the contiguous call may take another path.
+            CHECK(rel_rms(got_scat, got_eager) < 5e-4);
+            CHECK(got_graph == got_scat);
             for (int64_t r = 0; r < n_rows; ++r) {
                 if (ids[size_t(r)] < 0) {
                     for (int64_t o = 0; o < cfg.n_out; ++o)
                         CHECK(got_eager[size_t(r * cfg.n_out + o)] == test::kSentinel);
                 }
             }
-            if (n_rows <= 128) {
-                // Small fp32 paths (direct & dedup) match the single-route reference closely (K-split only reorders
-                // fp32 sums).
-                CHECK(rel_rms(got_eager, ref) < 1e-6);
-            } else {
-                // Prefill path uses fp16 tensor cores.
-                CHECK(rel_rms(got_eager, ref) < 2e-2);
-            }
+            // Every path multiplies the same q8_1 activations; only the summation differs.
+            CHECK(rel_rms(got_eager, ref) < 5e-4);
         };
 
         for (const int64_t nr :
@@ -369,7 +369,7 @@ TEST_CASE("MXFP4 small-batch routed deduplication handles duplicates, skipped id
             check_rows(nt, 10, true, false);
         }
         check_rows(2, 10, false, true); // all -1 skipped
-        check_rows(30, 1, false, true); // all -1 skipped (dedup path, n_groups == 0)
+        check_rows(30, 1, false, true); // all -1 skipped
     }
 }
 
@@ -603,7 +603,7 @@ TEST_CASE("the matmuls use no byte past the last matrix") {
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q4_0, QuantType::Q4_1,
           QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S,
           QuantType::IQ2_XXS, QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M,
-          QuantType::MXFP4}) {
+          QuantType::MXFP4, QuantType::NVFP4}) {
         // mmvq, the few-row MMQ, MMQ with small and large tiles.
         for (const auto& [n_in, n_tokens] :
              {std::pair<int64_t, int64_t>{1024, 1}, {1024, 4}, {2048, 16}, {1024, 64}, {1024, 512}}) {
@@ -641,7 +641,8 @@ TEST_CASE("workspace sizes cover every smaller token count") {
     gpu::set_device(0);
     for (const QuantType type :
          {QuantType::Q8_0, QuantType::Q4_K, QuantType::IQ4_XS, QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::IQ2_XXS,
-          QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M, QuantType::MXFP4}) {
+          QuantType::IQ2_XS, QuantType::IQ2_S, QuantType::IQ1_S, QuantType::IQ1_M, QuantType::MXFP4,
+          QuantType::NVFP4}) {
         size_t prev = 0, prev_ids = 0;
         for (int64_t n_tokens = 1; n_tokens <= 600; ++n_tokens) {
             const size_t ws = kernels::matmul_workspace_bytes(type, 2048, n_tokens);
@@ -1202,7 +1203,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
 
     for (const QuantType type :
          {QuantType::IQ3_XXS, QuantType::IQ3_S, QuantType::Q3_K, QuantType::Q2_K, QuantType::IQ2_S, QuantType::Q4_1,
-          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::BF16}) {
+          QuantType::Q5_0, QuantType::Q5_1, QuantType::IQ4_NL, QuantType::Q8_0, QuantType::MXFP4, QuantType::NVFP4,
+          QuantType::BF16}) {
         // Monotonic workspace size across the mmvq -> flat transition.
         size_t prev_ws = 0;
         for (int64_t nt = 1; nt <= 64; ++nt) {
@@ -1275,8 +1277,8 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
                     }
                 }
 
-                if (is_bf16 || type == QuantType::MXFP4 || nt > 8) {
-                    // Float, MXFP4, and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1) call.
+                if (is_bf16 || nt > 8) {
+                    // Float and batches past MMVQ_MAX_BATCH_SIZE flatten to the exact (nt * n_routes, 1) call.
                     CHECK(got == flat);
                 } else {
                     // Compare against one-row (1, 1) mmvq calls so each route uses its exact own x row.
@@ -1309,6 +1311,66 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
                     const std::vector<float> graphed =
                         run_per_route(bview, x, ids, nt, true, n_routes, test::kSentinel, true);
                     CHECK(graphed == got);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("get_rows multiplies by the table's scale") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_cols = 128, n_rows = 16;
+    constexpr float kScale = 0.0375f;
+    const std::vector<int32_t> ids{3, 0, 15, 3};
+    const gpu::DeviceBuffer idd = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+    gpu::copy_async(idd.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    for (const QuantType type : {QuantType::Q8_0, QuantType::NVFP4}) {
+        const std::vector<uint8_t> host = random_blocks(type, size_t(n_cols * n_rows), 900);
+        const gpu::DeviceBuffer td = must(gpu::DeviceBuffer::create(0, host.size()));
+        gpu::copy_async(td.data(), host.data(), host.size(), stream);
+        const auto gather = [&](float scale) {
+            std::vector<float> out(ids.size() * size_t(n_cols));
+            const gpu::DeviceBuffer d = must(gpu::DeviceBuffer::create(0, out.size() * sizeof(float)));
+            kernels::get_rows(type, td.data(), row_bytes(*quant_info(type), n_cols), n_cols, as<int32_t>(idd.data()),
+                              int64_t(ids.size()), as<float>(d.data()), stream.get(), scale);
+            gpu::copy_async(out.data(), d.data(), out.size() * sizeof(float), stream);
+            stream.sync();
+            return out;
+        };
+        std::vector<float> want = gather(1.0f);
+        for (float& v : want)
+            v *= kScale;
+        CHECK(gather(kScale) == want);
+    }
+}
+
+TEST_CASE("quantized matmul handles narrow outputs (n_out < 4)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 512;
+    for (const QuantType type : {QuantType::Q8_0, QuantType::NVFP4}) {
+        for (const int64_t n_out : {int64_t(1), int64_t(2), int64_t(3)}) {
+            const std::vector<uint8_t> host = random_blocks(type, size_t(n_in * n_out), uint64_t(1000 + n_out));
+            const uint64_t rb = row_bytes(*quant_info(type), n_in);
+            const size_t tail = kernels::matmul_tail_bytes(type, n_in);
+            const gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, host.size() + tail));
+            gpu::memset_async(wd.data(), 0, host.size() + tail, stream.get());
+            gpu::copy_async(wd.data(), host.data(), host.size(), stream);
+            const kernels::WeightView w{wd.data(), type, n_in, n_out, rb, 0.25f};
+            for (const int64_t T : {int64_t(1), int64_t(4), int64_t(16)}) {
+                const std::vector<float> x = test::random_floats(size_t(T * n_in), uint64_t(2000 + T));
+                const std::vector<float> got = test::run_matmul(w, x, T, stream);
+                REQUIRE(got.size() == size_t(T * n_out));
+                for (const float v : got)
+                    CHECK(std::isfinite(v));
+                if (T == 1) {
+                    const kernels::WeightView unit{wd.data(), type, n_in, n_out, rb, 1.0f};
+                    std::vector<float> want = test::run_matmul(unit, x, T, stream);
+                    for (float& v : want)
+                        v *= 0.25f;
+                    CHECK(got == want);
                 }
             }
         }

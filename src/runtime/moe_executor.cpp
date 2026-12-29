@@ -396,19 +396,29 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
                 kernels::matmul_ids(bank, pool.n_expert, x_t, slot_ids_ptr, nt, top_k, dst, ws, stream);
         };
 
+        const auto with_scales = [&](kernels::BankView slot_view, size_t part) {
+            slot_view.scales = l.scales[part];
+            slot_view.scale_ids = l.scales[part] != nullptr ? ids_t : nullptr;
+            return slot_view;
+        };
+        const kernels::BankView gate_s = with_scales(gate, 0);
+        const kernels::BankView up_s = with_scales(up, 1);
+        const kernels::BankView gate_up_s = with_scales(gate_up, 2);
+        const kernels::BankView down_s = with_scales(down, 3);
+
         const auto run_expert_mlp = [&](const int32_t* route_slots) {
             if (b.ungated) {
-                slice_gate_up_mm(up, route_slots, sc.gate_buf);
+                slice_gate_up_mm(up_s, route_slots, sc.gate_buf);
                 kernels::unary_act(b.unary_act, sc.gate_buf, sc.act_buf, nr * n_ff, stream);
             } else if (gate_up.data != nullptr) {
-                slice_gate_up_mm(gate_up, route_slots, sc.gate_buf);
+                slice_gate_up_mm(gate_up_s, route_slots, sc.gate_buf);
                 kernels::glu(b.act, sc.gate_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
             } else {
-                slice_gate_up_mm(gate, route_slots, sc.gate_buf);
-                slice_gate_up_mm(up, route_slots, sc.up_buf);
+                slice_gate_up_mm(gate_s, route_slots, sc.gate_buf);
+                slice_gate_up_mm(up_s, route_slots, sc.up_buf);
                 kernels::glu(b.act, sc.gate_buf, sc.up_buf, sc.act_buf, nr, n_ff, stream, b.glu_clamp);
             }
-            kernels::matmul_ids(down, pool.n_expert, sc.act_buf, route_slots, nt, top_k, sc.routed_buf, ws, stream,
+            kernels::matmul_ids(down_s, pool.n_expert, sc.act_buf, route_slots, nt, top_k, sc.routed_buf, ws, stream,
                                 true);
         };
 

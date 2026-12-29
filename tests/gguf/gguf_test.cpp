@@ -300,6 +300,31 @@ TEST_CASE("a numbered split is opened by its first part") {
         REQUIRE_MESSAGE(r.ok(), r.error().message);
         CHECK(r.value().files().size() == 1);
     }
+    SUBCASE("secondary split shards may restate the same general.architecture") {
+        for (int i = 0; i < 2; ++i) {
+            GgufWriter w = minimal();
+            if (i == 0)
+                w.u32("test.block_count", 2);
+            w.scalar<uint16_t>("split.no", GgufType::U16, uint16_t(i));
+            w.scalar<uint16_t>("split.count", GgufType::U16, 2);
+            w.scalar<int32_t>("split.tensors.count", GgufType::I32, 2);
+            w.tensor("t" + std::to_string(i), QuantType::F32, {8});
+            w.write(dir.file("dup-0000" + std::to_string(i + 1) + "-of-00002.gguf"));
+        }
+        auto r = open_files({dir.file("dup-00001-of-00002.gguf")});
+        REQUIRE_MESSAGE(r.ok(), r.error().message);
+        CHECK(r.value().arch() == "test");
+        CHECK(r.value().u64("test.block_count").value() == 2);
+
+        GgufWriter mismatch;
+        mismatch.str("general.architecture", "other");
+        mismatch.scalar<uint16_t>("split.no", GgufType::U16, 1);
+        mismatch.scalar<uint16_t>("split.count", GgufType::U16, 2);
+        mismatch.scalar<int32_t>("split.tensors.count", GgufType::I32, 2);
+        mismatch.tensor("t1", QuantType::F32, {8});
+        mismatch.write(dir.file("dup-00002-of-00002.gguf"));
+        check_fails(open_files({dir.file("dup-00001-of-00002.gguf")}), {"general.architecture"});
+    }
 }
 
 TEST_CASE("companions") {
@@ -330,6 +355,60 @@ TEST_CASE("companions") {
         REQUIRE(am::read_tensor_range(*t, 0, &b0, 1).ok());
         CHECK(b0 == GgufWriter::pattern(0, 0));
         CHECK(m.tensor("token_embd.weight")->file_index == 0);
+    }
+    SUBCASE("the main file's PLE scale goes with the table that a companion replaces") {
+        main.tensor("per_layer_token_embd.scale", QuantType::F32, {1});
+        main.write(dir.file("main.gguf"));
+        GgufWriter ple;
+        ple.tensor("per_layer_token_embd.weight", QuantType::Q8_0, {32, 4});
+        ple.write(dir.file("plain.gguf"));
+        ple.str("general.architecture", "test");
+        ple.tensor("per_layer_token_embd.scale", QuantType::F32, {1});
+        ple.write(dir.file("scaled.gguf"));
+
+        auto alone = open_files({dir.file("main.gguf")});
+        REQUIRE_MESSAGE(alone.ok(), alone.error().message);
+        CHECK(alone.value().tensor("per_layer_token_embd.scale") != nullptr);
+        auto plain = open_files({dir.file("main.gguf"), dir.file("plain.gguf")});
+        REQUIRE_MESSAGE(plain.ok(), plain.error().message);
+        CHECK(plain.value().tensor("per_layer_token_embd.scale") == nullptr);
+        auto scaled = open_files({dir.file("main.gguf"), dir.file("scaled.gguf")});
+        REQUIRE_MESSAGE(scaled.ok(), scaled.error().message);
+        REQUIRE(scaled.value().tensor("per_layer_token_embd.scale") != nullptr);
+        CHECK(scaled.value().tensor("per_layer_token_embd.scale")->file_index == 1);
+        CHECK(scaled.value().tensor("per_layer_token_embd.weight")->file_index == 1);
+    }
+    SUBCASE("an MTP pack replacing a block weight drops or replaces main's .scale and .input_scale") {
+        GgufWriter trunk = minimal();
+        trunk.tensor("token_embd.weight", QuantType::F32, {8, 4});
+        trunk.tensor("blk.40.attn_q.weight", QuantType::NVFP4, {64, 4});
+        trunk.tensor("blk.40.attn_q.scale", QuantType::F32, {1});
+        trunk.tensor("blk.40.attn_q.input_scale", QuantType::F32, {1});
+        trunk.tensor("blk.40.nextn.eh_proj.weight", QuantType::F32, {8});
+        trunk.write(dir.file("trunk.gguf"));
+
+        GgufWriter plain_mtp = minimal();
+        plain_mtp.tensor("blk.40.attn_q.weight", QuantType::BF16, {64, 4});
+        plain_mtp.tensor("blk.40.nextn.eh_proj.weight", QuantType::BF16, {8});
+        plain_mtp.write(dir.file("plain_mtp.gguf"));
+
+        auto plain = open_files({dir.file("trunk.gguf"), dir.file("plain_mtp.gguf")});
+        REQUIRE_MESSAGE(plain.ok(), plain.error().message);
+        CHECK(plain.value().tensor("blk.40.attn_q.weight")->file_index == 1);
+        CHECK(plain.value().tensor("blk.40.attn_q.scale") == nullptr);
+        CHECK(plain.value().tensor("blk.40.attn_q.input_scale") == nullptr);
+
+        GgufWriter scaled_mtp = minimal();
+        scaled_mtp.tensor("blk.40.attn_q.weight", QuantType::NVFP4, {64, 4});
+        scaled_mtp.tensor("blk.40.attn_q.scale", QuantType::F32, {1});
+        scaled_mtp.tensor("blk.40.nextn.eh_proj.weight", QuantType::BF16, {8});
+        scaled_mtp.write(dir.file("scaled_mtp.gguf"));
+
+        auto scaled = open_files({dir.file("trunk.gguf"), dir.file("scaled_mtp.gguf")});
+        REQUIRE_MESSAGE(scaled.ok(), scaled.error().message);
+        REQUIRE(scaled.value().tensor("blk.40.attn_q.scale") != nullptr);
+        CHECK(scaled.value().tensor("blk.40.attn_q.scale")->file_index == 1);
+        CHECK(scaled.value().tensor("blk.40.attn_q.input_scale") == nullptr);
     }
     SUBCASE("a companion adding new tensors") {
         GgufWriter mtp;

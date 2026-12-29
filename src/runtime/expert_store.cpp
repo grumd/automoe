@@ -87,6 +87,22 @@ Status read_bank_slice(std::byte* dst, const BankCopy& c) {
     return {};
 }
 
+// An expert bank's output scales, one per expert ([1] applies to all).
+Result<std::vector<float>> read_expert_scales(const TensorInfo& t, int n_expert) {
+    if (t.type != QuantType::F32)
+        return make_error("expert scale '{}' has type {}, expected F32", t.name, quant_info(t.type)->name);
+    const bool shared = t.ne == std::array<int64_t, 4>{1, 1, 1, 1};
+    if (!shared && t.ne != std::array<int64_t, 4>{n_expert, 1, 1, 1})
+        return make_error("expert scale '{}' has invalid shape, expected [{}] or [1]", t.name, n_expert);
+    std::vector<float> scales(shared ? 1 : size_t(n_expert));
+    AM_CHECK(read_tensor_range(t, 0, scales.data(), scales.size() * sizeof(float)));
+    if (!std::ranges::all_of(scales, [](float v) { return std::isfinite(v); }))
+        return make_error("expert scale '{}' has a non-finite value", t.name);
+    if (shared)
+        scales.assign(size_t(n_expert), scales[0]);
+    return scales;
+}
+
 } // namespace
 
 struct ExpertStore::Impl {
@@ -160,13 +176,14 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
         banks.glu_clamp = d.glu_clamp;
         banks.ungated = d.ungated;
         banks.unary_act = d.unary_act;
-        const std::tuple<int, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
-            {0, d.gate, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {1, d.up, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
-            {2, d.gate_up, &banks.gate_up, tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
-            {3, d.down, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
+        const std::tuple<int, const TensorInfo*, const TensorInfo*, kernels::BankView*, BankSliceKind> parts[] = {
+            {0, d.gate, d.gate_scale, &banks.gate, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {1, d.up, d.up_scale, &banks.up, tp_size > 1 ? BankSliceKind::RowShard : BankSliceKind::Full},
+            {2, d.gate_up, d.gate_up_scale, &banks.gate_up,
+             tp_size > 1 ? BankSliceKind::GateUpShard : BankSliceKind::Full},
+            {3, d.down, d.down_scale, &banks.down, tp_size > 1 ? BankSliceKind::ColShard : BankSliceKind::Full},
         };
-        for (const auto& [part, t, view, kind] : parts) {
+        for (const auto& [part, t, scale, view, kind] : parts) {
             if (t == nullptr)
                 continue;
             if (!kernels::gpu_supports_ids(t->type))
@@ -187,6 +204,10 @@ Result<ExpertStore> ExpertStore::describe(std::span<const MoeLayerDesc> layers, 
             total = (total + kBankAlign - 1) / kBankAlign * kBankAlign;
             impl->copies.push_back({d.layer, part, t, view, total, kind, tp_rank, tp_size, tail});
             total += shard_total + tail;
+
+            if (scale != nullptr) {
+                AM_TRY(banks.scales[size_t(part)], read_expert_scales(*scale, d.n_expert));
+            }
         }
     }
     impl->total_bytes = size_t(total);

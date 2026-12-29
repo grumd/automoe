@@ -369,6 +369,38 @@ void gemm_mxfp4_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in,
     }
 }
 
+void gemm_nvfp4_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                       const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 64;
+    for (int t0 = 0; t0 < n_tokens; t0 += kTileTokens) {
+        const int nt = std::min(kTileTokens, n_tokens - t0);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const uint8_t* row = weights + uint64_t(r) * row_bytes;
+            float acc[kTileTokens] = {};
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + b * 36;
+                for (int s = 0; s < 4; ++s) {
+                    const float scale = ue4m3_to_fp32_half_scalar(blk[s]);
+                    const uint8_t* qs = blk + 4 + s * 8;
+                    const int64_t off = b * 64 + s * 16;
+                    for (int k = 0; k < nt; ++k) {
+                        const float* x = x_ptrs[t0 + k] + off;
+                        float sum = 0.0f;
+                        for (int j = 0; j < 8; ++j) {
+                            sum += float(kMxfp4Values[qs[j] & 0x0F]) * x[j];
+                            sum += float(kMxfp4Values[qs[j] >> 4]) * x[j + 8];
+                        }
+                        acc[k] += scale * sum;
+                    }
+                }
+            }
+            const int64_t out_r = r - row_begin;
+            for (int k = 0; k < nt; ++k)
+                out[int64_t(t0 + k) * out_stride + out_r] = acc[k];
+        }
+    }
+}
+
 void gemm_q2_k_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
                       const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
     const int64_t nb = n_in / 256;
@@ -821,8 +853,9 @@ const CpuQuantOps& ops_scalar() {
         .IQ2_S = gemm_iq2_s_scalar,
         .IQ1_S = gemm_iq1_s_scalar,
         .IQ1_M = gemm_iq1_m_scalar,
-        .BF16 = gemm_bf16_scalar,
         .MXFP4 = gemm_mxfp4_scalar,
+        .NVFP4 = gemm_nvfp4_scalar,
+        .BF16 = gemm_bf16_scalar,
     };
     return kOps;
 }

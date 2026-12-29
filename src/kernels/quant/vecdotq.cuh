@@ -8,6 +8,15 @@
 
 namespace am::kernels {
 
+static __device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
+    const uint8_t* x8 = (const uint8_t*)x;
+    int x32 = x8[4 * i32 + 0] << 0;
+    x32 |= x8[4 * i32 + 1] << 8;
+    x32 |= x8[4 * i32 + 2] << 16;
+    x32 |= x8[4 * i32 + 3] << 24;
+    return x32;
+}
+
 static __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     const uint16_t* x16 = (const uint16_t*)x; // assume at least 2 byte alignment
 
@@ -1089,6 +1098,49 @@ vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ b
     }
 
     return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, scales, d, d8);
+}
+
+#define VDR_MXFP4_Q8_1_MMVQ 2
+// ggml uses 4, which leaves most of a warp idle on short rows (a 256-value row has 8 threads of work instead of 16).
+#define VDR_NVFP4_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float
+vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_mxfp4* bq4 = (const block_mxfp4*)vbq + kbx;
+    const int* q8 = (const int*)bq8_1->qs + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kMxfp4Values);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+
+    const float d = mxfp4_scale_half(bq4->e) * __low2float(bq8_1->ds);
+    return d * float(sumi);
+}
+
+// One 16-value sub-block per call. Its nibbles pair values v and v + 8, so x goes with q8 ints 0 and 1, y with 2 and 3.
+static __device__ __forceinline__ float
+vec_dot_nvfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_nvfp4* bq4 = (const block_nvfp4*)vbq + kbx;
+    const int sub = iqs / VDR_NVFP4_Q8_1_MMVQ;
+    const block_q8_1* bq8 = bq8_1 + sub / 2;
+    const int* q8 = (const int*)bq8->qs + 4 * (sub % 2);
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_NVFP4_Q8_1_MMVQ; ++l) {
+        const int2 v = get_int_from_table_16(get_int_b4(bq4->qs, iqs + l), kMxfp4Values);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 2], sumi);
+    }
+
+    return nvfp4_scale_half(bq4->d[sub]) * __low2float(bq8->ds) * float(sumi);
 }
 
 } // namespace am::kernels

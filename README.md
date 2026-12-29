@@ -28,7 +28,7 @@ cmake -B build -G Ninja \
 cmake --build build
 ```
 
-Pass `-DCMAKE_CUDA_ARCHITECTURES=<arch>` (e.g. `86`, `89`, `120`) to target a specific GPU architecture.
+Pass `-DCMAKE_CUDA_ARCHITECTURES=<arch>` to target a specific GPU architecture.
 
 The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe`).
 
@@ -98,14 +98,14 @@ For example, Unsloth's Qwen4-35B UD-Q4_K_XL uses a mix of Q8_0, Q6_K, Q5_K, Q4_K
 | `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `Q3_K`, `IQ3_S`, `Q2_K` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ |
 | `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_NL` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `NVFP4` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `MXFP4` | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
 | `BF16` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `F32`, `F16` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 | `F8_E4M3`, `Q2_0` | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
-| `NVFP4` (full support planned) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `I64`, `F64`, `I32`, `I16`, `Q8_K`, `Q8_1`, `I8`, `TQ2_0`, `TQ1_0`, `Q1_0` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-Single-token decode uses MMVQ, batched decode uses few-row MMQ, prefill uses MMQ for quantized weights. `F32`/`F16`/`BF16` use the float matmul paths (`mmvf`/`mmf`/tiled GEMM), `MXFP4` uses custom GPU and CPU kernels. `CPU VNNI` marks types with a dedicated AVX-512 VNNI kernel, otherwise falls back to AVX-512/AVX2/scalar.
+Single-token decode uses MMVQ, batched decode uses few-row MMQ, prefill uses MMQ for quantized weights. `F32`/`F16`/`BF16` use the float matmul paths (`mmvf`/`mmf`/tiled GEMM). `CPU VNNI` marks types with a dedicated AVX-512 VNNI kernel, otherwise falls back to AVX-512/AVX2/scalar.
 
 ## Architecture
 

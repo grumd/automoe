@@ -92,7 +92,7 @@ TEST_CASE("engine on UD-Q4_K_XL: the smoke output, and two chat requests at once
         am::Engine engine =
             must(am::Engine::create(model, am::qwen4_loader(), {.keep_free_ram_bytes = uint64_t(2048) << 20, .autotune = false}));
         const am::MemoryPlan& plan = engine.memory_plan();
-        CHECK(plan.max_seqs == 8);
+        CHECK(plan.max_seqs == am::EngineOptions{}.max_seqs);
         CHECK(plan.left >= 0);
         std::thread runner([&] { engine.run(); });
         const size_t free_before = am::gpu::vram_free(0);

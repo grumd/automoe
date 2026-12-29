@@ -39,7 +39,7 @@ void Gemma4::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaStream_
     const Gemma4Config& c = config;
     const DenseWeight& e = weights.global.token_embd;
     kernels::get_rows(e.tensor->type, e.data, row_bytes(*quant_info(e.tensor->type), c.n_embd), c.n_embd, meta.d_tokens,
-                      meta.T, b.residual, stream);
+                      meta.T, b.residual, stream, e.scale);
     kernels::scale(b.residual, b.residual, meta.T * c.n_embd, std::sqrt(float(c.n_embd)), stream);
     if (dumper != nullptr)
         dumper->write_f32("inp_scaled", b.residual, {c.n_embd, meta.T, 1, 1}, stream);

@@ -1470,4 +1470,95 @@ static __device__ __forceinline__ void mmq_load_tiles_q3_K(const char* __restric
     }
 }
 
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_mxfp4(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                            const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_MXFP4);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx = txi / QI_MXFP4;
+    const int kqsx = txi % QI_MXFP4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + threadIdx.x / threads_per_row);
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp4* bxi = mmq_x_row<block_mxfp4>(x, kbx0, i, stride) + kbx;
+        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
+        const int2 v = get_int_from_table_16(aux_q4, kMxfp4Values);
+        const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
+
+        x_qs[i * sram_stride + k0 + 0] = v.x;
+        x_qs[i * sram_stride + k0 + QI_MXFP4] = v.y;
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp4* bxi = mmq_x_row<block_mxfp4>(x, kbx0, i, stride) + kbxd;
+        x_df[i * sram_stride + kbxd] = mxfp4_scale_half(bxi->e);
+    }
+}
+
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_nvfp4(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                            const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q3_K);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + MMQ_TILE_NE_K * 2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4;
+    constexpr int rows_per_warp = warp_size / threads_per_row;
+    const int kbx = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += rows_per_warp * nwarps) {
+        int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_nvfp4* bxi = mmq_x_row<block_nvfp4>(x, kbx0, i, stride) + kbx;
+        const uint32_t* __restrict__ src_qs = reinterpret_cast<const uint32_t*>(bxi->qs);
+        const int kqs = 16 * kbx;
+        const int ksc = 4 * kbx;
+
+#pragma unroll
+        for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+            const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kMxfp4Values);
+            const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kMxfp4Values);
+
+            x_qs[i * sram_stride + kqs + 4 * sub + 0] = q0.x;
+            x_qs[i * sram_stride + kqs + 4 * sub + 1] = q1.x;
+            x_qs[i * sram_stride + kqs + 4 * sub + 2] = q0.y;
+            x_qs[i * sram_stride + kqs + 4 * sub + 3] = q1.y;
+            x_df[i * sram_stride + ksc + sub] = nvfp4_scale_half(bxi->d[sub]);
+        }
+    }
+}
+
 } // namespace am::kernels

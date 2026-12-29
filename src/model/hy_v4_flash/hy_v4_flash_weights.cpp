@@ -37,9 +37,9 @@ Status bind_global(WeightBinder& b, const HyV4FlashConfig& c, HyV4FlashWeights& 
     AM_CHECK(b.dense(g.hc_head_scale, "output_hc_scale.weight", WeightRole::F32, {1}));
 
     if (c.engram_n_heads() > 0 && c.n_engram_modules() > 0) {
-        AM_TRY(w.per_layer_tok_embd,
-               b.take("per_layer_token_embd.weight", {int64_t(c.ple_head_dim), c.engram_total_rows()},
-                      "Engram table tensor is required when hy_v4_flash.ple.layers is set"));
+        AM_CHECK(b.rows_table(w.per_layer_tok_embd, w.per_layer_tok_embd_scale, "per_layer_token_embd.weight",
+                              {int64_t(c.ple_head_dim), c.engram_total_rows()},
+                              "Engram table tensor is required when hy_v4_flash.ple.layers is set"));
     }
     return {};
 }
@@ -148,9 +148,9 @@ Status bind_layer(WeightBinder& b, const GgufModel& model, HyV4FlashLayerWeights
         d.act = kernels::GluAct::Silu;
         d.glu_clamp = lc.swiglu_clamp_exp;
         d.ungated = false;
-        AM_TRY(d.gate, b.bank(name("ffn_gate_exps.weight"), {n_latent, n_ff_exp, n_exp}));
-        AM_TRY(d.up, b.bank(name("ffn_up_exps.weight"), {n_latent, n_ff_exp, n_exp}));
-        AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {n_ff_exp, n_latent, n_exp}));
+        AM_CHECK(b.bank(d.gate, d.gate_scale, name("ffn_gate_exps.weight"), {n_latent, n_ff_exp, n_exp}));
+        AM_CHECK(b.bank(d.up, d.up_scale, name("ffn_up_exps.weight"), {n_latent, n_ff_exp, n_exp}));
+        AM_CHECK(b.bank(d.down, d.down_scale, name("ffn_down_exps.weight"), {n_ff_exp, n_latent, n_exp}));
         moe.push_back(d);
 
         if (n_shared > 0) {

@@ -30,7 +30,6 @@ DEFAULT_TUS = [
     "src/kernels/quant/mmq.cu",
     "src/kernels/quant/mmq_few.cu",
     "src/kernels/quant/mmvq.cu",
-    "src/kernels/quant/mxfp4.cu",
 ]
 
 ENTRY_RE = re.compile(r"Compiling entry function '([^']+)'")

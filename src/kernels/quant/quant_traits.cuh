@@ -2,7 +2,6 @@
 
 // Everything the matmul kernels need to know about a weight type, in one place per type (quant_types.h lists them).
 // The device functions are ported from llama.cpp c59af87cb (vecdotq.cuh, mmq_tiles.cuh, dequantize.cuh).
-// MXFP4 is not listed there (its 17-byte packed blocks have their own on-the-fly decode kernels in quant/mxfp4.cu).
 
 #include "kernels/quant/mmq_few_dot.cuh"
 #include "kernels/quant/mmq_tiles.cuh"
@@ -921,6 +920,86 @@ struct QuantTraits<QuantType::F8_E4M3> {
     }
 };
 
+template <>
+struct QuantTraits<QuantType::MXFP4> {
+    using block = block_mxfp4;
+    static constexpr int qk = QK_MXFP4;
+    static constexpr int qi = QI_MXFP4;
+    static constexpr int vdr_mmvq = VDR_MXFP4_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
+    static constexpr int qr = QR_MXFP4;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_mxfp4_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_mxfp4<QuantType::MXFP4, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::MXFP4, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_mxfp4<ncg>(x, yf, sum);
+    }
+};
+
+// NVFP4: ggml q8_1 MMVQ/mmq_few/MMQ traits plus gather dequantize (e.g. Qwen4-FP4-Local n-gram PLE table).
+template <>
+struct QuantTraits<QuantType::NVFP4> {
+    using block = block_nvfp4;
+    static constexpr int qk = QK_NVFP4;
+    static constexpr int qi = QI_NVFP4;
+    static constexpr int vdr_mmvq = VDR_NVFP4_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q3_K;
+    static constexpr int qr = 1;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_nvfp4_q8_1(vx, y, kbx, iqs);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_nvfp4<QuantType::NVFP4, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_16_q8_1_mma<QuantType::NVFP4, J, fallback>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 7;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_nvfp4<ncg>(x, yf, sum);
+    }
+
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_nvfp4& b = static_cast<const block_nvfp4*>(vx)[ib];
+        const int sub = iqs >> 4;
+        const int in_sub = iqs & 15;
+        const float d = nvfp4_scale_half(b.d[sub]);
+        const uint8_t* qs = b.qs + sub * (QK_NVFP4_SUB / 2);
+        if (in_sub < 8) {
+            v.x = float(kMxfp4Values[qs[in_sub + 0] & 0x0Fu]) * d;
+            v.y = float(kMxfp4Values[qs[in_sub + 1] & 0x0Fu]) * d;
+        } else {
+            v.x = float(kMxfp4Values[qs[in_sub - 8] >> 4]) * d;
+            v.y = float(kMxfp4Values[qs[in_sub - 7] >> 4]) * d;
+        }
+    }
+};
+
 // Compile-time completeness checks tying quant_types.h dispatch lists to QuantTraits and gguf::quant_block_*.
 #define AM_ASSERT_GPU_MMQ_TRAITS_(name)                                                                                \
     static_assert(QuantTraits<QuantType::name>::qk == int(quant_block_elems(QuantType::name)),                         \
@@ -944,5 +1023,13 @@ AM_GPU_FEW_TYPES(AM_ASSERT_GPU_FEW_TRAITS_)
                   "QuantTraits<" #name "> missing gather qk/qr traits");
 AM_GPU_GATHER_TYPES(AM_ASSERT_GPU_GATHER_TRAITS_)
 #undef AM_ASSERT_GPU_GATHER_TRAITS_
+
+// The activation layout that a type's vec_dot_few reads.
+template <QuantType type>
+constexpr MmqFewLayout mmq_few_layout() {
+    if (type == QuantType::NVFP4)
+        return MmqFewLayout::d4_nvfp4;
+    return QuantTraits<type>::ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 ? MmqFewLayout::d4 : MmqFewLayout::ds4;
+}
 
 } // namespace am::kernels

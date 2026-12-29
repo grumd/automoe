@@ -16,6 +16,13 @@ enum MmqDsLayout {
     MMQ_Q8_1_DS_LAYOUT_DS4, // 1 half scale + 1 half partial sum per 32 values
 };
 
+// The same for the few-row MMQ, whose activations also follow the order in which a type's decoder yields its values.
+enum class MmqFewLayout {
+    d4,
+    ds4,
+    d4_nvfp4, // d4 with a thread's 4 values being 2m, 2m + 8, 2m + 1, 2m + 9 of 16 (2 bytes of block_nvfp4)
+};
+
 static constexpr int QK8_1_MMQ = 4 * QK8_1;
 
 // Activations for MMQ: blocks of 128 values, transposed so a tile of columns is one contiguous copy to shared

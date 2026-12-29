@@ -34,16 +34,32 @@ public:
     // Binds a dense weight of `role` and appends it to the upload list.
     Status dense(DenseWeight& w, const std::string& name, WeightRole role, std::initializer_list<int64_t> shape,
                  std::string_view hint = {});
-    // An expert bank: bound and checked before ExpertStore pins anything (the banks are most of the file).
+    // A disk-backed gathered table (PLE / Engram): checks GPU gather support and even row width, and reads its
+    // optional scalar .scale (1 when absent) without appending to the dense upload list.
+    Status rows_table(const TensorInfo*& table, float& out_scale, const std::string& name,
+                      std::initializer_list<int64_t> shape, std::string_view hint = {});
+    // An expert bank: bound and checked before ExpertStore pins anything (the banks are most of the file). Does not
+    // bind `<stem>.scale` (use the 4-arg overload unless the family owns that tensor itself, e.g. Gemma 4).
     Result<const TensorInfo*> bank(const std::string& name, std::initializer_list<int64_t> shape);
+    // An expert bank plus its optional per-expert .scale tensor (nullptr when absent or not a tensor-scaled type).
+    Status bank(const TensorInfo*& weight, const TensorInfo*& scale, const std::string& name,
+                std::initializer_list<int64_t> shape);
 
     // The first tensor neither bound nor `ignored`, or nullptr.
     const TensorInfo* first_unbound(const std::function<bool(const TensorInfo&)>& ignored) const;
 
 private:
+    // Marks any `<stem>.input_scale` bound and logs a warning once: q8_1 quantizes activations dynamically.
+    void ignore_input_scale(const std::string& name);
+    // Binds and returns `<stem>.scale` if present (nullptr when absent). Fails if already bound or non-F32.
+    Result<const TensorInfo*> take_scale(const std::string& name);
+    // Binds and reads the optional scalar `<stem>.scale` (1 when absent).
+    Status read_scalar_scale(float& out, const std::string& name);
+
     const GgufModel& m_;
     std::vector<DenseWeight*>& dense_;
     std::vector<bool> bound_;
+    bool warned_input_scale_ = false;
 };
 
 } // namespace am

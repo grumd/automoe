@@ -9,6 +9,7 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/quant/mmid.cuh"
+#include "kernels/quant/out_scale.cuh"
 #include "kernels/quant/quant_traits.cuh"
 #include "kernels/quant/quant_types.h"
 
@@ -37,6 +38,7 @@ struct MmqArgs {
     int64_t stride_channel_x; // in blocks, between matrices of the bank (ids only)
     int64_t ntj;              // column tiles
     int J;                    // tile width, mmq_tile_width()
+    OutScale out_scale;
 };
 
 // The tile width that covers ncols columns in the fewest tiles and fits into shared memory (ggml's J_best).
@@ -64,10 +66,11 @@ size_t mmq_nbytes_shared(const MmqConfig& config) {
     return nbs_ids + nbs_x + AM_PAD(nbs_y, size_t(config.nthreads) * sizeof(int));
 }
 
-template <QuantType type, int J, bool fallback>
-static __device__ __forceinline__ void mmq_write_back_mma(const float* __restrict__ sum,
-                                                          const int* __restrict__ ids_dst, float* __restrict__ dst,
-                                                          const int stride, const int i_max, const int j_sup) {
+template <QuantType type, int J, bool fallback, bool fixup>
+static __device__ __forceinline__ void
+mmq_write_back_mma(const float* __restrict__ sum, const int* __restrict__ ids_dst, float* __restrict__ dst,
+                   const int stride, const int i_max, const int j_sup, const OutScale out_scale, const bool routed,
+                   const int matrix) {
     typedef mma::tile<16, 8, int> tile_C;
 
     constexpr int rows_per_warp = mmq_get_config(type, J, fallback).rows_per_warp();
@@ -93,7 +96,10 @@ static __device__ __forceinline__ void mmq_write_back_mma(const float* __restric
                     continue;
                 }
 
-                dst[ids_dst[j] * stride + i] = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+                float v = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+                if constexpr (!fixup) // the fixup kernel scales what it adds to dst
+                    v *= routed ? out_scale.routed(ids_dst[j], matrix) : out_scale.dense;
+                dst[ids_dst[j] * stride + i] = v;
             }
         }
     }
@@ -104,7 +110,8 @@ static __device__ __forceinline__ void
 mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int* __restrict__ y,
                        const int* __restrict__ ids_dst, float* __restrict__ dst, float* __restrict__ tmp_fixup,
                        const int stride_row_x, const int ncols_y, const int stride_col_dst, const int tile_x_i_max,
-                       const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
+                       const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const OutScale out_scale,
+                       const bool routed, const int matrix) {
     using T = QuantTraits<type>;
     constexpr int warp_size = WARP_SIZE;
     constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
@@ -161,7 +168,7 @@ mul_mat_q_process_tile(const char* __restrict__ x, const int offset_x, const int
     const int stride = fixup ? I : stride_col_dst;
     const int i_max = fixup ? I : tile_x_i_max;
     const int j_sup = fixup ? J : tile_y_j_sup;
-    mmq_write_back_mma<type, J, fallback>(sum, ids_dst, out, stride, i_max, j_sup);
+    mmq_write_back_mma<type, J, fallback, fixup>(sum, ids_dst, out, stride, i_max, j_sup, out_scale, routed, matrix);
 }
 
 template <QuantType type, int J, bool fallback>
@@ -170,7 +177,7 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
                    const int32_t* __restrict__ ids_dst, const MmidTileSpec* __restrict__ tile_spec,
                    float* __restrict__ dst, float* __restrict__ tmp_fixup, const uint3 blocks_per_ne00,
                    const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y,
-                   const int stride_col_dst, const int stride_channel_x, const uint3 ntj) {
+                   const int stride_col_dst, const int stride_channel_x, const uint3 ntj, const OutScale out_scale) {
     // Skip configs this architecture doesn't use, for faster compilation.
     if constexpr (mmq_get_config(type, J, fallback).J == 0) {
         NO_DEVICE_CODE;
@@ -240,9 +247,10 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             const int64_t x_byte_off = (ids_dst && x_offsets) ? x_offsets[zt] : 0;
             const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
-            mul_mat_q_process_tile<type, J, fallback, false>(
-                x + x_byte_off, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x,
-                ncols_y, stride_col_dst, tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
+            mul_mat_q_process_tile<type, J, fallback, false>(x + x_byte_off, offset_x, y + offset_y, ids_dst_shared,
+                                                             dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+                                                             stride_col_dst, tile_x_i_max, col_high - col_low, 0,
+                                                             blocks_per_ne00.z, out_scale, ids_dst != nullptr, zt);
             return;
         }
 
@@ -308,9 +316,10 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
             const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
             // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-            mul_mat_q_process_tile<type, J, fallback, false>(
-                x + x_byte_off, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x,
-                ncols_y, stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+            mul_mat_q_process_tile<type, J, fallback, false>(x + x_byte_off, offset_x, y + offset_y, ids_dst_shared,
+                                                             dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+                                                             stride_col_dst, tile_x_i_max, col_high - col_low,
+                                                             kb0_start, kb0_stop, out_scale, ids_dst != nullptr, zt);
 
             kbc += blocks_per_ne00.z;
             kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -367,10 +376,9 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads, mmq_get_config(typ
         const int offset_x = ((ids_dst && x_offsets) ? 0 : zt * stride_channel_x) + it * I * stride_row_x;
 
         // The last index writes its data to the fixup buffer to avoid data races with other blocks.
-        mul_mat_q_process_tile<type, J, fallback, true>(x + x_byte_off, offset_x, y + offset_y, ids_dst_shared,
-                                                        dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
-                                                        stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start,
-                                                        kb0_stop);
+        mul_mat_q_process_tile<type, J, fallback, true>(
+            x + x_byte_off, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, stride_row_x, ncols_y,
+            stride_col_dst, tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, out_scale, ids_dst != nullptr, zt);
     }
 }
 
@@ -379,7 +387,7 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads / 2, 1) __global__
     void mul_mat_q_stream_k_fixup(const int32_t* __restrict__ ids_dst, const MmidTileSpec* __restrict__ tile_spec,
                                   float* __restrict__ dst, const float* __restrict__ tmp_last_tile,
                                   const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
-                                  const int stride_col_dst, const uint3 ntj) {
+                                  const int stride_col_dst, const uint3 ntj, const OutScale out_scale) {
     if constexpr (mmq_get_config(type, J, fallback).J == 0 || !mmq_get_config(type, J, fallback).stream_k) {
         NO_DEVICE_CODE;
         return;
@@ -473,7 +481,7 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads / 2, 1) __global__
                     return;
                 }
 
-                dst[j * stride_col_dst + i] += sum[j0 / nwarps];
+                dst[j * stride_col_dst + i] += sum[j0 / nwarps] * out_scale.dense;
             }
             return;
         }
@@ -509,7 +517,8 @@ __launch_bounds__(mmq_get_config(type, J, fallback).nthreads / 2, 1) __global__
                 return;
             }
 
-            dst[ids_dst_shared[j] * stride_col_dst + i] += sum[j0 / nwarps];
+            const int route = ids_dst_shared[j];
+            dst[route * stride_col_dst + i] += sum[j0 / nwarps] * out_scale.routed(route, tsj.expert);
         }
     }
 }
@@ -539,8 +548,8 @@ void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
             fatal("mul_mat_q: {} row tiles exceed the grid's y limit", nti);
         mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>(
             args.x, args.x_offsets, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr, blocks_per_ne00_fd,
-            int(args.nrows_x), int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y),
-            int(args.stride_col_dst), int(args.stride_channel_x), ntj_fd);
+            int(args.nrows_x), int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y), int(args.stride_col_dst),
+            int(args.stride_channel_x), ntj_fd, args.out_scale);
         return;
     }
 
@@ -562,7 +571,7 @@ void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
     mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>(
         args.x, args.x_offsets, args.y, args.ids_dst, args.tile_spec, args.dst, args.tmp_fixup, blocks_per_ne00_fd,
         int(args.nrows_x), int(args.ncols_dst), int(args.stride_row_x), int(args.ncols_y), int(args.stride_col_dst),
-        int(args.stride_channel_x), ntj_fd);
+        int(args.stride_channel_x), ntj_fd, args.out_scale);
 
     if (!fixup_needed) {
         return;
@@ -573,7 +582,7 @@ void launch_mul_mat_q(const MmqArgs& args, cudaStream_t stream) {
     gpu::check_last_error("mul_mat_q");
     mul_mat_q_stream_k_fixup<type, J, fallback><<<block_nums_fixup, block_dims_fixup, 0, stream>>>(
         args.ids_dst, args.tile_spec, args.dst, args.tmp_fixup, blocks_per_ne00_fd, int(args.nrows_x),
-        int(args.ncols_dst), int(args.stride_col_dst), ntj_fd);
+        int(args.ncols_dst), int(args.stride_col_dst), ntj_fd, args.out_scale);
 }
 
 template <QuantType type>

@@ -369,7 +369,8 @@ Status DflyDrafter::run_layer(int r, int l, int seq, int64_t n_done, int width, 
     kernels::rms_norm(rs.mla_kv_cmpr, lw.attn_kv_a_norm.f32(), rs.mla_kv_cmpr, width, kv_lora, 1, dc_.rms_eps, stream);
 
     const kernels::BankView wk_b_view = bank_view_3d(lw.wk_b, n_nope, kv_lora, n_head_l);
-    kernels::mla_absorb_q(wk_b_view, rs.mla_q_nope, rs.mla_q_pe, rs.mla_q_cur, width, n_rot, stream);
+    kernels::mla_absorb_q(wk_b_view, rs.mla_q_nope, rs.mla_q_pe, rs.mla_q_cur, width, n_rot, stream, nullptr, 0,
+                          lw.wk_b.scale);
 
     // 3. Append ephemeral draft KVs into target sparse table 0 (no indexer side writes)
     KvPool& kv = rt.kv[0];
@@ -411,7 +412,8 @@ Status DflyDrafter::run_layer(int r, int l, int seq, int64_t n_done, int width, 
     // 6. Attention gate + V expand + O proj + optional post_proj_norm + residual add
     kernels::matmul(lw.attn_gate.view(), rs.x, rs.mla_gate, width, ws, stream);
     const kernels::BankView wv_b_view = bank_view_3d(lw.wv_b, kv_lora, v_mla, n_head_l);
-    kernels::mla_expand_v(wv_b_view, rs.mla_attn_latent, rs.mla_gate, rs.mla_attn_gated, width, stream);
+    kernels::mla_expand_v(wv_b_view, rs.mla_attn_latent, rs.mla_gate, rs.mla_attn_gated, width, stream, nullptr, 0,
+                          lw.wv_b.scale);
     kernels::matmul(lw.attn_output.view(), rs.mla_attn_gated, rs.blk_out, width, ws, stream);
     if (tp_size_ > 1) {
         if (lw.attn_post_proj_norm.tensor != nullptr)
@@ -483,7 +485,8 @@ Proposal DflyDrafter::propose(const DraftQuery& query, const DraftStaging& stagi
 
         const DenseWeight& embd = ranks_[size_t(r)]->weights().global.token_embd;
         const uint64_t embd_rb = row_bytes(*quant_info(embd.tensor->type), E);
-        kernels::get_rows(embd.tensor->type, embd.data, embd_rb, E, rs.d_block_ids, width, rs.blocks, stream);
+        kernels::get_rows(embd.tensor->type, embd.data, embd_rb, E, rs.d_block_ids, width, rs.blocks, stream,
+                          embd.scale);
 
         const float* target_hidden = rs.seq_hidden + int64_t(query.seq) * E;
         kernels::dfly_norm_concat(rs.blocks, w.fusion.enorm.f32(), target_hidden, w.fusion.hnorm.f32(), rs.fused_in, 1,
@@ -541,7 +544,8 @@ Proposal DflyDrafter::propose(const DraftQuery& query, const DraftStaging& stagi
 
                 rs.h_prev_tok[step] = prev;
                 gpu::copy_async(rs.d_prev_tok, rs.h_prev_tok + step, sizeof(int32_t), stream);
-                kernels::get_rows(embd.tensor->type, embd.data, embd_rb, E, rs.d_prev_tok, 1, rs.prev_embed, stream);
+                kernels::get_rows(embd.tensor->type, embd.data, embd_rb, E, rs.d_prev_tok, 1, rs.prev_embed, stream,
+                                  embd.scale);
 
                 const float* slot_hidden = rs.blocks + int64_t(slot_idx) * E;
                 kernels::dfly_norm_concat(slot_hidden, lc.hidden_norm.f32(), rs.prev_embed, lc.embed_norm.f32(),

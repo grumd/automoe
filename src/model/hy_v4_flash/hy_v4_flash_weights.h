@@ -92,6 +92,7 @@ struct HyV4FlashGlobalWeights {
 struct HyV4FlashWeights {
     HyV4FlashGlobalWeights global;
     const TensorInfo* per_layer_tok_embd = nullptr; // disk-backed Engram table (not in dense upload list)
+    float per_layer_tok_embd_scale = 1.0f;          // optional per_layer_token_embd.scale (F32 scalar)
     std::vector<HyV4FlashLayerWeights> layers;
     std::vector<MoeLayerDesc> moe;
 };

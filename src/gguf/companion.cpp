@@ -1,12 +1,13 @@
 // Split-file expansion and companion resolution (PLE engram table, MTP pack, mmproj vision projector).
-#include "gguf/gguf_internal.h"
-
 #include "base/log.h"
 #include "base/time.h"
+#include "gguf/gguf_internal.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <format>
 #include <sys/stat.h>
+#include <unordered_set>
 
 namespace am {
 
@@ -15,6 +16,18 @@ namespace {
 using namespace gguf_detail;
 
 constexpr std::string_view kPleTensor = "per_layer_token_embd.weight";
+constexpr std::string_view kWeightSuffix = ".weight";
+constexpr std::string_view kScaleSuffix = ".scale";
+constexpr std::string_view kInputScaleSuffix = ".input_scale";
+
+// If `name` is `<stem>.scale` or `<stem>.input_scale`, returns `<stem>`; else empty.
+std::string_view sidecar_stem(std::string_view name) {
+    if (name.ends_with(kInputScaleSuffix))
+        return name.substr(0, name.size() - kInputScaleSuffix.size());
+    if (name.ends_with(kScaleSuffix))
+        return name.substr(0, name.size() - kScaleSuffix.size());
+    return {};
+}
 
 // Numbered split parts end in "-00001-of-0000N.gguf", as llama.cpp's llama_split_path writes them.
 constexpr std::string_view kSplitFirst = "-00001-of-", kSplitExt = ".gguf";
@@ -159,8 +172,18 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
     std::vector<char> mmproj(parsed.size(), 0);
     std::vector<char> dfly(parsed.size(), 0);
     int mmproj_index = -1;
+    std::unordered_set<std::string> replaced_stems;
+    std::unordered_set<std::string> companion_sidecars;
+    constexpr std::string_view kTableStem = kPleTensor.substr(0, kPleTensor.size() - kWeightSuffix.size());
     for (size_t i = n_main; i < parsed.size(); ++i) {
-        ple_only[i] = parsed[i].tensors.size() == 1 && parsed[i].tensors[0].name == kPleTensor;
+        const auto& ts = parsed[i].tensors;
+        const bool table_only =
+            std::ranges::any_of(ts, [](const TensorInfo& t) { return t.name == kPleTensor; }) &&
+            std::ranges::all_of(ts, [](const TensorInfo& t) {
+                return t.name == kPleTensor ||
+                       (t.name.ends_with(kScaleSuffix) && sidecar_stem(t.name) == kTableStem);
+            });
+        ple_only[i] = table_only;
         bool has_dfly = false;
         for (const TensorInfo& t : parsed[i].tensors) {
             if (t.name.find(".nextn.") != std::string::npos)
@@ -189,10 +212,38 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         }
         if (has_dfly && !pack[i])
             dfly[i] = 1;
+        // Record every main-set weight stem this companion replaces, plus any sidecars it brings itself.
+        if (table_only) {
+            replaced_stems.emplace(kTableStem);
+            for (const TensorInfo& t : ts)
+                if (!sidecar_stem(t.name).empty())
+                    companion_sidecars.insert(t.name);
+        } else if (pack[i]) {
+            for (const TensorInfo& t : ts) {
+                if (!t.name.starts_with("blk."))
+                    continue;
+                if (t.name.ends_with(kWeightSuffix))
+                    replaced_stems.emplace(t.name.substr(0, t.name.size() - kWeightSuffix.size()));
+                else if (!sidecar_stem(t.name).empty())
+                    companion_sidecars.insert(t.name);
+            }
+        }
     }
 
+    size_t n_dropped = 0;
     for (size_t i = 0; i < parsed.size(); ++i) {
         for (TensorInfo& t : parsed[i].tensors) {
+            // Drop main-set .scale / .input_scale sidecars whose weight a companion replaces without providing its own
+            // replacement sidecar (if the companion provides one, the duplicate branch below replaces it in place).
+            if (i < n_main && !replaced_stems.empty()) {
+                const std::string_view stem = sidecar_stem(t.name);
+                if (!stem.empty() && replaced_stems.contains(std::string(stem)) &&
+                    !companion_sidecars.contains(t.name)) {
+                    log_info("gguf: {} of {} dropped with the tensor it scales", t.name, impl->paths[i]);
+                    ++n_dropped;
+                    continue;
+                }
+            }
             const auto [it, inserted] = impl->index.try_emplace(t.name, impl->tensors.size());
             if (inserted) {
                 impl->tensors.push_back(std::move(t));
@@ -231,7 +282,7 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
         std::string absent;
         for (const std::string& p : missing)
             absent += (absent.empty() ? "" : ", ") + p;
-        size_t merged = 0;
+        size_t merged = n_dropped;
         for (const TensorInfo& t : impl->tensors)
             if (int(t.file_index) != mmproj_index && !dfly[size_t(t.file_index)])
                 ++merged;
@@ -261,11 +312,18 @@ Result<GgufModel> GgufModel::open(std::span<const std::string> paths) {
 
     size_t arch_file = parsed.size();
     for (size_t i = 0; i < parsed.size(); ++i) {
-        if (!find(parsed[i].meta, "general.architecture"))
+        const MetaValue* arch_val = find(parsed[i].meta, "general.architecture");
+        if (!arch_val)
             continue;
         if (arch_file < parsed.size()) {
+            // Secondary split shards from community tools sometimes restate the same general.architecture.
+            const MetaValue* first_arch = find(parsed[arch_file].meta, "general.architecture");
+            const bool same_split_arch = i < n_main && first_arch != nullptr && !arch_val->is_array &&
+                                         !first_arch->is_array && arch_val->type == GgufType::Str &&
+                                         first_arch->type == GgufType::Str &&
+                                         as_chars(arch_val->raw) == as_chars(first_arch->raw);
             // A PLE-only companion, an MTP pack, a DFly companion or a mmproj may restate the main arch.
-            if (i >= n_main && (ple_only[i] || pack[i] || mmproj[i] || dfly[i]))
+            if (same_split_arch || (i >= n_main && (ple_only[i] || pack[i] || mmproj[i] || dfly[i])))
                 continue;
             return make_error("both {} and {} define general.architecture", impl->paths[arch_file], impl->paths[i]);
         }

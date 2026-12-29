@@ -109,7 +109,7 @@ Status Nemochonk::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaSt
     const NemochonkConfig& c = config;
     const DenseWeight& e = weights.global.token_embd;
     kernels::get_rows(e.tensor->type, e.data, row_bytes(*quant_info(e.tensor->type), c.n_embd), c.n_embd, meta.d_tokens,
-                      meta.T, b.x, stream);
+                      meta.T, b.x, stream, e.scale);
     if (!scratch.image_copies.empty()) {
         for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
             if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)

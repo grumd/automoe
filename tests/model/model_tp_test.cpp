@@ -111,8 +111,14 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     am::gpu::set_device(1);
     must(am::kernels::init());
 
+    auto pairs = am::test::TinyPairs::Default;
+    SUBCASE("fused pairs") {}
+    SUBCASE("unfused pairs with a .scale per half") {
+        pairs = am::test::TinyPairs::SplitScaled;
+    }
     am::test::TempDir dir;
-    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2, /*with_mtp=*/false,
+                                                               /*index_top_k=*/64, /*n_expert=*/4, pairs);
     const std::vector<std::string> paths{path};
     const am::GgufModel gguf = must(am::GgufModel::open(paths));
     const am::CpuInfo cpu = am::detect_cpu();

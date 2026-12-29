@@ -34,6 +34,7 @@ struct TinyGemma {
     bool global_v = false;     // give the global layer an attn_v
     bool extra_tensor = false; // a tensor no role binds
     QuantType expert_type = QuantType::Q4_K;
+    QuantType down_type = QuantType::Q8_0;
     std::function<void(GgufWriter&)> extra_meta;
 
     std::string write(const TempDir& dir) const {
@@ -104,7 +105,7 @@ struct TinyGemma {
                 w.tensor(name("ffn_gate_exps.weight"), expert_type, {E, 64, n_expert});
                 w.tensor(name("ffn_up_exps.weight"), expert_type, {E, 64, n_expert});
             }
-            w.tensor(name("ffn_down_exps.weight"), QuantType::Q8_0, {64, E, n_expert});
+            w.tensor(name("ffn_down_exps.weight"), down_type, {64, E, n_expert});
             w.tensor(name("ffn_down_exps.scale"), QuantType::F32, {n_expert});
             w.tensor(name("layer_output_scale.weight"), QuantType::F32, {1});
         }
@@ -259,9 +260,21 @@ TEST_CASE("gemma4 binding: every tensor has one role, two expert layouts") {
         CHECK(d.top_k == 2);
     }
     CHECK(w.layers[3].expert_scale.tensor != nullptr);
+    CHECK(w.moe[3].down_scale == nullptr); // folded into the routing weights, not applied by the matmul as well
     CHECK(std::isfinite(w.layers[0].out_scale));
     std::set<const DenseWeight*> unique(dense.value().begin(), dense.value().end());
     CHECK(unique.size() == dense.value().size());
+
+    TinyGemma nvfp4;
+    nvfp4.fused_experts = false;
+    nvfp4.expert_type = nvfp4.down_type = QuantType::NVFP4;
+    GgufModel mn = open_model(nvfp4.write(dir));
+    Gemma4Weights wn;
+    REQUIRE(bind_gemma4_weights(mn, Gemma4Config::from_gguf(mn).value(), wn).ok());
+    for (int il = 0; il < 6; ++il) {
+        CHECK(wn.layers[size_t(il)].expert_scale.tensor != nullptr);
+        CHECK(wn.moe[size_t(il)].down_scale == nullptr);
+    }
 
     TinyGemma split;
     split.fused_experts = false;
