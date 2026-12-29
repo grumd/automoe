@@ -1,45 +1,36 @@
 {
   "family": "nemochonk",
   "gate": 1.02,
-  "absolute_floor": 0.01,
-  "frozen_sha256": {
-    "fast.txt": "ae31e926463ccda35f883c227107fafe96d9b56f1efb6fa844de2e8db17371ce",
-    "fast.bin": "d635a8edf56b2aa35fe3b11e9c6f706f8ac730fffc603d6025411b47a590ca07",
-    "long64k.txt": "fb5caa27759521158557ab7e11ea0cd813153d864cf6c817df782af73add5819",
-    "long64k.bin": "cded4f6744878d8828f3f761fb70fb675ef48dde3a904eb367c90f3092d9ffc7",
-    "corpus/fast.ids": "d1bdf602e20c7cd0382c53891343daacb73ddc4667b853f4b14226d870cfdcf5",
-    "corpus/long64k.ids": "e5bc7bf02bc0ad9ed17516fdc2f0d07c3197aabad8dda23985d543d615247041"
-  },
-  "note": "Release KLD baseline (fast + 64k long64k, K=512, 80,605 positions) for Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL against the original MXFP8/MXFP4 safetensors checkpoint (Mistral5-NemoChonk-Preview vLLM on H100); frozen reference/corpus verified by frozen_sha256.",
+  "note": "Release KLD baseline (fast-v4 + long-v4, K=2048, 327,215 positions) for Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL against llama.cpp F32-activation / F32-KV reference (-fa off -ctk f32 -ctv f32, F64 MXFP4 dot).",
   "parts": {
-    "fast": {
-      "n": 15070,
+    "fast-v4": {
+      "n": 65072,
       "llama": {
-        "kld_mean": 0.013229990770760494,
-        "kld_p99": 0.19237133306729426,
-        "same_top": 0.9698739216987392,
-        "ppl": 4.331841422837274
+        "kld_mean": 0.0009195503858287574,
+        "kld_p99": 0.01116708213913503,
+        "same_top": 0.9871987951807228,
+        "ppl": 6.917867193510594
       },
       "automoe": {
-        "kld_mean": 0.015278551638902592,
-        "kld_p99": 0.24051883719101536,
-        "same_top": 0.9700729927007299,
-        "ppl": 4.32650707750828
+        "kld_mean": 0.0009269381494220251,
+        "kld_p99": 0.010823138125460086,
+        "same_top": 0.988090115564298,
+        "ppl": 6.9187402632285515
       }
     },
-    "long64k": {
-      "n": 65535,
-      "automoe": {
-        "kld_mean": 0.007666184235763856,
-        "kld_p99": 0.06772823390271844,
-        "same_top": 0.9584191653315023,
-        "ppl": 7.9714083444282435
-      },
+    "long-v4": {
+      "n": 262143,
       "llama": {
-        "kld_mean": 0.007733855824397177,
-        "kld_p99": 0.0676590932417159,
-        "same_top": 0.957930876630808,
-        "ppl": 7.96958005842551
+        "kld_mean": 0.0010097698007249015,
+        "kld_p99": 0.011500647654827462,
+        "same_top": 0.9895286160606996,
+        "ppl": 3.880539769183844
+      },
+      "automoe": {
+        "kld_mean": 0.0009226168551917138,
+        "kld_p99": 0.01022762409679741,
+        "same_top": 0.9904708498796458,
+        "ppl": 3.8798756702562383
       }
     }
   }

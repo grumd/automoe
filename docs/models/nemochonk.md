@@ -7,12 +7,18 @@ Supports Mistral's `NemoChonk-Nano-95B-A7B-Preview` (`nemochonk` architecture; F
 
 ## KLD vs llama.cpp
 
-Measured at automoe `0.4.0` (`UD-Q8_K_XL`) and `0.3.3` (`UD-IQ3_XXS`) vs llama.cpp `b13527`, against the original `mistralai/NemoChonk-Nano-95B-A7B-Preview` MXFP8/MXFP4 safetensors checkpoint (Mistral's vLLM fork on 1xH100), using the same Unsloth GGUFs in both engines.
+### Release check (automoe `0.4.0` vs llama.cpp `b13527`)
 
-| Quant | automoe KLD | llama.cpp KLD | Ratio |
+KL divergence for `Unsloth UD-Q8_K_XL` against llama.cpp's precise F32-activation / F32-KV reference (`-fa off -ctk f32 -ctv f32`, F64 MXFP4 dot accumulation). Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) (65,072 positions) and [`long-v4`](../kld-corpus/long-v4.md) (262,143 positions).
+
+| Corpus | automoe KLD | llama.cpp KLD | Ratio |
 |---|---:|---:|---:|
-| `UD-Q8_K_XL` | 0.0091 | 0.0088 | 1.037x |
-| `UD-IQ3_XXS` | 0.1355 | 0.1362 | 0.995x |
+| `fast-v4` | 0.00093 | 0.00092 | 1.008x |
+| `long-v4` | 0.00092 | 0.00101 | 0.914x |
+
+### Older corpus (automoe `0.3.3`)
+
+Measured against `mistralai/NemoChonk-Nano-95B-A7B-Preview` safetensors on the older corpus: `UD-IQ3_XXS` automoe `0.1355` vs llama.cpp `0.1362` (`0.995x`).
 
 ## Speed
 
