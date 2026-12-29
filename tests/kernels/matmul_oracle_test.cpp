@@ -1205,8 +1205,14 @@ TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
                 }
                 const oracle::Input in[] = {{ggml_of(type), {n_cols, n_rows, 1, 1}, q.data()},
                                             {GGML_TYPE_I32, {n_ids, 1, 1, 1}, ids.data()}};
-                const std::vector<float> want =
-                    oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+                std::vector<float> want(size_t(n_ids * n_cols));
+                if (type == QuantType::NVFP4) { // ggml's CUDA get_rows has no NVFP4: its CPU decoder instead
+                    for (int64_t i = 0; i < n_ids; ++i)
+                        ggml_get_type_traits(GGML_TYPE_NVFP4)
+                            ->to_float(q.data() + size_t(ids[size_t(i)]) * row_bytes, want.data() + i * n_cols, n_cols);
+                } else {
+                    want = oracle::run(in, [](ggml_context* ctx, auto t) { return ggml_get_rows(ctx, t[0], t[1]); });
+                }
 
                 gpu::DeviceBuffer ids_d = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
                 gpu::DeviceBuffer out = must(gpu::DeviceBuffer::create(0, size_t(n_ids * n_cols) * sizeof(float)));
