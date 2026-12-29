@@ -6,18 +6,22 @@ Supports `Qwen4-35B-A3B` (`qwen4exp` architecture).
 
 ## KLD vs llama.cpp
 
-### Release check (automoe `0.3.3` vs llama.cpp `b13527`)
+### Release check (automoe `0.4.0` vs llama.cpp `b13527`)
 
-KL divergence against `Qwen4-35B-A3B` BF16 (with `engram-Q8_0`), using the same Unsloth GGUFs in both engines.
+KL divergence against `Qwen4-35B-A3B` BF16, using the same GGUFs in both engines. Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) and [`long-v4`](../kld-corpus/long-v4.md).
 
-| Quant | automoe KLD | llama.cpp KLD | Ratio |
-|---|---:|---:|---:|
-| `UD-Q6_K_XL` | 0.1001 | 0.0998 | 1.003x |
-| `UD-Q4_K_XL` | 0.1424 | 0.1427 | 0.998x |
+| Quant | Corpus | automoe KLD | llama.cpp KLD | Ratio | Basalt-Ampere KLD |
+|---|---|---:|---:|---:|---:|
+| `UD-Q6_K_XL` | `fast-v4` | 0.0192 | 0.0193 | 0.991x | - |
+| `UD-Q6_K_XL` | `long-v4` | 0.0213 | 0.0215 | 0.993x | - |
+| `UD-Q4_K_XL` | `fast-v4` | 0.0269 | 0.0266 | 1.011x | - |
+| `UD-Q4_K_XL` | `long-v4` | 0.0294 | 0.0293 | 1.002x | - |
+| `Basalt NVFP4` | `fast-v4` | 0.0450 | 0.0458 | 0.981x | 0.0474 |
+| `Basalt NVFP4` | `long-v4` | 0.0448 | 0.0448 | 0.999x | 0.0467 |
 
-**This uses an updated text corpus for KLD, NOT comparable to the table below.**
+The Unsloth quants use `engram-Q8_0`. `Basalt NVFP4` is `jesdga/Qwen4-35B-A3B-Basalt` converted to GGUF, with its embedded engram; Basalt-Ampere `0.11.0-ampere.2` runs the original `.basalt` pack. Ratio is automoe / llama.cpp.
 
-### All quants (automoe `0.1.0`, `67b5494`)
+### All quants, older corpus (automoe `0.1.0`, `67b5494`)
 
 KL divergence against `Qwen4-35B-A3B` BF16, using the same Unsloth GGUFs and BF16 engram table in both engines.
 
@@ -47,49 +51,18 @@ KL divergence against `Qwen4-35B-A3B` BF16, using the same Unsloth GGUFs and BF1
 
 ## Speed
 
-Measured at automoe `0.3.4` on 2x RTX 3080 20 GB + Ryzen 7 9800X3D, `UD-Q4_K_XL` + `engram-Q8_0`, plain decode (no MTP/DFlash2):
+Measured on 2x RTX 3080 20 GB + Ryzen 7 9800X3D with `Unsloth UD-Q4_K_XL` + `engram-Q8_0`.
 
-| Metric | Median |
-|---|---:|
-| Decode @ 0 | 179.4 tok/s |
-| Decode @ 16k | 167.6 tok/s |
-| Prefill 64 (warm) | 0.06 s (1,820 tok/s) |
-| Prefill 512 (warm) | 0.14 s (4,159 tok/s) |
-| Prefill 4k | 0.69 s (6,015 tok/s) |
-| Prefill 16k | 2.58 s (6,385 tok/s) |
+| Metric | automoe `0.4.0` | llama.cpp `b13527` | Strata `0.2.44` (engine `0.1.96`) | Basalt-Ampere `0.11.0-ampere.2` |
+|---|---:|---:|---:|---:|
+| Decode @ 4k | 168.0 tok/s | 117.7 tok/s | 138.6 tok/s | 141.8 tok/s |
+| Decode @ 64k | 158.5 tok/s | 111.1 tok/s | 139.1 tok/s | 131.1 tok/s |
+| Prefill 64 (warm) | 0.06 s (1,804 tok/s) | 0.11 s (765 tok/s) | 0.11 s (768 tok/s) | 0.15 s (577 tok/s) |
+| Prefill 512 (warm) | 0.14 s (4,050 tok/s) | 0.21 s (2,547 tok/s) | 0.25 s (2,162 tok/s) | 0.25 s (2,168 tok/s) |
+| Prefill 4k | 0.69 s (6,062 tok/s) | 0.87 s (4,776 tok/s) | 1.06 s (3,943 tok/s) | 0.80 s (5,195 tok/s) |
+| Prefill 16k | 2.57 s (6,405 tok/s) | 3.34 s (4,925 tok/s) | 2.82 s (5,833 tok/s) | 2.80 s (5,871 tok/s) |
 
-## Speed vs Strata & Basalt-Ampere
-
-Measured at automoe `0.1.0` (`67b5494`) on 2x RTX 3080 20 GB; `Qwen4-35B-A3B UD-Q6_K_XL + engram-Q8_0`, 512k context. Strata v0.2.30 (engine 0.1.79). Basalt-Ampere v0.7.2-ampere.1 runs a `.basalt` pack converted from the same `UD-Q6_K_XL`.
-
-### Decode
-
-Plain (no MTP), 1024 generated tokens per run, temperature 0, median of 3 timed runs after warm-up. Config 1 is 1 GPU + CPU split with f16 KV (automoe ~14.4 GiB expert cache, Strata ~13.8 GiB); config 2 keeps all experts in VRAM across 2 GPUs with q8_0 / int8 KV.
-
-| Depth | 1 GPU automoe | 1 GPU Strata | 1 GPU Basalt | 2 GPUs automoe | 2 GPUs Strata | 2 GPUs Basalt |
-|---:|---:|---:|---:|---:|---:|---:|
-| <1k | 123.9 | 136.6 | 121.6 | 173.6 | 152.4 | 124.7 |
-| 4k | 120.1 | 132.3 | 118.5 | 162.5 | 146.3 | 122.7 |
-| 16k | 118.8 | 130.1 | 116.6 | 161.9 | 144.6 | 121.2 |
-| 32k | 117.7 | 128.7 | 115.4 | 161.0 | 142.2 | 119.2 |
-| 64k | 114.8 | 122.4 | 111.2 | 155.0 | 135.0 | 116.3 |
-| 128k | 111.8 | 114.7 | 107.5 | 151.5 | 126.3 | 110.5 |
-| 256k | 106.4 | 103.3 | 103.3 | 145.7 | 113.9 | 101.2 |
-
-### Prefill
-
-**1 GPU + CPU split (f16 KV)**
-
-| Prompt tokens | automoe | Strata | Basalt |
-|---:|---:|---:|---:|
-| 512 | 0.44 s (1,325 tok/s) | 0.60 s (957 tok/s) | 0.49 s (1,180 tok/s) |
-| 4k | 1.21 s (3,434 tok/s) | 1.73 s (2,404 tok/s) | 1.03 s (4,058 tok/s) |
-| 32k | 6.96 s (4,719 tok/s) | 15.51 s (2,116 tok/s) | 5.81 s (5,651 tok/s) |
-
-**2 GPUs, all experts in VRAM (q8_0 / int8 KV)**
-
-| Prompt tokens | automoe | Strata | Basalt |
-|---:|---:|---:|---:|
-| 512 | 0.15 s (3,958 tok/s) | 0.21 s (2,680 tok/s) | 0.26 s (2,234 tok/s) |
-| 4k | 0.70 s (5,908 tok/s) | 0.87 s (4,761 tok/s) | 0.82 s (5,046 tok/s) |
-| 32k | 5.19 s (6,324 tok/s) | 3.96 s (8,289 tok/s) | 6.20 s (5,296 tok/s) |
+- **automoe `0.4.0`**: `--gpus 0,1` defaults, F16 KV, no speculation.
+- **llama.cpp `b13527`**: `-ngl 99 -fa on -c 131072 -b 8192 -ub 8192 -t 8 -tb 8` + `--ple engram-Q8_0`; all layers on the GPUs, default F16 KV, no speculation.
+- **Strata `0.2.44` (`0.1.96`)**: GGUF build from the same shard 1 + `engram-Q8_0` (`qwen4_split_gguf.py`, `iq_pack.py --compat-bf16`); 2-GPU layer split, all experts resident (5120 slots per GPU), `--kv fp16 --max-context 131072`, drafting off, exact kernels (`STRATA_RTX30_Q4_EXACT=1`, `STRATA_KQP_CUDA_EXACT=1`), `STRATA_Q4_OPT=0`, CPU prefill share off.
+- **Basalt-Ampere `0.11.0-ampere.2`**: `.basalt` pack converted from the same `UD-Q4_K_XL` trunk + Q8_0 PLE (`convert.py --gguf ... --compat-bf16 --no-vision`; experts and quantized projections kept as stored); `--gpu 0,1 --gpu-mode split --kv fp16 --ple-io ram --max-context 131072 --spec 0`.
