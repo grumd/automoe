@@ -951,7 +951,7 @@ static __device__ __forceinline__ int mmq_few_e2m1_x4(const int q) {
 }
 
 // NVFP4 has a UE4M3 scale per 16 values: one k=16 MMA per half of a sub-block. Byte i of 16 values holds values i and
-// i + 8; lane t takes bytes 2t and 2t + 1, matching nvfp4_order in quantize_mmq_few_q8_1.
+// i + 8; lane t takes bytes 2t and 2t + 1, the order of MmqFewLayout::d4_nvfp4.
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4(const char* const (&x)[2],
                                                              const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {

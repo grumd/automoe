@@ -168,10 +168,9 @@ Result<std::unique_ptr<MoeExecutor::Impl>> MoeExecutor::Impl::create(ExpertStore
                     continue;
                 if (lm[i]->data != nullptr)
                     layer.copies[size_t(layer.n_copies++)] = {lm[i]->data, slot_data[i], lm[i]->matrix_bytes};
-                if (banks.host_scales[i] != nullptr) {
-                    const size_t n = size_t(pool.n_expert);
-                    float* scales = reinterpret_cast<float*>(base + off.scales) + (4 * k + i) * n;
-                    gpu::copy_async(scales, banks.host_scales[i], n * sizeof(float), init);
+                if (const std::vector<float>& host = banks.scales[i]; !host.empty()) {
+                    float* scales = reinterpret_cast<float*>(base + off.scales) + (4 * k + i) * host.size();
+                    gpu::copy_async(scales, host.data(), host.size() * sizeof(float), init);
                     layer.scales[i] = scales;
                 }
                 if (vram_resident && populate_vram)

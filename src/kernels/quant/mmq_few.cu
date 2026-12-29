@@ -113,7 +113,7 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
     void mul_mat_q_few(const char* x, const int4* y_ptr, float* dst, const int nunits, const int nrows_x,
                        const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
                        const int64_t stride_channel_x, const int stride_channel_dst, const int* pairs,
-                       const float out_scale, const float* __restrict__ scales, const int32_t* __restrict__ scale_ids) {
+                       const OutScale out_scale) {
 #if defined(CP_ASYNC_AVAILABLE)
     using T = QuantTraits<type>;
     constexpr int nwarps = MMQ_FEW_NWARPS;
@@ -288,11 +288,10 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
                 if (i < nrows_x && j < ncols) {
                     if constexpr (has_ids) {
                         const int e = pair[2 + j]; // t * n_routes + j
-                        const float sc = scales ? scales[scale_ids ? scale_ids[e] : pair[0]] : 1.0f;
                         dst[int64_t(e / ncols_dst) * stride_channel_dst + int64_t(e % ncols_dst) * stride_col_dst + i] =
-                            sum[m][c][l] * sc;
+                            sum[m][c][l] * out_scale.routed(e, pair[0]);
                     } else {
-                        dst[int64_t(j) * stride_col_dst + i] = sum[m][c][l] * out_scale;
+                        dst[int64_t(j) * stride_col_dst + i] = sum[m][c][l] * out_scale.dense;
                     }
                 }
             }
@@ -300,8 +299,7 @@ __launch_bounds__(MMQ_FEW_NWARPS* WARP_SIZE, 1) __global__
     }
 #else
     (void)x, (void)y_ptr, (void)dst, (void)nunits, (void)nrows_x, (void)ncols_dst, (void)stride_row_x;
-    (void)stride_col_dst, (void)stride_channel_x, (void)stride_channel_dst, (void)pairs, (void)out_scale, (void)scales,
-        (void)scale_ids;
+    (void)stride_col_dst, (void)stride_channel_x, (void)stride_channel_dst, (void)pairs, (void)out_scale;
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
@@ -321,12 +319,12 @@ void launch_mul_mat_q_few(const MmqFewArgs& a, cudaStream_t stream) {
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
     launch_pdl(mul_mat_q_few<type, ncg, nmt, has_ids>, block_nums, block_dims, size_t(nbytes_shared), stream, a.x, a.y,
                a.dst, nunits, a.nrows_x, a.ncols_dst, a.stride_row_x, a.stride_col_dst, a.stride_channel_x,
-               a.stride_channel_dst, a.pairs, a.out_scale, a.scales, a.scale_ids);
+               a.stride_channel_dst, a.pairs, a.out_scale);
 }
 
-// The routed quantizer keeps the natural value order, the NVFP4 decoder needs nvfp4_order (as upstream): MMQ instead.
+// The routed quantizer (quantize_mmq_few_id_q8_1) has no NVFP4 value order, as upstream; those banks take MMQ.
 template <QuantType type>
-constexpr bool few_routed = type != QuantType::NVFP4;
+constexpr bool few_routed = mmq_few_layout<type>() != MmqFewLayout::d4_nvfp4;
 
 template <QuantType type>
 void mul_mat_q_few_type(const MmqFewArgs& a, cudaStream_t stream) {

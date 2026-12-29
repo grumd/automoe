@@ -118,6 +118,18 @@ MmqDsLayout ds_layout(QuantType type) {
     }
 }
 
+MmqFewLayout few_layout(QuantType type) {
+    switch (type) {
+#define AM_CASE_(name)                                                                                                 \
+    case QuantType::name:                                                                                              \
+        return mmq_few_layout<QuantType::name>();
+        AM_GPU_FEW_TYPES(AM_CASE_)
+#undef AM_CASE_
+    default:
+        fatal("matmul: no quantized activation layout for this type");
+    }
+}
+
 int64_t padded(int64_t n_in) {
     return AM_PAD(n_in, int64_t(MATRIX_ROW_PADDING));
 }
@@ -466,7 +478,7 @@ MmvqArgs dense_mmvq(Carver& c, const WeightView& w, int64_t stride_row, const fl
     a.stride_col_y = int(padded(w.n_in) / QK8_1);
     a.stride_col_dst = int(w.n_out);
     a.nchannels_dst = 1;
-    a.out_scale = w.scale;
+    a.out_scale.dense = w.scale;
     return a;
 }
 
@@ -497,16 +509,15 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     // A consumer of a shared producer takes the q8_1 the first consumer left; otherwise it quantizes its own.
     void* qy = parts.y;
     bool filled = false;
-    const int layout_key = int(ds_layout(w.type)) + (path == Path::few && w.type == QuantType::NVFP4 ? 2 : 0);
+    const int layout = path == Path::few ? int(few_layout(w.type)) : int(ds_layout(w.type));
     if (shared != nullptr) {
-        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, layout_key, filled); s != nullptr)
+        if (void* s = shared->slot(w.n_in, n_tokens, int(path) + 1, layout, filled); s != nullptr)
             qy = s;
     }
 
     if (path == Path::few) {
         if (!filled)
-            quantize_mmq_few_q8_1(x, qy, ds_layout(w.type), w.n_in, w.n_in, n_tokens, stream,
-                                  w.type == QuantType::NVFP4);
+            quantize_mmq_few_q8_1(x, qy, few_layout(w.type), w.n_in, w.n_in, n_tokens, stream);
         MmqFewArgs a{};
         a.type = w.type;
         a.x = static_cast<const char*>(w.data);
@@ -517,7 +528,7 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
         a.ncols_dst = int(n_tokens);
         a.stride_row_x = int64_t(w.row_bytes);
         a.stride_col_dst = int(w.n_out);
-        a.out_scale = w.scale;
+        a.out_scale.dense = w.scale;
         mul_mat_q_few(a, stream);
         return;
     }
@@ -540,7 +551,7 @@ void matmul_impl(const WeightView& w, const float* x, Q8_1Activations* shared, f
     a.stride_col_dst = w.n_out;
     a.ntj = (n_tokens + J - 1) / J;
     a.J = J;
-    a.out_scale = w.scale;
+    a.out_scale.dense = w.scale;
     mul_mat_q(a, stream);
 }
 
@@ -620,7 +631,7 @@ void matmul_pair(const WeightView& w0, const WeightView& w1, Q8_1Activations& qx
     b.dst = y1;
     b.nrows_x = int(w1.n_out);
     b.stride_col_dst = int(w1.n_out);
-    b.out_scale = w1.scale;
+    b.out_scale.dense = w1.scale;
     check_workspace(c, ws, "matmul_pair");
     if (!mmvq_pair_fits(a, b))
         fatal("matmul_pair: the two calls do not fit the paired kernel");
@@ -762,7 +773,7 @@ void matmul_multi(const WeightView* w, float* const* y, int n_matrices, const fl
                 a.stride_col_y = blocks_y;
                 a.stride_col_dst = int(wm.n_out);
                 a.nchannels_dst = 1;
-                a.out_scale = wm.scale;
+                a.out_scale.dense = wm.scale;
                 mul_mat_vec_q(a, stream);
             }
         }
@@ -952,8 +963,7 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         a.stride_channel_dst = int(bank.n_out);
         a.ids_stride = n_routes;
         a.stride_channel_y = x_per_route ? blocks_y : 0;
-        a.scales = bank.scales;
-        a.scale_ids = bank.scale_ids;
+        a.out_scale = {.per_expert = bank.scales, .expert_ids = bank.scale_ids};
         mul_mat_vec_q(a, stream);
         return;
     }
@@ -975,8 +985,7 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
         a.stride_channel_x = int64_t(bank.matrix_bytes);
         a.stride_channel_dst = int(n_routes * bank.n_out);
         a.npairs_max = npairs_max;
-        a.scales = bank.scales;
-        a.scale_ids = bank.scale_ids;
+        a.out_scale = {.per_expert = bank.scales, .expert_ids = bank.scale_ids};
         mul_mat_q_few(a, stream);
         return;
     }
@@ -1010,8 +1019,7 @@ void matmul_ids_impl(const BankView& bank, int64_t max_used, const float* x, Q8_
     a.stride_channel_x = stride_matrix;
     a.ntj = (n_rows + J - 1) / J + n_used;
     a.J = J;
-    a.scales = bank.scales;
-    a.scale_ids = bank.scale_ids;
+    a.out_scale = {.per_expert = bank.scales, .expert_ids = bank.scale_ids};
     mul_mat_q(a, stream);
 }
 

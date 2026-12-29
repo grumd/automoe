@@ -28,8 +28,7 @@ struct WeightView {
     int64_t n_in = 0;  // ne[0]
     int64_t n_out = 0; // ne[1]
     uint64_t row_bytes = 0;
-    float scale = 1.0f;       // optional per-tensor output scale (NVFP4 weight_scale_2)
-    float input_scale = 0.0f; // optional calibrated input scale (NVFP4 .input_scale), unused: q8_1 scales every block
+    float scale = 1.0f; // output scale (NVFP4 .scale)
 };
 
 // n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
@@ -44,9 +43,8 @@ struct BankView {
     uint64_t matrix_bytes = 0;
     int64_t n_matrices = 0;
     const int64_t* offsets = nullptr;    // optional device array [n_matrices] of signed byte offsets from `data`
-    const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (NVFP4)
-    const float* input_scales = nullptr; // optional device array of per-expert FP32 input scales (unused, as above)
-    const int32_t* scale_ids = nullptr;  // optional device array [n_rows] indexing scales/input_scales (nullptr -> ids)
+    const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (NVFP4 .scale)
+    const int32_t* scale_ids = nullptr;  // optional device array [n_rows] indexing scales (nullptr -> ids)
 };
 
 struct Workspace {
@@ -100,7 +98,7 @@ public:
 
     // The matmuls' side of the buffer: the slot a consumer's q8_1 lives in, and whether it is already there; null
     // when the buffer cannot hold the path, so the consumer quantizes its own. `path` is Path plus one (0 when
-    // empty), `layout` an MmqDsLayout. Not for model code.
+    // empty), `layout` the path's MmqDsLayout or MmqFewLayout. Not for model code.
     void* slot(int64_t n_in, int64_t n_tokens, int path, int layout, bool& filled);
 
     // Records that the producer already wrote q8_1's mmvq layout of x into the buffer, so the first mmvq consumer

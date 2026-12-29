@@ -133,12 +133,9 @@ Status bind_layer(WeightBinder& b, const GgufModel& m, LayerWeights& w, std::vec
         d.layer = il;
         d.n_expert = c.n_expert;
         d.top_k = c.n_expert_used;
-        AM_CHECK(b.bank(d.gate, d.gate_scale, d.gate_input_scale, name("ffn_gate_exps.weight"),
-                        {n_embd, c.expert_ffn, c.n_expert}));
-        AM_CHECK(b.bank(d.up, d.up_scale, d.up_input_scale, name("ffn_up_exps.weight"),
-                        {n_embd, c.expert_ffn, c.n_expert}));
-        AM_CHECK(b.bank(d.down, d.down_scale, d.down_input_scale, name("ffn_down_exps.weight"),
-                        {c.expert_ffn, n_embd, c.n_expert}));
+        AM_CHECK(b.bank(d.gate, d.gate_scale, name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+        AM_CHECK(b.bank(d.up, d.up_scale, name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
+        AM_CHECK(b.bank(d.down, d.down_scale, name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
         moe.push_back(d);
     } else {
         DenseFfnWeights& df = w.dense_ffn;

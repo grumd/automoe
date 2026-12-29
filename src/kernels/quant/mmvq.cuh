@@ -5,6 +5,7 @@
 // Copyright (c) 2023-2026 The ggml authors.
 
 #include "gguf/quant.h"
+#include "kernels/quant/out_scale.cuh"
 
 #include <cstdint>
 #include <driver_types.h>
@@ -36,9 +37,7 @@ struct MmvqArgs {
     int stride_channel_dst;   // in floats, between routes
     int ids_stride;           // between tokens in ids
     int stride_channel_y = 0; // in q8_1 blocks, between routes of one token (0 when shared across routes)
-    float out_scale = 1.0f;   // dense output multiplier (NVFP4 .scale)
-    const float* scales = nullptr;      // routed per-expert output multipliers
-    const int32_t* scale_ids = nullptr; // optional logical expert ids for `scales`
+    OutScale out_scale;
 };
 
 // How one mmvq launch divides its work. nwarps warps per block split each row's K; a block computes rows_per_block
@@ -84,7 +83,7 @@ struct MmvqMultiArgs {
     float* dst[kMmvqMultiMax] = {};
     int nrows_x[kMmvqMultiMax] = {};
     int stride_col_dst[kMmvqMultiMax] = {};
-    float out_scale[kMmvqMultiMax] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float out_scale[kMmvqMultiMax] = {}; // of each matrix, set by the caller like the rest
 };
 
 void mul_mat_vec_q_multi(const MmvqMultiArgs& args, cudaStream_t stream);

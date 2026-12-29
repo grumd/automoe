@@ -171,8 +171,7 @@ __launch_bounds__(nwarps* WARP_SIZE, 1) __global__
                               const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t stride_row_x,
                               const uint32_t stride_col_y, const uint32_t stride_col_dst,
                               const uint32_t stride_channel_x, const uint32_t stride_channel_dst,
-                              const uint32_t stride_channel_y, const float out_scale, const float* __restrict__ scales,
-                              const int32_t* __restrict__ scale_ids) {
+                              const uint32_t stride_channel_y, const OutScale out_scale) {
     __shared__ float tmp_shared[mmvq_shared_warps(ncols_dst, nwarps, rows_per_block)][ncols_dst][rows_per_block]
                                [WARP_SIZE];
 
@@ -187,7 +186,7 @@ __launch_bounds__(nwarps* WARP_SIZE, 1) __global__
     const int eff_channel = (ids && x_offsets) ? 0 : channel_x;
     const uint32_t dst_offset = ids ? channel_dst * stride_channel_dst : 0u;
     const block_q8_1* y_cur = ((const block_q8_1*)vy) + (ids ? channel_dst * stride_channel_y : 0u);
-    const float sc = (ids && scales) ? scales[scale_ids ? scale_ids[channel_dst] : channel_x] : out_scale;
+    const float sc = ids ? out_scale.routed(channel_dst, channel_x) : out_scale.dense;
     mmvq_row_group<type, ncols_dst, nwarps, rows_per_block>(vx_cur, y_cur, dst, ncols_x, nrows_x, stride_row_x,
                                                             stride_col_y, stride_col_dst, dst_offset, eff_channel,
                                                             stride_channel_x, blockIdx.x, sc, tmp_shared);
@@ -232,9 +231,8 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
                                   const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t stride_row_x,
                                   const uint32_t stride_col_y, const uint32_t stride_col_dst,
                                   const uint32_t stride_channel_x, const uint32_t stride_channel_dst,
-                                  const uint32_t stride_channel_y, const uint32_t ncols_dst,
-                                  const uint32_t ids_stride, const float* __restrict__ scales,
-                                  const int32_t* __restrict__ scale_ids) {
+                                  const uint32_t stride_channel_y, const uint32_t ncols_dst, const uint32_t ids_stride,
+                                  const OutScale out_scale) {
     using T = QuantTraits<type>;
     constexpr int qk = T::qk;
     constexpr int qi = T::qi;
@@ -284,7 +282,7 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
 
     const int row = row0_x + int(threadIdx.x);
     if (threadIdx.x < c_rows_per_block && row >= row0 && row < int(nrows_x)) {
-        const float sc = scales ? scales[scale_ids ? scale_ids[channel_dst + token_idx * ids_stride] : channel_x] : 1.0f;
+        const float sc = out_scale.routed(channel_dst + token_idx * ids_stride, channel_x);
         dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row] = tmp[threadIdx.x] * sc;
     }
 }
@@ -296,7 +294,7 @@ void launch_mmvq(const MmvqArgs& a, cudaStream_t stream) {
     const dim3 block_dims(WARP_SIZE, unsigned(nwarps), 1);
     launch_pdl(mul_mat_vec_q_kernel<type, ncols_dst, nwarps, rows_per_block>, block_nums, block_dims, 0, stream, a.x,
                a.x_offsets, a.y, a.ids, a.dst, a.ncols_x, a.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
-               a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y, a.out_scale, a.scales, a.scale_ids);
+               a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y, a.out_scale);
 }
 
 // The plans the shape gate times and the dispatch can return, instantiated per token count: 2-8 warps and 1-4 rows
@@ -443,8 +441,8 @@ void mul_mat_vec_q_type(const MmvqArgs& a, MmvqPlan plan, cudaStream_t stream) {
         const dim3 block_dims(WARP_SIZE, unsigned(a.ncols_dst));
         launch_pdl(mul_mat_vec_q_moe_kernel<type, rows_per_block>, block_nums, block_dims, 0, stream, a.x, a.x_offsets,
                    a.y, a.ids, a.dst, a.ncols_x, a.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
-                   a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y, a.ncols_dst, a.ids_stride, a.scales,
-                   a.scale_ids);
+                   a.stride_channel_x, a.stride_channel_dst, a.stride_channel_y, a.ncols_dst, a.ids_stride,
+                   a.out_scale);
         return;
     }
 
@@ -553,8 +551,8 @@ void mul_mat_vec_q_pair(const MmvqArgs& a, const MmvqArgs& b, cudaStream_t strea
     m.nrows_x[1] = b.nrows_x;
     m.stride_col_dst[0] = a.stride_col_dst;
     m.stride_col_dst[1] = b.stride_col_dst;
-    m.out_scale[0] = a.out_scale;
-    m.out_scale[1] = b.out_scale;
+    m.out_scale[0] = a.out_scale.dense;
+    m.out_scale[1] = b.out_scale.dense;
     mul_mat_vec_q_multi(m, stream);
 }
 

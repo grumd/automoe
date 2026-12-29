@@ -1024,4 +1024,12 @@ AM_GPU_FEW_TYPES(AM_ASSERT_GPU_FEW_TRAITS_)
 AM_GPU_GATHER_TYPES(AM_ASSERT_GPU_GATHER_TRAITS_)
 #undef AM_ASSERT_GPU_GATHER_TRAITS_
 
+// The activation layout that a type's vec_dot_few reads.
+template <QuantType type>
+constexpr MmqFewLayout mmq_few_layout() {
+    if (type == QuantType::NVFP4)
+        return MmqFewLayout::d4_nvfp4;
+    return QuantTraits<type>::ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 ? MmqFewLayout::d4 : MmqFewLayout::ds4;
+}
+
 } // namespace am::kernels

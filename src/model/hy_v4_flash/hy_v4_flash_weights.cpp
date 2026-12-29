@@ -148,11 +148,9 @@ Status bind_layer(WeightBinder& b, const GgufModel& model, HyV4FlashLayerWeights
         d.act = kernels::GluAct::Silu;
         d.glu_clamp = lc.swiglu_clamp_exp;
         d.ungated = false;
-        AM_CHECK(b.bank(d.gate, d.gate_scale, d.gate_input_scale, name("ffn_gate_exps.weight"),
-                        {n_latent, n_ff_exp, n_exp}));
-        AM_CHECK(b.bank(d.up, d.up_scale, d.up_input_scale, name("ffn_up_exps.weight"), {n_latent, n_ff_exp, n_exp}));
-        AM_CHECK(b.bank(d.down, d.down_scale, d.down_input_scale, name("ffn_down_exps.weight"),
-                        {n_ff_exp, n_latent, n_exp}));
+        AM_CHECK(b.bank(d.gate, d.gate_scale, name("ffn_gate_exps.weight"), {n_latent, n_ff_exp, n_exp}));
+        AM_CHECK(b.bank(d.up, d.up_scale, name("ffn_up_exps.weight"), {n_latent, n_ff_exp, n_exp}));
+        AM_CHECK(b.bank(d.down, d.down_scale, name("ffn_down_exps.weight"), {n_ff_exp, n_latent, n_exp}));
         moe.push_back(d);
 
         if (n_shared > 0) {

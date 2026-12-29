@@ -10,7 +10,7 @@ namespace am {
 kernels::WeightView DenseWeight::view() const {
     const int64_t in = n_in > 0 ? n_in : tensor->ne[0];
     const int64_t out = n_out > 0 ? n_out : tensor->ne[1];
-    return {data, tensor->type, in, out, row_bytes(*quant_info(tensor->type), in), scale, input_scale};
+    return {data, tensor->type, in, out, row_bytes(*quant_info(tensor->type), in), scale};
 }
 
 DenseArena::Item DenseArena::matrix(QuantType type, int64_t n_in, int64_t n_out) {

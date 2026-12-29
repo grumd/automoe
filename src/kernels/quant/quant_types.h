@@ -32,6 +32,5 @@
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
 // list. Tied to AM_GPU_QUANT_TYPES so CPU and GPU quant support stay in compile-time lockstep (no silent CPU offload
-// disablement when a new GPU quant type is added). BF16 is a float type (widened values, no block layout); MXFP4 and
-// NVFP4 have their own GPU paths outside AM_GPU_MMQ_TYPES.
+// disablement when a new GPU quant type is added). BF16 is a float type (widened values, no block layout).
 #define AM_CPU_QUANT_TYPES(X) AM_GPU_QUANT_TYPES(X) X(BF16)

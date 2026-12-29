@@ -228,8 +228,19 @@ std::vector<float> download(const gpu::DeviceBuffer& buf, size_t n, const gpu::S
 }
 
 // The oracle: the executor's kernels called directly on the zero-copy host banks with expert ids.
-std::vector<float> oracle(const ExpertStore::LayerBanks& b, const DeviceInputs& in, int64_t T, bool shared,
+std::vector<float> oracle(const ExpertStore::LayerBanks& banks, const DeviceInputs& in, int64_t T, bool shared,
                           const gpu::Stream& stream) {
+    ExpertStore::LayerBanks b = banks;
+    std::vector<gpu::DeviceBuffer> scales;
+    kernels::BankView* const views[] = {&b.gate, &b.up, &b.gate_up, &b.down};
+    for (size_t i = 0; i < b.scales.size(); ++i) {
+        if (b.scales[i].empty())
+            continue;
+        const size_t bytes = b.scales[i].size() * sizeof(float);
+        scales.push_back(must(gpu::DeviceBuffer::create(0, bytes)));
+        gpu::copy_async(scales.back().data(), b.scales[i].data(), bytes, stream);
+        views[i]->scales = as<const float>(scales.back().data());
+    }
     const int top_k = b.top_k;
     const int64_t n_rows = T * top_k, n_ff = b.down.n_in, n_embd = b.down.n_out;
     const bool fused = b.gate_up.data != nullptr;

@@ -87,8 +87,8 @@ void quantize_scatter_mmq_q8_1(const float* x, const int32_t* ids_inv, void* vy,
 
 // The few-row MMQ layout (mmq_few_dot.cuh) of ne1 rows of x; columns up to the next multiple of MMQ_FEW_NCOLS are
 // zero.
-void quantize_mmq_few_q8_1(const float* x, void* vy, MmqDsLayout ds_layout, int64_t ne00, int64_t s01, int64_t ne1,
-                           cudaStream_t stream, bool nvfp4_order = false);
+void quantize_mmq_few_q8_1(const float* x, void* vy, MmqFewLayout layout, int64_t ne00, int64_t s01, int64_t ne1,
+                           cudaStream_t stream);
 
 // Routed few-row MMQ: sorts the n_tokens * n_routes entries of ids into pairs (mmq_few_dot.cuh) and quantizes the
 // token row of each entry into its pair's column. Entries with an id outside [0, n_matrices) are skipped. Needs
