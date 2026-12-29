@@ -1,5 +1,6 @@
 #include "model/weight_binder.h"
 
+#include "base/log.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -33,7 +34,10 @@ Result<const TensorInfo*> WeightBinder::take(const std::string& name, std::initi
     const TensorInfo* t = m_.tensor(name);
     if (t == nullptr)
         return make_error("missing tensor '{}'{}{}", name, hint.empty() ? "" : ": ", hint);
-    bound_[size_t(t - m_.tensors().data())] = true;
+    const size_t idx = size_t(t - m_.tensors().data());
+    if (bound_[idx])
+        return make_error("tensor '{}' was already bound to another role", name);
+    bound_[idx] = true;
     std::array<int64_t, 4> want{1, 1, 1, 1};
     std::ranges::copy(shape, want.begin());
     if (t->ne != want)
@@ -56,19 +60,28 @@ Status WeightBinder::dense(DenseWeight& w, const std::string& name, WeightRole r
         return make_error("tensor '{}' has type {}, expected F32, F16 or BF16", name, type_name);
     if (role == WeightRole::Rows && !kernels::gpu_gathers(type))
         return make_error("tensor '{}' has type {}, which has no GPU row gather", name, type_name);
-    if (role == WeightRole::Matrix && type == QuantType::NVFP4) {
-        AM_TRY(const TensorInfo* st, take_scale(name));
-        if (st != nullptr) {
-            if (st->ne != std::array<int64_t, 4>{1, 1, 1, 1})
-                return make_error("scale tensor '{}' has shape {}, expected [1]", st->name,
-                                  shape_str(std::span(st->ne).first(size_t(st->n_dims))));
-            AM_CHECK(read_tensor_range(*st, 0, &w.scale, sizeof(w.scale)));
-            if (!std::isfinite(w.scale))
-                return make_error("scale tensor '{}' has non-finite value", st->name);
-        }
+    w.scale = 1.0f;
+    if (role == WeightRole::Matrix || role == WeightRole::Rows) {
+        ignore_input_scale(name);
+        if (role == WeightRole::Rows || quant_has_tensor_scale(type))
+            AM_CHECK(read_scalar_scale(w.scale, name));
     }
     dense_.push_back(&w);
     return {};
+}
+
+Status WeightBinder::rows_table(const TensorInfo*& table, float& out_scale, const std::string& name,
+                                std::initializer_list<int64_t> shape, std::string_view hint) {
+    AM_TRY(table, take(name, shape, hint));
+    const QuantType type = table->type;
+    const std::string_view type_name = quant_info(type)->name;
+    if (!kernels::gpu_gathers(type))
+        return make_error("tensor '{}' has type {}, which has no GPU row gather", name, type_name);
+    if (table->ne[0] % 2 != 0)
+        return make_error("tensor '{}' has type {} with row width {}, expected a multiple of 2 values", name, type_name,
+                          table->ne[0]);
+    ignore_input_scale(name);
+    return read_scalar_scale(out_scale, name);
 }
 
 Result<const TensorInfo*> WeightBinder::bank(const std::string& name, std::initializer_list<int64_t> shape) {
@@ -76,6 +89,7 @@ Result<const TensorInfo*> WeightBinder::bank(const std::string& name, std::initi
     if (!kernels::gpu_supports_ids(t->type))
         return make_error("expert bank '{}' has type {}, which has no GPU expert matmul", name,
                           quant_info(t->type)->name);
+    ignore_input_scale(name);
     return t;
 }
 
@@ -83,7 +97,7 @@ Status WeightBinder::bank(const TensorInfo*& weight, const TensorInfo*& scale, c
                           std::initializer_list<int64_t> shape) {
     AM_TRY(weight, bank(name, shape));
     scale = nullptr;
-    if (weight->type != QuantType::NVFP4)
+    if (!quant_has_tensor_scale(weight->type))
         return {};
     AM_TRY(scale, take_scale(name));
     const int64_t n_exp = weight->ne[2];
@@ -94,21 +108,53 @@ Status WeightBinder::bank(const TensorInfo*& weight, const TensorInfo*& scale, c
     return {};
 }
 
+void WeightBinder::ignore_input_scale(const std::string& name) {
+    constexpr std::string_view kWeight = ".weight";
+    if (!name.ends_with(kWeight))
+        return;
+    const std::string stem = name.substr(0, name.size() - kWeight.size());
+    const TensorInfo* t = m_.tensor(stem + ".input_scale");
+    if (t == nullptr)
+        return;
+    const size_t idx = size_t(t - m_.tensors().data());
+    if (bound_[idx])
+        return;
+    bound_[idx] = true;
+    if (!warned_input_scale_) {
+        log_warn("model: ignoring .input_scale tensors (e.g. '{}'); activations are quantized dynamically", t->name);
+        warned_input_scale_ = true;
+    }
+}
+
 Result<const TensorInfo*> WeightBinder::take_scale(const std::string& name) {
     constexpr std::string_view kWeight = ".weight";
     if (!name.ends_with(kWeight))
         return nullptr;
     const std::string stem = name.substr(0, name.size() - kWeight.size());
-    const auto bind = [&](const TensorInfo* t) { bound_[size_t(t - m_.tensors().data())] = true; };
-    if (const TensorInfo* t = m_.tensor(stem + ".input_scale"); t != nullptr)
-        bind(t);
     const TensorInfo* t = m_.tensor(stem + ".scale");
     if (t == nullptr)
         return nullptr;
+    const size_t idx = size_t(t - m_.tensors().data());
+    if (bound_[idx])
+        return make_error("scale tensor '{}' was already bound to another role", t->name);
     if (t->type != QuantType::F32)
         return make_error("scale tensor '{}' has type {}, expected F32", t->name, quant_info(t->type)->name);
-    bind(t);
+    bound_[idx] = true;
     return t;
+}
+
+Status WeightBinder::read_scalar_scale(float& out, const std::string& name) {
+    out = 1.0f;
+    AM_TRY(const TensorInfo* st, take_scale(name));
+    if (st == nullptr)
+        return {};
+    if (st->ne != std::array<int64_t, 4>{1, 1, 1, 1})
+        return make_error("scale tensor '{}' has shape {}, expected [1]", st->name,
+                          shape_str(std::span(st->ne).first(size_t(st->n_dims))));
+    AM_CHECK(read_tensor_range(*st, 0, &out, sizeof(out)));
+    if (!std::isfinite(out))
+        return make_error("scale tensor '{}' has non-finite value", st->name);
+    return {};
 }
 
 const TensorInfo* WeightBinder::first_unbound(const std::function<bool(const TensorInfo&)>& ignored) const {

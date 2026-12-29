@@ -18,12 +18,20 @@ size_t compute_max_matmul_ws(const Qwen4Config& c, const Qwen4Weights& w, int64_
     for (int il = 0; il < c.n_layer; ++il) {
         const LayerWeights& lw = w.layers[size_t(il)];
         consider(lw.hc_attn.down_inject, T);
+        consider(lw.hc_attn.down, T);
+        consider(lw.hc_attn.inject, T);
         consider(lw.hc_attn.up, T);
         consider(lw.hc_ffn.down_inject, T);
+        consider(lw.hc_ffn.down, T);
+        consider(lw.hc_ffn.inject, T);
         consider(lw.hc_ffn.up, T);
         if (c.layers[size_t(il)].mixer == MixerKind::Gdn) {
             consider(lw.gdn.qkv_gate, T);
+            consider(lw.gdn.qkv, T);
+            consider(lw.gdn.gate, T);
             consider(lw.gdn.beta_alpha, T);
+            consider(lw.gdn.beta, T);
+            consider(lw.gdn.alpha, T);
             consider(lw.gdn.out, T);
         } else {
             consider(lw.qsa.q, T);
@@ -53,8 +61,12 @@ size_t compute_max_matmul_ws(const Qwen4Config& c, const Qwen4Weights& w, int64_
         consider(w.mtp.hc_head_up, T);
         const LayerWeights& lw = w.mtp.layer;
         consider(lw.hc_attn.down_inject, T);
+        consider(lw.hc_attn.down, T);
+        consider(lw.hc_attn.inject, T);
         consider(lw.hc_attn.up, T);
         consider(lw.hc_ffn.down_inject, T);
+        consider(lw.hc_ffn.down, T);
+        consider(lw.hc_ffn.inject, T);
         consider(lw.hc_ffn.up, T);
         consider(lw.qsa.q, T);
         consider(lw.qsa.k, T);

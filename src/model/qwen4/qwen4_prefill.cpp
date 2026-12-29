@@ -71,11 +71,11 @@ Result<const float*> Qwen4::Impl::enqueue_pipelined(const StepShape& shape, cons
     rb.tp_b = nullptr;
 
     const uint64_t embd_rb = row_bytes(*quant_info(w.global.token_embd.tensor->type), c.n_embd);
-    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, ma.d_tokens,
-                      half, ba.x, stream);
+    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, ma.d_tokens, half,
+                      ba.x, stream, w.global.token_embd.scale);
     kernels::hc_init(ba.x, ba.residual, c.n_embd, c.hc_count, half, stream);
-    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, mb.d_tokens,
-                      half, bb.x, stream_b);
+    kernels::get_rows(w.global.token_embd.tensor->type, w.global.token_embd.data, embd_rb, c.n_embd, mb.d_tokens, half,
+                      bb.x, stream_b, w.global.token_embd.scale);
     kernels::hc_init(bb.x, bb.residual, c.n_embd, c.hc_count, half, stream_b);
 
     // The taps of the whole step keep its last window; each pipeline half writes the tail of its own rows that falls

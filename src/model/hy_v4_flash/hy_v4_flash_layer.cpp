@@ -27,7 +27,7 @@ Status HyV4Flash::Impl::embed(const StepBuffers& b, const StepMeta& meta, cudaSt
     const HyV4FlashConfig& c = config;
     const DenseWeight& e = weights.global.token_embd;
     const uint64_t embd_rb = row_bytes(*quant_info(e.tensor->type), c.n_embd);
-    kernels::get_rows(e.tensor->type, e.data, embd_rb, c.n_embd, meta.d_tokens, meta.T, b.x, stream);
+    kernels::get_rows(e.tensor->type, e.data, embd_rb, c.n_embd, meta.d_tokens, meta.T, b.x, stream, e.scale);
     if (!scratch.image_copies.empty()) {
         for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
             if (copy.dst_row < 0 || copy.dst_row + copy.n_rows > meta.T || copy.src_row < 0)
@@ -64,7 +64,7 @@ void HyV4Flash::Impl::run_engram(const StepBuffers& b, int il, int engram_idx, c
     const float* mod_valid = meta.engram_valid_src + size_t(engram_idx) * mod_elems;
 
     kernels::get_rows(weights.per_layer_tok_embd->type, mod_raw, scratch.engram_row_bytes, c.ple_head_dim,
-                      b.engram_iota, int64_t(mod_elems), b.engram_rows, stream);
+                      b.engram_iota, int64_t(mod_elems), b.engram_rows, stream, weights.per_layer_tok_embd_scale);
     gpu::copy_async(b.engram_valid, mod_valid, mod_elems * sizeof(float), stream);
 
     kernels::engram_norm_mask(b.engram_rows, ew.lookup_norm.f32(), b.engram_valid, b.engram_normed, n_cols,
@@ -158,7 +158,8 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
     dump("kv_cmpr", b.mla_kv_cmpr, {kv_lora, T, 1, 1});
 
     const kernels::BankView wk_b_view = bank_view_3d(lw.wk_b, n_nope, kv_lora, n_head_l);
-    kernels::mla_absorb_q(wk_b_view, b.mla_q_nope, b.mla_q_pe, b.mla_q_cur, T, n_rot, stream, b.ws, b.ws_bytes);
+    kernels::mla_absorb_q(wk_b_view, b.mla_q_nope, b.mla_q_pe, b.mla_q_cur, T, n_rot, stream, b.ws, b.ws_bytes,
+                          lw.wk_b.scale);
 
     const size_t tbl = c.kv_table(il);
     const int kv_l = c.kv_layer(il);
@@ -303,11 +304,13 @@ Status HyV4Flash::Impl::run_layer(const StepBuffers& b, int il, const ModelRunti
 
     const kernels::BankView wv_b_view = bank_view_3d(lw.wv_b, kv_lora, v_mla, n_head_l);
     if (dumper != nullptr) {
-        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, nullptr, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes);
+        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, nullptr, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes,
+                              lw.wv_b.scale);
         dump("attn_kqv", b.mla_attn_gated, {n_head_l * v_mla, T, 1, 1});
         kernels::sigmoid_mul(b.mla_attn_gated, b.mla_gate, b.mla_attn_gated, T * n_head_l * v_mla, stream);
     } else {
-        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, b.mla_gate, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes);
+        kernels::mla_expand_v(wv_b_view, b.mla_attn_latent, b.mla_gate, b.mla_attn_gated, T, stream, b.ws, b.ws_bytes,
+                              lw.wv_b.scale);
     }
     dump("attn_gated", b.mla_attn_gated, {n_head_l * v_mla, T, 1, 1});
 

@@ -189,7 +189,7 @@ struct TinyModel {
             }
         }
         for (const auto& [name, ne] : extra)
-            w.tensor(name, Q::F32, ne);
+            w.tensor(name, types.contains(name) ? types.at(name) : Q::F32, ne);
         return w;
     }
 
@@ -202,11 +202,16 @@ struct TinyModel {
 
 constexpr int kForwardTinyVocab = 32;
 
+// How write_forward_tiny_gguf stores the matrices that a file may hold fused or as two halves. Fused and SplitScaled
+// describe the same model: the halves have smaller blocks and make up for it with a different .scale each.
+enum class TinyPairs { Default, Fused, SplitScaled };
+
 // Writes a small but matmul-valid synthetic qwen4exp GGUF (n_in multiples of 256, finite weights) for forward tests.
 // Pass `tp_scale = 2` to double sharded head/FFN dimensions so TP=2 local n_in stays a multiple of 256.
 // Pass `with_mtp = true` to append the inline MTP block (blk.<n_layer> QSA + MoE) and its nextn.* head.
 inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1, bool with_mtp = false,
-                                            int index_top_k = 64, int n_expert = 4) {
+                                           int index_top_k = 64, int n_expert = 4,
+                                           TinyPairs pairs = TinyPairs::Default) {
     constexpr int n_embd = 256, hc = 2, hc_dim = hc * n_embd, hc_rank = 256;
     const int n_head = 4 * tp_scale, n_head_kv = 2 * tp_scale;
     constexpr int head_dim = 64, index_heads = 2, index_dim = 64, ratio = 4;
@@ -278,6 +283,31 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1,
     w.str_array("tokenizer.ggml.tokens", toks);
 
     using Q = am::QuantType;
+    struct Half {
+        std::string fused;
+        size_t first_block = 0; // of the fused matrix
+        float scale = 1.0f;
+        uint8_t block_scale = 0; // UE4M3; times `scale` it is the fused matrix's 0x20 (2^-3)
+    };
+    std::map<std::string, Half> halves;
+    const auto pair = [&](const std::string& prefix, const char* fused, const char* first, const char* second,
+                          int64_t n_in, int64_t n_out1, int64_t n_out2) {
+        const std::string whole = prefix + fused + ".weight";
+        if (pairs == TinyPairs::Default) {
+            w.tensor(whole, Q::Q8_0, {n_in, n_out1 + n_out2});
+            return;
+        }
+        if (pairs == TinyPairs::Fused) {
+            w.tensor(whole, Q::NVFP4, {n_in, n_out1 + n_out2});
+            return;
+        }
+        halves[prefix + first] = {whole, 0, 2.0f, 0x18};                         // 2^-4 * 2 = 2^-3
+        halves[prefix + second] = {whole, size_t(n_out1 * n_in / 64), 4.0f, 0x10}; // 2^-5 * 4 = 2^-3
+        w.tensor(prefix + first + ".weight", Q::NVFP4, {n_in, n_out1});
+        w.tensor(prefix + first + ".scale", Q::F32, {1});
+        w.tensor(prefix + second + ".weight", Q::NVFP4, {n_in, n_out2});
+        w.tensor(prefix + second + ".scale", Q::F32, {1});
+    };
     w.tensor("token_embd.weight", Q::Q8_0, {n_embd, n_vocab});
     w.tensor("output.weight", Q::Q8_0, {n_embd, n_vocab});
     w.tensor("output_hc_norm.weight", Q::F32, {hc_dim});
@@ -290,12 +320,12 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1,
         for (const char* mixer : {"attn", "ffn"}) {
             const std::string hcn = std::string("hc_") + mixer;
             w.tensor(n((hcn + "_norm.weight").c_str()), Q::F32, {hc_dim});
-            w.tensor(n((hcn + "_down_inject.weight").c_str()), Q::Q8_0, {hc_dim, hc_rank + hc});
+            pair(n((hcn + "_").c_str()), "down_inject", "down", "inject", hc_dim, hc_rank, hc);
             w.tensor(n((hcn + "_up.weight").c_str()), Q::Q8_0, {hc_rank, hc_dim});
         }
         if (is_gdn) {
-            w.tensor(n("attn_qkv_gate.weight"), Q::Q8_0, {n_embd, conv_dim + value_dim});
-            w.tensor(n("ssm_beta_alpha.weight"), Q::Q8_0, {n_embd, 2 * ssm_v_heads});
+            pair(n("attn_"), "qkv_gate", "qkv", "gate", n_embd, conv_dim, value_dim);
+            pair(n("ssm_"), "beta_alpha", "beta", "alpha", n_embd, ssm_v_heads, ssm_v_heads);
             w.tensor(n("ssm_conv1d.weight"), Q::F32, {ssm_conv, conv_dim});
             w.tensor(n("ssm_dt.bias"), Q::F32, {ssm_v_heads});
             w.tensor(n("ssm_a"), Q::F32, {ssm_v_heads});
@@ -352,12 +382,25 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1,
     const am::GgufModel m = must(am::GgufModel::open(paths));
     for (const am::TensorInfo& ti : m.tensors()) {
         std::byte* dst = buf.data() + ti.file_offset;
+        const auto half = halves.find(ti.name.substr(0, ti.name.rfind('.')));
+        const bool is_half = half != halves.end();
+        if (is_half && ti.name.ends_with(".scale")) {
+            std::memcpy(dst, &half->second.scale, sizeof(float));
+            continue;
+        }
+        // The values depend on the file offset, or on the name where two layouts must hold the same model.
+        uint64_t seed = ti.file_offset;
+        if (pairs != TinyPairs::Default) {
+            seed = 0;
+            for (const char ch : is_half ? half->second.fused : ti.name)
+                seed = (seed * 31 + uint64_t(ch)) % 1000003;
+        }
         if (ti.type == Q::F32) {
             auto* p = reinterpret_cast<float*>(dst);
             const size_t n = ti.bytes / sizeof(float);
             const bool is_ssm_a = ti.name.ends_with(".ssm_a");
             for (size_t i = 0; i < n; ++i) {
-                const float v = is_ssm_a ? -0.5f : (0.02f * float(int((i * 13 + ti.file_offset) % 17) - 8));
+                const float v = is_ssm_a ? -0.5f : (0.02f * float(int((i * 13 + seed) % 17) - 8));
                 p[i] = (ti.name.find("norm") != std::string::npos) ? (1.0f + v) : v;
             }
         } else if (ti.type == Q::F16) {
@@ -378,7 +421,22 @@ inline std::string write_forward_tiny_gguf(const TempDir& dir, int tp_scale = 1,
                 const uint16_t scale = 0x1c00; // ~0.0039
                 std::memcpy(blk, &scale, 2);
                 for (size_t j = 0; j < 32; ++j)
-                    blk[2 + j] = std::byte(int8_t(int((b * 7 + j * 5 + ti.file_offset) % 11) - 5));
+                    blk[2 + j] = std::byte(int8_t(int((b * 7 + j * 5 + seed) % 11) - 5));
+            }
+        } else if (ti.type == Q::NVFP4) {
+            // NVFP4 block: 4 UE4M3 scales + 32 bytes of E2M1 nibbles (36 bytes)
+            const size_t n_blocks = ti.bytes / 36;
+            const uint8_t d = is_half ? half->second.block_scale : uint8_t(0x20); // 2^-3
+            for (size_t b = 0; b < n_blocks; ++b) {
+                std::byte* blk = dst + b * 36;
+                const size_t fb = b + (is_half ? half->second.first_block : 0);
+                for (size_t s = 0; s < 4; ++s)
+                    blk[s] = std::byte(d);
+                for (size_t j = 0; j < 32; ++j) {
+                    const uint8_t lo = uint8_t((fb * 7 + j * 5 + seed) & 0x0Fu);
+                    const uint8_t hi = uint8_t((fb * 11 + j * 3 + seed) & 0x0Fu);
+                    blk[4 + j] = std::byte(lo | (hi << 4));
+                }
             }
         }
     }

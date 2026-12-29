@@ -471,7 +471,8 @@ Result<const float*> Nemochonk::Impl::enqueue_span(const StepShape& shape, const
 
     // Embeddings and wide-residual stream init, one activation sub-chunk at a time into the full-span residual.
     for (const SpanPart& part : parts) {
-        kernels::get_rows(emb.tensor->type, emb.data, emb_rb, E, full.d_tokens + part.t0, part.n, b.x, stream);
+        kernels::get_rows(emb.tensor->type, emb.data, emb_rb, E, full.d_tokens + part.t0, part.n, b.x, stream,
+                          emb.scale);
         for (const StepScratch::ImageCopy& copy : scratch.image_copies) {
             const int64_t lo = std::max(copy.dst_row, part.t0);
             const int64_t hi = std::min(copy.dst_row + copy.n_rows, part.t0 + part.n);
@@ -664,7 +665,7 @@ Result<const float*> Nemochonk::enqueue_mtp(const StepShape& shape, const float*
     // e -> enorm, concat [e | h] -> eh_proj.
     const DenseWeight& embd = m.weights.global.token_embd;
     kernels::get_rows(embd.tensor->type, embd.data, row_bytes(*quant_info(embd.tensor->type), E), E, meta.d_tokens, T,
-                      b.x, stream);
+                      b.x, stream, embd.scale);
     kernels::rms_norm(b.x, mtp.enorm.f32(), b.x, T, E, 1, c.rms_eps, stream);
     AM_CHECK(gpu::copy_2d_async(b.mtp_eh, size_t(2 * E) * sizeof(float), b.x, size_t(E) * sizeof(float),
                                 size_t(E) * sizeof(float), size_t(T), stream));

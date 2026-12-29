@@ -19,7 +19,7 @@ constexpr int kBlockSize = 256; // CUDA_GET_ROWS_BLOCK_SIZE
 
 template <QuantType type>
 __global__ void k_get_rows(const char* __restrict__ table, const int32_t* __restrict__ ids, float* __restrict__ dst,
-                           const int64_t ne00, const uint64_t row_bytes) {
+                           const int64_t ne00, const uint64_t row_bytes, const float scale) {
     pdl_trigger();
     using Tr = QuantTraits<type>;
     constexpr int qk = Tr::qk, qr = Tr::qr;
@@ -38,8 +38,8 @@ __global__ void k_get_rows(const char* __restrict__ table, const int32_t* __rest
         float2 v;
         Tr::dequantize(src0_row, ib, iqs, v);
 
-        dst_row[iybs + iqs + 0] = v.x;
-        dst_row[iybs + iqs + y_offset] = v.y;
+        dst_row[iybs + iqs + 0] = v.x * scale;
+        dst_row[iybs + iqs + y_offset] = v.y * scale;
     }
 }
 
@@ -57,7 +57,7 @@ bool gpu_gathers(QuantType type) {
 }
 
 void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_cols, const int32_t* ids, int64_t n_ids,
-              float* out, cudaStream_t stream) {
+              float* out, cudaStream_t stream, float scale) {
     const QuantInfo* q = quant_info(type);
     if (!gpu_gathers(type) || q == nullptr)
         fatal("get_rows: no GPU kernel for this quant type");
@@ -76,7 +76,8 @@ void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_c
     switch (type) {
 #define AM_CASE_(name)                                                                                                 \
     case QuantType::name:                                                                                              \
-        launch_pdl(k_get_rows<QuantType::name>, block_nums, block_dims, 0, stream, t, ids, out, n_cols, row_bytes);    \
+        launch_pdl(k_get_rows<QuantType::name>, block_nums, block_dims, 0, stream, t, ids, out, n_cols, row_bytes,     \
+                   scale);                                                                                             \
         break;
         AM_GPU_GATHER_TYPES(AM_CASE_)
 #undef AM_CASE_

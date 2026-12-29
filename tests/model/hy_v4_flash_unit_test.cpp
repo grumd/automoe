@@ -296,3 +296,34 @@ TEST_CASE("hy_v4_flash config rejects invalid metadata") {
     CHECK_FALSE(r.ok());
     CHECK(r.error().message.find("hy_v4_flash") != std::string::npos);
 }
+
+TEST_CASE("hy_v4_flash binds optional per_layer_token_embd.scale for Engram tables") {
+    TempDir dir;
+    const std::string base_path = test::write_tiny_hy_v4_flash(dir);
+    GgufModel base = open_single(base_path);
+    HyV4FlashConfig c = HyV4FlashConfig::from_gguf(base).value();
+    HyV4FlashWeights w_plain;
+    REQUIRE(bind_hy_v4_flash_weights(base, c, w_plain).ok());
+    CHECK(w_plain.per_layer_tok_embd != nullptr);
+    CHECK(w_plain.per_layer_tok_embd_scale == 1.0f);
+
+    // A scaled F8_E4M3 Engram companion replaces per_layer_token_embd.weight and supplies its .scale.
+    GgufWriter engram;
+    engram.tensor("per_layer_token_embd.weight", QuantType::F8_E4M3, {int64_t(c.ple_head_dim), c.engram_total_rows()});
+    engram.tensor("per_layer_token_embd.scale", QuantType::F32, {1});
+    const std::string comp_path = dir.file("engram_fp8.gguf");
+    engram.write(comp_path);
+
+    const std::vector<std::string> paths{base_path, comp_path};
+    auto combined = GgufModel::open(paths);
+    REQUIRE_MESSAGE(combined.ok(), combined.error().message);
+    const TensorInfo* sc = combined.value().tensor("per_layer_token_embd.scale");
+    REQUIRE(sc != nullptr);
+    float want_scale = 0.0f;
+    REQUIRE(read_tensor_range(*sc, 0, &want_scale, sizeof(want_scale)).ok());
+    HyV4FlashWeights w_scaled;
+    auto b = bind_hy_v4_flash_weights(combined.value(), c, w_scaled);
+    REQUIRE_MESSAGE(b.ok(), b.error().message);
+    CHECK(w_scaled.per_layer_tok_embd->type == QuantType::F8_E4M3);
+    CHECK(w_scaled.per_layer_tok_embd_scale == want_scale);
+}

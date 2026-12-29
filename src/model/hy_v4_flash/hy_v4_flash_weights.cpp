@@ -37,9 +37,9 @@ Status bind_global(WeightBinder& b, const HyV4FlashConfig& c, HyV4FlashWeights& 
     AM_CHECK(b.dense(g.hc_head_scale, "output_hc_scale.weight", WeightRole::F32, {1}));
 
     if (c.engram_n_heads() > 0 && c.n_engram_modules() > 0) {
-        AM_TRY(w.per_layer_tok_embd,
-               b.take("per_layer_token_embd.weight", {int64_t(c.ple_head_dim), c.engram_total_rows()},
-                      "Engram table tensor is required when hy_v4_flash.ple.layers is set"));
+        AM_CHECK(b.rows_table(w.per_layer_tok_embd, w.per_layer_tok_embd_scale, "per_layer_token_embd.weight",
+                              {int64_t(c.ple_head_dim), c.engram_total_rows()},
+                              "Engram table tensor is required when hy_v4_flash.ple.layers is set"));
     }
     return {};
 }

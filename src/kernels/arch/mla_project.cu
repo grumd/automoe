@@ -324,7 +324,8 @@ template <class Codec, bool kGate, bool kCopyPe>
 __global__ void k_mla_project(const char* __restrict__ data, const int64_t* __restrict__ offsets, uint64_t row_bytes,
                               uint64_t matrix_bytes, const float* __restrict__ x, const float* __restrict__ gate,
                               const float* __restrict__ q_pe, float* __restrict__ y, int64_t n_heads, int64_t n_in,
-                              int64_t n_out, int64_t out_stride, int64_t qk_rope_dim, bool stage_smem) {
+                              int64_t n_out, int64_t out_stride, int64_t qk_rope_dim, bool stage_smem,
+                              float out_scale) {
     const int64_t row_index = int64_t(blockIdx.x); // token * n_heads + head
     const int64_t h = row_index % n_heads;
     const char* mat = data + (offsets != nullptr ? offsets[h] : h * int64_t(matrix_bytes));
@@ -347,7 +348,7 @@ __global__ void k_mla_project(const char* __restrict__ data, const int64_t* __re
         const char* row = mat + o * int64_t(row_bytes);
         const float sum = warp_reduce_sum(Codec::dot(row, x_src, n_in, lane));
         if (lane == 0) {
-            float v = sum;
+            float v = sum * out_scale;
             if constexpr (kGate)
                 v *= 1.0f / (1.0f + expf(-gate[row_index * n_out + o]));
             yr[o] = v;
@@ -421,7 +422,7 @@ template <bool kGate, bool kSplitW>
 __launch_bounds__(kTcThreads, 2) __global__
     void k_mla_project_tc(const __half* __restrict__ w_hi, const __half* __restrict__ w_lo, const float* __restrict__ x,
                           const float* __restrict__ gate, float* __restrict__ y, int64_t n_tokens, int64_t n_heads,
-                          int64_t n_in, int64_t n_out, int64_t out_stride) {
+                          int64_t n_in, int64_t n_out, int64_t out_stride, float out_scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= CC_AMPERE
     using namespace mma;
     constexpr int WTM = kTcBM / kTcWarpsM;       // 32
@@ -583,7 +584,7 @@ __launch_bounds__(kTcThreads, 2) __global__
                 const int64_t t = t0 + wn * WTN + j * 8 + tile<16, 8, float>::get_j(l);
                 if (o < n_out && t < n_tokens) {
                     const int64_t row_index = t * n_heads + h;
-                    float v = acc[i][j].x[l];
+                    float v = acc[i][j].x[l] * out_scale;
                     if constexpr (kGate)
                         v *= 1.0f / (1.0f + expf(-gate[row_index * n_out + o]));
                     y[row_index * out_stride + o] = v;
@@ -593,7 +594,7 @@ __launch_bounds__(kTcThreads, 2) __global__
     }
 #else
     (void)w_hi, (void)w_lo, (void)x, (void)gate, (void)y, (void)n_tokens, (void)n_heads, (void)n_in, (void)n_out,
-        (void)out_stride;
+        (void)out_stride, (void)out_scale;
     NO_DEVICE_CODE;
 #endif
 }
@@ -642,7 +643,7 @@ void dispatch_mla_codec(QuantType type, F&& fn) {
 template <bool kGate, bool kCopyPe>
 void launch_mla_project(const BankView& bank, const float* x, const float* gate, const float* q_pe, float* y,
                         int64_t n_tokens, int64_t out_stride, int64_t qk_rope_dim, void* ws, size_t ws_bytes,
-                        cudaStream_t stream) {
+                        float out_scale, cudaStream_t stream) {
     const bool split_w = bank.type != QuantType::F16 && bank.type != QuantType::BF16;
     const size_t bank_bytes = mla_project_bank_bytes(bank.n_matrices, bank.n_in, bank.n_out);
     const size_t need_ws = split_w ? 2 * bank_bytes : bank_bytes;
@@ -674,10 +675,10 @@ void launch_mla_project(const BankView& bank, const float* x, const float* gate,
         const dim3 tc_block(WARP_SIZE, kTcWarps);
         if (split_w) {
             k_mla_project_tc<kGate, /*kSplitW=*/true><<<tc_grid, tc_block, kTcSmemBytesSplit, stream>>>(
-                w_hi, w_lo, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride);
+                w_hi, w_lo, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride, out_scale);
         } else {
             k_mla_project_tc<kGate, /*kSplitW=*/false><<<tc_grid, tc_block, kTcSmemBytes, stream>>>(
-                w_hi, nullptr, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride);
+                w_hi, nullptr, x, gate, y, n_tokens, bank.n_matrices, bank.n_in, bank.n_out, out_stride, out_scale);
         }
 
         if constexpr (kCopyPe) {
@@ -701,7 +702,7 @@ void launch_mla_project(const BankView& bank, const float* x, const float* gate,
         using Codec = decltype(codec);
         k_mla_project<Codec, kGate, kCopyPe><<<grid, kProjectBlockSize, stage_smem ? x_smem : 0, stream>>>(
             static_cast<const char*>(bank.data), bank.offsets, bank.row_bytes, bank.matrix_bytes, x, gate, q_pe, y,
-            bank.n_matrices, bank.n_in, bank.n_out, out_stride, qk_rope_dim, stage_smem);
+            bank.n_matrices, bank.n_in, bank.n_out, out_stride, qk_rope_dim, stage_smem, out_scale);
     });
 }
 
@@ -712,7 +713,7 @@ size_t mla_project_workspace_bytes(int64_t n_heads, int64_t n_in, int64_t n_out)
 }
 
 void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, float* q_cur, int64_t n_tokens,
-                  int64_t qk_rope_dim, cudaStream_t stream, void* ws, size_t ws_bytes) {
+                  int64_t qk_rope_dim, cudaStream_t stream, void* ws, size_t ws_bytes, float out_scale) {
     if (n_tokens <= 0)
         return;
     if (qk_rope_dim < 0)
@@ -724,12 +725,12 @@ void mla_absorb_q(const BankView& wk_b, const float* q_nope, const float* q_pe, 
         fatal("mla_absorb_q: token * head count exceeds the grid limit");
     const int64_t out_stride = wk_b.n_out + qk_rope_dim;
     launch_mla_project</*kGate=*/false, /*kCopyPe=*/true>(wk_b, q_nope, nullptr, q_pe, q_cur, n_tokens, out_stride,
-                                                          qk_rope_dim, ws, ws_bytes, stream);
+                                                          qk_rope_dim, ws, ws_bytes, out_scale, stream);
     gpu::check_last_error("mla_absorb_q");
 }
 
 void mla_expand_v(const BankView& wv_b, const float* attn_latent, const float* gate, float* attn, int64_t n_tokens,
-                  cudaStream_t stream, void* ws, size_t ws_bytes) {
+                  cudaStream_t stream, void* ws, size_t ws_bytes, float out_scale) {
     if (n_tokens <= 0)
         return;
     if (attn_latent == nullptr || attn == nullptr)
@@ -739,10 +740,10 @@ void mla_expand_v(const BankView& wv_b, const float* attn_latent, const float* g
         fatal("mla_expand_v: token * head count exceeds the grid limit");
     if (gate != nullptr)
         launch_mla_project</*kGate=*/true, /*kCopyPe=*/false>(wv_b, attn_latent, gate, nullptr, attn, n_tokens,
-                                                              wv_b.n_out, 0, ws, ws_bytes, stream);
+                                                              wv_b.n_out, 0, ws, ws_bytes, out_scale, stream);
     else
         launch_mla_project</*kGate=*/false, /*kCopyPe=*/false>(wv_b, attn_latent, nullptr, nullptr, attn, n_tokens,
-                                                               wv_b.n_out, 0, ws, ws_bytes, stream);
+                                                               wv_b.n_out, 0, ws, ws_bytes, out_scale, stream);
     gpu::check_last_error("mla_expand_v");
 }
 

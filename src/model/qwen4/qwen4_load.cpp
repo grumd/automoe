@@ -8,7 +8,7 @@ using namespace qwen4_detail;
 
 namespace {
 
-enum class TpShardKind { Full, RowRange, ColRange, GdnQkvz, GdnConv, GdnBetaAlpha, GdnVec, GdnOut };
+enum class TpShardKind { Full, RowRange, ColRange, GdnQkvz, GdnConv, GdnGate, GdnBetaAlpha, GdnHeadRows, GdnVec, GdnOut };
 
 struct TpShard {
     TpShardKind kind = TpShardKind::Full;
@@ -111,8 +111,18 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                 if (local_k_dim % bs != 0)
                     return make_error("Qwen4::load: '{}' tiled col width {} is not a multiple of block_size {}",
                                       lw.gdn.out.tensor->name, local_k_dim, bs);
-                shards[&lw.gdn.qkv_gate] = {TpShardKind::GdnQkvz, 0, 0};
-                shards[&lw.gdn.beta_alpha] = {TpShardKind::GdnBetaAlpha, 0, 0};
+                if (lw.gdn.qkv_gate.tensor != nullptr) {
+                    shards[&lw.gdn.qkv_gate] = {TpShardKind::GdnQkvz, 0, 0};
+                } else {
+                    shards[&lw.gdn.qkv] = {TpShardKind::GdnConv, 0, 0};
+                    shards[&lw.gdn.gate] = {TpShardKind::GdnGate, 0, 0};
+                }
+                if (lw.gdn.beta_alpha.tensor != nullptr) {
+                    shards[&lw.gdn.beta_alpha] = {TpShardKind::GdnBetaAlpha, 0, 0};
+                } else {
+                    shards[&lw.gdn.beta] = {TpShardKind::GdnHeadRows, 0, 0};
+                    shards[&lw.gdn.alpha] = {TpShardKind::GdnHeadRows, 0, 0};
+                }
                 shards[&lw.gdn.conv1d] = {TpShardKind::GdnConv, 0, 0};
                 shards[&lw.gdn.dt_bias] = {TpShardKind::GdnVec, 0, 0};
                 shards[&lw.gdn.a] = {TpShardKind::GdnVec, 0, 0};
@@ -158,7 +168,7 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const auto it = shards.find(w);
         const TpShard sh = it != shards.end() ? it->second : TpShard{};
         int64_t n_in = w->tensor->ne[0];
-        int64_t n_out = w->tensor->ne[1] + (w->second != nullptr ? w->second->ne[1] : 0);
+        int64_t n_out = w->tensor->ne[1];
         switch (sh.kind) {
         case TpShardKind::Full:
             break;
@@ -174,8 +184,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         case TpShardKind::GdnConv:
             n_out = 2 * lk * sd + lv * sd;
             break;
+        case TpShardKind::GdnGate:
+            n_out = lv * sd;
+            break;
         case TpShardKind::GdnBetaAlpha:
             n_out = 2 * lv;
+            break;
+        case TpShardKind::GdnHeadRows:
+            n_out = lv;
             break;
         case TpShardKind::GdnVec:
             n_in = lv;
@@ -228,25 +244,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
         const uint64_t full_rb = row_bytes(*quant_info(w->tensor->type), w->tensor->ne[0]);
         const uint64_t local_rb = row_bytes(*quant_info(w->tensor->type), w->n_in);
 
-        if (sh.kind == TpShardKind::Full && w->second == nullptr) {
+        if (sh.kind == TpShardKind::Full) {
             AM_CHECK(uploader.upload_range(arena, i, *w->tensor, 0));
-        } else if (sh.kind == TpShardKind::RowRange && w->second == nullptr) {
+        } else if (sh.kind == TpShardKind::RowRange) {
             AM_CHECK(uploader.upload_range(arena, i, *w->tensor, uint64_t(sh.start) * full_rb));
         } else {
-            const uint64_t b0 = w->tensor->bytes;
-            const uint64_t b1 = w->second != nullptr ? w->second->bytes : 0;
-            src_buf.resize(size_t(b0 + b1));
-            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf.data(), size_t(b0)));
+            src_buf.resize(size_t(w->tensor->bytes));
+            AM_CHECK(read_tensor_range(*w->tensor, 0, src_buf));
             drop_tensor_cache(*w->tensor);
-            if (w->second != nullptr) {
-                AM_CHECK(read_tensor_range(*w->second, 0, src_buf.data() + b0, size_t(b1)));
-                drop_tensor_cache(*w->second);
-            }
-            if (sh.kind == TpShardKind::Full) {
-                uploader.upload_bytes(arena, i, src_buf.data());
-                w->data = arena.at(i);
-                continue;
-            }
             dst_buf.resize(size_t(arena.item_bytes(i)));
             const std::byte* src = src_buf.data();
             std::byte* dst = dst_buf.data();
@@ -264,10 +269,14 @@ Result<Qwen4> Qwen4::load(const GgufModel& model, int device, int tp_rank, int t
                     copy_tiled_rows(dst + 2 * k_bytes + v_bytes, src, full_rb, 2 * fk * sd + fv * sd, fk, lk, v_per_k,
                                     sd, tp_rank);
                 }
+            } else if (sh.kind == TpShardKind::GdnGate) {
+                copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, sd, tp_rank);
             } else if (sh.kind == TpShardKind::GdnBetaAlpha) {
                 const uint64_t seg_b = uint64_t(lv) * full_rb;
                 copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, 1, tp_rank);
                 copy_tiled_rows(dst + seg_b, src, full_rb, fv, fk, lk, v_per_k, 1, tp_rank);
+            } else if (sh.kind == TpShardKind::GdnHeadRows) {
+                copy_tiled_rows(dst, src, full_rb, 0, fk, lk, v_per_k, 1, tp_rank);
             } else if (sh.kind == TpShardKind::GdnVec) {
                 copy_tiled_rows(dst, src, sizeof(float), 0, fk, lk, v_per_k, 1, tp_rank);
             } else if (sh.kind == TpShardKind::GdnOut) {

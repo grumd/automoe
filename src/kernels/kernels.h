@@ -28,7 +28,7 @@ struct WeightView {
     int64_t n_in = 0;  // ne[0]
     int64_t n_out = 0; // ne[1]
     uint64_t row_bytes = 0;
-    float scale = 1.0f; // output scale (NVFP4 .scale)
+    float scale = 1.0f; // output scale (the GGUF .scale)
 };
 
 // n_matrices same-shaped matrices, e.g. an expert bank or a cache slot pool. Matrix i starts at
@@ -43,7 +43,7 @@ struct BankView {
     uint64_t matrix_bytes = 0;
     int64_t n_matrices = 0;
     const int64_t* offsets = nullptr;    // optional device array [n_matrices] of signed byte offsets from `data`
-    const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (NVFP4 .scale)
+    const float* scales = nullptr;       // optional device array of per-expert FP32 output scales (the GGUF .scale)
     const int32_t* scale_ids = nullptr;  // optional device array [n_rows] indexing scales (nullptr -> ids)
 };
 
@@ -72,7 +72,7 @@ bool gpu_has_mmq(QuantType type);
 uint64_t matmul_tail_bytes(QuantType type, int64_t n_in);
 
 // Contracts of the matmuls (violations call fatal() where checked):
-// - Quantized types: n_in is a whole number of blocks, n_out is at least 4, and rows (and matrices) are whole blocks
+// - Quantized types: n_in is a whole number of blocks, n_out >= 1, and rows (and matrices) are whole blocks
 //   apart. The weights may be read in the 16-byte aligned chunks that contain their bytes.
 // - Zero tail (quantized types whose n_in is not a multiple of 256): MMQ steps through every row 256 values at a
 //   time, so it reads up to matmul_tail_bytes() past the end of each row against zero activations (ggml's padding
@@ -172,8 +172,8 @@ bool gpu_gathers(QuantType type);
 
 // out[r, c] = table[ids[r], c] dequantized to f32, for r < n_ids and c < n_cols. Table rows are row_bytes apart and
 // hold n_cols values (an even count of whole blocks); ids must be valid rows. The table may be in VRAM or mapped
-// pinned host memory.
+// pinned host memory. Every value is multiplied by `scale`, the table's GGUF .scale.
 void get_rows(QuantType type, const void* table, uint64_t row_bytes, int64_t n_cols, const int32_t* ids, int64_t n_ids,
-              float* out, cudaStream_t stream);
+              float* out, cudaStream_t stream, float scale = 1.0f);
 
 } // namespace am::kernels

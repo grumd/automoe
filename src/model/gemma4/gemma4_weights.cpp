@@ -66,7 +66,9 @@ Status bind_layer(WeightBinder& b, const GgufModel& m, Gemma4LayerWeights& w, st
         AM_CHECK(b.bank(d.gate, d.gate_scale, name("ffn_gate_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
         AM_CHECK(b.bank(d.up, d.up_scale, name("ffn_up_exps.weight"), {n_embd, c.expert_ffn, c.n_expert}));
     }
-    AM_CHECK(b.bank(d.down, d.down_scale, name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
+    // Gemma 4 folds ffn_down_exps.scale into the routing weights (w.expert_scale above), so use the 2-arg bank()
+    // overload that leaves .scale ownership to the family rather than MoeExecutor.
+    AM_TRY(d.down, b.bank(name("ffn_down_exps.weight"), {c.expert_ffn, n_embd, c.n_expert}));
     moe.push_back(d);
     return {};
 }

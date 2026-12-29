@@ -31,9 +31,7 @@ void Qwen4::Impl::run_ple(const StepBuffers& b, int il, int ple_idx, const Model
     if (ple_idx == 0 && meta.ple_wait != nullptr)
         meta.ple_wait->gpu_wait(stream, meta.ple_wait_seq);
     kernels::get_rows(weights.global.ple_table->type, meta.ple_src, scratch.ple_row_bytes, c.ple_head_dim, b.ple_iota,
-                      T * n_heads, b.ple_embd, stream);
-    if (weights.global.ple_scale != 1.0f)
-        kernels::scale(b.ple_embd, b.ple_embd, T * int64_t(n_heads) * c.ple_head_dim, weights.global.ple_scale, stream);
+                      T * n_heads, b.ple_embd, stream, weights.global.ple_scale);
     if (dumper != nullptr)
         dumper->write_f32("ple_embd", b.ple_embd, {int64_t(n_heads) * c.ple_head_dim, T, 1, 1}, stream);
 
@@ -96,14 +94,32 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         kernels::matmul(w, qx, y, T, ws, stream);
     };
 
+    const auto run_hc_down_inject = [&](const HcWeights& hc_w, kernels::Q8_1Activations& xq, const float*& inject_ptr,
+                                        int64_t& inject_stride) {
+        if (hc_w.fused()) {
+            mm_x(xq, hc_w.down_inject.view(), b.hc_down_inj);
+            kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream,
+                                  q8_1_out(b.q8_1_tmp, hc_rank));
+            inject_ptr = b.hc_down_inj + hc_rank;
+            inject_stride = hc_rank + hc;
+        } else {
+            float* inject_buf = b.hc_down_inj + T * hc_rank;
+            kernels::matmul_pair(hc_w.down.view(), hc_w.inject.view(), xq, b.hc_down_inj, inject_buf, T, ws, stream);
+            kernels::hc_down_silu(b.hc_down_inj, hc_rank, b.hc_lo, hc_rank, inv_hc, T, stream,
+                                  q8_1_out(b.q8_1_tmp, hc_rank));
+            inject_ptr = inject_buf;
+            inject_stride = hc;
+        }
+    };
+
     // 1. Attention HC mix
     if (!have_pre_norm)
         kernels::rms_norm(residual, lw.hc_attn.norm.f32(), b.xn, T * hc, c.n_embd, hc, c.rms_eps, stream,
                           q8_1_out(b.q8_1_xn, hc_dim));
     kernels::Q8_1Activations xq_xn = make_q8_1(b.xn, b.q8_1_xn, hc_dim);
-    mm_x(xq_xn, lw.hc_attn.down_inject.view(), b.hc_down_inj);
-    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream,
-                          q8_1_out(b.q8_1_tmp, hc_rank));
+    const float* attn_inject = nullptr;
+    int64_t attn_inject_stride = 0;
+    run_hc_down_inject(lw.hc_attn, xq_xn, attn_inject, attn_inject_stride);
     kernels::Q8_1Activations xq_lo = make_q8_1(b.hc_lo, b.q8_1_tmp, hc_rank);
     mm_x(xq_lo, lw.hc_attn.up.view(), b.hc_gate);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
@@ -124,9 +140,30 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const int64_t conv_dim = 2 * key_dim + value_dim;
         const int64_t qkvz_stride = conv_dim + value_dim;
 
-        kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq_x, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
-        kernels::gdn_gates(b.gdn_ba, b.gdn_ba + c.ssm_n_v_head, 2 * c.ssm_n_v_head, gw.dt_bias.f32(), gw.a.f32(),
-                           b.gdn_beta, b.gdn_g, T, c.ssm_n_v_head, stream);
+        const bool fused_qkv = gw.qkv_gate.tensor != nullptr;
+        const bool fused_ba = gw.beta_alpha.tensor != nullptr;
+        float* qkv_ptr = b.gdn_qkvz;
+        float* z_ptr = fused_qkv ? b.gdn_qkvz + conv_dim : b.gdn_qkvz + T * conv_dim;
+        const int64_t qkv_stride = fused_qkv ? qkvz_stride : conv_dim;
+        const int64_t z_stride = fused_qkv ? qkvz_stride : value_dim;
+        float* beta_ptr = b.gdn_ba;
+        float* alpha_ptr = fused_ba ? b.gdn_ba + c.ssm_n_v_head : b.gdn_ba + T * c.ssm_n_v_head;
+        const int64_t ba_stride = fused_ba ? 2 * c.ssm_n_v_head : c.ssm_n_v_head;
+
+        if (fused_qkv && fused_ba) {
+            kernels::matmul_pair(gw.qkv_gate.view(), gw.beta_alpha.view(), xq_x, b.gdn_qkvz, b.gdn_ba, T, ws, stream);
+        } else {
+            if (fused_qkv)
+                mm_x(xq_x, gw.qkv_gate.view(), b.gdn_qkvz);
+            else
+                kernels::matmul_pair(gw.qkv.view(), gw.gate.view(), xq_x, qkv_ptr, z_ptr, T, ws, stream);
+            if (fused_ba)
+                mm_x(xq_x, gw.beta_alpha.view(), b.gdn_ba);
+            else
+                kernels::matmul_pair(gw.beta.view(), gw.alpha.view(), xq_x, beta_ptr, alpha_ptr, T, ws, stream);
+        }
+        kernels::gdn_gates(beta_ptr, alpha_ptr, ba_stride, gw.dt_bias.f32(), gw.a.f32(), b.gdn_beta, b.gdn_g, T,
+                           c.ssm_n_v_head, stream);
         float* conv_snap = meta.snapshot_slot < 0
                                ? nullptr
                                : rt.states->region_base(Qwen4Config::kRegionGdnConv, gdn_idx) +
@@ -136,7 +173,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                 : nullptr;
         const int64_t stash_stride = rt.verify_scratch != nullptr ? rt.verify_scratch->entry_stride() : 0;
         const int64_t stash_w = rt.verify_scratch != nullptr ? rt.verify_scratch->max_width() : 0;
-        kernels::gdn_conv_silu(b.gdn_qkvz, qkvz_stride, gw.conv1d.f32(),
+        kernels::gdn_conv_silu(qkv_ptr, qkv_stride, gw.conv1d.f32(),
                                rt.states->region_base(Qwen4Config::kRegionGdnConv, gdn_idx),
                                rt.states->region_slot_stride(Qwen4Config::kRegionGdnConv), meta.d_slot_ids, b.gdn_conv,
                                stash_conv, stash_stride, stash_w, meta.snapshot_tokens, conv_snap, 0, meta.n_seqs,
@@ -177,12 +214,12 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                    c.ssm_n_v_head, c.ssm_n_k_head, c.ssm_state, stream);
         }
 
-        // Gated RMS norm reading Z directly from strided [QKV | Z] per token
+        // Gated RMS norm reading Z directly from strided [QKV | Z] (fused) or contiguous Z (unfused)
         kernels::RmsNormEpilogue z_ep{};
-        z_ep.gate = b.gdn_qkvz + conv_dim;
+        z_ep.gate = z_ptr;
         z_ep.group_rows = c.ssm_n_v_head;
         z_ep.x_group_stride = value_dim;
-        z_ep.gate_group_stride = qkvz_stride;
+        z_ep.gate_group_stride = z_stride;
         kernels::rms_norm(b.gdn_out, gw.norm.f32(), b.gdn_normed, T * c.ssm_n_v_head, c.ssm_state, 1, c.rms_eps, z_ep,
                           stream, q8_1_out(b.q8_1_tmp, c.ssm_inner));
         kernels::Q8_1Activations xq_normed = make_q8_1(b.gdn_normed, b.q8_1_tmp, c.ssm_inner);
@@ -311,16 +348,16 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     }
 
     // 3. Attention HC combine + FFN HC norm
-    kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, lw.hc_ffn.norm.f32(),
+    kernels::hc_post_rms_norm(residual, b.blk_out, attn_inject, attn_inject_stride, inv_hc, lw.hc_ffn.norm.f32(),
                               c.rms_eps, b.xn, c.n_embd, hc, T, stream, mixer_peer, q8_1_out(b.q8_1_xn, hc_dim));
     if (dumper != nullptr)
         dumper->write_f32(std::format("hc_combine-{}", il), residual, {c.n_embd, hc, T, 1}, stream);
 
     // 4. FFN HC mix
     kernels::Q8_1Activations xq_xn2 = make_q8_1(b.xn, b.q8_1_xn, hc_dim);
-    mm_x(xq_xn2, lw.hc_ffn.down_inject.view(), b.hc_down_inj);
-    kernels::hc_down_silu(b.hc_down_inj, hc_rank + hc, b.hc_lo, hc_rank, inv_hc, T, stream,
-                          q8_1_out(b.q8_1_tmp, hc_rank));
+    const float* ffn_inject = nullptr;
+    int64_t ffn_inject_stride = 0;
+    run_hc_down_inject(lw.hc_ffn, xq_xn2, ffn_inject, ffn_inject_stride);
     kernels::Q8_1Activations xq_lo2 = make_q8_1(b.hc_lo, b.q8_1_tmp, hc_rank);
     mm_x(xq_lo2, lw.hc_ffn.up.view(), b.hc_gate);
     kernels::hc_pre_gated(b.xn, b.hc_gate, b.x, c.n_embd, hc, T, stream, q8_1_out(b.q8_1_x, c.n_embd));
@@ -362,10 +399,10 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
 
     // 6. FFN HC combine (fused with next norm unless followed by PLE or running in isolation)
     if (next_norm_gamma != nullptr) {
-        kernels::hc_post_rms_norm(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, next_norm_gamma,
+        kernels::hc_post_rms_norm(residual, b.blk_out, ffn_inject, ffn_inject_stride, inv_hc, next_norm_gamma,
                                   c.rms_eps, b.xn, c.n_embd, hc, T, stream, ffn_peer, q8_1_out(b.q8_1_xn, hc_dim));
     } else {
-        kernels::hc_post(residual, b.blk_out, b.hc_down_inj + hc_rank, hc_rank + hc, inv_hc, c.n_embd, hc, T, stream,
+        kernels::hc_post(residual, b.blk_out, ffn_inject, ffn_inject_stride, inv_hc, c.n_embd, hc, T, stream,
                          ffn_peer);
     }
     if (dumper != nullptr)

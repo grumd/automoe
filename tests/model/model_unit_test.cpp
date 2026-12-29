@@ -190,8 +190,63 @@ TEST_CASE("metadata errors name the key") {
     }
 }
 
+TEST_CASE("a .scale is bound for tensor-scaled matmuls, tables, and unfused pairs; .input_scale is ignored") {
+    const auto value = [](const GgufModel& m, const char* name) {
+        const am::TensorInfo* t = m.tensor(name);
+        REQUIRE(t != nullptr);
+        float v = 0.0f;
+        REQUIRE(am::read_tensor_range(*t, 0, &v, sizeof(v)).ok());
+        return v;
+    };
+    TinyModel tiny;
+    tiny.types["blk.0.ssm_out.weight"] = am::QuantType::NVFP4;
+    tiny.types["blk.1.ssm_out.weight"] = am::QuantType::NVFP4; // missing .scale -> defaults to 1.0f
+    tiny.types["blk.0.attn_qkv.weight"] = am::QuantType::NVFP4;
+    tiny.types["blk.0.attn_gate.weight"] = am::QuantType::NVFP4;
+    tiny.types["blk.0.ffn_gate_exps.weight"] = am::QuantType::NVFP4;
+    tiny.types["per_layer_token_embd.weight"] = am::QuantType::F8_E4M3;
+    tiny.drop.insert("blk.0.attn_qkv_gate.weight");
+    tiny.extra = {{"blk.0.attn_qkv.weight", {64, 128}},
+                  {"blk.0.attn_qkv.scale", {1}},
+                  {"blk.0.attn_gate.weight", {64, 64}},
+                  {"blk.0.attn_gate.scale", {1}},
+                  {"blk.0.attn_gate.input_scale", {1}},
+                  {"blk.0.ssm_out.scale", {1}},
+                  {"token_embd.scale", {1}},
+                  {"token_embd.input_scale", {1}}, // ignored with warning (never fails badly-made GGUFs)
+                  {"per_layer_token_embd.scale", {1}},
+                  {"blk.0.ffn_gate_exps.scale", {8}}};
+    TempDir dir;
+    const GgufModel m = open_model(tiny.write(dir));
+    const Qwen4Config c = Qwen4Config::from_gguf(m).value();
+    Qwen4Weights w;
+    const auto b = am::bind_qwen4_weights(m, c, w);
+    REQUIRE_MESSAGE(b.ok(), b.error().message);
+    CHECK(w.layers[0].gdn.qkv_gate.tensor == nullptr);
+    CHECK(w.layers[0].gdn.qkv.scale == value(m, "blk.0.attn_qkv.scale"));
+    CHECK(w.layers[0].gdn.gate.scale == value(m, "blk.0.attn_gate.scale"));
+    CHECK(w.layers[0].gdn.qkv.scale != w.layers[0].gdn.gate.scale);
+    CHECK(w.layers[0].gdn.out.scale == value(m, "blk.0.ssm_out.scale"));
+    CHECK(w.layers[1].gdn.out.scale == 1.0f);
+    CHECK(w.global.token_embd.scale == value(m, "token_embd.scale"));
+    CHECK(w.global.ple_scale == value(m, "per_layer_token_embd.scale"));
+    CHECK(w.moe[0].gate_scale == m.tensor("blk.0.ffn_gate_exps.scale"));
+
+    // Unscaled F8_E4M3 PLE table (AngelSlim style) defaults to 1.0f cleanly.
+    TinyModel unscaled_fp8;
+    unscaled_fp8.types["per_layer_token_embd.weight"] = am::QuantType::F8_E4M3;
+    const GgufModel mu = open_model(unscaled_fp8.write(dir, "unscaled_fp8.gguf"));
+    Qwen4Weights wu;
+    REQUIRE(am::bind_qwen4_weights(mu, Qwen4Config::from_gguf(mu).value(), wu).ok());
+    CHECK(wu.global.ple_scale == 1.0f);
+}
+
 TEST_CASE("tensor errors name the tensor") {
     TinyModel tiny;
+    SUBCASE("a stray .scale on a non-tensor-scaled matmul weight") {
+        tiny.extra.push_back({"output.scale", {1}});
+        check_fails(tiny, {"unknown tensor", "output.scale"});
+    }
     SUBCASE("shape mismatch") {
         tiny.shapes["blk.0.ssm_out.weight"] = {64, 63};
         check_fails(tiny, {"blk.0.ssm_out.weight", "[64, 63]", "[64, 64]"});

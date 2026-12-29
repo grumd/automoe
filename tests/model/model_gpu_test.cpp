@@ -542,3 +542,64 @@ TEST_CASE("Qwen4::forward splices an image into explicit non-contiguous cells ac
     REQUIRE_FALSE(bad_result.ok());
     CHECK(bad_result.error().message.find("strictly increasing") != std::string::npos);
 }
+
+// The unfused NVFP4 halves' UE4M3 block scales times their .scale equal the fused file's 2^-3 scale exactly.
+TEST_CASE("Qwen4::forward gives the same logits for fused pairs and for unfused NVFP4 halves with a .scale each") {
+    am::gpu::set_device(0);
+    must(am::kernels::init());
+    const am::gpu::Stream stream = must(am::gpu::Stream::create(0));
+    constexpr int kMaxTokens = 64;
+    const auto logits = [&](am::test::TinyPairs pairs, int n_tokens) {
+        am::test::TempDir dir;
+        const std::vector<std::string> paths{am::test::write_forward_tiny_gguf(dir, 1, false, 64, 4, pairs)};
+        const am::GgufModel model = must(am::GgufModel::open(paths));
+        am::Qwen4 q = must(am::Qwen4::load(model, 0));
+        const am::HcWeights& hc = q.weights().layers[0].hc_attn;
+        CHECK((!hc.fused()) == (pairs == am::test::TinyPairs::SplitScaled));
+        const am::Qwen4Config& c = q.config();
+        am::ExpertStore store =
+            must(am::ExpertStore::load(q.moe_layers(), am::detect_cpu(), am::test::default_ram_budget()));
+        am::MoeExecutor moe =
+            must(am::MoeExecutor::create(store, 0, kMaxTokens, am::MoeExecutor::cache_floor_bytes(store)));
+        am::KvPool kv = must(am::KvPool::create(0, c.kv_geometry(kMaxTokens), 2));
+        am::StateSlots states = must(am::StateSlots::create(0, c.state_layout(), 1));
+        must(q.reserve({.max_tokens = kMaxTokens,
+                        .max_seqs = 1,
+                        .max_context = kMaxTokens,
+                        .max_logit_rows = kMaxTokens,
+                        .page_tokens = kMaxTokens}));
+        const am::ModelRuntime rt{.moe = &moe, .kv = std::span(&kv, 1), .states = &states};
+        const int slot = states.allocate();
+        states.reset(slot, stream);
+        const int32_t page_ids[1] = {kv.allocate()};
+        const am::test::OneTable pages(page_ids);
+        std::vector<int32_t> tokens;
+        for (int i = 0; i < n_tokens; ++i)
+            tokens.push_back((i * 5 + 1) % am::test::kForwardTinyVocab);
+        am::StepPlan plan;
+        plan.tokens = tokens;
+        plan.seqs = {{.state_slot = slot, .first_token = 0, .n_tokens = n_tokens, .start_pos = 0, .kv_pages = pages}};
+        plan.all_logits = true;
+        const float* d = must(q.forward(plan, rt, stream.get()));
+        std::vector<float> out(size_t(n_tokens) * size_t(c.n_vocab));
+        am::gpu::copy_async(out.data(), d, out.size() * sizeof(float), stream);
+        stream.sync();
+        return out;
+    };
+    for (const int n_tokens : {1, 6, 16, 64}) { // mmvq, few-row MMQ and MMQ
+        CAPTURE(n_tokens);
+        const std::vector<float> fused = logits(am::test::TinyPairs::Fused, n_tokens);
+        const std::vector<float> split = logits(am::test::TinyPairs::SplitScaled, n_tokens);
+        REQUIRE(split.size() == fused.size());
+        double err_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < fused.size(); ++i) {
+            REQUIRE(std::isfinite(fused[i]));
+            REQUIRE(std::isfinite(split[i]));
+            const double d = double(split[i]) - double(fused[i]);
+            err_sq += d * d;
+            ref_sq += double(fused[i]) * double(fused[i]);
+        }
+        const double rel = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+        CHECK(rel <= 1e-5);
+    }
+}

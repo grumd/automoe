@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <cmath>
 #include <format>
 #include <initializer_list>
 #include <span>
@@ -43,18 +42,14 @@ Status check_all_bound(const WeightBinder& b, const GgufModel& m, const Qwen4Con
     return {};
 }
 
-// Binds a fused matrix tensor when present, or falls back to the unfused pair (concatenated along ne[1] at upload).
-Status bind_fused_or_pair(WeightBinder& b, const GgufModel& m, DenseWeight& w, const std::string& fused,
-                          const std::string& first, const std::string& second, int64_t n_in, int64_t n_out1,
-                          int64_t n_out2) {
+// Binds a fused matrix tensor when present, or the two separate halves when unfused.
+Status bind_fused_or_pair(WeightBinder& b, const GgufModel& m, DenseWeight& fused_w, DenseWeight& first_w,
+                          DenseWeight& second_w, const std::string& fused, const std::string& first,
+                          const std::string& second, int64_t n_in, int64_t n_out1, int64_t n_out2) {
     if (m.tensor(fused) != nullptr)
-        return b.dense(w, fused, WeightRole::Matrix, {n_in, n_out1 + n_out2});
-    AM_CHECK(b.dense(w, first, WeightRole::Matrix, {n_in, n_out1}));
-    AM_TRY(w.second, b.take(second, {n_in, n_out2}));
-    if (w.second->type != w.tensor->type)
-        return make_error("unfused pair '{}' ({}) and '{}' ({}) have different types", first,
-                          quant_info(w.tensor->type)->name, second, quant_info(w.second->type)->name);
-    return {};
+        return b.dense(fused_w, fused, WeightRole::Matrix, {n_in, n_out1 + n_out2});
+    AM_CHECK(b.dense(first_w, first, WeightRole::Matrix, {n_in, n_out1}));
+    return b.dense(second_w, second, WeightRole::Matrix, {n_in, n_out2});
 }
 
 Status bind_hc(WeightBinder& b, const GgufModel& m, HcWeights& w, const Qwen4Config& c, int il,
@@ -62,8 +57,8 @@ Status bind_hc(WeightBinder& b, const GgufModel& m, HcWeights& w, const Qwen4Con
     const int64_t hc_dim = int64_t(c.hc_count) * c.n_embd;
     const auto name = [&](std::string_view part) { return std::format("blk.{}.hc_{}_{}.weight", il, mixer, part); };
     AM_CHECK(b.dense(w.norm, name("norm"), WeightRole::F32, {hc_dim}));
-    AM_CHECK(bind_fused_or_pair(b, m, w.down_inject, name("down_inject"), name("down"), name("inject"), hc_dim,
-                                c.hc_rank, c.hc_count));
+    AM_CHECK(bind_fused_or_pair(b, m, w.down_inject, w.down, w.inject, name("down_inject"), name("down"),
+                                name("inject"), hc_dim, c.hc_rank, c.hc_count));
     AM_CHECK(b.dense(w.up, name("up"), WeightRole::Matrix, {c.hc_rank, hc_dim}));
     return {};
 }
@@ -81,10 +76,11 @@ Status bind_layer(WeightBinder& b, const GgufModel& m, LayerWeights& w, std::vec
         const int64_t key_dim = int64_t(c.ssm_n_k_head) * c.ssm_state;
         const int64_t value_dim = c.ssm_inner;
         const int64_t conv_dim = 2 * key_dim + value_dim;
-        AM_CHECK(bind_fused_or_pair(b, m, g.qkv_gate, name("attn_qkv_gate.weight"), name("attn_qkv.weight"),
-                                    name("attn_gate.weight"), n_embd, conv_dim, value_dim));
-        AM_CHECK(bind_fused_or_pair(b, m, g.beta_alpha, name("ssm_beta_alpha.weight"), name("ssm_beta.weight"),
-                                    name("ssm_alpha.weight"), n_embd, c.ssm_n_v_head, c.ssm_n_v_head));
+        AM_CHECK(bind_fused_or_pair(b, m, g.qkv_gate, g.qkv, g.gate, name("attn_qkv_gate.weight"),
+                                    name("attn_qkv.weight"), name("attn_gate.weight"), n_embd, conv_dim, value_dim));
+        AM_CHECK(bind_fused_or_pair(b, m, g.beta_alpha, g.beta, g.alpha, name("ssm_beta_alpha.weight"),
+                                    name("ssm_beta.weight"), name("ssm_alpha.weight"), n_embd, c.ssm_n_v_head,
+                                    c.ssm_n_v_head));
         AM_CHECK(b.dense(g.conv1d, name("ssm_conv1d.weight"), WeightRole::Conv, {c.ssm_conv_kernel, conv_dim}));
         AM_CHECK(b.dense(g.dt_bias, name("ssm_dt.bias"), WeightRole::F32, {c.ssm_n_v_head}));
         AM_CHECK(b.dense(g.a, name("ssm_a"), WeightRole::F32, {c.ssm_n_v_head}));
@@ -170,33 +166,7 @@ Result<std::vector<DenseWeight*>> bind_qwen4_weights(const GgufModel& model, con
         const TensorInfo* t = model.tensor("per_layer_token_embd.weight");
         if (t != nullptr && t->ne[1] >= rows)
             rows = t->ne[1];
-        AM_TRY(g.ple_table, b.take("per_layer_token_embd.weight", {c.ple_head_dim, rows}));
-        // The table is read by get_rows straight from the file, so its type and row width are checked here, at
-        // load, rather than faulting mid-decode inside the kernel.
-        const QuantType type = g.ple_table->type;
-        const std::string_view type_name = quant_info(type)->name;
-        if (!kernels::gpu_gathers(type))
-            return make_error("tensor '{}' has type {}, which has no GPU row gather", "per_layer_token_embd.weight",
-                              type_name);
-        // Block divisibility is already guaranteed by the parser and the shape pin above.
-        const int64_t width = int64_t(c.ple_head_dim);
-        if (width % 2 != 0)
-            return make_error("tensor '{}' has type {} with row width {}, expected a multiple of 2 values",
-                              "per_layer_token_embd.weight", type_name, width);
-        if (model.tensor("per_layer_token_embd.scale") != nullptr) {
-            AM_TRY(const TensorInfo* ps, b.take("per_layer_token_embd.scale", {1}));
-            if (ps->type != QuantType::F32)
-                return make_error("tensor 'per_layer_token_embd.scale' has type {}, expected F32",
-                                  quant_info(ps->type)->name);
-            float scale = 1.0f;
-            AM_CHECK(read_tensor_range(*ps, 0, &scale, sizeof(scale)));
-            if (!std::isfinite(scale))
-                return make_error("tensor 'per_layer_token_embd.scale' has non-finite value");
-            // Only apply the scale if it belongs to the same file as the active PLE table (a companion --ple
-            // override replaces per_layer_token_embd.weight with an unscaled table).
-            if (ps->file_index == g.ple_table->file_index)
-                g.ple_scale = scale;
-        }
+        AM_CHECK(b.rows_table(g.ple_table, g.ple_scale, "per_layer_token_embd.weight", {c.ple_head_dim, rows}));
     }
 
     w.layers.assign(size_t(c.n_layer), {});

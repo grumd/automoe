@@ -31,7 +31,7 @@ struct MoeLayerDesc {
     const TensorInfo* up = nullptr;
     const TensorInfo* gate_up = nullptr;
     const TensorInfo* down = nullptr;
-    // Optional per-expert F32 output scales (NVFP4 .scale): [n_expert], or [1] for all.
+    // Optional per-expert F32 output scales (the GGUF .scale): [n_expert], or [1] for all.
     const TensorInfo* gate_scale = nullptr;
     const TensorInfo* up_scale = nullptr;
     const TensorInfo* gate_up_scale = nullptr;

@@ -18,11 +18,10 @@ namespace am {
 // One dense tensor bound to a role: its GGUF source and, once uploaded, its place in a DenseArena.
 struct DenseWeight {
     const TensorInfo* tensor = nullptr; // nullptr for roles a layer doesn't have
-    const TensorInfo* second = nullptr; // optional second tensor concatenated along ne[1] (unfused Qwen4 pairs)
     const void* data = nullptr;         // device pointer into the dense arena
     int64_t n_in = 0;                   // device columns (0 -> tensor->ne[0]; set when TP-sharded)
     int64_t n_out = 0;                  // device rows (0 -> tensor->ne[1]; set when TP-sharded)
-    float scale = 1.0f;                 // optional per-tensor output scale (NVFP4 .scale)
+    float scale = 1.0f;                 // optional output scale (the GGUF .scale)
 
     // A matmul weight in GGUF layout: n_in inputs per row, n_out rows.
     kernels::WeightView view() const;

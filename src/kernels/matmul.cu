@@ -194,9 +194,8 @@ void check_call(const float* x, const Workspace& ws, int64_t n_out, const char* 
         fatal("{}: activations must be 16-byte aligned", what);
     if (uintptr_t(ws.data) % 256 != 0)
         fatal("{}: the workspace must be 256-byte aligned", what);
-    // mmvq's last row group of up to 4 rows moves back into the matrix instead of reading past it.
-    if (n_out < 4)
-        fatal("{}: n_out {} is below 4", what, n_out);
+    if (n_out < 1)
+        fatal("{}: n_out {} is not positive", what, n_out);
 }
 
 // The workspace pieces of each path.

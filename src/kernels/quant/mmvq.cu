@@ -95,15 +95,19 @@ __device__ __forceinline__ void mmvq_row_group(
     static_assert(rows_per_block % (nwarps / warps_per_row) == 0);
 
     const int row_group = rows_per_block * int(block);
-    // A last row group past the end moves back into the matrix and writes only its own rows (needs n_out >= rows
-    // per block).
+    // A last row group past the end moves back into the matrix and writes only its own rows; matrices with fewer
+    // rows than rows_per_block clamp their extra lanes to the last valid row.
     const int row0_x = rows_per_block == 1 ? row_group : max(min(row_group, int(nrows_x) - rows_per_block), 0);
     const int row_i = (int(threadIdx.y) / warps_per_row) * rows_per_thread;
     const int warps_in_row = int(threadIdx.y) % warps_per_row;
     const int tid = warps_in_row * warp_size + threadIdx.x;
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * warps_per_row * warp_size / qi;
-    const int kbx_offset = channel_x * int(stride_channel_x) + (row0_x + row_i) * int(stride_row_x);
+    const int chan_offset = channel_x * int(stride_channel_x);
+    int row_kbx[rows_per_thread];
+#pragma unroll
+    for (int i = 0; i < rows_per_thread; ++i)
+        row_kbx[i] = chan_offset + min(row0_x + row_i + i, int(nrows_x) - 1) * int(stride_row_x);
 
     // partial sum for each thread
     float tmp[ncols_dst][rows_per_thread] = {{0.0f}};
@@ -123,7 +127,7 @@ __device__ __forceinline__ void mmvq_row_group(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_thread; ++i) {
-                tmp[j][i] += T::vec_dot(vx, &y[j * stride_col_y + kby], kbx_offset + i * int(stride_row_x) + kbx, kqs);
+                tmp[j][i] += T::vec_dot(vx, &y[j * stride_col_y + kby], row_kbx[i] + kbx, kqs);
             }
         }
     }
@@ -259,7 +263,11 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
     const block_q8_1* y = ((const block_q8_1*)vy) + token_idx * stride_col_y + channel_dst * stride_channel_y;
     const int64_t x_byte_off = x_offsets ? x_offsets[channel_x] : 0;
     const void* vx_cur = static_cast<const char*>(vx) + x_byte_off;
-    const int kbx_offset = (x_offsets ? 0 : int(channel_x * stride_channel_x)) + row0_x * stride_row_x;
+    const int chan_offset = x_offsets ? 0 : int(channel_x * stride_channel_x);
+    int row_kbx[c_rows_per_block];
+#pragma unroll
+    for (int i = 0; i < c_rows_per_block; ++i)
+        row_kbx[i] = chan_offset + min(row0_x + i, int(nrows_x) - 1) * int(stride_row_x);
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -270,7 +278,7 @@ __launch_bounds__(MMVQ_MAX_BATCH_SIZE* WARP_SIZE, 1) __global__
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += T::vec_dot(vx_cur, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
+            tmp[i] += T::vec_dot(vx_cur, &y[kby], row_kbx[i] + kbx, kqs);
         }
     }
 

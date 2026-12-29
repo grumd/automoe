@@ -4,7 +4,7 @@
 
 namespace am::kernels {
 
-// What a matmul multiplies its output by (the .scale of NVFP4 weights): one value for a dense weight, one per expert
+// What a matmul multiplies its output by (the GGUF .scale): one value for a dense weight, one per expert
 // for a bank. Passed to the kernels by value.
 struct OutScale {
     float dense = 1.0f;

@@ -1316,3 +1316,63 @@ TEST_CASE("matmul_ids x_per_route matches single-route and flattened calls, hono
         }
     }
 }
+
+TEST_CASE("get_rows multiplies by the table's scale") {
+    gpu::set_device(0);
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_cols = 128, n_rows = 16;
+    constexpr float kScale = 0.0375f;
+    const std::vector<int32_t> ids{3, 0, 15, 3};
+    const gpu::DeviceBuffer idd = must(gpu::DeviceBuffer::create(0, ids.size() * sizeof(int32_t)));
+    gpu::copy_async(idd.data(), ids.data(), ids.size() * sizeof(int32_t), stream);
+    for (const QuantType type : {QuantType::Q8_0, QuantType::NVFP4}) {
+        const std::vector<uint8_t> host = random_blocks(type, size_t(n_cols * n_rows), 900);
+        const gpu::DeviceBuffer td = must(gpu::DeviceBuffer::create(0, host.size()));
+        gpu::copy_async(td.data(), host.data(), host.size(), stream);
+        const auto gather = [&](float scale) {
+            std::vector<float> out(ids.size() * size_t(n_cols));
+            const gpu::DeviceBuffer d = must(gpu::DeviceBuffer::create(0, out.size() * sizeof(float)));
+            kernels::get_rows(type, td.data(), row_bytes(*quant_info(type), n_cols), n_cols, as<int32_t>(idd.data()),
+                              int64_t(ids.size()), as<float>(d.data()), stream.get(), scale);
+            gpu::copy_async(out.data(), d.data(), out.size() * sizeof(float), stream);
+            stream.sync();
+            return out;
+        };
+        std::vector<float> want = gather(1.0f);
+        for (float& v : want)
+            v *= kScale;
+        CHECK(gather(kScale) == want);
+    }
+}
+
+TEST_CASE("quantized matmul handles narrow outputs (n_out < 4)") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+    constexpr int64_t n_in = 512;
+    for (const QuantType type : {QuantType::Q8_0, QuantType::NVFP4}) {
+        for (const int64_t n_out : {int64_t(1), int64_t(2), int64_t(3)}) {
+            const std::vector<uint8_t> host = random_blocks(type, size_t(n_in * n_out), uint64_t(1000 + n_out));
+            const uint64_t rb = row_bytes(*quant_info(type), n_in);
+            const size_t tail = kernels::matmul_tail_bytes(type, n_in);
+            const gpu::DeviceBuffer wd = must(gpu::DeviceBuffer::create(0, host.size() + tail));
+            gpu::memset_async(wd.data(), 0, host.size() + tail, stream.get());
+            gpu::copy_async(wd.data(), host.data(), host.size(), stream);
+            const kernels::WeightView w{wd.data(), type, n_in, n_out, rb, 0.25f};
+            for (const int64_t T : {int64_t(1), int64_t(4), int64_t(16)}) {
+                const std::vector<float> x = test::random_floats(size_t(T * n_in), uint64_t(2000 + T));
+                const std::vector<float> got = test::run_matmul(w, x, T, stream);
+                REQUIRE(got.size() == size_t(T * n_out));
+                for (const float v : got)
+                    CHECK(std::isfinite(v));
+                if (T == 1) {
+                    const kernels::WeightView unit{wd.data(), type, n_in, n_out, rb, 1.0f};
+                    std::vector<float> want = test::run_matmul(unit, x, T, stream);
+                    for (float& v : want)
+                        v *= 0.25f;
+                    CHECK(got == want);
+                }
+            }
+        }
+    }
+}
