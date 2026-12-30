@@ -981,4 +981,106 @@ static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4(const char* const (
     }
 }
 
+// Q1_0: 2 blocks of 128 values per 256-value unit (36 bytes/row). Each 4-bit nibble expands to 4 signed bytes {-1, +1}.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q1_0(const char* const (&x)[2],
+                                                            const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    const int byte_off = t >> 1;
+    const int nibble_shift = (t & 1) << 2;
+
+#pragma unroll
+    for (int ib = 0; ib < QK_K / QK1_0; ++ib) {
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            d[r] = __half2float(((const block_q1_0*)x[r])[ib].d);
+
+        float sum_b[ncg][4] = {{0.0f}};
+#pragma unroll
+        for (int sb = 0; sb < QK1_0 / 32; ++sb) {
+            int lo[2];
+            int hi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_q1_0* bx = (const block_q1_0*)x[r] + ib;
+                const uint32_t n_lo = (bx->qs[4 * sb + byte_off] >> nibble_shift) & 0x0Fu;
+                const uint32_t n_hi = (bx->qs[4 * sb + 2 + byte_off] >> nibble_shift) & 0x0Fu;
+                const uint32_t sel_lo =
+                    (n_lo & 1u) | ((n_lo & 2u) << 3) | ((n_lo & 4u) << 6) | ((n_lo & 8u) << 9);
+                const uint32_t sel_hi =
+                    (n_hi & 1u) | ((n_hi & 2u) << 3) | ((n_hi & 4u) << 6) | ((n_hi & 8u) << 9);
+                lo[r] = __byte_perm(0x01FF, 0x01FF, sel_lo);
+                hi[r] = __byte_perm(0x01FF, 0x01FF, sel_hi);
+            }
+            const int s = 4 * ib + sb;
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const mma::tile<16, 8, int> C = mmq_few_mma(lo, hi, mmq_few_get_b(yf[c], s));
+                const float2 dy = mmq_few_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf[c], s);
+                sum_b[c][0] += dy.x * float(C.x[0]);
+                sum_b[c][1] += dy.y * float(C.x[1]);
+                sum_b[c][2] += dy.x * float(C.x[2]);
+                sum_b[c][3] += dy.y * float(C.x[3]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+                sum[c][l] += d[l / 2] * sum_b[c][l];
+        }
+    }
+}
+
+// Q2_0: 4 blocks of 64 values per 256-value unit (72 bytes/row). Each byte holds four 2-bit codes in {-1, 0, +1, +2}.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q2_0(const char* const (&x)[2],
+                                                            const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int ib = 0; ib < QK_K / QK2_0; ++ib) {
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            d[r] = __half2float(((const block_q2_0*)x[r])[ib].d);
+
+        float sum_b[ncg][4] = {{0.0f}};
+#pragma unroll
+        for (int sb = 0; sb < QK2_0 / 32; ++sb) {
+            int lo[2];
+            int hi[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_q2_0* bx = (const block_q2_0*)x[r] + ib;
+                const uint32_t q_lo = bx->qs[8 * sb + t];
+                const uint32_t q_hi = bx->qs[8 * sb + 4 + t];
+                const uint32_t sel_lo =
+                    (q_lo & 0x03u) | ((q_lo & 0x0Cu) << 2) | ((q_lo & 0x30u) << 4) | ((q_lo & 0xC0u) << 6);
+                const uint32_t sel_hi =
+                    (q_hi & 0x03u) | ((q_hi & 0x0Cu) << 2) | ((q_hi & 0x30u) << 4) | ((q_hi & 0xC0u) << 6);
+                lo[r] = __byte_perm(0x020100FF, 0x020100FF, sel_lo);
+                hi[r] = __byte_perm(0x020100FF, 0x020100FF, sel_hi);
+            }
+            const int s = 2 * ib + sb;
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const mma::tile<16, 8, int> C = mmq_few_mma(lo, hi, mmq_few_get_b(yf[c], s));
+                const float2 dy = mmq_few_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf[c], s);
+                sum_b[c][0] += dy.x * float(C.x[0]);
+                sum_b[c][1] += dy.y * float(C.x[1]);
+                sum_b[c][2] += dy.x * float(C.x[2]);
+                sum_b[c][3] += dy.y * float(C.x[3]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+                sum[c][l] += d[l / 2] * sum_b[c][l];
+        }
+    }
+}
+
 } // namespace am::kernels

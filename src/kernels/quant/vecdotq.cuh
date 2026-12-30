@@ -1143,4 +1143,77 @@ vec_dot_nvfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ 
     return nvfp4_scale_half(bq4->d[sub]) * __low2float(bq8->ds) * float(sumi);
 }
 
+#define VDR_Q1_0_Q8_1_MMVQ 1
+
+// Ported from ggml-cuda vecdotq.cuh (vec_dot_q1_0_q8_1): 128 weights with one FP16 scale; iqs in [0, 4) selects the
+// 32-element chunk matching bq8_1[iqs].
+static __device__ __forceinline__ float
+vec_dot_q1_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_q1_0* bq1_0 = (const block_q1_0*)vbq + kbx;
+    const float d1 = bq1_0->d;
+    const int16_t* qs = (const int16_t*)bq1_0->qs + iqs * 2;
+    const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int q = qs[j];
+
+        const int u0 = get_int_b4(bq8_1_chunk->qs, j * 4 + 0);
+        const int u1 = get_int_b4(bq8_1_chunk->qs, j * 4 + 1);
+        const int u2 = get_int_b4(bq8_1_chunk->qs, j * 4 + 2);
+        const int u3 = get_int_b4(bq8_1_chunk->qs, j * 4 + 3);
+
+        // Unpack crumbs into nibble indices, then nibbles into signed bytes {-1 (0xFF), +1 (0x01)}, then unshuffle.
+        const int n0 = __byte_perm(0x11100100, 0x11100100, q >> 0);
+        const int n1 = __byte_perm(0x11100100, 0x11100100, q >> 2);
+        const int s0 = __byte_perm(0x01FF, 0x01FF, n0 >> 0);
+        const int s1 = __byte_perm(0x01FF, 0x01FF, n1 >> 0);
+        const int s2 = __byte_perm(0x01FF, 0x01FF, n0 >> 16);
+        const int s3 = __byte_perm(0x01FF, 0x01FF, n1 >> 16);
+        const int v0 = __byte_perm(s0, s1, 0x5410);
+        const int v1 = __byte_perm(s0, s1, 0x7632);
+        const int v2 = __byte_perm(s2, s3, 0x5410);
+        const int v3 = __byte_perm(s2, s3, 0x7632);
+
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+        sumi = ggml_cuda_dp4a(v2, u2, sumi);
+        sumi = ggml_cuda_dp4a(v3, u3, sumi);
+    }
+
+    return d1 * __low2float(bq8_1_chunk->ds) * float(sumi);
+}
+
+#define VDR_Q2_0_Q8_1_MMVQ 1
+
+// Ported from ggml-cuda vecdotq.cuh (vec_dot_q2_0_q8_1): 64 weights with one FP16 scale; iqs in [0, 2) selects the
+// 32-element chunk matching bq8_1[iqs].
+static __device__ __forceinline__ float
+vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_q2_0* bq2_0 = (const block_q2_0*)vbq + kbx;
+    const float d2 = bq2_0->d;
+    const int16_t* qs = (const int16_t*)bq2_0->qs + iqs * 4;
+    const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q = qs[j];
+        const int u = get_int_b4(bq8_1_chunk->qs, j * 2 + 0);
+        const int v = get_int_b4(bq8_1_chunk->qs, j * 2 + 1);
+
+        // Unpack even and odd 2-bit codes into signed bytes {-1, 0, +1, +2} (0x020100FF), then unshuffle.
+        const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+        const int qx = __byte_perm(qe, qo, 0x5140);
+        const int qy = __byte_perm(qe, qo, 0x7362);
+
+        sumi = ggml_cuda_dp4a(u, qx, sumi);
+        sumi = ggml_cuda_dp4a(v, qy, sumi);
+    }
+
+    return d2 * __low2float(bq8_1_chunk->ds) * float(sumi);
+}
+
 } // namespace am::kernels

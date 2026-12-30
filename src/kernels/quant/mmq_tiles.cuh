@@ -1561,4 +1561,136 @@ static __device__ __forceinline__ void mmq_load_tiles_nvfp4(const char* __restri
     }
 }
 
+// ---- Q1_0 (ported from ggml-cuda mmq-load-tiles.cuh)
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_q1_0(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                           const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + 2 * MMQ_TILE_NE_K);
+
+    constexpr int blocks_per_iter = MMQ_ITER_K / QK1_0;
+    constexpr int threads_per_row = blocks_per_iter * QI1_0;
+    constexpr int nrows = warp_size / threads_per_row;
+    constexpr int scale_entries_per_block = QK1_0 / QK8_1;
+    constexpr int scale_entries_per_row = blocks_per_iter * scale_entries_per_block;
+
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / QI1_0;
+    const int kqsx = txi % QI1_0;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q1_0* bxi = mmq_x_row<block_q1_0>(x, kbx0, i, stride) + kbx;
+        const int16_t* qxi = (const int16_t*)bxi->qs + kqsx * 2;
+        const int dst_offset = kbx * (scale_entries_per_block * QI8_0) + kqsx * QI8_0;
+
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int q = qxi[j];
+            const int n0 = __byte_perm(0x11100100, 0x11100100, q >> 0);
+            const int n1 = __byte_perm(0x11100100, 0x11100100, q >> 2);
+            const int s0 = __byte_perm(0x01FF, 0x01FF, n0 >> 0);
+            const int s1 = __byte_perm(0x01FF, 0x01FF, n1 >> 0);
+            const int s2 = __byte_perm(0x01FF, 0x01FF, n0 >> 16);
+            const int s3 = __byte_perm(0x01FF, 0x01FF, n1 >> 16);
+            const int v0 = __byte_perm(s0, s1, 0x5410);
+            const int v1 = __byte_perm(s0, s1, 0x7632);
+            const int v2 = __byte_perm(s2, s3, 0x5410);
+            const int v3 = __byte_perm(s2, s3, 0x7632);
+
+            x_qs[i * sram_stride + dst_offset + j * 4 + 0] = v0;
+            x_qs[i * sram_stride + dst_offset + j * 4 + 1] = v1;
+            x_qs[i * sram_stride + dst_offset + j * 4 + 2] = v2;
+            x_qs[i * sram_stride + dst_offset + j * 4 + 3] = v3;
+        }
+    }
+
+    constexpr int rows_per_warp = warp_size / scale_entries_per_row;
+    const int ksx = threadIdx.x % scale_entries_per_row;
+    const int scale_block = ksx / scale_entries_per_block;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / scale_entries_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q1_0* bxi = mmq_x_row<block_q1_0>(x, kbx0, i, stride) + scale_block;
+        x_df[i * sram_stride + ksx] = bxi->d;
+    }
+}
+
+// ---- Q2_0 (ported from ggml-cuda mmq-load-tiles.cuh)
+template <QuantType type, int J, bool fallback>
+static __device__ __forceinline__ void mmq_load_tiles_q2_0(const char* __restrict__ x, int* __restrict__ x_tile,
+                                                           const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int nwarps = mmq_get_config(type, J, fallback).nthreads / warp_size;
+    constexpr int I = mmq_get_config(type, J, fallback).I;
+
+    constexpr int sram_stride = mmq_sram_stride(MMQ_SRAM_LAYOUT_Q8_0);
+    int* x_qs = (int*)x_tile;
+    float* x_df = (float*)(x_qs + 2 * MMQ_TILE_NE_K);
+
+    constexpr int blocks_per_iter = MMQ_ITER_K / QK2_0;
+    constexpr int threads_per_row = blocks_per_iter * QI2_0;
+    constexpr int nrows = warp_size / threads_per_row;
+    constexpr int scale_entries_per_block = QK2_0 / QK8_1;
+    constexpr int scale_entries_per_row = blocks_per_iter * scale_entries_per_block;
+
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / QI2_0;
+    const int kqsx = txi % QI2_0;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q2_0* bxi = mmq_x_row<block_q2_0>(x, kbx0, i, stride) + kbx;
+        const int16_t* qxi = (const int16_t*)bxi->qs + kqsx * 4;
+        const int dst_offset = kbx * (scale_entries_per_block * QI8_0) + kqsx * QI8_0;
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = qxi[j];
+            const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+            const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+            const int qx = __byte_perm(qe, qo, 0x5140);
+            const int qy = __byte_perm(qe, qo, 0x7362);
+
+            x_qs[i * sram_stride + dst_offset + j * 2 + 0] = qx;
+            x_qs[i * sram_stride + dst_offset + j * 2 + 1] = qy;
+        }
+    }
+
+    constexpr int rows_per_warp = warp_size / scale_entries_per_row;
+    const int ksx = threadIdx.x % scale_entries_per_row;
+    const int scale_block = ksx / scale_entries_per_block;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / scale_entries_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q2_0* bxi = mmq_x_row<block_q2_0>(x, kbx0, i, stride) + scale_block;
+        x_df[i * sram_stride + ksx] = bxi->d;
+    }
+}
+
 } // namespace am::kernels
