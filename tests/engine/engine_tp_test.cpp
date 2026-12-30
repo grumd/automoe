@@ -450,3 +450,111 @@ TEST_CASE("Engine TP=2: prefill_logits borrows from pinned MoE cache and returns
     CHECK(after_err.mapped_cache_bytes == init.mapped_cache_bytes);
     CHECK(after_err.free_chunks == init.free_chunks);
 }
+
+TEST_CASE("Engine TP=2: per-GPU keep_free_vram creates asymmetric elastic pools and expert caches") {
+    if (!have_two_p2p_gpus())
+        return;
+
+    const auto devs = must(am::gpu::list_devices());
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2, /*with_mtp=*/false,
+                                                               /*index_top_k=*/64, /*n_expert=*/64);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+
+    // Reject invalid per-GPU reserve vector length.
+    {
+        am::EngineOptions bad{
+            .device = 0,
+            .devices = {0, 1},
+            .keep_free_vram_bytes_per_gpu = {uint64_t(512) << 20, uint64_t(512) << 20, uint64_t(512) << 20},
+            .max_seqs = 1,
+            .max_context = 512,
+            .probe_vram = false};
+        auto res = am::Engine::create(gguf, am::qwen4_loader(), bad);
+        CHECK(!res);
+    }
+
+    // Measure baseline symmetric TP=2 generation and resting pool footprint.
+    const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    auto run_one = [&](am::Engine& eng) -> std::vector<int32_t> {
+        std::thread worker([&] { eng.run(); });
+        am::Request req{.prompt = prompt,
+                        .sampling = {.temperature = 0.0f},
+                        .max_tokens = 8,
+                        .images = {},
+                        .image_spans = {},
+                        .stop_tokens = {}};
+        auto ch = eng.submit(std::move(req));
+        std::vector<int32_t> out;
+        for (;;) {
+            auto ev = ch->read(std::chrono::milliseconds(5000));
+            out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+            if (ev.finish)
+                break;
+        }
+        eng.stop();
+        worker.join();
+        return out;
+    };
+
+    am::EngineOptions base_opts{.device = 0,
+                                .devices = {0, 1},
+                                .max_seqs = 1,
+                                .max_context = 1024,
+                                .kv_step_tokens = 64,
+                                .max_chunk = 256,
+                                .decode_graphs = true,
+                                .autotune = false,
+                                .probe_min_h2d_s = 0.0,
+                                .probe_vram = false,
+                                .prefix_cache = false,
+                                .kv_ram_offload = am::KvRamOffload::Off};
+    std::vector<int32_t> ref_tokens;
+    uint64_t full_cache_bytes = 0;
+    uint64_t floor_bytes = 0;
+    uint64_t fixed_est_bytes = 0;
+    {
+        am::Engine ref = must(am::Engine::create(gguf, am::qwen4_loader(), base_opts));
+        const am::MemoryPlan& p = ref.memory_plan();
+        REQUIRE(p.ranks.size() == 2);
+        full_cache_bytes = p.ranks[0].cache;
+        floor_bytes = p.ranks[0].cache_floor;
+        REQUIRE(full_cache_bytes > floor_bytes);
+        fixed_est_bytes = p.ranks[0].context + p.ranks[0].dense + p.workspace + p.graphs + p.kv + p.states;
+        ref_tokens = run_one(ref);
+        REQUIRE(ref_tokens.size() == 8);
+    }
+
+    // Constrain one GPU so its elastic pool holds only partial expert cache (RAM-backed), while the other GPU
+    // has ample VRAM and stays 100% VRAM-resident with a larger elastic pool. Test both orientations (0 tight / 1
+    // generous, and 0 generous / 1 tight).
+    const uint64_t partial_cache = floor_bytes + (full_cache_bytes - floor_bytes) / 3;
+    const uint64_t tight_target_budget = fixed_est_bytes + partial_cache;
+    for (int tight_rank : {0, 1}) {
+        const int big_rank = 1 - tight_rank;
+        const uint64_t tight_total = devs[size_t(tight_rank)].vram_total;
+        if (tight_total <= tight_target_budget + (uint64_t(64) << 20))
+            continue;
+        am::EngineOptions opts = base_opts;
+        opts.keep_free_vram_bytes_per_gpu = {uint64_t(512) << 20, uint64_t(512) << 20};
+        opts.keep_free_vram_bytes_per_gpu[size_t(tight_rank)] = tight_total - tight_target_budget;
+
+        am::Engine eng = must(am::Engine::create(gguf, am::qwen4_loader(), opts));
+        const am::MemoryPlan& p = eng.memory_plan();
+        const am::ElasticSnapshot snap = eng.elastic_snapshot();
+        REQUIRE(p.ranks.size() == 2);
+        REQUIRE(snap.ranks.size() == 2);
+
+        CHECK(p.ranks[size_t(big_rank)].elastic_pool > p.ranks[size_t(tight_rank)].elastic_pool);
+        CHECK(p.ranks[size_t(big_rank)].cache > p.ranks[size_t(tight_rank)].cache);
+        CHECK(p.ranks[size_t(big_rank)].vram_resident_experts);
+        CHECK_FALSE(p.ranks[size_t(tight_rank)].vram_resident_experts);
+        CHECK(snap.ranks[size_t(big_rank)].cache_bytes == p.ranks[size_t(big_rank)].cache);
+        CHECK(snap.ranks[size_t(tight_rank)].cache_bytes == p.ranks[size_t(tight_rank)].cache);
+
+        // Generation must match the symmetric baseline bit-for-bit.
+        const std::vector<int32_t> got = run_one(eng);
+        CHECK(got == ref_tokens);
+    }
+}

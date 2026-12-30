@@ -778,12 +778,19 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
         sync_all_streams();
         AM_CHECK(release_prefill_buffers());
 
-        // Pick the largest gather capacity whose gather buffer + prefill workspace fit in elastic VRAM.
-        const size_t avail = prefill_avail_chunks();
+        // Pick the largest gather capacity whose gather buffer (rank 0 only) + prefill workspace fit on every rank.
+        const size_t avail0 = prefill_avail_chunks(0);
         const auto fits_gather = [&](int rows) {
             const size_t g_chunks = ceil_div(size_t(rows) * size_t(n_vocab) * sizeof(float), chunk);
-            const size_t p_chunks = prefill_workspace_chunks(rows, false, false);
-            return p_chunks != SIZE_MAX && g_chunks + p_chunks <= avail;
+            const size_t p0 = prefill_workspace_chunks(0, rows, false, false);
+            if (p0 == SIZE_MAX || g_chunks + p0 > avail0)
+                return false;
+            for (size_t r = 1; r < ranks.size(); ++r) {
+                const size_t pr = prefill_workspace_chunks(r, rows, false, false);
+                if (pr == SIZE_MAX || pr > prefill_avail_chunks(r))
+                    return false;
+            }
+            return true;
         };
         int chosen = 0;
         if (fits_gather(prefill_logits_cap)) {
@@ -799,23 +806,13 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
         }
         if (chosen <= 0)
             return make_error("elastic: not enough VRAM for TP=2 prefill_logits gather buffer ({} chunks available)",
-                              avail);
+                              avail0);
         tp_gather_cap = chosen;
         const size_t want_bytes = size_t(tp_gather_cap) * size_t(n_vocab) * sizeof(float);
         const size_t need_chunks = ceil_div(want_bytes, chunk);
         const size_t free = r0().chunk_pool->free_chunks();
-        if (need_chunks > free && has_moe()) {
-            const size_t cur_cache = r0().moe->mapped_cache_bytes() / chunk;
-            const size_t shortfall = need_chunks - free;
-            const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
-            const size_t cache_target = cache_target_for_chunks(target_chunks);
-            if (cache_target == 0)
-                return make_error("elastic: cannot borrow {} chunks for TP=2 prefill_logits gather buffer", shortfall);
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
-            }
-        }
+        if (need_chunks > free && has_moe())
+            AM_CHECK(borrow_cache_chunks(0, need_chunks - free, tp_gather_cap));
         AM_CHECK(tp_logits_buf->resize(want_bytes));
     }
 
@@ -845,16 +842,23 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
             n = c.tokens;
         } else {
             const int64_t want = end_cap - start;
-            const size_t avail = prefill_avail_chunks();
+            const auto fits_all = [&](int t) {
+                for (size_t r = 0; r < ranks.size(); ++r) {
+                    const size_t need = prefill_workspace_chunks(r, t, false, false);
+                    if (need == SIZE_MAX || need > prefill_avail_chunks(r))
+                        return false;
+                }
+                return true;
+            };
             int chosen = 0;
-            if (prefill_workspace_chunks(int(want), false, false) <= avail) {
+            if (fits_all(int(want))) {
                 chosen = int(want);
             } else {
                 constexpr int kCandidates[] = {2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1};
                 for (int cand : kCandidates) {
                     if (cand >= want)
                         continue;
-                    if (prefill_workspace_chunks(cand, false, false) <= avail) {
+                    if (fits_all(cand)) {
                         chosen = cand;
                         break;
                     }

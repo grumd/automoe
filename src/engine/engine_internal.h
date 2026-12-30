@@ -376,6 +376,9 @@ struct Engine::Impl {
         std::vector<gpu::Graph> verify_split_graphs;  // verify CPU-split
         std::optional<VerifyScratch> verify_scratch;  // non-mutating verify stash (max_seqs x verify_max_w)
         std::optional<gpu::DeviceBuffer> spec_commit; // rank > 0: 2 * max_seqs int32s (slots, n_acc)
+        bool vram_resident_experts = false;           // true when all experts live in VRAM (store not pinned)
+        size_t cache_floor = 0;                       // minimum expert cache bytes on this rank
+        bool cur_prefill_streamed = false;            // whether this rank's mapped prefill workspace has stream_vb
     };
 
     // Set by create(), read-only afterwards.
@@ -452,13 +455,33 @@ struct Engine::Impl {
     const Rank& r0() const { return ranks[0]; }
     bool has_moe() const { return !ranks.empty() && r0().moe.has_value(); }
     bool has_state() const { return !ranks.empty() && r0().states.has_value(); }
-    // Pools are created symmetrically (all ranks or none), so rank 0's presence decides.
-    bool has_cpu_pools() const { return !cpu_pools.empty() && cpu_pools[0].has_value(); }
-    // The one shared "fully resident" predicate: every expert fits in the VRAM cache. The pool
-    // fit test in create() is this predicate's conservative pre-warmup bound estimate, used only because the
-    // cache does not exist yet when pools must be created so warm-up can capture the split arm.
+    // True when at least one rank has an attached CPU offload pool.
+    bool has_cpu_pools() const {
+        for (const auto& p : cpu_pools)
+            if (p.has_value())
+                return true;
+        return false;
+    }
+    bool rank_has_cpu_pool(size_t r) const { return r < cpu_pools.size() && cpu_pools[r].has_value(); }
+    // Whether rank `r` currently holds 100% of its experts in VRAM.
+    bool rank_cache_fully_resident(size_t r) const {
+        return r < ranks.size() && ranks[r].store && ranks[r].store->bytes() > 0 && ranks[r].moe &&
+               ranks[r].moe->cache_bytes() >= ranks[r].store->bytes();
+    }
+    // True when every rank holds 100% of its experts in VRAM.
     bool cache_fully_resident() const {
-        return r0().store && r0().store->bytes() > 0 && r0().moe && r0().moe->cache_bytes() >= r0().store->bytes();
+        if (!has_moe())
+            return false;
+        for (size_t r = 0; r < ranks.size(); ++r)
+            if (!rank_cache_fully_resident(r))
+                return false;
+        return true;
+    }
+    // Whether rank `r` should map and use the streaming double buffer for a streamed prefill chunk.
+    // A VRAM-resident or fully cached rank runs routed (100% hits, no stream buffer needed).
+    bool rank_want_streamed(size_t r, bool want_streamed) const {
+        return want_streamed && r < ranks.size() && ranks[r].store && ranks[r].store->is_pinned() &&
+               !rank_cache_fully_resident(r);
     }
     void sync_all_streams() {
         for (Rank& rk : ranks) {
@@ -496,15 +519,23 @@ struct Engine::Impl {
             bytes += kv.mapped_bytes();
         return bytes;
     }
-    size_t mapped_kv_prefill_bytes() const {
+    size_t rank_mapped_kv_prefill_bytes(size_t r) const {
         size_t bytes = 0;
-        for (const KvPool& kv : r0().kv)
+        for (const KvPool& kv : ranks[r].kv)
             bytes += kv.mapped_prefill_bytes();
         return bytes;
     }
+    size_t mapped_kv_prefill_bytes() const { return rank_mapped_kv_prefill_bytes(0); }
+    size_t rank_mapped_prefill_bytes(size_t r) const {
+        const Rank& rk = ranks[r];
+        return rk.model->mapped_prefill_bytes() + (rk.moe ? rk.moe->mapped_prefill_bytes() : 0) +
+               rank_mapped_kv_prefill_bytes(r);
+    }
     size_t mapped_prefill_bytes() const {
-        return r0().model->mapped_prefill_bytes() + (has_moe() ? r0().moe->mapped_prefill_bytes() : 0) +
-               mapped_kv_prefill_bytes();
+        size_t mx = 0;
+        for (size_t r = 0; r < ranks.size(); ++r)
+            mx = std::max(mx, rank_mapped_prefill_bytes(r));
+        return mx;
     }
     int alloc_state_slot() {
         if (!has_state())
@@ -725,19 +756,19 @@ struct Engine::Impl {
     };
     enum class AdmitResult { Admitted, Deferred, Rejected };
 
-    size_t cache_target_for_chunks(size_t budget_chunks) const;
-    std::optional<size_t> available_cache_chunks(size_t kv_chunks, size_t st_chunks) const;
+    size_t cache_target_for_chunks(size_t r, size_t budget_chunks) const;
+    std::optional<size_t> available_cache_chunks(size_t r, size_t kv_chunks, size_t st_chunks) const;
     void regrow_expert_cache(const char* what);
-    size_t prefill_workspace_chunks(int chunk_tokens, bool streamed, bool split) const;
+    size_t prefill_workspace_chunks(size_t r, int chunk_tokens, bool streamed, bool split) const;
     int want_kv_stage_pages(int chunk_tokens) const;
     size_t kv_stage_chunks(int chunk_tokens, bool split) const;
-    size_t prefill_avail_chunks(int chunk_tokens = 0) const;
+    size_t prefill_avail_chunks(size_t r, int chunk_tokens = 0) const;
     bool prefill_pipeline_available() const;
     bool want_prefill_split(int chunk_tokens) const;
     PrefillChoice choose_prefill_chunk(int64_t start, int64_t end, bool others_decoding, bool allow_split,
                                        bool allow_probe = false);
     Status release_prefill_buffers();
-    Status borrow_cache_chunks(size_t shortfall, int chunk_tokens);
+    Status borrow_cache_chunks(size_t r, size_t shortfall, int chunk_tokens);
     Status prepare_prefill_workspace(int chunk_tokens, bool streamed, bool split);
     Result<PrefillStepPlan> prepare_prefill_step(engine_detail::Sequence& s, bool others_decoding);
     void return_prefill_workspace();
