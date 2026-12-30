@@ -897,8 +897,8 @@ TEST_CASE("NemoChonk tensor errors name the tensor") {
     }
     SUBCASE("a matmul weight without GPU kernels") {
         TinyNemochonk t;
-        t.types["blk.3.attn_q.weight"] = QuantType::Q2_0;
-        check_fails(t, {"blk.3.attn_q.weight", "Q2_0"});
+        t.types["blk.3.attn_q.weight"] = QuantType::F8_E4M3;
+        check_fails(t, {"blk.3.attn_q.weight", "F8_E4M3"});
     }
     SUBCASE("an expert bank of an unsupported shape") {
         TinyNemochonk t;

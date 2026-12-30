@@ -830,6 +830,70 @@ void gemm_iq1_m_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in,
     }
 }
 
+void gemm_q1_0_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 128;
+    for (int t0 = 0; t0 < n_tokens; t0 += kTileTokens) {
+        const int nt = std::min(kTileTokens, n_tokens - t0);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const uint8_t* row = weights + uint64_t(r) * row_bytes;
+            float acc[kTileTokens] = {};
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + b * 18;
+                const float d = fp16_to_fp32_scalar(load_u16(blk));
+                const uint8_t* qs = blk + 2;
+                const int64_t off = b * 128;
+                for (int k = 0; k < nt; ++k) {
+                    const float* x = x_ptrs[t0 + k] + off;
+                    float sum = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t bits = qs[i];
+                        for (int bit = 0; bit < 8; ++bit)
+                            sum += (bits & (1u << bit)) ? x[8 * i + bit] : -x[8 * i + bit];
+                    }
+                    acc[k] += d * sum;
+                }
+            }
+            const int64_t out_r = r - row_begin;
+            for (int k = 0; k < nt; ++k)
+                out[int64_t(t0 + k) * out_stride + out_r] = acc[k];
+        }
+    }
+}
+
+void gemm_q2_0_scalar(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 64;
+    for (int t0 = 0; t0 < n_tokens; t0 += kTileTokens) {
+        const int nt = std::min(kTileTokens, n_tokens - t0);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            const uint8_t* row = weights + uint64_t(r) * row_bytes;
+            float acc[kTileTokens] = {};
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + b * 18;
+                const float d = fp16_to_fp32_scalar(load_u16(blk));
+                const uint8_t* qs = blk + 2;
+                const int64_t off = b * 64;
+                for (int k = 0; k < nt; ++k) {
+                    const float* x = x_ptrs[t0 + k] + off;
+                    float sum = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t q = qs[i];
+                        sum += float(int((q >> 0) & 3u) - 1) * x[4 * i + 0];
+                        sum += float(int((q >> 2) & 3u) - 1) * x[4 * i + 1];
+                        sum += float(int((q >> 4) & 3u) - 1) * x[4 * i + 2];
+                        sum += float(int((q >> 6) & 3u) - 1) * x[4 * i + 3];
+                    }
+                    acc[k] += d * sum;
+                }
+            }
+            const int64_t out_r = r - row_begin;
+            for (int k = 0; k < nt; ++k)
+                out[int64_t(t0 + k) * out_stride + out_r] = acc[k];
+        }
+    }
+}
+
 } // namespace
 
 const CpuQuantOps& ops_scalar() {
@@ -855,6 +919,8 @@ const CpuQuantOps& ops_scalar() {
         .IQ1_M = gemm_iq1_m_scalar,
         .MXFP4 = gemm_mxfp4_scalar,
         .NVFP4 = gemm_nvfp4_scalar,
+        .Q1_0 = gemm_q1_0_scalar,
+        .Q2_0 = gemm_q2_0_scalar,
         .BF16 = gemm_bf16_scalar,
     };
     return kOps;

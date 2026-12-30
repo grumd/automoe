@@ -968,6 +968,69 @@ void gemm_iq1_m_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in,
     }
 }
 
+template <int NT>
+void gemm_q1_0_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 128;
+    const __m256i vbit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vsign = _mm256_set1_epi32(int(0x80000000u));
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 18;
+            const __m256 vd = _mm256_set1_ps(fp16_to_fp32_f16c(load_u16(blk)));
+            const uint8_t* qs = blk + 2;
+            const int64_t base = b * 128;
+            for (int i = 0; i < 16; ++i) {
+                const __m256i neg_mask = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(qs[i]), vbit), vzero);
+                const __m256 w = _mm256_xor_ps(vd, _mm256_castsi256_ps(_mm256_and_si256(neg_mask, vsign)));
+                const int64_t off = base + 8 * i;
+                for (int k = 0; k < NT; ++k)
+                    acc[k] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_ptrs[t0 + k] + off), acc[k]);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_q2_0_avx2_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                      const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 64;
+    const __m256i vshift = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i vmask = _mm256_set1_epi32(3);
+    const __m256 vlut = _mm256_setr_ps(-1.0f, 0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m256 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 18;
+            const __m256 vlut_d = _mm256_mul_ps(vlut, _mm256_set1_ps(fp16_to_fp32_f16c(load_u16(blk))));
+            const uint8_t* qs = blk + 2;
+            const int64_t base = b * 64;
+            for (int i = 0; i < 8; ++i) {
+                const __m256i idx =
+                    _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(int(load_u16(qs + 2 * i))), vshift), vmask);
+                const __m256 w = _mm256_permutevar8x32_ps(vlut_d, idx);
+                const int64_t off = base + 8 * i;
+                for (int k = 0; k < NT; ++k)
+                    acc[k] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_ptrs[t0 + k] + off), acc[k]);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = hsum256_ps(acc[k]);
+    }
+}
+
 #define AM_DEF_AVX2_DISPATCH_(fn, tmpl)                                                                                \
     void fn(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,              \
             const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {                                \
@@ -986,6 +1049,8 @@ AM_DEF_AVX2_DISPATCH_(gemm_iq2_xs_avx2, gemm_iq2_xs_avx2_t)
 AM_DEF_AVX2_DISPATCH_(gemm_iq2_s_avx2, gemm_iq2_s_avx2_t)
 AM_DEF_AVX2_DISPATCH_(gemm_iq1_s_avx2, gemm_iq1_s_avx2_t)
 AM_DEF_AVX2_DISPATCH_(gemm_iq1_m_avx2, gemm_iq1_m_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_q1_0_avx2, gemm_q1_0_avx2_t)
+AM_DEF_AVX2_DISPATCH_(gemm_q2_0_avx2, gemm_q2_0_avx2_t)
 #undef AM_DEF_AVX2_DISPATCH_
 
 } // namespace
@@ -1013,6 +1078,8 @@ const CpuQuantOps& ops_avx2() {
         .IQ1_M = gemm_iq1_m_avx2,
         .MXFP4 = gemm_mxfp4_avx2,
         .NVFP4 = gemm_nvfp4_avx2,
+        .Q1_0 = gemm_q1_0_avx2,
+        .Q2_0 = gemm_q2_0_avx2,
         .BF16 = gemm_bf16_avx2,
     };
     return kOps;
