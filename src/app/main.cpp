@@ -27,8 +27,19 @@ std::string link(const am::gpu::PcieLink& l) {
     return l.gen > 0 ? std::format("PCIe {}.0 x{}", l.gen, l.width) : std::string("PCIe link unknown");
 }
 
-std::string source(const am::Reserve& r) {
-    return r.from_flag ? "from the flag" : "the default";
+std::string source(bool from_flag) {
+    return from_flag ? "from the flag" : "the default";
+}
+
+std::string format_vram_mib(const std::vector<uint64_t>& mibs) {
+    std::string out;
+    for (size_t i = 0; i < mibs.size(); ++i) {
+        if (i > 0)
+            out += ',';
+        out += std::to_string(mibs[i]);
+    }
+    out += " MiB";
+    return out;
 }
 
 int run(int argc, char** argv) {
@@ -70,8 +81,9 @@ int run(int argc, char** argv) {
                      d.cc_minor, d.sm_count, double(d.vram_total) / double(1ll << 30),
                      link(am::gpu::read_link_now(d.pci_bus_id)), link(d.link_max), d.pci_bus_id);
     }
-    am::log_info("budgets: --keep-free-vram-mib {} ({}), --keep-free-ram-mib {} ({})", cfg.keep_free_vram.mib,
-                 source(cfg.keep_free_vram), cfg.keep_free_ram.mib, source(cfg.keep_free_ram));
+    am::log_info("budgets: --keep-free-vram-mib {} ({}), --keep-free-ram-mib {} MiB ({})",
+                 format_vram_mib(cfg.keep_free_vram.mib), source(cfg.keep_free_vram.from_flag), cfg.keep_free_ram.mib,
+                 source(cfg.keep_free_ram.from_flag));
 
     // Separate any standalone draft GGUF (e.g. an external drafter architecture) from the target model's --model paths;
     // split shards, engram PLE, mmproj, and .nextn. MTP packs all merge inside GgufModel::open.

@@ -94,6 +94,9 @@ struct EngineOptions {
     int device = 0;            // single-GPU shorthand when `devices` is empty
     std::vector<int> devices = {};     // 1 or 2 CUDA device ordinals (--gpus); overrides `device` when non-empty
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
+    // Per-GPU VRAM reserves (--keep-free-vram-mib): empty uses keep_free_vram_bytes for all GPUs; size 1 applies to
+    // all GPUs; size == devices.size() sets per-GPU reserves in `devices` order.
+    std::vector<uint64_t> keep_free_vram_bytes_per_gpu = {};
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
     int max_seqs = 4;                  // --max-seqs: maximum parallel sequences (no auto-adjustment)
     int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)

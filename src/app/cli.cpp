@@ -17,7 +17,7 @@ constexpr const char* kUsage = R"(usage: automoe --model PATH [--model PATH ...]
   --host HOST                address to listen on (default 127.0.0.1)
   --port N                   port to listen on (default 8080)
   --gpus LIST                CUDA device ordinals, comma separated (default 0; supports 1 or 2 GPUs)
-  --keep-free-vram-mib N     VRAM to leave free on each GPU (default 512)
+  --keep-free-vram-mib N[,N] VRAM to leave free per GPU, or one value for all GPUs matching --gpus (default 512)
   --keep-free-ram-mib N      RAM to leave free (default 4096)
   --prefix-cache-ram-mib N|auto  RAM cap for cached session history in MiB (default 8192; 0 = VRAM-only; auto = remaining)
   --max-seqs N               maximum parallel sequences (default 4)
@@ -45,6 +45,27 @@ std::optional<T> to_number(std::string_view s) {
     if (ec != std::errc() || end != s.data() + s.size())
         return std::nullopt;
     return v;
+}
+
+Result<std::vector<uint64_t>> parse_vram_reserves(std::string_view value) {
+    if (value.empty())
+        return make_error("--keep-free-vram-mib: expected 1 or 2 MiB values");
+    std::vector<uint64_t> out;
+    for (size_t pos = 0;;) {
+        const size_t comma = value.find(',', pos);
+        const std::string_view item =
+            comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos);
+        const std::optional<uint64_t> v = to_number<uint64_t>(item);
+        if (!v || *v > kMaxMib)
+            return make_error("--keep-free-vram-mib {}: expected non-negative MiB value(s) in [0, {}]", value, kMaxMib);
+        out.push_back(*v);
+        if (out.size() > 2)
+            return make_error("--keep-free-vram-mib {}: expected at most 2 values", value);
+        if (comma == std::string_view::npos)
+            break;
+        pos = comma + 1;
+    }
+    return out;
 }
 
 // --debug key=value,...: the one place for debug switches. Unknown keys fail.
@@ -188,7 +209,8 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
             if (cfg.gpus.empty())
                 return make_error("--gpus: the list is empty");
         } else if (arg == "--keep-free-vram-mib") {
-            AM_CHECK(mib(cfg.keep_free_vram));
+            AM_TRY(std::vector<uint64_t> mibs, parse_vram_reserves(value));
+            cfg.keep_free_vram = {.mib = std::move(mibs), .from_flag = true};
         } else if (arg == "--keep-free-ram-mib") {
             AM_CHECK(mib(cfg.keep_free_ram));
         } else if (arg == "--prefix-cache-ram-mib") {
@@ -297,12 +319,19 @@ Result<AppConfig> parse_cli(int argc, char** argv) {
         return make_error("--gpus: got {} GPUs; at most 2 GPUs are supported", cfg.gpus.size());
     if (cfg.gpus.size() == 2 && cfg.gpus[0] == cfg.gpus[1])
         return make_error("--gpus: duplicate device ordinal {}", cfg.gpus[0]);
+    if (cfg.keep_free_vram.mib.size() > 1 && cfg.keep_free_vram.mib.size() != cfg.gpus.size())
+        return make_error("--keep-free-vram-mib: got {} values for {} GPU(s) in --gpus", cfg.keep_free_vram.mib.size(),
+                          cfg.gpus.size());
     for (const std::string& k : spec_kinds)
         cfg.engine.drafts.push_back(k == "mtp" ? spec_mtp : k == "ngram" ? spec_ngram : k == "dfly" ? spec_dfly : spec_dflash);
 
     cfg.engine.device = cfg.gpus.front();
     cfg.engine.devices = cfg.gpus;
-    cfg.engine.keep_free_vram_bytes = cfg.keep_free_vram.mib << 20;
+    cfg.engine.keep_free_vram_bytes = cfg.keep_free_vram.mib.front() << 20;
+    cfg.engine.keep_free_vram_bytes_per_gpu.clear();
+    cfg.engine.keep_free_vram_bytes_per_gpu.reserve(cfg.keep_free_vram.mib.size());
+    for (uint64_t m : cfg.keep_free_vram.mib)
+        cfg.engine.keep_free_vram_bytes_per_gpu.push_back(m << 20);
     cfg.engine.keep_free_ram_bytes = cfg.keep_free_ram.mib << 20;
     return cfg;
 }

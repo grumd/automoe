@@ -81,6 +81,20 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         m.ranks[r].device = devs[r];
 
     // 1. Budgets. Measure each GPU and take the symmetric minimum so both ranks stay in lockstep.
+    std::vector<uint64_t> keep_free_vram(devs.size());
+    if (o.keep_free_vram_bytes_per_gpu.empty()) {
+        std::ranges::fill(keep_free_vram, o.keep_free_vram_bytes);
+    } else if (o.keep_free_vram_bytes_per_gpu.size() == 1) {
+        std::ranges::fill(keep_free_vram, o.keep_free_vram_bytes_per_gpu[0]);
+    } else if (o.keep_free_vram_bytes_per_gpu.size() == devs.size()) {
+        keep_free_vram = o.keep_free_vram_bytes_per_gpu;
+    } else {
+        if (devs.size() == 1)
+            return make_error("--keep-free-vram-mib: expected 1 value for 1 GPU, got {}",
+                              o.keep_free_vram_bytes_per_gpu.size());
+        return make_error("--keep-free-vram-mib: expected 1 or {} values for {} GPUs, got {}", devs.size(), devs.size(),
+                          o.keep_free_vram_bytes_per_gpu.size());
+    }
     std::vector<uint64_t> vram_free_init(devs.size());
     int64_t engine_budget = std::numeric_limits<int64_t>::max();
     for (size_t r = 0; r < devs.size(); ++r) {
@@ -90,11 +104,11 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         const uint64_t d_ctx = gpu::context_bytes(d);
         const uint64_t d_alloc = o.probe_vram ? gpu::vram_allocatable(d) : d_free;
         vram_free_init[r] = d_free;
-        if (o.keep_free_vram_bytes >= d_total)
+        if (keep_free_vram[r] >= d_total)
             return make_error("too little memory for the minimum configuration: --keep-free-vram-mib {} keeps all of "
                               "device {}'s {:.0f} MiB free",
-                              o.keep_free_vram_bytes >> 20, d, mib(int64_t(d_total)));
-        const uint64_t vram_by_reserve = d_total - o.keep_free_vram_bytes;
+                              keep_free_vram[r] >> 20, d, mib(int64_t(d_total)));
+        const uint64_t vram_by_reserve = d_total - keep_free_vram[r];
         const uint64_t vram_by_free = d_ctx + d_alloc;
         const uint64_t d_budget = std::min(vram_by_reserve, vram_by_free);
         const int64_t d_eng = int64_t(d_budget) - int64_t(d_ctx);
@@ -108,8 +122,8 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         }
         log_info("memory plan: VRAM {:.2f} GiB (device {}), reserve {:.2f} GiB, budget {:.2f} GiB; context {:.2f} "
                  "GiB, driver grants {:.2f} GiB; {}",
-                 gib(int64_t(d_total)), d, gib(int64_t(o.keep_free_vram_bytes)), gib(int64_t(d_budget)),
-                 gib(int64_t(d_ctx)), gib(int64_t(d_alloc)),
+                 gib(int64_t(d_total)), d, gib(int64_t(keep_free_vram[r])), gib(int64_t(d_budget)), gib(int64_t(d_ctx)),
+                 gib(int64_t(d_alloc)),
                  vram_by_reserve <= vram_by_free ? "reserve bounds it"
                                                  : std::format("free VRAM bounds it ({:.2f} GiB short)",
                                                                gib(int64_t(vram_by_reserve - vram_by_free))));
