@@ -520,7 +520,9 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
     m.pipeline_enabled = o.prefill_pipeline;
     m.logit_dump = o.logit_dump;
     m.decode_share_cfg.store(o.decode_fetch_share.value_or(-1.0f), std::memory_order_release);
-    m.routed_use_cpu = o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
+    const bool default_routed_cpu = o.routed_fetch_share.value_or(0.35f) >= 0.0f && o.dump_dir.empty();
+    for (Rank& rk : m.ranks)
+        rk.routed_use_cpu = default_routed_cpu;
 
     // CPU expert offload is sized by residency, not topology: one pool per rank over that rank's
     // sliced store, created only when the experts cannot fit at the target context (the conservative bound
@@ -582,35 +584,44 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                 unsupported("down", b.down.type);
         }
     }
-    // Core partition: normally keep physical core 0 for the engine thread and split the rest evenly across ranks.
-    // When SMT is available and reserving core 0 would leave a physical core idle across TP ranks (e.g. 8 cores /
-    // 16 threads with TP=2 -> 3+3 instead of 4+4), use all physical cores and place core 0 as the last helper slot
-    // so the engine thread shares core 0's SMT sibling while all ranks get full symmetric width.
-    std::vector<std::vector<int>> cpu_lanes;
-    cpu_lanes.resize(size_t(tp_size));
-    {
-        const int phys = int(cpu.physical_core_cpus.size());
-        if (phys >= 2) {
-            const bool use_all_phys =
-                tp_size > 1 && cpu.logical_cpus > phys && phys >= 2 * tp_size && (phys - 1) / tp_size < phys / tp_size;
-            const int per_rank = use_all_phys ? (phys / tp_size) : std::max(1, (phys - 1) / tp_size);
-            for (int r = 0; r < tp_size; ++r) {
-                cpu_lanes[size_t(r)].reserve(size_t(per_rank));
-                for (int k = 0; k < per_rank; ++k) {
-                    const int idx = 1 + r * per_rank + k;
-                    if (idx < phys)
-                        cpu_lanes[size_t(r)].push_back(cpu.physical_core_cpus[size_t(idx)]);
-                    else if (use_all_phys && idx == phys)
-                        cpu_lanes[size_t(r)].push_back(cpu.physical_core_cpus[0]);
-                }
+    // Core partition: weight physical cores proportionally to each eligible GPU's PCIe miss-fetch demand
+    // (uncached_bytes / measured_h2d_gb_s). When only one rank needs CPU offload, it gets all available worker cores;
+    // when two identical GPUs on identical links need CPU offload, this reduces to a 50/50 split.
+    std::vector<bool> rank_needs_cpu(size_t(tp_size), false);
+    int n_cpu_ranks = 0;
+    if (cpu_has_moe && cpu_unsupported.empty()) {
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            if (!rank_vram_resident[r] && (!cpu_experts_fit[r] || cpu_force_pool)) {
+                rank_needs_cpu[r] = true;
+                ++n_cpu_ranks;
             }
         }
     }
+    std::vector<std::optional<H2dProbe>> premeasured_h2d(static_cast<size_t>(tp_size));
+    if (n_cpu_ranks >= 2 && o.autotune && o.dump_dir.empty()) {
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            if (!rank_needs_cpu[r])
+                continue;
+            if (auto h2d = probe_h2d(*m.ranks[r].store, m.ranks[r].device, o.probe_min_h2d_s))
+                premeasured_h2d[r].emplace(h2d.value());
+        }
+    }
+    std::vector<double> cpu_weights(size_t(tp_size), 0.0);
+    for (size_t r = 0; r < m.ranks.size(); ++r) {
+        if (!rank_needs_cpu[r])
+            continue;
+        const double store_b = double(m.ranks[r].store->bytes());
+        const double uncached = std::max(store_b - double(cpu_cache_bound[r]), store_b * 0.05);
+        const double bw =
+            (premeasured_h2d[r] && premeasured_h2d[r]->h2d_gb_s > 0.0) ? premeasured_h2d[r]->h2d_gb_s : 1.0;
+        cpu_weights[r] = uncached / bw;
+    }
+    const std::vector<std::vector<int>> cpu_lanes = partition_cpu_lanes(cpu, cpu_weights);
     m.cpu_pools.resize(size_t(tp_size));
     std::string cpu_pool_fail;
-    if (cpu_has_moe && cpu_unsupported.empty()) {
+    if (n_cpu_ranks > 0) {
         for (size_t r = 0; r < m.ranks.size(); ++r) {
-            if (rank_vram_resident[r] || (cpu_experts_fit[r] && !cpu_force_pool))
+            if (!rank_needs_cpu[r])
                 continue;
             auto pool = CpuMoePool::create(*m.ranks[r].store, cpu, o.cpu_threads, decode_max_tok, cpu_lanes[r]);
             if (!pool) {
@@ -1044,129 +1055,171 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
                  residency * 100.0, pool_state);
     }
 
-    // Startup HostProfile probe and initial TunedParams derivation (ARCHITECTURE.md section 6).
-    // Pick the first rank with an attached CPU pool so rank 0 being VRAM-resident does not break probing.
-    size_t probe_r = 0;
-    for (size_t r = 0; r < m.cpu_pools.size(); ++r) {
-        if (m.cpu_pools[r].has_value()) {
-            probe_r = r;
-            break;
-        }
-    }
+    // Startup HostProfile probe and initial TunedParams derivation per rank with an attached CPU pool.
     const bool run_probe = has_moe && m.has_cpu_pools() && o.autotune && o.dump_dir.empty();
-    TunedParams tp_params{
-        .cpu_workers = m.has_cpu_pools() ? m.cpu_pools[probe_r]->n_threads() : 0,
-        .decode_share = std::nullopt,
-        .routed_share = 0.35f,
-        .stream_cutoff = MoeExecutor::kDefaultStreamCutoff,
-    };
-    const double init_residency =
-        (has_moe && m.ranks[probe_r].store->bytes() > 0)
-            ? double(m.ranks[probe_r].moe->cache_bytes()) / double(m.ranks[probe_r].store->bytes())
-            : 1.0;
-    if (run_probe) {
-        if (auto prof = probe_host(*m.ranks[probe_r].store, *m.cpu_pools[probe_r], m.ranks[probe_r].device, cpu,
-                                   o.probe_min_h2d_s)) {
-            const HostProfile& hp = prof.value();
-            m.host_profile.emplace(hp);
-            for (Rank& rk : m.ranks)
-                if (rk.moe)
-                    rk.moe->set_span_cpu_cost(hp.cpu_us, hp.cpu_token_us, hp.fetch_us);
-            tp_params = derive_initial_params(hp, init_residency, m.n_expert, m.n_expert_used);
-            log_info("host profile: PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, {:.1f} GB/s "
-                     "({:.0f} us/exp, spin {:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU {:.1f} GB/s",
-                     hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa), hp.cpu_workers,
-                     hp.cpu_gb_s, hp.cpu_us, hp.cpu_service_us, hp.cpu_token_us, hp.concurrent_h2d_gb_s,
-                     hp.concurrent_cpu_gb_s);
-        } else {
-            log_warn("autotune: host probe skipped ({})", prof.error().message);
+    std::vector<TunedParams> tp_params(m.ranks.size());
+    std::vector<double> init_residency(m.ranks.size(), 1.0);
+    bool any_probed = false;
+    for (size_t r = 0; r < m.ranks.size() && has_moe; ++r) {
+        Rank& rk = m.ranks[r];
+        if (rk.store && rk.store->bytes() > 0)
+            init_residency[r] = double(rk.moe->cache_bytes()) / double(rk.store->bytes());
+        tp_params[r] = {
+            .cpu_workers = m.cpu_pools[r] ? m.cpu_pools[r]->n_threads() : 0,
+            .decode_share = std::nullopt,
+            .routed_share = 0.35f,
+            .stream_cutoff = MoeExecutor::kDefaultStreamCutoff,
+        };
+        if (run_probe && m.cpu_pools[r]) {
+            const H2dProbe* pre = premeasured_h2d[r] ? &*premeasured_h2d[r] : nullptr;
+            if (auto prof = probe_host(*rk.store, *m.cpu_pools[r], rk.device, cpu, o.probe_min_h2d_s, 1.0, pre)) {
+                const HostProfile& hp = prof.value();
+                rk.host_profile.emplace(hp);
+                any_probed = true;
+                rk.moe->set_span_cpu_cost(hp.cpu_us, hp.cpu_token_us, hp.fetch_us);
+                tp_params[r] = derive_initial_params(hp, init_residency[r], m.n_expert, m.n_expert_used);
+                log_info("host profile (GPU {}): PCIe {}.0 x{}, H2D {:.1f} GB/s ({:.0f} us/exp); CPU {} {} workers, "
+                         "{:.1f} GB/s ({:.0f} us/exp, spin {:.0f} us/exp, +{:.1f} us/tok); concurrent H2D {:.1f} + CPU "
+                         "{:.1f} GB/s",
+                         rk.device, hp.pcie.gen, hp.pcie.width, hp.h2d_gb_s, hp.fetch_us, cpu_isa_name(hp.cpu_isa),
+                         hp.cpu_workers, hp.cpu_gb_s, hp.cpu_us, hp.cpu_service_us, hp.cpu_token_us,
+                         hp.concurrent_h2d_gb_s, hp.concurrent_cpu_gb_s);
+            } else {
+                log_warn("autotune: host probe skipped on GPU {} ({})", rk.device, prof.error().message);
+            }
         }
     }
 
     if (has_moe) {
+        // Choose which rank(s) ShareTuner drives: lockstep (-1) when both GPUs are symmetric, or the single
+        // bottleneck (lower residency, tie-break lower H2D) rank when asymmetric.
+        std::vector<size_t> probed_ranks;
+        for (size_t r = 0; r < m.ranks.size(); ++r)
+            if (m.ranks[r].host_profile)
+                probed_ranks.push_back(r);
+        if (probed_ranks.size() == 1) {
+            m.decode_tuner_rank = int(probed_ranks[0]);
+        } else if (probed_ranks.size() == 2) {
+            const double res_diff = std::abs(init_residency[0] - init_residency[1]);
+            const bool same_workers = m.ranks[0].host_profile->cpu_workers == m.ranks[1].host_profile->cpu_workers;
+            if (res_diff <= 0.05 && same_workers) {
+                m.decode_tuner_rank = -1;
+            } else {
+                const bool r1_bottleneck = (init_residency[1] < init_residency[0] - 1e-6) ||
+                                           (std::abs(init_residency[1] - init_residency[0]) <= 1e-6 &&
+                                            m.ranks[1].host_profile->h2d_gb_s < m.ranks[0].host_profile->h2d_gb_s);
+                m.decode_tuner_rank = r1_bottleneck ? 1 : 0;
+            }
+        }
+
         // Apply each knob: explicit --debug override locks that knob; otherwise autotune owns it.
         if (o.decode_fetch_share.has_value()) {
             m.tune_decode.store(false, std::memory_order_release);
             m.decode_share_cfg.store(*o.decode_fetch_share, std::memory_order_release);
             if (m.has_cpu_pools() && *o.decode_fetch_share >= 0.0f) {
-                for (Rank& rk : m.ranks) {
+                for (size_t r = 0; r < m.ranks.size(); ++r) {
+                    if (!m.rank_has_cpu_pool(r))
+                        continue;
+                    Rank& rk = m.ranks[r];
                     gpu::set_device(rk.device);
                     rk.moe->set_decode_fetch_share(*o.decode_fetch_share, rk.stream->get());
+                    rk.applied_decode_share = *o.decode_fetch_share;
                 }
-                m.applied_decode_share = *o.decode_fetch_share;
             }
-        } else if (run_probe && m.host_profile) {
-            m.decode_seed_index = ShareTuner::snap(tp_params.decode_share);
+        } else if (run_probe && any_probed) {
+            const size_t seed_r = m.decode_tuner_rank >= 0 ? size_t(m.decode_tuner_rank) : probed_ranks[0];
+            m.decode_seed_index = ShareTuner::snap(tp_params[seed_r].decode_share);
             m.tune_decode.store(true, std::memory_order_release);
-            if (tp_params.decode_share) {
-                for (Rank& rk : m.ranks) {
+            for (size_t r = 0; r < m.ranks.size(); ++r) {
+                Rank& rk = m.ranks[r];
+                rk.seeded_decode_share = tp_params[r].decode_share;
+                if (m.rank_has_cpu_pool(r) && tp_params[r].decode_share) {
                     gpu::set_device(rk.device);
-                    rk.moe->set_decode_fetch_share(*tp_params.decode_share, rk.stream->get());
+                    rk.moe->set_decode_fetch_share(*tp_params[r].decode_share, rk.stream->get());
+                    rk.applied_decode_share = *tp_params[r].decode_share;
                 }
-                m.applied_decode_share = *tp_params.decode_share;
             }
         }
 
         if (o.routed_fetch_share.has_value()) {
             m.tune_routed = false;
-            m.routed_use_cpu = m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
-            for (Rank& rk : m.ranks)
-                rk.moe->set_routed_use_cpu(m.routed_use_cpu);
-            if (m.has_cpu_pools() && *o.routed_fetch_share >= 0.0f) {
-                for (Rank& rk : m.ranks) {
+            const bool want_routed = *o.routed_fetch_share >= 0.0f && o.dump_dir.empty();
+            for (size_t r = 0; r < m.ranks.size(); ++r) {
+                Rank& rk = m.ranks[r];
+                rk.routed_use_cpu = m.rank_has_cpu_pool(r) && want_routed;
+                rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
+                if (rk.routed_use_cpu) {
                     gpu::set_device(rk.device);
                     rk.moe->set_routed_fetch_share(*o.routed_fetch_share, rk.stream->get());
+                    rk.applied_routed_share = *o.routed_fetch_share;
                 }
             }
-        } else if (run_probe && m.host_profile) {
+        } else if (run_probe && any_probed) {
             m.tune_routed = true;
-            m.routed_use_cpu = tp_params.routed_share.has_value();
-            for (Rank& rk : m.ranks)
-                rk.moe->set_routed_use_cpu(m.routed_use_cpu);
-            if (tp_params.routed_share) {
-                for (Rank& rk : m.ranks) {
+            for (size_t r = 0; r < m.ranks.size(); ++r) {
+                Rank& rk = m.ranks[r];
+                rk.routed_use_cpu = rk.host_profile && tp_params[r].routed_share.has_value();
+                rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
+                if (rk.routed_use_cpu && tp_params[r].routed_share) {
                     gpu::set_device(rk.device);
-                    rk.moe->set_routed_fetch_share(*tp_params.routed_share, rk.stream->get());
+                    rk.moe->set_routed_fetch_share(*tp_params[r].routed_share, rk.stream->get());
+                    rk.applied_routed_share = *tp_params[r].routed_share;
                 }
-                m.applied_routed_share = *tp_params.routed_share;
             }
         } else {
-            m.routed_use_cpu = false;
-            for (Rank& rk : m.ranks)
+            for (Rank& rk : m.ranks) {
+                rk.routed_use_cpu = false;
                 rk.moe->set_routed_use_cpu(false);
+            }
         }
 
-        const int init_cutoff = o.stream_cutoff.value_or(tp_params.stream_cutoff);
-        for (Rank& rk : m.ranks)
+        int init_cutoff = o.stream_cutoff.value_or(MoeExecutor::kDefaultStreamCutoff);
+        if (!o.stream_cutoff.has_value() && any_probed) {
+            const size_t cut_r = m.decode_tuner_rank >= 0 ? size_t(m.decode_tuner_rank) : probed_ranks[0];
+            init_cutoff = tp_params[cut_r].stream_cutoff;
+        }
+        for (Rank& rk : m.ranks) {
             rk.moe->set_stream_cutoff(init_cutoff);
+            rk.last_tuned_cache_bytes = rk.moe->cache_bytes();
+        }
         if (!o.stream_cutoff.has_value() && o.autotune && o.dump_dir.empty() &&
-            (tp_size > 1 || (run_probe && m.host_profile))) {
+            (tp_size > 1 || (run_probe && any_probed))) {
             m.tune_cutoff = true;
             const int cutoff_hi = std::max(4096, std::min({plan.max_chunk, m.prefill_max_tokens, 16384}));
             m.cutoff_tuner.emplace(init_cutoff, 512, cutoff_hi);
         }
-        m.last_tuned_cache_bytes = m.r0().moe->cache_bytes();
         m.sync_all_streams();
 
-        log_info(
-            "autotune: decode {}, routed prefill {}, cutoff {} tokens ({}), cache residency {:.0f}%",
-            o.decode_fetch_share
-                ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug)")
-                                                : std::format("split {:.2f} (--debug)", *o.decode_fetch_share))
-                : (m.tune_decode.load()
-                       ? (tp_params.decode_share ? std::format("split {:.2f} (online)", *tp_params.decode_share)
-                                                 : std::string("plain (online)"))
-                       : (m.has_cpu_pools() ? std::string("plain (autotune off)")
-                                            : std::string("plain (no CPU pool)"))),
-            o.routed_fetch_share
-                ? (*o.routed_fetch_share < 0.0f ? std::string("GPU-only (--debug)")
-                                                : std::format("hybrid {:.2f} (--debug)", *o.routed_fetch_share))
-                : (!run_probe || !m.host_profile
-                       ? (m.has_cpu_pools() ? std::string("GPU-only (autotune off)")
-                                            : std::string("GPU-only (no CPU pool)"))
-                       : (m.routed_use_cpu ? std::format("hybrid {:.2f} (probe)", *tp_params.routed_share)
-                                           : std::string("GPU-only (high residency)"))),
-            init_cutoff, o.stream_cutoff ? "--debug" : (m.tune_cutoff ? "online" : "default"), init_residency * 100.0);
+        for (size_t r = 0; r < m.ranks.size(); ++r) {
+            const Rank& rk = m.ranks[r];
+            const bool has_pool = m.rank_has_cpu_pool(r);
+            const std::string decode_desc =
+                o.decode_fetch_share
+                    ? (*o.decode_fetch_share < 0.0f ? std::string("plain (--debug)")
+                                                    : std::format("split {:.2f} (--debug)", *o.decode_fetch_share))
+                    : (!has_pool
+                           ? std::string("plain (no CPU pool)")
+                           : (!rk.host_profile
+                                  ? std::string("plain (autotune off)")
+                                  : (m.tune_decode.load() && (m.decode_tuner_rank < 0 || m.decode_tuner_rank == int(r))
+                                         ? (tp_params[r].decode_share
+                                                ? std::format("split {:.2f} (online)", *tp_params[r].decode_share)
+                                                : std::string("plain (online)"))
+                                         : (rk.seeded_decode_share
+                                                ? std::format("split {:.2f} (probe)", *rk.seeded_decode_share)
+                                                : std::string("plain (probe)")))));
+            const std::string routed_desc =
+                o.routed_fetch_share
+                    ? (*o.routed_fetch_share < 0.0f ? std::string("GPU-only (--debug)")
+                                                    : std::format("hybrid {:.2f} (--debug)", *o.routed_fetch_share))
+                    : (!rk.host_profile
+                           ? (has_pool ? std::string("GPU-only (autotune off)") : std::string("GPU-only (no CPU pool)"))
+                           : (rk.routed_use_cpu ? std::format("hybrid {:.2f} (probe)", *tp_params[r].routed_share)
+                                                : std::string("GPU-only (high residency)")));
+            log_info("autotune (GPU {}): decode {}, routed prefill {}, cutoff {} tokens ({}), cache residency {:.0f}%",
+                     rk.device, decode_desc, routed_desc, init_cutoff,
+                     o.stream_cutoff ? "--debug" : (m.tune_cutoff ? "online" : "default"), init_residency[r] * 100.0);
+        }
     }
 
     // 9. Capture final decode graphs once over the permanent fixed decode + VirtualBuffer addresses.

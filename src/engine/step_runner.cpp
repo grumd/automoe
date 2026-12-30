@@ -193,7 +193,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         }
         if (rk.moe) {
             rk.moe->set_decode_use_cpu(false);
-            rk.moe->set_routed_use_cpu(routed_use_cpu);
+            rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
         }
     }
     if (first) {
@@ -246,59 +246,64 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
     const bool active_decode_tuner =
         decode && served && has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump == nullptr;
-    float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
-    if (active_decode_tuner) {
-        const std::optional<float> arm = share_tuner_for(shape.n_seqs, 1).arm();
-        chosen_share = arm.has_value() ? *arm : -1.0f;
-    }
-    const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
+    const float locked_share = decode_share_cfg.load(std::memory_order_acquire);
+    const std::optional<float> tuner_arm = active_decode_tuner ? share_tuner_for(shape.n_seqs, 1).arm() : std::nullopt;
+
     // Multiple activation sub-chunks of one layer share a step sequence but consume the routed CPU mailbox once per
     // layer; keep routed prefill CPU offload to steps whose MoE calls are whole-step.
     const bool routed_single_call =
         r0().model->prefill_moe_tokens(int(step.tokens.size())) == int(step.tokens.size());
-    bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
-                              !cur_prefill_streamed && !cur_prefill_split && routed_single_call;
-    std::optional<float> chunk_routed_share;
-    if (!decode && has_moe() && has_cpu_pools() && tune_routed && host_profile && dump == nullptr &&
-        !cur_prefill_streamed && !cur_prefill_split && routed_single_call && r0().store &&
-        r0().store->bytes() > 0) {
-        const double res = double(r0().moe->cache_bytes()) / double(r0().store->bytes());
-        chunk_routed_share = derive_routed_share(*host_profile, res, int(step.tokens.size()), n_expert, n_expert_used,
-                                                 int(r0().model->spec().n_embd));
-        prefill_routed_cpu = chunk_routed_share.has_value();
-    }
+
+    std::array<bool, 2> use_cpu_rank{false, false};
     if (has_moe()) {
-        for (Rank& rk : ranks)
-            rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);
-        if (!decode && cur_prefill_streamed) {
-            // Streamed span prefills share the routed_use_cpu gate; do not inherit a prior routed chunk's temporary
-            // GPU-only selection from derive_routed_share().
-            for (Rank& rk : ranks)
-                rk.moe->set_routed_use_cpu(routed_use_cpu);
-        }
-        if (use_cpu && chosen_share != applied_decode_share) {
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            const bool has_pool = rank_has_cpu_pool(r);
+            float rank_share = locked_share;
+            if (active_decode_tuner) {
+                if (decode_tuner_rank < 0 || decode_tuner_rank == int(r))
+                    rank_share = tuner_arm.has_value() ? *tuner_arm : -1.0f;
+                else
+                    rank_share = rk.seeded_decode_share.value_or(-1.0f);
             }
-            applied_decode_share = chosen_share;
-        }
-        if (!decode && tune_routed && !cur_prefill_streamed && !cur_prefill_split && dump == nullptr) {
-            for (Rank& rk : ranks) {
-                rk.moe->set_routed_use_cpu(prefill_routed_cpu);
-                if (chunk_routed_share && *chunk_routed_share != applied_routed_share) {
+            const bool use_cpu_r = decode && has_pool && rank_share >= 0.0f && dump == nullptr;
+            use_cpu_rank[r] = use_cpu_r;
+
+            const bool streamed_r = !decode && rk.cur_prefill_streamed;
+            rk.moe->set_prefill_streamed(streamed_r);
+            if (streamed_r) {
+                // Streamed span prefills share the routed_use_cpu gate; do not inherit a prior routed chunk's
+                // temporary GPU-only selection from derive_routed_share().
+                rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
+            }
+            if (use_cpu_r && rank_share != rk.applied_decode_share) {
+                gpu::set_device(rk.device);
+                rk.moe->set_decode_fetch_share(rank_share, rk.stream->get());
+                rk.applied_decode_share = rank_share;
+            }
+
+            bool prefill_routed_cpu_r = !decode && has_pool && rk.routed_use_cpu && dump == nullptr && !streamed_r &&
+                                        !cur_prefill_split && routed_single_call;
+            std::optional<float> chunk_routed_share_r;
+            if (!decode && has_pool && tune_routed && rk.host_profile && dump == nullptr && !streamed_r &&
+                !cur_prefill_split && routed_single_call && rk.store && rk.store->bytes() > 0) {
+                const double res = double(rk.moe->cache_bytes()) / double(rk.store->bytes());
+                chunk_routed_share_r = derive_routed_share(*rk.host_profile, res, int(step.tokens.size()), n_expert,
+                                                           n_expert_used, int(rk.model->spec().n_embd));
+                prefill_routed_cpu_r = chunk_routed_share_r.has_value();
+            }
+            if (!decode && tune_routed && !streamed_r && !cur_prefill_split && dump == nullptr) {
+                rk.moe->set_routed_use_cpu(prefill_routed_cpu_r);
+                if (chunk_routed_share_r && *chunk_routed_share_r != rk.applied_routed_share) {
                     gpu::set_device(rk.device);
-                    rk.moe->set_routed_fetch_share(*chunk_routed_share, rk.stream->get());
+                    rk.moe->set_routed_fetch_share(*chunk_routed_share_r, rk.stream->get());
+                    rk.applied_routed_share = *chunk_routed_share_r;
                 }
             }
-            if (chunk_routed_share)
-                applied_routed_share = *chunk_routed_share;
-        }
-        for (Rank& rk : ranks) {
             if (decode)
-                rk.moe->begin_decode_step(seq, use_cpu);
+                rk.moe->begin_decode_step(seq, use_cpu_r);
             else
-                rk.moe->begin_prefill_step(seq, prefill_routed_cpu);
+                rk.moe->begin_prefill_step(seq, prefill_routed_cpu_r);
         }
     }
 
@@ -311,14 +316,16 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
+            return (use_cpu_rank[r] && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx]
+                                                                        : rk.decode_graphs[idx];
         });
     } else {
         StepShape launch_shape = decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
         launch_shape.staging_set = shape.staging_set;
-        enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
-            return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
-        });
+        enqueued = launch_eager_ranks(
+            launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()), [&](size_t r, const StepShape& sh) {
+                return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
+            });
     }
     record_step_done();
     const Status io = await_enqueued_io();

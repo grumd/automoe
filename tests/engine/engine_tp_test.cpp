@@ -557,4 +557,46 @@ TEST_CASE("Engine TP=2: per-GPU keep_free_vram creates asymmetric elastic pools 
         const std::vector<int32_t> got = run_one(eng);
         CHECK(got == ref_tokens);
     }
+
+    // Exercise autotune=true with asymmetric CPU offload:
+    // (a) one GPU VRAM-resident + one GPU partial cache (both orientations), and
+    // (b) both GPUs RAM-backed with unequal partial caches (~35% vs ~70%) and weighted CPU pools.
+    const uint64_t mid_cache = floor_bytes + (full_cache_bytes - floor_bytes) * 2 / 3;
+    const uint64_t mid_target_budget = fixed_est_bytes + mid_cache;
+    for (int tight_rank : {0, 1}) {
+        const int other_rank = 1 - tight_rank;
+        const uint64_t tight_total = devs[size_t(tight_rank)].vram_total;
+        const uint64_t other_total = devs[size_t(other_rank)].vram_total;
+        if (tight_total <= tight_target_budget + (uint64_t(64) << 20) ||
+            other_total <= mid_target_budget + (uint64_t(64) << 20))
+            continue;
+
+        // (a) One VRAM-resident, one partial with autotune=true (probes only the RAM-backed rank, mixed split/plain).
+        {
+            am::EngineOptions opts = base_opts;
+            opts.autotune = true;
+            opts.keep_free_vram_bytes_per_gpu = {uint64_t(512) << 20, uint64_t(512) << 20};
+            opts.keep_free_vram_bytes_per_gpu[size_t(tight_rank)] = tight_total - tight_target_budget;
+            am::Engine eng = must(am::Engine::create(gguf, am::qwen4_loader(), opts));
+            const am::MemoryPlan& p = eng.memory_plan();
+            CHECK(p.ranks[size_t(other_rank)].vram_resident_experts);
+            CHECK_FALSE(p.ranks[size_t(tight_rank)].vram_resident_experts);
+            CHECK(run_one(eng) == ref_tokens);
+        }
+
+        // (b) Both RAM-backed with unequal reserves and autotune=true (weighted CPU cores + per-rank probing).
+        {
+            am::EngineOptions opts = base_opts;
+            opts.autotune = true;
+            opts.keep_free_vram_bytes_per_gpu = {uint64_t(512) << 20, uint64_t(512) << 20};
+            opts.keep_free_vram_bytes_per_gpu[size_t(tight_rank)] = tight_total - tight_target_budget;
+            opts.keep_free_vram_bytes_per_gpu[size_t(other_rank)] = other_total - mid_target_budget;
+            am::Engine eng = must(am::Engine::create(gguf, am::qwen4_loader(), opts));
+            const am::MemoryPlan& p = eng.memory_plan();
+            CHECK_FALSE(p.ranks[0].vram_resident_experts);
+            CHECK_FALSE(p.ranks[1].vram_resident_experts);
+            CHECK(p.ranks[size_t(other_rank)].cache > p.ranks[size_t(tight_rank)].cache);
+            CHECK(run_one(eng) == ref_tokens);
+        }
+    }
 }

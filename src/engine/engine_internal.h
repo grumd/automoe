@@ -379,6 +379,12 @@ struct Engine::Impl {
         bool vram_resident_experts = false;           // true when all experts live in VRAM (store not pinned)
         size_t cache_floor = 0;                       // minimum expert cache bytes on this rank
         bool cur_prefill_streamed = false;            // whether this rank's mapped prefill workspace has stream_vb
+        std::optional<HostProfile> host_profile;      // startup hardware probe for this rank's device + CPU pool
+        float applied_decode_share = -1.0f;           // last decode fetch share uploaded to this rank
+        float applied_routed_share = -1.0f;           // last routed prefill share uploaded to this rank
+        bool routed_use_cpu = false;                  // whether routed prefill splits misses to CPU on this rank
+        std::optional<float> seeded_decode_share;     // probed initial decode share when not driven by ShareTuner
+        size_t last_tuned_cache_bytes = 0;            // resting cache size at last residency-triggered retune
     };
 
     // Set by create(), read-only afterwards.
@@ -440,16 +446,12 @@ struct Engine::Impl {
     std::vector<int> graph_buckets;             // ascending max_context buckets, ending with max_context
     std::atomic<float> decode_share_cfg{-1.0f}; // < 0 = plain arm; [0, 1] = CPU-split fetch share (when locked)
     std::atomic<bool> tune_decode{false};       // true while decode share is tuned online by ShareTuner
-    float applied_decode_share = -1.0f;         // last share uploaded to device (engine thread only)
-    float applied_routed_share = -1.0f;         // last routed prefill share uploaded to device (engine thread only)
-    bool routed_use_cpu = true;                 // whether routed prefill splits least-routed misses to CPU
     bool tune_routed = false;                   // true while routed prefill share follows cache residency
     bool tune_cutoff = false;                   // true while prefill stream cutoff is tuned online by CutoffTuner
-    std::optional<HostProfile> host_profile;
     int decode_seed_index = ShareTuner::kPlainIndex;
+    int decode_tuner_rank = -1; // -1 = lockstep all CPU-pool ranks (symmetric); >= 0 = tune that bottleneck rank
     std::map<std::pair<int, int>, ShareTuner> share_tuners; // keyed by (batch_size, verify_width)
     std::optional<CutoffTuner> cutoff_tuner;
-    size_t last_tuned_cache_bytes = 0;
 
     Rank& r0() { return ranks[0]; }
     const Rank& r0() const { return ranks[0]; }
@@ -683,10 +685,10 @@ struct Engine::Impl {
         return fn(0);
     }
     template <class Enqueue>
-    Status launch_eager_ranks(const StepShape& shape, bool use_cpu, Enqueue&& enqueue) {
+    Status launch_eager_ranks(const StepShape& shape, std::span<const bool> use_cpu, Enqueue&& enqueue) {
         return run_on_ranks([&](size_t r) {
             if (ranks[r].moe)
-                ranks[r].moe->set_decode_use_cpu(use_cpu);
+                ranks[r].moe->set_decode_use_cpu(r < use_cpu.size() && use_cpu[r]);
             return enqueue(r, shape);
         });
     }

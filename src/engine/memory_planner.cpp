@@ -427,29 +427,39 @@ void Engine::Impl::record_snapshot() {
             .free_chunks = rk.chunk_pool->free_chunks(),
         });
     }
-    // When elastic VRAM resizes the resting expert cache by >10% (not a temporary prefill borrow), notify tuners.
-    if (has_moe() && cur_prefill_tokens == 0 && last_tuned_cache_bytes > 0) {
-        const size_t diff = s.cache_bytes > last_tuned_cache_bytes ? s.cache_bytes - last_tuned_cache_bytes
-                                                                   : last_tuned_cache_bytes - s.cache_bytes;
-        if (diff * 10 >= last_tuned_cache_bytes) {
-            last_tuned_cache_bytes = s.cache_bytes;
-            if (tune_decode.load(std::memory_order_acquire)) {
-                for (auto& [key, st] : share_tuners)
-                    st.on_cache_resized();
-            }
-            if (tune_routed && host_profile && r0().store && r0().store->bytes() > 0) {
-                const double res = double(s.cache_bytes) / double(r0().store->bytes());
-                const TunedParams tp_p = derive_initial_params(*host_profile, res, n_expert, n_expert_used);
-                routed_use_cpu = tp_p.routed_share.has_value();
-                for (Rank& rk : ranks) {
+    // When elastic VRAM resizes a rank's resting expert cache by >10% (not a temporary prefill borrow), notify tuners.
+    if (has_moe() && cur_prefill_tokens == 0) {
+        bool any_tuned_rank_resized = false;
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            const size_t cur_bytes = rk.moe ? rk.moe->cache_bytes() : 0;
+            if (rk.last_tuned_cache_bytes == 0)
+                continue;
+            const size_t diff = cur_bytes > rk.last_tuned_cache_bytes ? cur_bytes - rk.last_tuned_cache_bytes
+                                                                      : rk.last_tuned_cache_bytes - cur_bytes;
+            if (diff * 10 < rk.last_tuned_cache_bytes)
+                continue;
+            rk.last_tuned_cache_bytes = cur_bytes;
+            if (decode_tuner_rank < 0 || decode_tuner_rank == int(r))
+                any_tuned_rank_resized = true;
+            if (rk.host_profile && rk.store && rk.store->bytes() > 0) {
+                const double res = double(cur_bytes) / double(rk.store->bytes());
+                const TunedParams tp_p = derive_initial_params(*rk.host_profile, res, n_expert, n_expert_used);
+                rk.seeded_decode_share = tp_p.decode_share;
+                if (tune_routed) {
+                    rk.routed_use_cpu = tp_p.routed_share.has_value();
                     gpu::set_device(rk.device);
-                    rk.moe->set_routed_use_cpu(routed_use_cpu);
-                    if (tp_p.routed_share)
+                    rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
+                    if (tp_p.routed_share) {
                         rk.moe->set_routed_fetch_share(*tp_p.routed_share, rk.stream->get());
+                        rk.applied_routed_share = *tp_p.routed_share;
+                    }
                 }
-                if (tp_p.routed_share)
-                    applied_routed_share = *tp_p.routed_share;
             }
+        }
+        if (any_tuned_rank_resized && tune_decode.load(std::memory_order_acquire)) {
+            for (auto& [key, st] : share_tuners)
+                st.on_cache_resized();
         }
     }
     std::lock_guard lock(mu);
