@@ -122,6 +122,8 @@ std::vector<uint8_t> random_blocks(QuantType type, size_t n_values, uint64_t see
                      : type == QuantType::IQ1_M   ? Layout{256, 56, {}}
                      : type == QuantType::MXFP4   ? Layout{32, 17, {}}
                      : type == QuantType::NVFP4   ? Layout{64, 36, {}}
+                     : type == QuantType::Q1_0    ? Layout{128, 18, {0}}
+                     : type == QuantType::Q2_0    ? Layout{64, 18, {0}}
                                                   : Layout{256, 210, {208}};
     std::mt19937_64 rng(seed);
     std::vector<uint8_t> data(n_values / l.values * l.bytes);

@@ -18,9 +18,12 @@ namespace am::kernels {
 #define QK8_0 32
 #define QR8_0 1
 #define QI8_0 (QK8_0 / (4 * QR8_0))
+#define QK1_0 128
+#define QR1_0 1
+#define QI1_0 (QK1_0 / 32)
 #define QK2_0 64
 #define QR2_0 1
-#define QI2_0 (QK2_0 / (4 * QR2_0))
+#define QI2_0 (QK2_0 / 32)
 #define QK4_0 32
 #define QR4_0 2
 #define QI4_0 (QK4_0 / (4 * QR4_0))
@@ -117,7 +120,14 @@ struct block_q8_0 {
 };
 static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0);
 
-// Gather only: 2-bit values in {-1, 0, +1, +2} (stored code c - 1), 4 elements per byte.
+// Matmul and gathered: 1-bit values in {-1, +1} (bit 0 -> -d, bit 1 -> +d), 8 elements per byte (ggml's block_q1_0).
+struct block_q1_0 {
+    half d;
+    uint8_t qs[QK1_0 / 8];
+};
+static_assert(sizeof(block_q1_0) == sizeof(half) + QK1_0 / 8);
+
+// Matmul and gathered: 2-bit values in {-1, 0, +1, +2} (stored code c - 1), 4 elements per byte (ggml's block_q2_0).
 struct block_q2_0 {
     half d;
     uint8_t qs[QK2_0 / 4];
@@ -298,6 +308,7 @@ static_assert(sizeof(block_q6_K) == sizeof(half) + QK_K / 16 + 3 * QK_K / 4);
 // Verify every block struct layout matches the single GGUF quant geometry table in gguf/quant.h.
 static_assert(sizeof(block_q8_0) == quant_block_bytes(QuantType::Q8_0));
 static_assert(sizeof(block_q8_1) == quant_block_bytes(QuantType::Q8_1));
+static_assert(sizeof(block_q1_0) == quant_block_bytes(QuantType::Q1_0));
 static_assert(sizeof(block_q2_0) == quant_block_bytes(QuantType::Q2_0));
 static_assert(sizeof(block_q4_0) == quant_block_bytes(QuantType::Q4_0));
 static_assert(sizeof(block_q4_1) == quant_block_bytes(QuantType::Q4_1));

@@ -1103,6 +1103,69 @@ void gemm_iq1_m_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_i
     }
 }
 
+template <int NT>
+void gemm_q1_0_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                        const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 128;
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m512 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm512_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 18;
+            const float d = fp16_to_fp32_f16c(load_u16(blk));
+            const __m512 vd = _mm512_set1_ps(d);
+            const __m512 vneg_d = _mm512_set1_ps(-d);
+            const uint8_t* qs = blk + 2;
+            const int64_t base = b * 128;
+            for (int i = 0; i < 8; ++i) {
+                const __mmask16 mask = __mmask16(load_u16(qs + 2 * i));
+                const __m512 w = _mm512_mask_mov_ps(vneg_d, mask, vd);
+                const int64_t off = base + 16 * i;
+                for (int k = 0; k < NT; ++k)
+                    acc[k] = _mm512_fmadd_ps(w, _mm512_loadu_ps(x_ptrs[t0 + k] + off), acc[k]);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = _mm512_reduce_add_ps(acc[k]);
+    }
+}
+
+template <int NT>
+void gemm_q2_0_avx512_t(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,
+                        const float* const* x_ptrs, int t0, float* out, int64_t out_stride) {
+    const int64_t nb = n_in / 64;
+    const __m512i vshift = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i vmask = _mm512_set1_epi32(3);
+    const __m512 vlut =
+        _mm512_setr_ps(-1.0f, 0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    for (int64_t r = row_begin; r < row_end; ++r) {
+        const uint8_t* row = weights + uint64_t(r) * row_bytes;
+        __m512 acc[NT];
+        for (int k = 0; k < NT; ++k)
+            acc[k] = _mm512_setzero_ps();
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + b * 18;
+            const __m512 vlut_d = _mm512_mul_ps(vlut, _mm512_set1_ps(fp16_to_fp32_f16c(load_u16(blk))));
+            const uint8_t* qs = blk + 2;
+            const int64_t base = b * 64;
+            for (int i = 0; i < 4; ++i) {
+                const __m512i idx =
+                    _mm512_and_si512(_mm512_srlv_epi32(_mm512_set1_epi32(int(load_u32(qs + 4 * i))), vshift), vmask);
+                const __m512 w = _mm512_permutexvar_ps(idx, vlut_d);
+                const int64_t off = base + 16 * i;
+                for (int k = 0; k < NT; ++k)
+                    acc[k] = _mm512_fmadd_ps(w, _mm512_loadu_ps(x_ptrs[t0 + k] + off), acc[k]);
+            }
+        }
+        const int64_t out_r = r - row_begin;
+        for (int k = 0; k < NT; ++k)
+            out[int64_t(t0 + k) * out_stride + out_r] = _mm512_reduce_add_ps(acc[k]);
+    }
+}
+
 #define AM_DEF_AVX512_DISPATCH_(fn, tmpl)                                                                              \
     void fn(const uint8_t* weights, uint64_t row_bytes, int64_t n_in, int64_t row_begin, int64_t row_end,              \
             const float* const* x_ptrs, int n_tokens, float* out, int64_t out_stride) {                                \
@@ -1121,6 +1184,8 @@ AM_DEF_AVX512_DISPATCH_(gemm_iq2_xs_avx512, gemm_iq2_xs_avx512_t)
 AM_DEF_AVX512_DISPATCH_(gemm_iq2_s_avx512, gemm_iq2_s_avx512_t)
 AM_DEF_AVX512_DISPATCH_(gemm_iq1_s_avx512, gemm_iq1_s_avx512_t)
 AM_DEF_AVX512_DISPATCH_(gemm_iq1_m_avx512, gemm_iq1_m_avx512_t)
+AM_DEF_AVX512_DISPATCH_(gemm_q1_0_avx512, gemm_q1_0_avx512_t)
+AM_DEF_AVX512_DISPATCH_(gemm_q2_0_avx512, gemm_q2_0_avx512_t)
 #undef AM_DEF_AVX512_DISPATCH_
 
 } // namespace
@@ -1148,6 +1213,8 @@ const CpuQuantOps& ops_avx512() {
         .IQ1_M = gemm_iq1_m_avx512,
         .MXFP4 = gemm_mxfp4_avx512,
         .NVFP4 = gemm_nvfp4_avx512,
+        .Q1_0 = gemm_q1_0_avx512,
+        .Q2_0 = gemm_q2_0_avx512,
         .BF16 = gemm_bf16_avx512,
     };
     return kOps;

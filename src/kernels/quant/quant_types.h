@@ -8,7 +8,7 @@
 #define AM_GPU_MMQ_TYPES(X)                                                                                            \
     X(Q8_0)                                                                                                            \
     X(Q2_K) X(Q3_K) X(Q4_K) X(Q5_K) X(Q6_K) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(IQ4_NL) X(IQ4_XS) X(IQ3_XXS) X(IQ3_S)    \
-        X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M) X(MXFP4) X(NVFP4)
+        X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_S) X(IQ1_M) X(MXFP4) X(NVFP4) X(Q1_0) X(Q2_0)
 // clang-format on
 
 // The quant types that have GPU matmul kernels. gpu_supports(), the mmvq dispatch and the oracle test iterate this
@@ -28,7 +28,8 @@
     X(Q4_K)                                                                                                            \
     X(IQ4_NL)                                                                                                          \
     X(BF16)                                                                                                            \
-    X(F8_E4M3) X(NVFP4) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K) X(Q4_0) X(Q2_0) X(IQ3_S) X(Q3_K) X(Q2_K) X(IQ4_XS) X(Q4_1)
+    X(F8_E4M3) X(NVFP4) X(Q5_0) X(Q5_1) X(Q5_K) X(Q6_K) X(Q4_0) X(Q1_0) X(Q2_0) X(IQ3_S) X(Q3_K) X(Q2_K) X(IQ4_XS)     \
+        X(Q4_1)
 
 // The weight types that have CPU matmul kernels (kernels/cpu). cpu_supports() and the CPU oracle test iterate this
 // list. Tied to AM_GPU_QUANT_TYPES so CPU and GPU quant support stay in compile-time lockstep (no silent CPU offload

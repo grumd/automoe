@@ -74,7 +74,7 @@ double max_rel_rms(QuantType type, int64_t n_tokens, int64_t n_in = 0) {
     const bool ours_only_few = type == QuantType::Q4_0 || type == QuantType::Q4_1 || type == QuantType::Q5_0 ||
                                type == QuantType::Q5_1 || type == QuantType::Q2_K || type == QuantType::IQ3_XXS ||
                                type == QuantType::IQ2_XXS || type == QuantType::IQ2_XS || type == QuantType::IQ2_S ||
-                               type == QuantType::IQ1_M;
+                               type == QuantType::IQ1_M || type == QuantType::Q1_0 || type == QuantType::Q2_0;
     if (ours_only_few && n_in >= 2048 && n_tokens >= 4 && n_tokens <= 8)
         return 6e-4;
     return kMaxRelRms;
@@ -1177,6 +1177,8 @@ TEST_CASE("get_rows matches ggml get_rows, from VRAM and pinned host memory") {
             return {{768, 3000}, {2048, 3000}};
         if (block_elems == 32)
             return {{96, 5000}, {128, 20000}, {704, 3000}, {2048, 3000}};
+        if (block_elems == 128)
+            return {{128, 20000}, {768, 3000}, {2048, 3000}};
         return {{128, 20000}, {704, 3000}, {2048, 3000}};
     };
     std::mt19937 rng(11);

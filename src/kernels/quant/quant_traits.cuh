@@ -157,13 +157,63 @@ struct QuantTraits<QuantType::Q4_1> {
     }
 };
 
-// Gather only: 2-bit values in {-1, 0, +1, +2}, 4 elements per byte (iqs, iqs + 1).
+// Matmuls (mmvq, few-row MMQ, and MMQ) and gathered: 1-bit values in {-1, +1}, 8 elements per byte (iqs, iqs + 1).
+template <>
+struct QuantTraits<QuantType::Q1_0> {
+    using block = block_q1_0;
+    static constexpr int qk = QK1_0;
+    static constexpr int qi = QI1_0;
+    static constexpr int vdr_mmvq = VDR_Q1_0_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
+    static constexpr int qr = QR1_0;
+
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q1_0_q8_1(vx, y, kbx, iqs);
+    }
+    static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
+        const block_q1_0* x = (const block_q1_0*)vx;
+        const float d = x[ib].d;
+        const uint8_t q = x[ib].qs[iqs / 8];
+        const int shift = iqs % 8;
+        const int b0 = (q >> shift) & 1;
+        const int b1 = (q >> (shift + 1)) & 1;
+        v.x = (2 * b0 - 1) * d;
+        v.y = (2 * b1 - 1) * d;
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q1_0<QuantType::Q1_0, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q1_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q1_0<ncg>(x, yf, sum);
+    }
+};
+
+// Matmuls (mmvq, few-row MMQ, and MMQ) and gathered: 2-bit values in {-1, 0, +1, +2}, 4 elements per byte (iqs, iqs + 1).
 template <>
 struct QuantTraits<QuantType::Q2_0> {
     using block = block_q2_0;
     static constexpr int qk = QK2_0;
+    static constexpr int qi = QI2_0;
+    static constexpr int vdr_mmvq = VDR_Q2_0_Q8_1_MMVQ;
+    static constexpr MmqDsLayout ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    static constexpr MmqSramLayout sram_layout = MMQ_SRAM_LAYOUT_Q8_0;
     static constexpr int qr = QR2_0;
 
+    static __device__ __forceinline__ float vec_dot(const void* vx, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q2_0_q8_1(vx, y, kbx, iqs);
+    }
     static __device__ __forceinline__ void dequantize(const void* vx, int64_t ib, int iqs, float2& v) {
         const block_q2_0* x = (const block_q2_0*)vx;
         const float d = x[ib].d;
@@ -173,6 +223,23 @@ struct QuantTraits<QuantType::Q2_0> {
         const int c1 = (q >> (shift + 2)) & 0x3;
         v.x = (c0 - 1) * d;
         v.y = (c1 - 1) * d;
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void load_tiles(const char* x, int* tile, int kbx0, int i_max, int stride) {
+        mmq_load_tiles_q2_0<QuantType::Q2_0, J, fallback>(x, tile, kbx0, i_max, stride);
+    }
+    template <int J, bool fallback>
+    static __device__ __forceinline__ void vec_dot_mma(const int* x, const int* y, float* sum, int k00) {
+        mmq_vec_dot_q8_0_q8_1_mma<QuantType::Q2_0, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>(x, y, sum, k00);
+    }
+    static constexpr int few_min_tokens = 4;
+    static constexpr bool few_one_unit = false;
+    static constexpr int few_nstages = 2;
+    static constexpr bool few_tall = true;
+    template <int ncg>
+    static __device__ __forceinline__ void vec_dot_few(const char* const (&x)[2], const mmq_few_y_frag (&yf)[ncg],
+                                                       float (&sum)[ncg][4]) {
+        mmq_few_vec_dot_q2_0<ncg>(x, yf, sum);
     }
 };
 
