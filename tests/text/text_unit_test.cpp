@@ -187,9 +187,9 @@ TEST_CASE("an unsupported tokenizer model or pre-tokenizer fails, naming it") {
     CHECK(model.error().message.find("'llama'") != std::string::npos);
 
     am::test::TempDir dir2;
-    const auto pre = am::Tokenizer::from_gguf(vocab_model(dir2, with_pre("qwen35")));
+    const auto pre = am::Tokenizer::from_gguf(vocab_model(dir2, with_pre("unknown_pre")));
     REQUIRE_FALSE(pre.ok());
-    CHECK(pre.error().message.find("'qwen35'") != std::string::npos);
+    CHECK(pre.error().message.find("'unknown_pre'") != std::string::npos);
 }
 
 // SPM-style BPE (gemma4's vocab type): raw UTF-8 tokens, U+2581 for spaces, <0xXX> byte tokens. No family in the
@@ -354,6 +354,9 @@ TEST_CASE("SPM-style BPE: encode then detokenize round-trips") {
 TEST_CASE("the family is chosen by tokenizer.ggml.pre, else by tokenizer.ggml.model") {
     CHECK(am::find_text_family("qwen4", "gpt2") != nullptr);
     CHECK(am::find_text_family("qwen4", "anything") == am::find_text_family("qwen4", "gpt2"));
+    const am::TextFamily* q35 = am::find_text_family("qwen35", "gpt2");
+    REQUIRE(q35 != nullptr);
+    CHECK_FALSE(q35->pre.ignore_merges);
     CHECK(am::find_text_family("", "gpt2") == nullptr); // gpt2 families name a pre-tokenizer
     CHECK(am::find_text_family("nope", "gpt2") == nullptr);
     CHECK(am::find_text_family("", "") == nullptr);
