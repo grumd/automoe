@@ -391,10 +391,13 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
     for (size_t i = 0; i < sampling.size(); i += 2)
         sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
 
-    for (Rank& rk : ranks) {
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        Rank& rk = ranks[r];
+        const bool want_stream_r = rank_want_streamed(r, warm_stream);
         AM_CHECK(rk.model->resize_prefill(n));
         if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(n, warm_stream));
+            AM_CHECK(rk.moe->resize_prefill(n, want_stream_r));
+        rk.cur_prefill_streamed = want_stream_r;
     }
     StepPlan p;
     p.tokens = std::span(tokens).first(size_t(n));

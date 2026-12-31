@@ -40,7 +40,7 @@ Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above 
 ## 3. Core Invariants
 
 ### Elastic VRAM & CUDA Graphs
-- Elastic regions (expert cache, KV pages, recurrent state slots, prefill scratch) use fixed virtual address ranges (`gpu::VirtualBuffer`) backed by 2 MiB `gpu::ChunkPool` physical chunks. Fixed VAs allow remapping without re-capturing decode graphs.
+- Elastic regions (expert cache, KV pages, recurrent state slots, prefill scratch) use fixed virtual address ranges (`gpu::VirtualBuffer`) backed by 2 MiB `gpu::ChunkPool` physical chunks. Fixed VAs allow remapping without re-capturing decode graphs. On TP=2, each GPU sizes its own `ChunkPool` from its own available VRAM (after per-GPU `--keep-free-vram-mib`); lockstep regions (KV pages, state slots, prefill workspace, `max_context`) are bounded by the tightest GPU while each GPU's expert cache and `vram_resident_experts` placement fill its own remaining VRAM independently.
 - **Fenced remaps only:** all `cuMemUnmap` / resize operations run on the engine thread *between steps*, after synchronizing events on every stream of every GPU.
 - **Zero-on-recycle:** recycled chunks are zeroed before reuse.
 - **Zero tail:** a quantized matmul whose `n_in` is not a multiple of 256 reads up to `kernels::matmul_tail_bytes()` past each matrix (MMQ steps 256 values at a time; `kernels.h`). Every buffer of weight matrices (the `ExpertStore` banks, expert slot arrays, the streaming double buffer, the dense and vision arenas) keeps that many zeroed bytes after its last matrix; a slot array only ever holds experts of its own type, and a streamed run of experts is copied on over the tail, so the bytes after every matrix decode to finite values.
@@ -58,8 +58,8 @@ Enforced by CMake (`cmake/module.cmake`): each layer may link only layers above 
 - **Speculative verify:** verify steps (`1..max_seqs` sequences x `W` tokens, padded with `-1` drafts when sequences propose uneven counts) write into non-mutating `VerifyScratch`; `commit(L)` applies each sequence's accepted count `L_i` on-device so one graph handles any accepted counts across the batch.
 
 ### Auto-Tuning
-- Startup `HostProfile` measures per-GPU H2D bandwidth (alone and simultaneous), CPU expert throughput vs threads, and combined CPU+H2D throughput after weight upload warms PCIe.
-- Online A/B tuners (`Tuner`) adjust decode fetch share / plain arm (per batch bucket & verify width) and routed-vs-streamed prefill cutoff using whole-step GPU events.
+- Startup `HostProfile` measures per-GPU H2D bandwidth (`probe_h2d`), CPU expert throughput vs threads, and combined CPU+H2D throughput after weight upload warms PCIe. On TP=2, physical CPU cores are partitioned across RAM-backed ranks proportionally to each GPU's miss-fetch demand (`uncached_bytes / h2d_gb_s`), giving 100% of worker cores to the RAM-backed GPU when the other is VRAM-resident and 50/50 when identical.
+- Online A/B tuners (`Tuner`) adjust decode fetch share / plain arm (per batch bucket & verify width; lockstep when GPUs are symmetric or focused on the bottleneck rank when asymmetric), per-rank routed-prefill CPU offload, and routed-vs-streamed prefill cutoff using whole-step GPU events.
 
 ## 4. Extension Boundaries
 
