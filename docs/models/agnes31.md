@@ -6,7 +6,7 @@
 
 ## KLD
 
-Measured with `automoe` vs `llama.cpp` (`055a5ff6d`) on `Agnes-3.1-Flash` (`Q4_K_M` + `engram-Q8_0`) against `llama.cpp`'s unfused `Q4_K_M` reference (`GGML_CUDA_DISABLE_FUSION=1`).
+Measured with `automoe` vs `llama.cpp b13527` on `Agnes-3.1-Flash` (`Q4_K_M` + `engram-Q8_0`) against `llama.cpp`'s unfused `Q4_K_M` reference (`GGML_CUDA_DISABLE_FUSION=1`).
 
 Corpus: [`fast-v4`](../kld-corpus/fast-v4.md).
 
