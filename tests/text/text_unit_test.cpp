@@ -479,6 +479,23 @@ TEST_CASE("chat template errors come back as errors") {
     CHECK_FALSE(am::ChatTemplate::from_gguf(vocab_model(dir3), t).ok()); // no tokenizer.chat_template
 }
 
+TEST_CASE("chat template supports Jinja 'is undefined' and 'is not undefined'") {
+    am::test::TempDir dir;
+    const am::GgufModel model = vocab_model(
+        dir, with_template("{%- if enable_thinking is undefined or enable_thinking is true %}think{%- else %}plain{%- endif %}"
+                           "|{%- if missing_var is not undefined %}set{%- else %}unset{%- endif %}"));
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(R"({"messages": []})"), true)) == "think|unset");
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(
+                              R"({"messages": [], "chat_template_kwargs": {"enable_thinking": false}})"),
+                          true)) == "plain|unset");
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(
+                              R"({"messages": [], "chat_template_kwargs": {"enable_thinking": true}})"),
+                          true)) == "think|unset");
+}
+
 TEST_CASE("the tokenizer's end-of-generation set has EOS") {
     am::test::TempDir dir;
     const am::Tokenizer t = must(am::Tokenizer::from_gguf(vocab_model(dir)));
