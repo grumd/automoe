@@ -37,19 +37,21 @@ Measured on 2x RTX 3080 20 GB + Ryzen 7 9800X3D with `Serveurperso/Hy4.1-flash-Q
 Measured on [`chat-hy4-1-flash-128k`](../kld-corpus/chat-hy4-1-flash-128k.md) against `Serveurperso/Hy4.1-flash-GGUF` BF16. The category columns are KLD.
 
 - `BF16` engram uses `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` BF16 PLE.
-- All ran on `automoe`, except `jesdga/Hy4.1-flash-Basalt` (`Basalt-Ampere 0.11.0-ampere.2`).
+- All ran on `automoe`, except `jesdga/Hy4.1-flash-Basalt` (`Basalt-Ampere 0.11.0-ampere.2`) and `florian862-art/Hy4.1-flash-STQ-Basalt` (`Basalt-Ampere 0.12.0`).
 
 | Repo | Quant | Engram | KLD | Same top | Code | Science | Agentic | Multilingual | Size without PLE/MTP |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `florian862-art/Hy4.1-flash-STQ-Basalt` | `STQ 4.0 bpw` | included (F8_E4M3) | 0.0113 | 96.85% | 0.0074 | 0.0105 | 0.0110 | 0.0162 | 82.68 GB |
 | `Serveurperso/Hy4.1-flash-GGUF` | `IQ4_XS_XL` | BF16 | 0.0121 | 96.82% | 0.0082 | 0.0104 | 0.0115 | 0.0183 | 86.94 GB |
 | `Xylolabs/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.0126 | 96.75% | 0.0089 | 0.0112 | 0.0123 | 0.0182 | 86.94 GB |
 | `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-L-IQ4_XS` | BF16 | 0.0127 | 96.64% | 0.0088 | 0.0113 | 0.0124 | 0.0182 | 89.51 GB |
 | `Me-Daniel/Hy4.1-flash-GGUF` | `86G-IQ4_XS` | BF16 | 0.0139 | 96.49% | 0.0103 | 0.0129 | 0.0139 | 0.0185 | 86.82 GB |
+| `florian862-art/Hy4.1-flash-STQ-Basalt` | `STQ 3.5 bpw` | included (F8_E4M3) | 0.0141 | 96.55% | 0.0087 | 0.0136 | 0.0127 | 0.0214 | 73.39 GB |
 | `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | BF16 | 0.0157 | 96.33% | 0.0110 | 0.0142 | 0.0150 | 0.0225 | 78.57 GB |
 | `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | included (IQ4_NL) | 0.0160 | 96.32% | 0.0112 | 0.0145 | 0.0153 | 0.0230 | 78.57 GB |
 | `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.0170 | 96.07% | 0.0118 | 0.0149 | 0.0168 | 0.0243 | 87.46 GB |
 | `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | included (Q4_0) | 0.0174 | 96.08% | 0.0122 | 0.0153 | 0.0170 | 0.0251 | 87.46 GB |
-| `jesdga/Hy4.1-flash-Basalt` | `NVFP4` | included (F8_E4M3) | 0.0179 | 96.07% | 0.0122 | 0.0156 | 0.0174 | 0.0264 | 92.62 GB |
+| `jesdga/Hy4.1-flash-Basalt` | `NVFP4` | included (F8_E4M3) | 0.0179 | 96.07% | 0.0122 | 0.0156 | 0.0174 | 0.0264 | 91.58 GB |
 | `Serveurperso/Hy4.1-flash-GGUF` | `Q3_K_XL` | BF16 | 0.0192 | 95.83% | 0.0133 | 0.0166 | 0.0178 | 0.0294 | 76.48 GB |
 | `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | BF16 | 0.0219 | 95.71% | 0.0156 | 0.0195 | 0.0207 | 0.0317 | 72.23 GB |
 | `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | included (IQ4_NL) | 0.0221 | 95.65% | 0.0159 | 0.0199 | 0.0207 | 0.0319 | 72.23 GB |
