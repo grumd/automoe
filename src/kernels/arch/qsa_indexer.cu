@@ -2,6 +2,7 @@
 #include "kernels/arch/qsa_internal.cuh"
 #include "kernels/kv_encode.cuh"
 #include "kernels/rope_mrope.cuh"
+#include "kernels/rope_yarn.cuh"
 #include "kernels/quant/mma.cuh"
 
 #include <mutex>
@@ -124,8 +125,9 @@ __global__ void k_qsa_append_kv_q8_0(const float* k, const float* v, const float
 // ---------------------------------------------------------------------------------------------------------------------
 // 2. qsa_pool_keys
 
+template <bool scaled>
 __global__ void k_qsa_pool_keys(const __half* idx_raw_cache, int64_t idx_raw_page_stride, const float* k_norm_gamma,
-                                float eps, int half_rope, float theta_scale, const int32_t* cells,
+                                float eps, int half_rope, float theta_scale, RopeYarnDevice yarn, const int32_t* cells,
                                 const int32_t* pool_pos, int64_t pool_pos_stride, MropeSections sections,
                                 const int32_t* seq_ids, const int32_t* page_table, int64_t page_table_stride,
                                 __half* idx_pool_cache, int64_t idx_pool_page_stride, int64_t page_tokens,
@@ -195,8 +197,14 @@ __global__ void k_qsa_pool_keys(const __half* idx_raw_cache, int64_t idx_raw_pag
                               ? first_pos
                               : float(pool_pos[int64_t(mrope_section_of_pair(p, sections)) * pool_pos_stride + tok]);
         const float theta = pos * powf(theta_scale, float(p));
-        const float cos_t = cosf(theta);
-        const float sin_t = sinf(theta);
+        float cos_t;
+        float sin_t;
+        if constexpr (scaled) {
+            rope_yarn_cos_sin(theta, p, yarn, cos_t, sin_t);
+        } else {
+            cos_t = cosf(theta);
+            sin_t = sinf(theta);
+        }
         const float x0 = normed[p];
         const float x1 = normed[p + half_rope];
         pool_dst[p] = __float2half(x0 * cos_t - x1 * sin_t);
@@ -1443,7 +1451,7 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
                    const int32_t* page_table, int64_t page_table_stride, uint16_t* idx_pool_cache,
                    int64_t idx_pool_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t idx_dim,
                    int64_t compress_ratio, const int32_t* pool_pos, int64_t pool_pos_stride, const int32_t* sections,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, RopeYarn yarn) {
     if (n_tokens <= 0)
         return;
     if (page_tokens <= 0 || idx_dim <= 0 || compress_ratio <= 0 || page_tokens % compress_ratio != 0)
@@ -1463,16 +1471,27 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
                   sec.t, sec.y, sec.x, sec.z, rope_dims / 2);
     }
 
+    const bool scaled = yarn.is_scaled();
+    const RopeYarnDevice yd =
+        scaled ? prepare_rope_yarn(yarn, rope_dims, freq_base, "qsa_pool_keys") : RopeYarnDevice{};
+
     const int block_x = std::min(kPoolMaxBlockSize, AM_PAD(int(idx_dim), WARP_SIZE));
     const int n_warps = block_x / WARP_SIZE;
     const size_t smem_bytes = size_t(n_warps + idx_dim) * sizeof(float);
     const int half_rope = int(rope_dims / 2);
     const float theta_scale = std::pow(freq_base, -2.0f / float(rope_dims));
 
-    k_qsa_pool_keys<<<unsigned(n_tokens), block_x, smem_bytes, stream>>>(
-        reinterpret_cast<const __half*>(idx_raw_cache), idx_raw_page_stride, k_norm_gamma, eps, half_rope, theta_scale,
-        cells, pool_pos, pool_pos_stride, sec, seq_ids, page_table, page_table_stride,
-        reinterpret_cast<__half*>(idx_pool_cache), idx_pool_page_stride, page_tokens, idx_dim, compress_ratio);
+    if (scaled) {
+        k_qsa_pool_keys<true><<<unsigned(n_tokens), block_x, smem_bytes, stream>>>(
+            reinterpret_cast<const __half*>(idx_raw_cache), idx_raw_page_stride, k_norm_gamma, eps, half_rope,
+            theta_scale, yd, cells, pool_pos, pool_pos_stride, sec, seq_ids, page_table, page_table_stride,
+            reinterpret_cast<__half*>(idx_pool_cache), idx_pool_page_stride, page_tokens, idx_dim, compress_ratio);
+    } else {
+        k_qsa_pool_keys<false><<<unsigned(n_tokens), block_x, smem_bytes, stream>>>(
+            reinterpret_cast<const __half*>(idx_raw_cache), idx_raw_page_stride, k_norm_gamma, eps, half_rope,
+            theta_scale, yd, cells, pool_pos, pool_pos_stride, sec, seq_ids, page_table, page_table_stride,
+            reinterpret_cast<__half*>(idx_pool_cache), idx_pool_page_stride, page_tokens, idx_dim, compress_ratio);
+    }
     gpu::check_last_error("qsa_pool_keys");
 }
 

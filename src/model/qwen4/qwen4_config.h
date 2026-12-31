@@ -2,6 +2,7 @@
 
 #include "base/result.h"
 #include "gguf/gguf.h"
+#include "kernels/rope.h"
 #include "runtime/kv_pool.h"
 #include "runtime/state_slots.h"
 
@@ -47,6 +48,7 @@ struct Qwen4Config {
     float rope_base = 0;
     int rope_dims = 0;
     std::array<int, 4> rope_sections{};
+    kernels::RopeYarn rope_yarn{};
     int index_n_head = 0;
     int index_head_dim = 0;
     int index_top_k = 0;          // tokens selected per query

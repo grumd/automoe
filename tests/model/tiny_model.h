@@ -35,6 +35,7 @@ struct TinyModel {
     std::vector<int64_t> ple_offsets = {0, 10, 20, 30};
     std::set<std::string> drop;                                      // metadata keys or tensor names to leave out
     std::map<std::string, int64_t> ints;                             // u32 metadata by key: overrides and additions
+    std::map<std::string, float> floats;                             // f32 metadata to add
     std::map<std::string, std::string> strs;                         // string metadata to add
     std::map<std::string, std::vector<int64_t>> shapes;              // tensor shape overrides
     std::map<std::string, QuantType> types;                          // tensor type overrides
@@ -109,6 +110,8 @@ struct TinyModel {
         for (const auto& [k, v] : ints)
             if (!written.contains(k))
                 w.u32(k, uint32_t(v));
+        for (const auto& [k, v] : floats)
+            w.scalar<float>(k, GgufType::F32, v);
         for (const auto& [k, v] : strs)
             w.str(k, v);
 

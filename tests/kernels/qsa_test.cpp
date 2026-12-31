@@ -338,6 +338,29 @@ TEST_CASE("QSA cells drive pages, visibility, pooling and gathering; rotation us
     };
     CHECK(pool_with(table_of(4, 4, 4)) == text); // the block-first position, not the completing cell 7
     CHECK(pool_with(table_of(9, 9, 9)) != text);
+
+    // YaRN scaling changes rotated pairs (and scales them by mscale) while leaving unrotated dims [64, 128) untouched.
+    const kernels::RopeYarn yarn{.freq_scale = 0.25f,
+                                 .ext_factor = 1.0f,
+                                 .attn_factor = 1.0f,
+                                 .beta_fast = 32.0f,
+                                 .beta_slow = 1.0f,
+                                 .n_ctx_orig = 262144};
+    const auto pool_yarn = [&](const int32_t* table) {
+        kernels::qsa_pool_keys(slabs.idx_raw(), slabs.idx_raw_page_stride, nullptr, 1e-6f, 64, 1e7f,
+                               as<int32_t>(d_cells.data()), nullptr, as<int32_t>(d_pt.data()), 1, slabs.idx_pool(),
+                               slabs.idx_pool_page_stride, n_cells, page_tokens, idx_dim, compress_ratio, table,
+                               table == nullptr ? 0 : n_cells, table == nullptr ? nullptr : sections, stream.get(),
+                               yarn);
+        const auto key = download<uint16_t>(slabs.idx_pool_buf, size_t(slabs.idx_pool_page_stride), stream);
+        return std::vector<uint16_t>(key.begin() + long(idx_dim), key.begin() + long(2 * idx_dim));
+    };
+    const std::vector<uint16_t> yarn_text = pool_yarn(nullptr);
+    auto d_eq_table = upload(table_of(4, 4, 4), stream);
+    CHECK(pool_yarn(as<int32_t>(d_eq_table.data())) == yarn_text);
+    CHECK(yarn_text != text);
+    for (size_t d = 64; d < size_t(idx_dim); ++d)
+        CHECK(yarn_text[d] == text[d]);
     // Section mapping: changing only t, only y or only x changes exactly the p % 3 == 0, 1 or 2 pairs.
     const std::vector<uint16_t> base_key = pool_with(table_of(7, 11, 13));
     const std::vector<uint16_t> moved[3] = {pool_with(table_of(9, 11, 13)), pool_with(table_of(7, 17, 13)),

@@ -4,6 +4,7 @@ A C++20/CUDA inference server for GGUF models on consumer systems. It measures P
 
 Currently supports:
 - **[Qwen4-35B-A3B](docs/models/qwen4.md)** + MTP, DFlash2, external engram, vision.
+- **[Agnes 3.1 (Flash / Pro)](docs/models/agnes31.md)** + external engram, vision, YaRN up to 1M context.
 - **[NemoChonk Nano 95B-A7B](docs/models/nemochonk.md)** + MTP, vision.
 - **[Hy4.1-flash](docs/models/hy_v4_flash.md)** + DFly2.1, engram, vision.
 

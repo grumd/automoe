@@ -168,9 +168,13 @@ TEST_CASE("metadata errors name the key") {
         tiny.ints["qwen4exp.expert_used_count"] = 9;
         check_fails(tiny, {"qwen4exp.expert_used_count"});
     }
-    SUBCASE("RoPE scaling") {
-        tiny.strs["qwen4exp.rope.scaling.type"] = "yarn";
-        check_fails(tiny, {"qwen4exp.rope.scaling.type", "yarn"});
+    SUBCASE("RoPE scaling unsupported type") {
+        tiny.strs["qwen4exp.rope.scaling.type"] = "longrope";
+        check_fails(tiny, {"qwen4exp.rope.scaling.type", "longrope"});
+    }
+    SUBCASE("RoPE scaling negative factor") {
+        tiny.floats["qwen4exp.rope.scaling.factor"] = -2.0f;
+        check_fails(tiny, {"qwen4exp.rope.scaling.factor"});
     }
     SUBCASE("grouped routing") {
         tiny.ints["qwen4exp.expert_group_count"] = 2;
@@ -187,6 +191,50 @@ TEST_CASE("metadata errors name the key") {
     SUBCASE("no trunk layers") {
         tiny.ints["qwen4exp.nextn_predict_layers"] = 4;
         check_fails(tiny, {"qwen4exp.nextn_predict_layers"});
+    }
+}
+
+TEST_CASE("YaRN and linear RoPE scaling metadata parsing") {
+    SUBCASE("default is unscaled") {
+        TinyModel tiny;
+        const Qwen4Config c = parse(tiny);
+        CHECK_FALSE(c.rope_yarn.is_scaled());
+        CHECK(c.rope_yarn.freq_scale == doctest::Approx(1.0f));
+        CHECK(c.rope_yarn.ext_factor == doctest::Approx(0.0f));
+        CHECK(c.rope_yarn.attn_factor == doctest::Approx(1.0f));
+    }
+    SUBCASE("YaRN with Agnes 3.1 Pro parameters") {
+        TinyModel tiny;
+        tiny.ints["qwen4exp.context_length"] = 1000000;
+        tiny.strs["qwen4exp.rope.scaling.type"] = "yarn";
+        tiny.floats["qwen4exp.rope.scaling.factor"] = 4.0f;
+        tiny.ints["qwen4exp.rope.scaling.original_context_length"] = 262144;
+        const Qwen4Config c = parse(tiny);
+        CHECK(c.rope_yarn.is_scaled());
+        CHECK(c.rope_yarn.freq_scale == doctest::Approx(0.25f));
+        CHECK(c.rope_yarn.ext_factor == doctest::Approx(1.0f));
+        CHECK(c.rope_yarn.attn_factor == doctest::Approx(1.0f));
+        CHECK(c.rope_yarn.beta_fast == doctest::Approx(32.0f));
+        CHECK(c.rope_yarn.beta_slow == doctest::Approx(1.0f));
+        CHECK(c.rope_yarn.n_ctx_orig == 262144);
+    }
+    SUBCASE("linear scaling") {
+        TinyModel tiny;
+        tiny.strs["qwen4exp.rope.scaling.type"] = "linear";
+        tiny.floats["qwen4exp.rope.scaling.factor"] = 2.0f;
+        const Qwen4Config c = parse(tiny);
+        CHECK(c.rope_yarn.is_scaled());
+        CHECK(c.rope_yarn.freq_scale == doctest::Approx(0.5f));
+        CHECK(c.rope_yarn.ext_factor == doctest::Approx(0.0f));
+        CHECK(c.rope_yarn.attn_factor == doctest::Approx(1.0f));
+    }
+    SUBCASE("type none ignores factor") {
+        TinyModel tiny;
+        tiny.strs["qwen4exp.rope.scaling.type"] = "none";
+        tiny.floats["qwen4exp.rope.scaling.factor"] = 4.0f;
+        const Qwen4Config c = parse(tiny);
+        CHECK_FALSE(c.rope_yarn.is_scaled());
+        CHECK(c.rope_yarn.freq_scale == doctest::Approx(1.0f));
     }
 }
 

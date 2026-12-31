@@ -397,3 +397,99 @@ TEST_CASE("GDN kernels handle zero-token and zero-seq calls cleanly") {
     kernels::select_commit_rows(nullptr, 0, 4, nullptr, 0, nullptr, nullptr, 0, 4, 128, stream.get());
     stream.sync();
 }
+
+TEST_CASE("gdn_prefill_recurrent supports arbitrary value-to-key head ratios") {
+    gpu::set_device(0);
+    must(kernels::init());
+    must(kernels::arch_init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    struct Shape {
+        int64_t n_v_heads;
+        int64_t n_k_heads;
+        int64_t head_dim;
+    };
+    // vpk=1 (1:1), vpk=3 (Agnes 3.1 Pro per-TP 24/8), vpk=4 (general kVpk=1 fallback).
+    const Shape shapes[] = {{8, 8, 128}, {24, 8, 128}, {16, 4, 64}};
+
+    for (const Shape& sh : shapes) {
+        const int64_t state_elems = sh.n_v_heads * sh.head_dim * sh.head_dim;
+        for (bool use_wy : {false, true}) {
+            const int64_t n_seqs = 2;
+            const int64_t T = use_wy ? 130 : 17;
+            const int64_t snap_pos = use_wy ? -1 : 9;
+            CAPTURE(sh.n_v_heads);
+            CAPTURE(sh.n_k_heads);
+            CAPTURE(sh.head_dim);
+            CAPTURE(use_wy);
+
+            const uint64_t seed = uint64_t(sh.n_v_heads * 97 + sh.n_k_heads * 13 + (use_wy ? 1000 : 0));
+            auto q = random_range(size_t(n_seqs * T * sh.n_k_heads * sh.head_dim), seed + 1, -1.0f, 1.0f);
+            auto k = random_range(size_t(n_seqs * T * sh.n_k_heads * sh.head_dim), seed + 2, -1.0f, 1.0f);
+            l2_normalize_rows(q, sh.head_dim);
+            l2_normalize_rows(k, sh.head_dim);
+            auto v = random_range(size_t(n_seqs * T * sh.n_v_heads * sh.head_dim), seed + 3, -1.0f, 1.0f);
+            auto g = random_range(size_t(n_seqs * T * sh.n_v_heads), seed + 4, -1.5f, -0.02f);
+            auto beta = random_range(size_t(n_seqs * T * sh.n_v_heads), seed + 5, 0.05f, 0.95f);
+            auto s0 = random_range(size_t(n_seqs * state_elems), seed + 6, -0.2f, 0.2f);
+            const std::vector<int32_t> slot_ids{1, 0};
+
+            auto d_q = upload(q, stream);
+            auto d_k = upload(k, stream);
+            auto d_v = upload(v, stream);
+            auto d_g = upload(g, stream);
+            auto d_beta = upload(beta, stream);
+            auto d_slots = upload(slot_ids, stream);
+            auto d_state_rec = upload(s0, stream);
+            auto d_state_pre = upload(s0, stream);
+            auto d_out_rec = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * sh.n_v_heads * sh.head_dim) * 4));
+            auto d_out_pre = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * T * sh.n_v_heads * sh.head_dim) * 4));
+            auto d_snap = must(gpu::DeviceBuffer::create(0, size_t(n_seqs * state_elems) * 4));
+
+            const size_t ws_bytes =
+                use_wy ? kernels::gdn_prefill_workspace_bytes(n_seqs, T, sh.n_v_heads, sh.head_dim) : 0;
+            auto d_ws = must(gpu::DeviceBuffer::create(0, std::max<size_t>(ws_bytes, 256)));
+            const kernels::Workspace ws = use_wy ? kernels::Workspace{.data = d_ws.data(), .bytes = ws_bytes}
+                                                 : kernels::Workspace{};
+
+            kernels::gdn_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                   as<float>(d_g.data()), as<float>(d_beta.data()), as<float>(d_state_rec.data()),
+                                   state_elems, as<int32_t>(d_slots.data()), as<float>(d_out_rec.data()), nullptr, 0, 0,
+                                   n_seqs, T, sh.n_v_heads, sh.n_k_heads, sh.head_dim, stream.get());
+            kernels::gdn_prefill_recurrent(as<float>(d_q.data()), 0, as<float>(d_k.data()), 0, as<float>(d_v.data()), 0,
+                                           as<float>(d_g.data()), as<float>(d_beta.data()),
+                                           as<float>(d_state_pre.data()), state_elems, as<int32_t>(d_slots.data()),
+                                           as<float>(d_out_pre.data()), snap_pos,
+                                           snap_pos > 0 ? as<float>(d_snap.data()) : nullptr, state_elems, n_seqs, T,
+                                           sh.n_v_heads, sh.n_k_heads, sh.head_dim, stream.get(), ws);
+
+            const auto out_rec = download<float>(d_out_rec, size_t(n_seqs * T * sh.n_v_heads * sh.head_dim), stream);
+            const auto out_pre = download<float>(d_out_pre, size_t(n_seqs * T * sh.n_v_heads * sh.head_dim), stream);
+            const auto st_rec = download<float>(d_state_rec, size_t(n_seqs * state_elems), stream);
+            const auto st_pre = download<float>(d_state_pre, size_t(n_seqs * state_elems), stream);
+
+            if (!use_wy) {
+                CHECK(std::memcmp(out_pre.data(), out_rec.data(), out_pre.size() * sizeof(float)) == 0);
+                CHECK(std::memcmp(st_pre.data(), st_rec.data(), st_pre.size() * sizeof(float)) == 0);
+            } else {
+                auto rel_rms_and_max = [](const std::vector<float>& a, const std::vector<float>& b) {
+                    double d2 = 0.0, r2 = 0.0, mx = 0.0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        const double d = std::abs(double(a[i]) - double(b[i]));
+                        d2 += d * d;
+                        r2 += double(b[i]) * double(b[i]);
+                        if (d > mx)
+                            mx = d;
+                    }
+                    return std::pair{r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2), mx};
+                };
+                const auto [out_rms, out_max] = rel_rms_and_max(out_pre, out_rec);
+                const auto [st_rms, st_max] = rel_rms_and_max(st_pre, st_rec);
+                CHECK(out_rms < 5e-5);
+                CHECK(out_max < 5e-4);
+                CHECK(st_rms < 5e-5);
+                CHECK(st_max < 5e-4);
+            }
+        }
+    }
+}

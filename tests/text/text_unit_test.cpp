@@ -187,9 +187,9 @@ TEST_CASE("an unsupported tokenizer model or pre-tokenizer fails, naming it") {
     CHECK(model.error().message.find("'llama'") != std::string::npos);
 
     am::test::TempDir dir2;
-    const auto pre = am::Tokenizer::from_gguf(vocab_model(dir2, with_pre("qwen35")));
+    const auto pre = am::Tokenizer::from_gguf(vocab_model(dir2, with_pre("unknown_pre")));
     REQUIRE_FALSE(pre.ok());
-    CHECK(pre.error().message.find("'qwen35'") != std::string::npos);
+    CHECK(pre.error().message.find("'unknown_pre'") != std::string::npos);
 }
 
 // SPM-style BPE (gemma4's vocab type): raw UTF-8 tokens, U+2581 for spaces, <0xXX> byte tokens. No family in the
@@ -354,6 +354,9 @@ TEST_CASE("SPM-style BPE: encode then detokenize round-trips") {
 TEST_CASE("the family is chosen by tokenizer.ggml.pre, else by tokenizer.ggml.model") {
     CHECK(am::find_text_family("qwen4", "gpt2") != nullptr);
     CHECK(am::find_text_family("qwen4", "anything") == am::find_text_family("qwen4", "gpt2"));
+    const am::TextFamily* q35 = am::find_text_family("qwen35", "gpt2");
+    REQUIRE(q35 != nullptr);
+    CHECK_FALSE(q35->pre.ignore_merges);
     CHECK(am::find_text_family("", "gpt2") == nullptr); // gpt2 families name a pre-tokenizer
     CHECK(am::find_text_family("nope", "gpt2") == nullptr);
     CHECK(am::find_text_family("", "") == nullptr);
@@ -474,6 +477,23 @@ TEST_CASE("chat template errors come back as errors") {
     CHECK_FALSE(am::ChatTemplate::from_gguf(broken, t).ok());
     am::test::TempDir dir3;
     CHECK_FALSE(am::ChatTemplate::from_gguf(vocab_model(dir3), t).ok()); // no tokenizer.chat_template
+}
+
+TEST_CASE("chat template supports Jinja 'is undefined' and 'is not undefined'") {
+    am::test::TempDir dir;
+    const am::GgufModel model = vocab_model(
+        dir, with_template("{%- if enable_thinking is undefined or enable_thinking is true %}think{%- else %}plain{%- endif %}"
+                           "|{%- if missing_var is not undefined %}set{%- else %}unset{%- endif %}"));
+    const am::Tokenizer t = must(am::Tokenizer::from_gguf(model));
+    const am::ChatTemplate tmpl = must(am::ChatTemplate::from_gguf(model, t));
+
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(R"({"messages": []})"), true)) == "think|unset");
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(
+                              R"({"messages": [], "chat_template_kwargs": {"enable_thinking": false}})"),
+                          true)) == "plain|unset");
+    CHECK(must(tmpl.apply(nlohmann::ordered_json::parse(
+                              R"({"messages": [], "chat_template_kwargs": {"enable_thinking": true}})"),
+                          true)) == "think|unset");
 }
 
 TEST_CASE("the tokenizer's end-of-generation set has EOS") {
@@ -827,6 +847,12 @@ TEST_CASE("only the Gemma parser's tags are output tags") {
     CHECK(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n"));
     CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n"));
     CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n<channel|>"));
+
+    const auto qwen = am::make_qwen_output_parser();
+    CHECK(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>"));
+    CHECK(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>\n"));
+    CHECK_FALSE(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    CHECK_FALSE(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n"));
 }
 
 TEST_CASE("the Gemma 4 family is found by arch and by tokenizer model") {
