@@ -6,15 +6,15 @@
 
 ## KLD
 
-Measured with `automoe` vs `llama.cpp b13527` on `Agnes-3.1-Flash` (`Q4_K_M` + `engram-Q8_0`) against `llama.cpp`'s unfused `Q4_K_M` reference (`GGML_CUDA_DISABLE_FUSION=1`).
+Measured with `automoe` vs `llama.cpp b13527` against `Agnes-3.1-Flash` BF16 (F32 KV, F32 activations, Flash Attention off).
 
 Corpus: [`fast-v4`](../kld-corpus/fast-v4.md).
 
-| Comparison | KLD mean | KLD p99 | Same top | PPL |
-|---|---:|---:|---:|---:|
-| `automoe` vs `llama.cpp` (unfused) | 0.00781 | 0.0776 | 95.96% | 6.502 |
-| `llama.cpp` (fused) vs `llama.cpp` (unfused) | 0.00738 | 0.0723 | 96.01% | 6.505 |
-| `automoe` vs `llama.cpp` (fused) | 0.00773 | 0.0782 | 96.04% | 6.502 |
+| Quant | automoe | llama.cpp | Ratio |
+|---|---:|---:|---:|
+| `Q4_K_M` | 0.0607 | 0.0608 | 0.998x |
+
+- Uses `engram-Q8_0` against the BF16 model with BF16 engram.
 
 ## Speed
 
