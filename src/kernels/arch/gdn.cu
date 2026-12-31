@@ -38,7 +38,6 @@ constexpr int kPrefillCols = 16;
 constexpr int kPrefillRowGroups = 8;
 constexpr int kPrefillStage = 8;
 constexpr int kPrefillThreads = kPrefillCols * kPrefillRowGroups;
-constexpr int kPrefillVpk = 2;
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -378,10 +377,10 @@ __device__ __forceinline__ void stage_wait() {}
 
 // Token-serial gated delta rule for prefill: one block per (value-column block, key head, sequence), the recurrent
 // state in registers, and `kPrefillStage` tokens staged ahead in double-buffered smem. Any token count works.
-// Thread (row group g, column c) owns the k rows g, g + 8, ..., g + 8*(kRPG-1) for the kPrefillVpk value heads that
-// share the block's key head, so the cross-row-group sum is gdn_recurrent's 8-lane xor tree and no barrier sits
-// inside a token.
-template <int kHeadDim, int kCols>
+// Thread (row group g, column c) owns the k rows g, g + 8, ..., g + 8*(kRPG-1) for the kVpk value heads that
+// share the block's key head (or a single value head when kVpk == 1, which handles any vpk via blockIdx.y = h_v),
+// so the cross-row-group sum is gdn_recurrent's 8-lane xor tree and no barrier sits inside a token.
+template <int kHeadDim, int kCols, int kVpk>
 __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k, int64_t k_tok_stride,
                                         const float* v, int64_t v_tok_stride, const float* __restrict__ g,
                                         const float* __restrict__ beta, float* state, int64_t state_slot_stride,
@@ -395,7 +394,9 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
     static_assert(kHeadDim % kCols == 0 && kCols % 4 == 0);
     static_assert(kHeadDim % kRG == 0);
 
-    const int h_k = int(blockIdx.y);
+    const int h_v0 = int(blockIdx.y);
+    const int h_k = (kVpk == 1) ? (h_v0 % int(n_k_heads)) : h_v0;
+    auto v_head = [&](int jj) -> int64_t { return (kVpk == 1) ? int64_t(h_v0) : (int64_t(h_k) + int64_t(jj) * n_k_heads); };
     const int seq = int(blockIdx.z);
     const int col0 = int(blockIdx.x) * kCols;
     const int rg = int(threadIdx.x);
@@ -403,13 +404,13 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
     const int64_t slot = int64_t(slot_ids[seq]);
     const int64_t tok_base = int64_t(seq) * n_seq_tokens;
 
-    // This thread's state shard: value heads h_k + j*n_k_heads, k rows rg + 8*m ascending.
-    float s[kPrefillVpk][kRPG];
-    float* slot_head[kPrefillVpk];
-    float* snap_head[kPrefillVpk];
+    // This thread's state shard: kVpk value heads for this block, k rows rg + 8*m ascending.
+    float s[kVpk][kRPG];
+    float* slot_head[kVpk];
+    float* snap_head[kVpk];
 #pragma unroll
-    for (int jj = 0; jj < kPrefillVpk; ++jj) {
-        const int64_t h_v = h_k + int64_t(jj) * n_k_heads;
+    for (int jj = 0; jj < kVpk; ++jj) {
+        const int64_t h_v = v_head(jj);
         const int64_t head_off = h_v * kHeadDim * kHeadDim + int64_t(col) * kHeadDim;
         slot_head[jj] = state + slot * state_slot_stride + head_off;
         snap_head[jj] =
@@ -421,9 +422,9 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
 
     __shared__ float sq[2][kStage][kHeadDim];
     __shared__ float sk[2][kStage][kHeadDim];
-    __shared__ float sv[2][kStage][kPrefillVpk][kCols];
-    __shared__ float sg[2][kStage][kPrefillVpk];
-    __shared__ float sb[2][kStage][kPrefillVpk];
+    __shared__ float sv[2][kStage][kVpk][kCols];
+    __shared__ float sg[2][kStage][kVpk];
+    __shared__ float sb[2][kStage][kVpk];
 
     const int tid = int(threadIdx.x) + kRG * int(threadIdx.y);
     auto stage = [&](int buf, int64_t t0) {
@@ -437,22 +438,22 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
             stage_copy_16(&sq[buf][b][i], q + row * q_tok_stride + int64_t(h_k) * kHeadDim + i);
             stage_copy_16(&sk[buf][b][i], k + row * k_tok_stride + int64_t(h_k) * kHeadDim + i);
         }
-        for (int idx = tid; idx < kStage * kPrefillVpk * kCols4; idx += kPrefillThreads) {
-            const int b = idx / (kPrefillVpk * kCols4);
-            const int r = idx % (kPrefillVpk * kCols4);
+        for (int idx = tid; idx < kStage * kVpk * kCols4; idx += kPrefillThreads) {
+            const int b = idx / (kVpk * kCols4);
+            const int r = idx % (kVpk * kCols4);
             const int j = r / kCols4;
             const int i = (r % kCols4) * 4;
             if (b >= n)
                 break;
             stage_copy_16(&sv[buf][b][j][i],
-                          v + (tok_base + t0 + b) * v_tok_stride + int64_t(h_k + j * n_k_heads) * kHeadDim + col0 + i);
+                          v + (tok_base + t0 + b) * v_tok_stride + v_head(j) * kHeadDim + col0 + i);
         }
-        for (int idx = tid; idx < kStage * kPrefillVpk; idx += kPrefillThreads) {
-            const int b = idx / kPrefillVpk;
-            const int j = idx % kPrefillVpk;
+        for (int idx = tid; idx < kStage * kVpk; idx += kPrefillThreads) {
+            const int b = idx / kVpk;
+            const int j = idx % kVpk;
             if (b >= n)
                 break;
-            const int64_t at = (tok_base + t0 + b) * n_v_heads + int64_t(h_k + j * n_k_heads);
+            const int64_t at = (tok_base + t0 + b) * n_v_heads + v_head(j);
             stage_copy_4(&sg[buf][b][j], g + at);
             stage_copy_4(&sb[buf][b][j], beta + at);
         }
@@ -485,11 +486,11 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
                 qc[m] = sq[buf][b][rg + kRG * m];
             }
 
-            float kv[kPrefillVpk];
-            float gv[kPrefillVpk];
-            float delta[kPrefillVpk];
+            float kv[kVpk];
+            float gv[kVpk];
+            float delta[kVpk];
 #pragma unroll
-            for (int jj = 0; jj < kPrefillVpk; ++jj) {
+            for (int jj = 0; jj < kVpk; ++jj) {
                 kv[jj] = 0.0f;
 #pragma unroll
                 for (int m = 0; m < kRPG; ++m)
@@ -499,23 +500,23 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
                 delta[jj] = (sv[buf][b][jj][threadIdx.y] - gv[jj] * kv[jj]) * sb[buf][b][jj];
             }
 
-            float o[kPrefillVpk] = {};
+            float o[kVpk] = {};
 #pragma unroll
             for (int m = 0; m < kRPG; ++m) {
 #pragma unroll
-                for (int jj = 0; jj < kPrefillVpk; ++jj) {
+                for (int jj = 0; jj < kVpk; ++jj) {
                     s[jj][m] = gv[jj] * s[jj][m] + kc[m] * delta[jj];
                     o[jj] += s[jj][m] * qc[m];
                 }
             }
 #pragma unroll
-            for (int jj = 0; jj < kPrefillVpk; ++jj)
+            for (int jj = 0; jj < kVpk; ++jj)
                 o[jj] = warp_reduce_sum<kRG, true>(o[jj]);
 
             if (rg == 0) {
 #pragma unroll
-                for (int jj = 0; jj < kPrefillVpk; ++jj) {
-                    const int64_t h_v = h_k + int64_t(jj) * n_k_heads;
+                for (int jj = 0; jj < kVpk; ++jj) {
+                    const int64_t h_v = v_head(jj);
                     out[(tok * n_v_heads + h_v) * kHeadDim + col] = o[jj] * scale;
                 }
             }
@@ -523,7 +524,7 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
             if constexpr (kSnap) {
                 if (b + 1 == snap_at) {
 #pragma unroll
-                    for (int jj = 0; jj < kPrefillVpk; ++jj)
+                    for (int jj = 0; jj < kVpk; ++jj)
 #pragma unroll
                         for (int m = 0; m < kRPG; ++m)
                             snap_head[jj][rg + kRG * m] = s[jj][m];
@@ -540,7 +541,7 @@ __global__ void k_gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, co
     }
 
 #pragma unroll
-    for (int jj = 0; jj < kPrefillVpk; ++jj)
+    for (int jj = 0; jj < kVpk; ++jj)
 #pragma unroll
         for (int m = 0; m < kRPG; ++m)
             slot_head[jj][rg + kRG * m] = s[jj][m];
@@ -1638,9 +1639,8 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
                            cudaStream_t stream, Workspace ws) {
     if (n_seqs <= 0 || n_seq_tokens <= 0)
         return;
-    if (n_v_heads != kPrefillVpk * n_k_heads)
-        fatal("gdn_prefill_recurrent: needs {} value heads per key head, got n_v_heads={}, n_k_heads={}", kPrefillVpk,
-              n_v_heads, n_k_heads);
+    if (n_v_heads <= 0 || n_k_heads <= 0 || n_v_heads % n_k_heads != 0)
+        fatal("gdn_prefill_recurrent: invalid head counts n_v_heads={}, n_k_heads={}", n_v_heads, n_k_heads);
     if (head_dim < kPrefillCols || head_dim % kPrefillCols != 0 || head_dim % kPrefillRowGroups != 0)
         fatal("gdn_prefill_recurrent: unsupported head_dim {} (a multiple of {})", head_dim, kPrefillCols);
     if (snapshot_pos != -1) {
@@ -1699,31 +1699,42 @@ void gdn_prefill_recurrent(const float* q, int64_t q_tok_stride, const float* k,
         return;
     }
 
-    const dim3 grid(unsigned((head_dim + kPrefillCols - 1) / kPrefillCols), unsigned(n_k_heads), unsigned(n_seqs));
-    const dim3 block(kPrefillRowGroups, kPrefillCols, 1);
-    switch (head_dim) {
-    case 16:
-        k_gdn_prefill_recurrent<16, kPrefillCols><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos, snapshot_state_out,
-            snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
-        break;
-    case 32:
-        k_gdn_prefill_recurrent<32, kPrefillCols><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos, snapshot_state_out,
-            snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
-        break;
-    case 64:
-        k_gdn_prefill_recurrent<64, kPrefillCols><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos, snapshot_state_out,
-            snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
-        break;
-    case 128:
-        k_gdn_prefill_recurrent<128, kPrefillCols><<<grid, block, 0, stream>>>(
-            q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos, snapshot_state_out,
-            snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
-        break;
-    default:
-        fatal("gdn_prefill_recurrent: unsupported head_dim {}", head_dim);
+    const int64_t vpk = n_v_heads / n_k_heads;
+    auto launch_recurrent = [&]<int kVpk>() {
+        const dim3 grid(unsigned((head_dim + kPrefillCols - 1) / kPrefillCols),
+                        unsigned(kVpk == 1 ? n_v_heads : n_k_heads), unsigned(n_seqs));
+        const dim3 block(kPrefillRowGroups, kPrefillCols, 1);
+        switch (head_dim) {
+        case 16:
+            k_gdn_prefill_recurrent<16, kPrefillCols, kVpk><<<grid, block, 0, stream>>>(
+                q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos,
+                snapshot_state_out, snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
+            break;
+        case 32:
+            k_gdn_prefill_recurrent<32, kPrefillCols, kVpk><<<grid, block, 0, stream>>>(
+                q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos,
+                snapshot_state_out, snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
+            break;
+        case 64:
+            k_gdn_prefill_recurrent<64, kPrefillCols, kVpk><<<grid, block, 0, stream>>>(
+                q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos,
+                snapshot_state_out, snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
+            break;
+        case 128:
+            k_gdn_prefill_recurrent<128, kPrefillCols, kVpk><<<grid, block, 0, stream>>>(
+                q, q_s, k, k_s, v, v_s, g, beta, state, state_slot_stride, slot_ids, out, snapshot_pos,
+                snapshot_state_out, snapshot_slot_stride, n_seq_tokens, n_v_heads, n_k_heads, scale);
+            break;
+        default:
+            fatal("gdn_prefill_recurrent: unsupported head_dim {}", head_dim);
+        }
+    };
+    if (vpk == 2) {
+        launch_recurrent.template operator()<2>();
+    } else if (vpk == 3) {
+        launch_recurrent.template operator()<3>();
+    } else {
+        launch_recurrent.template operator()<1>();
     }
     gpu::check_last_error("gdn_prefill_recurrent");
 }
@@ -1745,7 +1756,7 @@ Status gdn_init() {
                      double(o_out.static_smem) / 1024.0);
         } else {
             const gpu::KernelOccupancy occ = gpu::kernel_occupancy(
-                reinterpret_cast<const void*>(k_gdn_prefill_recurrent<128, kPrefillCols>), kPrefillThreads, 0);
+                reinterpret_cast<const void*>(k_gdn_prefill_recurrent<128, kPrefillCols, 2>), kPrefillThreads, 0);
             log_info("kernels: GDN prefill {} threads, {} blocks/SM, {:.0f} KiB smem", kPrefillThreads,
                      occ.blocks_per_sm, double(occ.static_smem) / 1024.0);
         }
