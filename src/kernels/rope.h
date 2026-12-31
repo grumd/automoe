@@ -7,6 +7,19 @@
 
 namespace am::kernels {
 
+// Linear / YaRN RoPE scaling parameters (matching ggml_rope_ext / llama.cpp).
+// Default-initialized values mean no scaling (bit-identical to unscaled RoPE).
+struct RopeYarn {
+    float freq_scale = 1.0f;  // 1 / rope.scaling.factor (1.0 = unscaled)
+    float ext_factor = 0.0f;  // 0.0 = none/linear, >0 = YaRN (default 1.0 for YaRN)
+    float attn_factor = 1.0f; // matches ggml's attn_factor parameter (pre-mscale when ext_factor != 0)
+    float beta_fast = 32.0f;
+    float beta_slow = 1.0f;
+    int32_t n_ctx_orig = 0; // required > 0 when ext_factor != 0
+
+    bool is_scaled() const { return freq_scale != 1.0f || ext_factor != 0.0f || attn_factor != 1.0f; }
+};
+
 // Partial NEOX RoPE over x[n_tokens, n_heads, head_dim]:
 // - Rotates dimensions [0, rope_dims) by pairing j with j + rope_dims / 2.
 // - Dimensions [rope_dims, head_dim) are copied unchanged (untouched when out == x).
@@ -17,7 +30,7 @@ namespace am::kernels {
 //   nothing.
 void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
                int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream,
-               const float* freq_factors = nullptr);
+               const float* freq_factors = nullptr, RopeYarn yarn = {});
 
 // IMROPE (ggml GGML_ROPE_TYPE_IMROPE) over x[n_tokens, n_heads, head_dim]:
 // - positions is section-major [4][n_tokens]: section s of token t is positions[s * n_tokens + t]. Sections are
@@ -27,6 +40,7 @@ void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_t
 // - Everything else matches rope_neox, and four equal values for a token make the result bit-identical to
 //   rope_neox on that token.
 void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
-                int64_t head_dim, int64_t rope_dims, const int32_t* sections, float freq_base, cudaStream_t stream);
+                int64_t head_dim, int64_t rope_dims, const int32_t* sections, float freq_base, cudaStream_t stream,
+                RopeYarn yarn = {});
 
 } // namespace am::kernels

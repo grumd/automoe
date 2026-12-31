@@ -2,6 +2,7 @@
 
 #include "base/log.h"
 
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -41,9 +42,15 @@ Result<int> get_int_or(const GgufModel& m, std::string_view name, int64_t def, i
 Result<float> get_positive_float(const GgufModel& m, std::string_view name) {
     const std::string k = key(name);
     AM_TRY(double v, m.f64(k));
-    if (!(v > 0))
+    if (!(v > 0) || !std::isfinite(v))
         return make_error("{} is {}, expected a positive value", k, v);
     return float(v);
+}
+
+Result<float> get_positive_float_or(const GgufModel& m, std::string_view name, float def) {
+    if (!m.has(key(name)))
+        return def;
+    return get_positive_float(m, name);
 }
 
 // Keys the engine doesn't implement: absent, or set to the value that means "off".
@@ -53,19 +60,6 @@ Status check_defaults(const GgufModel& m) {
         if (!causal)
             return make_error("{} is false: only causal attention is supported", key("attention.causal"));
     }
-    if (m.has(key("rope.scaling.type"))) {
-        AM_TRY(std::string type, m.str(key("rope.scaling.type")));
-        if (type != "none" && type != "linear")
-            return make_error("{} is '{}': RoPE scaling is not supported", key("rope.scaling.type"), type);
-    }
-    for (std::string_view name : {"rope.scaling.factor", "rope.scaling.attn_factor"}) {
-        if (!m.has(key(name)))
-            continue;
-        AM_TRY(double v, m.f64(key(name)));
-        if (v != 1 && !(name == "rope.scaling.factor" && v == 0)) // llama.cpp reads a factor of 0 as none
-            return make_error("{} is {}: RoPE scaling is not supported", key(name), v);
-    }
-    // rope.scaling.original_context_length matters only to YaRN, rejected above.
     if (m.has(key("rope.section_order"))) {
         AM_TRY(std::string order, m.str(key("rope.section_order")));
         // Both orders give text tokens the same position in every section, so text needs no field for it.
@@ -78,6 +72,65 @@ Status check_defaults(const GgufModel& m) {
             return make_error("{} is {}: grouped expert routing is not supported", key(name), v);
     }
     // embedding_length_out is not read: qwen4exp sets it to hc_count x n_embd (the MTP input).
+    return {};
+}
+
+// Linear and YaRN RoPE scaling metadata (matches llama.cpp's load_hparams + llama_context init).
+Status read_rope_scaling(const GgufModel& m, Qwen4Config& c) {
+    std::string type = "linear";
+    if (m.has(key("rope.scaling.type"))) {
+        AM_TRY(type, m.str(key("rope.scaling.type")));
+        if (type != "none" && type != "linear" && type != "yarn")
+            return make_error("{} is '{}': only none, linear, and yarn RoPE scaling are supported",
+                              key("rope.scaling.type"), type);
+    }
+
+    float freq_scale = 1.0f;
+    const std::string_view factor_key =
+        m.has(key("rope.scaling.factor")) ? "rope.scaling.factor" : "rope.scale_linear";
+    if (m.has(key(factor_key))) {
+        AM_TRY(double f, m.f64(key(factor_key)));
+        if (f < 0.0 || !std::isfinite(f))
+            return make_error("{} is {}, expected a non-negative finite value", key(factor_key), f);
+        if (f > 0.0)
+            freq_scale = 1.0f / float(f);
+    }
+    if (type == "none")
+        freq_scale = 1.0f;
+
+    AM_TRY(const int orig_ctx, get_int_or(m, "rope.scaling.original_context_length", c.n_ctx_train, 1));
+    AM_TRY(const float rope_attn_factor, get_positive_float_or(m, "rope.scaling.attn_factor", 1.0f));
+    AM_TRY(const float yarn_attn_factor, get_positive_float_or(m, "rope.scaling.yarn_attn_factor", 1.0f));
+    AM_TRY(const float beta_fast, get_positive_float_or(m, "rope.scaling.yarn_beta_fast", 32.0f));
+    AM_TRY(const float beta_slow, get_positive_float_or(m, "rope.scaling.yarn_beta_slow", 1.0f));
+
+    float ext_factor = -1.0f;
+    if (m.has(key("rope.scaling.yarn_ext_factor"))) {
+        AM_TRY(double ef, m.f64(key("rope.scaling.yarn_ext_factor")));
+        if (!std::isfinite(ef))
+            return make_error("{} is {}, expected a finite value", key("rope.scaling.yarn_ext_factor"), ef);
+        ext_factor = float(ef);
+    }
+    if (ext_factor < 0.0f)
+        ext_factor = (type == "yarn") ? 1.0f : 0.0f;
+
+    float attn_factor = yarn_attn_factor;
+    if (ext_factor != 0.0f) {
+        const float factor = 1.0f / freq_scale;
+        const float mscale = factor <= 1.0f ? 1.0f : (0.1f * std::log(factor) + 1.0f);
+        // ggml's rope_yarn multiplies by (1 + 0.1 * log(factor)) when ext_factor != 0, so cancel it here.
+        attn_factor = mscale / (1.0f + 0.1f * std::log(factor));
+    }
+    attn_factor *= rope_attn_factor;
+
+    c.rope_yarn = kernels::RopeYarn{
+        .freq_scale = freq_scale,
+        .ext_factor = ext_factor,
+        .attn_factor = attn_factor,
+        .beta_fast = beta_fast,
+        .beta_slow = beta_slow,
+        .n_ctx_orig = orig_ctx,
+    };
     return {};
 }
 
@@ -186,6 +239,7 @@ Result<Qwen4Config> Qwen4Config::from_gguf(const GgufModel& m) {
                           value_length, key("attention.key_length"), c.head_dim);
     AM_TRY(c.rope_base, get_positive_float(m, "rope.freq_base"));
     AM_TRY(c.rope_dims, get_int(m, "rope.dimension_count", 2));
+    AM_CHECK(read_rope_scaling(m, c));
     AM_TRY(std::vector<int64_t> sections, m.ints(key("rope.dimension_sections")));
     if (sections.size() != c.rope_sections.size())
         return make_error("{} has {} entries, expected {}", key("rope.dimension_sections"), sections.size(),

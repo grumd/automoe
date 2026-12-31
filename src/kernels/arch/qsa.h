@@ -15,6 +15,7 @@
 #include "gguf/quant.h"
 #include "kernels/kernels.h"
 #include "kernels/kv_tier.h"
+#include "kernels/rope.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +53,7 @@ void qsa_pool_keys(const uint16_t* idx_raw_cache, int64_t idx_raw_page_stride, c
                    const int32_t* page_table, int64_t page_table_stride, uint16_t* idx_pool_cache,
                    int64_t idx_pool_page_stride, int64_t n_tokens, int64_t page_tokens, int64_t idx_dim,
                    int64_t compress_ratio, const int32_t* pool_pos, int64_t pool_pos_stride, const int32_t* sections,
-                   cudaStream_t stream);
+                   cudaStream_t stream, RopeYarn yarn = {});
 
 // Computes indexer scores [n_tokens, max_blocks] in fp32:
 //   scores[t, b] = sum_{h=0}^{n_idx_heads-1} relu(dot(idx_q[t, h], idx_pool[b])) / sqrt(idx_dim)

@@ -9,6 +9,7 @@
 #include "kernels/quant/common.cuh"
 #include "kernels/rope.h"
 #include "kernels/rope_mrope.cuh"
+#include "kernels/rope_yarn.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -23,10 +24,11 @@ constexpr int kRopeBlockSize = 256;
 // section of the rotated pair p. With four equal values both paths compute the same float expression, so their
 // output is bit-identical.
 // has_ff divides pair p's angle by freq_factors[p]; without it the expression is the one rope_neox always had.
-template <bool inplace, bool mrope, bool has_ff>
+// scaled applies linear / YaRN frequency ramp and mscale; when false the unscaled path runs untouched.
+template <bool inplace, bool mrope, bool has_ff, bool scaled>
 __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ positions, float* out, int n_heads,
                             int head_dim, int half_rope, float theta_scale, int64_t n_tokens, MropeSections sections,
-                            const float* __restrict__ freq_factors) {
+                            const float* __restrict__ freq_factors, RopeYarnDevice yarn) {
     pdl_trigger();
     const int p = int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x);
     const int half_dim = head_dim / 2;
@@ -47,7 +49,7 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
                 return float(positions[tok]);
             }
         }();
-        // ggml divides the base angle by the pair's factor (rope_yarn with freq_scale 1 and no extrapolation).
+        // ggml divides the base angle by the pair's factor before YaRN scaling.
         const float theta = [&] {
             if constexpr (has_ff) {
                 return base * powf(theta_scale, float(p)) / freq_factors[p];
@@ -55,8 +57,14 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
                 return base * powf(theta_scale, float(p));
             }
         }();
-        const float cos_t = cosf(theta);
-        const float sin_t = sinf(theta);
+        float cos_t;
+        float sin_t;
+        if constexpr (scaled) {
+            rope_yarn_cos_sin(theta, p, yarn, cos_t, sin_t);
+        } else {
+            cos_t = cosf(theta);
+            sin_t = sinf(theta);
+        }
         const float x0 = xr[p];
         const float x1 = xr[p + half_rope];
         dr[p] = x0 * cos_t - x1 * sin_t;
@@ -68,10 +76,32 @@ __global__ void k_rope_neox(const float* x, const int32_t* __restrict__ position
     }
 }
 
+template <bool mrope, bool has_ff>
+void launch_rope(bool inplace, bool scaled, dim3 grid, int block_x, cudaStream_t stream, const float* x,
+                 const int32_t* positions, float* out, int n_heads, int head_dim, int half_rope, float theta_scale,
+                 int64_t n_tokens, MropeSections sections, const float* freq_factors, RopeYarnDevice yarn) {
+    if (scaled) {
+        if (inplace)
+            launch_pdl(k_rope_neox<true, mrope, has_ff, true>, grid, block_x, 0, stream, x, positions, out, n_heads,
+                       head_dim, half_rope, theta_scale, n_tokens, sections, freq_factors, yarn);
+        else
+            launch_pdl(k_rope_neox<false, mrope, has_ff, true>, grid, block_x, 0, stream, x, positions, out, n_heads,
+                       head_dim, half_rope, theta_scale, n_tokens, sections, freq_factors, yarn);
+    } else {
+        if (inplace)
+            launch_pdl(k_rope_neox<true, mrope, has_ff, false>, grid, block_x, 0, stream, x, positions, out, n_heads,
+                       head_dim, half_rope, theta_scale, n_tokens, sections, freq_factors, yarn);
+        else
+            launch_pdl(k_rope_neox<false, mrope, has_ff, false>, grid, block_x, 0, stream, x, positions, out, n_heads,
+                       head_dim, half_rope, theta_scale, n_tokens, sections, freq_factors, yarn);
+    }
+}
+
 } // namespace
 
 void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
-               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream, const float* freq_factors) {
+               int64_t head_dim, int64_t rope_dims, float freq_base, cudaStream_t stream, const float* freq_factors,
+               RopeYarn yarn) {
     if (n_tokens <= 0 || n_heads <= 0)
         return;
     if (head_dim <= 0 || (head_dim & 1) != 0)
@@ -80,6 +110,9 @@ void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_t
         fatal("rope_neox: rope_dims {} must be even and in (0, {}]", rope_dims, head_dim);
     if (freq_base <= 0.0f)
         fatal("rope_neox: freq_base {} must be positive", freq_base);
+
+    const bool scaled = yarn.is_scaled();
+    const RopeYarnDevice yd = scaled ? prepare_rope_yarn(yarn, rope_dims, freq_base, "rope_neox") : RopeYarnDevice{};
 
     const int64_t n_rows = n_tokens * n_heads;
     const int half_rope = int(rope_dims / 2);
@@ -94,27 +127,19 @@ void rope_neox(const float* x, const int32_t* positions, float* out, int64_t n_t
 
     const MropeSections sections{};
     const int nh = int(n_heads), hd = int(head_dim);
-    if (freq_factors == nullptr) {
-        if (inplace)
-            launch_pdl(k_rope_neox<true, false, false>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
-                       theta_scale, 0, sections, nullptr);
-        else
-            launch_pdl(k_rope_neox<false, false, false>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
-                       theta_scale, 0, sections, nullptr);
-    } else {
-        if (inplace)
-            launch_pdl(k_rope_neox<true, false, true>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
-                       theta_scale, 0, sections, freq_factors);
-        else
-            launch_pdl(k_rope_neox<false, false, true>, grid, block_x, 0, stream, x, positions, out, nh, hd, half_rope,
-                       theta_scale, 0, sections, freq_factors);
-    }
+    if (freq_factors == nullptr)
+        launch_rope<false, false>(inplace, scaled, grid, block_x, stream, x, positions, out, nh, hd, half_rope,
+                                  theta_scale, 0, sections, nullptr, yd);
+    else
+        launch_rope<false, true>(inplace, scaled, grid, block_x, stream, x, positions, out, nh, hd, half_rope,
+                                 theta_scale, 0, sections, freq_factors, yd);
 
     gpu::check_last_error("rope_neox");
 }
 
 void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_tokens, int64_t n_heads,
-                int64_t head_dim, int64_t rope_dims, const int32_t* sections, float freq_base, cudaStream_t stream) {
+                int64_t head_dim, int64_t rope_dims, const int32_t* sections, float freq_base, cudaStream_t stream,
+                RopeYarn yarn) {
     if (n_tokens <= 0 || n_heads <= 0)
         return;
     if (head_dim <= 0 || (head_dim & 1) != 0)
@@ -130,6 +155,9 @@ void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_
         fatal("rope_mrope: sections {{ {}, {}, {}, {} }} must be non-negative and sum to rope_dims / 2 ({})", sec.t,
               sec.y, sec.x, sec.z, rope_dims / 2);
 
+    const bool scaled = yarn.is_scaled();
+    const RopeYarnDevice yd = scaled ? prepare_rope_yarn(yarn, rope_dims, freq_base, "rope_mrope") : RopeYarnDevice{};
+
     const int64_t n_rows = n_tokens * n_heads;
     const int half_rope = int(rope_dims / 2);
     const int half_dim = int(head_dim / 2);
@@ -141,12 +169,8 @@ void rope_mrope(const float* x, const int32_t* positions, float* out, int64_t n_
     const int grid_y = (work_pairs + block_x - 1) / block_x;
     const dim3 grid(unsigned(n_rows), unsigned(grid_y), 1);
 
-    if (inplace)
-        launch_pdl(k_rope_neox<true, true, false>, grid, block_x, 0, stream, x, positions, out, int(n_heads),
-                   int(head_dim), half_rope, theta_scale, n_tokens, sec, nullptr);
-    else
-        launch_pdl(k_rope_neox<false, true, false>, grid, block_x, 0, stream, x, positions, out, int(n_heads),
-                   int(head_dim), half_rope, theta_scale, n_tokens, sec, nullptr);
+    launch_rope<true, false>(inplace, scaled, grid, block_x, stream, x, positions, out, int(n_heads), int(head_dim),
+                             half_rope, theta_scale, n_tokens, sec, nullptr, yd);
 
     gpu::check_last_error("rope_mrope");
 }

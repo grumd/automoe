@@ -468,6 +468,93 @@ TEST_CASE("rope_mrope matches ggml IMROPE on grid positions and rope_neox bit-id
     }
 }
 
+TEST_CASE("rope_neox and rope_mrope with YaRN and linear scaling match ggml rope_multi bit-identically") {
+    gpu::set_device(0);
+    must(kernels::init());
+    const gpu::Stream stream = must(gpu::Stream::create(0));
+
+    struct Shape {
+        const char* name;
+        int64_t n_heads;
+        int64_t head_dim;
+        int64_t rope_dims;
+    };
+    const Shape shapes[] = {
+        {"qsa_q_24x256", 24, 256, 64},
+        {"qsa_k_2x256", 2, 256, 64},
+        {"indexer_4x128", 4, 128, 64},
+    };
+    const kernels::RopeYarn configs[] = {
+        // Agnes 3.1 Pro YaRN (factor=4, orig_ctx=262144, beta_fast=32, beta_slow=1)
+        {.freq_scale = 0.25f, .ext_factor = 1.0f, .attn_factor = 1.0f, .beta_fast = 32.0f, .beta_slow = 1.0f, .n_ctx_orig = 262144},
+        // Linear scaling (factor=2)
+        {.freq_scale = 0.5f, .ext_factor = 0.0f, .attn_factor = 1.0f, .beta_fast = 32.0f, .beta_slow = 1.0f, .n_ctx_orig = 262144},
+    };
+    int sections[4] = {11, 11, 10, 0};
+
+    for (const kernels::RopeYarn& yarn : configs) {
+        for (const Shape& s : shapes) {
+            size_t equal_diffs = 0;
+            size_t grid_diffs = 0;
+            for (int64_t T : {int64_t(1), int64_t(7), int64_t(64)}) {
+                auto x = random_floats(size_t(T * s.n_heads * s.head_dim), uint64_t(T * 101 + s.n_heads));
+                std::vector<int32_t> text(static_cast<size_t>(T));
+                std::vector<int32_t> equal(static_cast<size_t>(4 * T));
+                std::vector<int32_t> grid(static_cast<size_t>(4 * T));
+                for (int64_t t = 0; t < T; ++t) {
+                    text[size_t(t)] = int32_t(300000 + t * 5);
+                    for (int sec = 0; sec < 4; ++sec)
+                        equal[size_t(sec * T + t)] = text[size_t(t)];
+                    grid[size_t(t)] = int32_t(10 + t);
+                    grid[size_t(T + t)] = int32_t(100 + 2 * t);
+                    grid[size_t(2 * T + t)] = int32_t(1000 + t);
+                    grid[size_t(3 * T + t)] = 0;
+                }
+                auto d_x = upload(x, stream);
+                auto d_text = upload(text, stream);
+                auto d_equal = upload(equal, stream);
+                auto d_grid = upload(grid, stream);
+                auto d_neox = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+                auto d_mrope = must(gpu::DeviceBuffer::create(0, x.size() * sizeof(float)));
+
+                kernels::rope_neox(as<float>(d_x.data()), as<int32_t>(d_text.data()), as<float>(d_neox.data()), T,
+                                   s.n_heads, s.head_dim, s.rope_dims, kRopeBase, stream.get(), nullptr, yarn);
+                kernels::rope_mrope(as<float>(d_x.data()), as<int32_t>(d_equal.data()), as<float>(d_mrope.data()), T,
+                                    s.n_heads, s.head_dim, s.rope_dims, sections, kRopeBase, stream.get(), yarn);
+                equal_diffs += compare_f32(download<float>(d_mrope, x.size(), stream),
+                                           download<float>(d_neox, x.size(), stream))
+                                   .exact_mismatches;
+
+                const oracle::Input in_eq[] = {
+                    {GGML_TYPE_F32, {s.head_dim, s.n_heads, T, 1}, x.data()},
+                    {GGML_TYPE_I32, {4 * T, 1, 1, 1}, equal.data()},
+                };
+                const auto ref_eq = oracle::run(in_eq, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                    return ggml_rope_multi(ctx, t[0], t[1], nullptr, int(s.rope_dims), sections,
+                                           GGML_ROPE_TYPE_IMROPE, yarn.n_ctx_orig, kRopeBase, yarn.freq_scale,
+                                           yarn.ext_factor, yarn.attn_factor, yarn.beta_fast, yarn.beta_slow);
+                });
+                equal_diffs += compare_f32(download<float>(d_neox, x.size(), stream), ref_eq).exact_mismatches;
+
+                kernels::rope_mrope(as<float>(d_x.data()), as<int32_t>(d_grid.data()), as<float>(d_mrope.data()), T,
+                                    s.n_heads, s.head_dim, s.rope_dims, sections, kRopeBase, stream.get(), yarn);
+                const oracle::Input in_grid[] = {
+                    {GGML_TYPE_F32, {s.head_dim, s.n_heads, T, 1}, x.data()},
+                    {GGML_TYPE_I32, {4 * T, 1, 1, 1}, grid.data()},
+                };
+                const auto ref_grid = oracle::run(in_grid, [&](ggml_context* ctx, std::span<ggml_tensor* const> t) {
+                    return ggml_rope_multi(ctx, t[0], t[1], nullptr, int(s.rope_dims), sections,
+                                           GGML_ROPE_TYPE_IMROPE, yarn.n_ctx_orig, kRopeBase, yarn.freq_scale,
+                                           yarn.ext_factor, yarn.attn_factor, yarn.beta_fast, yarn.beta_slow);
+                });
+                grid_diffs += compare_f32(download<float>(d_mrope, x.size(), stream), ref_grid).exact_mismatches;
+            }
+            CHECK(equal_diffs == 0);
+            CHECK(grid_diffs == 0);
+        }
+    }
+}
+
 TEST_CASE("glu (SwiGLU, GeGLU), sigmoid_mul, scale and softcap match ggml oracle at T = 1, 7, 512, 4096") {
     gpu::set_device(0);
     must(kernels::init());

@@ -250,9 +250,10 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         const auto rope = [&](float* x, int64_t n_heads, int64_t head_dim) {
             if (meta.mrope)
                 kernels::rope_mrope(x, meta.d_pos[0], x, T, n_heads, head_dim, c.rope_dims, c.rope_sections.data(),
-                                    c.rope_base, stream);
+                                    c.rope_base, stream, c.rope_yarn);
             else
-                kernels::rope_neox(x, meta.d_pos[0], x, T, n_heads, head_dim, c.rope_dims, c.rope_base, stream);
+                kernels::rope_neox(x, meta.d_pos[0], x, T, n_heads, head_dim, c.rope_dims, c.rope_base, stream,
+                                   nullptr, c.rope_yarn);
         };
 
         // Q norm (strided across interleaved [q | gate] per head) + RoPE
@@ -290,7 +291,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
                                meta.page_table_stride, kv.side_pool_base(qsa_idx), kv.side_pool_page_stride(), T,
                                page_tokens, c.index_head_dim, c.index_compress_ratio,
                                meta.mrope ? meta.d_pool_pos[0] : nullptr, meta.mrope ? T : 0,
-                               meta.mrope ? c.rope_sections.data() : nullptr, stream);
+                               meta.mrope ? c.rope_sections.data() : nullptr, stream, c.rope_yarn);
         kernels::qsa_indexer_select(b.qsa_idx_q, kv.side_pool_base(qsa_idx), kv.side_pool_page_stride(),
                                     meta.d_cells, seq_ids_arg, meta.d_page_table, meta.page_table_stride,
                                     b.qsa_sel_pos, b.qsa_sel_cnt, T, meta.max_context, page_tokens, c.index_n_head,
