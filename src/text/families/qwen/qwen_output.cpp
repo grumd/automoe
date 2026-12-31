@@ -625,6 +625,8 @@ public:
     bool has_reasoning() const override { return true; }
 
     bool reasoning_open_from_prompt(std::string_view prompt_text) const override {
+        while (!prompt_text.empty() && (prompt_text.back() == '\n' || prompt_text.back() == '\r'))
+            prompt_text.remove_suffix(1);
         return prompt_text.ends_with("<think>");
     }
 

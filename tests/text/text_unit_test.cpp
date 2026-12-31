@@ -847,6 +847,12 @@ TEST_CASE("only the Gemma parser's tags are output tags") {
     CHECK(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n"));
     CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n"));
     CHECK_FALSE(parser->reasoning_open_from_prompt("<|turn>model\n<|channel>thought\n<channel|>"));
+
+    const auto qwen = am::make_qwen_output_parser();
+    CHECK(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>"));
+    CHECK(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>\n"));
+    CHECK_FALSE(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    CHECK_FALSE(qwen->reasoning_open_from_prompt("<|im_start|>assistant\n"));
 }
 
 TEST_CASE("the Gemma 4 family is found by arch and by tokenizer model") {
