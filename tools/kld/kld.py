@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""KLD reference and quality gates (`fast-v4` + `long-v4`, plus Qwen4 `vision`). See README.md.
+"""KLD reference and quality gates (daily part + `long-v4`, plus Qwen4 `vision`). See README.md.
 
 Usage: python3 -I tools/kld/kld.py [--model qwen4|gemma4|nemochonk|hy_v4_flash] <step> [args]
 
 Steps:
   build              configure and build the `kld` program against the llama.cpp build
-  corpus [part ...]  check that corpus/<part>.ids exist (parts: fast-v4 long-v4)
+  corpus [part ...]  check that corpus/<part>.ids exist
   vision-generate    writes the vision prompt files from vision_prompts.json, then BF16 answers them (greedy)
   vision-corpus      assembles corpus/vision.json from the answered vision prompt files
   record [part ...]  record the unfused reference into ref/<part>.{txt,bin} (both GPUs, under the lock)
@@ -13,10 +13,10 @@ Steps:
                      record a llama.cpp candidate's top-K extraction and compare it offline into scores/RUN/<part>.json
   automoe [part ...] [options]
                      record automoe's top-K extraction and compare it offline into scores/automoe/<part>.json (default:
-                     fast-v4; overwrites existing scores unless --resume is passed)
-  fast [options]     daily tier (`fast-v4`): corpus, reference, llama.cpp baseline, automoe, and automatic gate
-  release [options]  release gate (`fast-v4` + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and pooled
-                     gate against baselines/<family>.json
+                     the daily part; overwrites existing scores unless --resume is passed)
+  fast [options]     daily tier (the daily part): corpus, reference, llama.cpp baseline, automoe, and automatic gate
+  release [options]  release gate (daily part + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and gate
+                     against baselines/<family>.json (pooled over the parts, except `long-v4` for hy_v4_flash)
   gate [SCORES_DIR] [--parts p1,p2] [--record] [--update-baseline] [--baseline FILE]
                      check a score directory against tools/kld/baselines/<family>.json (exit 0 pass, 1 fail, 2 error)
   compare --gguf PATH [--ple PATH] [--no-ple] [--parts p1,p2|release] [--gpus LIST] [--kv-cache-type f16|q8_0] [--run NAME]
@@ -26,8 +26,9 @@ Steps:
 Options for `automoe`, `fast`, and `release`: --gpus LIST, --kv-cache-type f16|q8_0, --bin PATH, --out-dir DIR,
 --resume, --cache-mib N (plus --record for `fast`/`release` and --update-baseline for `release`).
 
-All families use `fast-v4` + `long-v4` (docs/kld-corpus/, K=2048). Each candidate run records a compact top-K extraction
-`<scores>/<run>/<part>.extract.{txt,bin}` and `kld compare` scores it offline against `ref/<part>.{txt,bin}`.
+The daily part is `chat-hy4-1-flash-128k` for hy_v4_flash and `fast-v4` for the other families (docs/kld-corpus/,
+K=2048). Each candidate run records a compact top-K extraction `<scores>/<run>/<part>.extract.{txt,bin}` and
+`kld compare` scores it offline against `ref/<part>.{txt,bin}`.
 
 Environment: AUTOMOE_TEST_DATA (default <repo>/.temp-data), AUTOMOE_TEST_LLAMA_CPP (a llama.cpp checkout at the
 pinned commit, built in build/), AUTOMOE_TEST_MODEL_DIR, AUTOMOE_TEST_GEMMA4_DIR, AUTOMOE_TEST_NEMOCHONK_DIR or
@@ -58,7 +59,7 @@ DEFAULT_AUTOMOE_BIN = REPO / 'build' / 'release' / 'bin' / 'automoe_kld'
 
 FAST = 'fast-v4'
 LONG = 'long-v4'
-RELEASE_PARTS = (FAST, LONG)
+CHAT = 'chat-hy4-1-flash-128k'  # Hy4.1-flash's own replies, only the reply tokens are scored
 TOPK_K = 2048
 VISION_K = 2048
 UNFUSED = {'GGML_CUDA_DISABLE_FUSION': '1'}
@@ -77,7 +78,10 @@ class FamilyConfig:
     automoe_chunk: int
     batch: list
     llama_flags: list
+    fast: str = FAST
+    unpooled: tuple = ()  # parts gated on their own against llama.cpp, left out of the pooled KLD
     reference: tuple = ()
+    part_references: dict = field(default_factory=dict)  # part -> (args, env), instead of `reference`
     runs: dict = field(default_factory=dict)
     automoe_model: Path = None
     automoe_ple: Path = None
@@ -88,6 +92,15 @@ class FamilyConfig:
     vision_args: list = field(default_factory=list)
     vision_mmprojs: dict = field(default_factory=dict)
     vision_runs: dict = field(default_factory=dict)
+
+    @property
+    def release_parts(self):
+        return (self.fast, LONG)
+
+    @property
+    def text_parts(self):
+        """Parts that can be named explicitly; fast-v4 stays available in every family."""
+        return tuple(dict.fromkeys((self.fast, FAST, LONG)))
 
 
 CFG: FamilyConfig = None
@@ -114,6 +127,9 @@ def configure(name, need_env=True):
         automoe_chunk=512 if is_nemo else 4096,
         batch=['-b', '2048', '-ub', '2048'] if is_nemo else ['-b', '4096', '-ub', '4096'],
         llama_flags=llama_flags,
+        fast=CHAT if name == 'hy_v4_flash' else FAST,
+        # BF16 Hy4.1-flash has PPL 44 on long-v4, so its KLD there is large and would hide the chat part when pooled
+        unpooled=(LONG,) if name == 'hy_v4_flash' else (),
     )
     if not need_env:
         CFG = cfg
@@ -172,6 +188,11 @@ def configure(name, need_env=True):
         q4_args = ['-m', root / entry['q4'], *llama_flags]
         ref_env = {'LLAMA_MOE_CACHE_DIRECT_IO': '1'}
         cfg.reference = (bf16_args, {**UNFUSED, **ref_env})
+        # F32 activations and KV; needs the llama.cpp patch described in docs/kld-corpus/chat-hy4-1-flash-128k.md
+        cfg.part_references[CHAT] = (
+            ['-m', root / entry['ref'], '-ngl', '99', '-cmoe', '--moe-cache-mib', '4096', '-lm', 'mmap', '-fit', 'off',
+             '-t', '8', '-fa', 'off', '-ctk', 'f32', '-ctv', 'f32', '-b', '4096', '-ub', '2048'],
+            {**UNFUSED, 'GGML_CUDA_CUBLAS_COMPUTE_TYPE': 'f32'})
         cfg.runs = {
             'bf16-unfused': cfg.reference,
             'bf16-fused': (bf16_args, ref_env),
@@ -216,15 +237,14 @@ def step_build():
 
 def step_corpus(*parts):
     """Checks that the tokenized corpus of each part exists in the family's durable storage."""
-    for part in parts or RELEASE_PARTS:
-        if part not in RELEASE_PARTS:
-            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}')
+    for part in parts or CFG.release_parts:
+        if part not in CFG.text_parts:
+            sys.exit(f'unknown part {part}; parts: {" ".join(CFG.text_parts)}')
         ids = CFG.corpus / f'{part}.ids'
         if ids.exists():
             log(f'corpus {part}: done')
         else:
-            sys.exit(f'{ids} is missing: tokenize it with kld-references/_corpora/{part}/build.py '
-                     '--tokenizer <a GGUF of the family>')
+            sys.exit(f'{ids} is missing: see docs/kld-corpus/{part}.md (builders: kld-references/_corpora/{part}/)')
 
 
 # ------------------------------------------------------------------------------------------------- record, score
@@ -326,12 +346,13 @@ def step_vision_corpus():
 
 def step_record(*parts):
     CFG.ref.mkdir(parents=True, exist_ok=True)
-    args, env = CFG.reference
-    for part in parts or RELEASE_PARTS:
+    for part in parts or CFG.release_parts:
+        own = CFG.part_references.get(part)
+        args, env = own or CFG.reference
         if part == 'vision' and not CFG.has_vision:
             require_vision('record vision')
-        if part not in (*RELEASE_PARTS, 'vision'):
-            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}{" vision" if CFG.has_vision else ""}')
+        if part not in (*CFG.text_parts, 'vision'):
+            sys.exit(f'unknown part {part}; parts: {" ".join(CFG.text_parts)}{" vision" if CFG.has_vision else ""}')
         if (CFG.ref / f'{part}.txt').exists():
             log(f'record {part}: done')
             continue
@@ -346,7 +367,7 @@ def step_record(*parts):
         if not ids.exists():
             sys.exit(f'{ids} is missing: run the corpus step first')
         tool('record', ['--corpus', ids, '--out', CFG.ref / part, '--k', TOPK_K],
-             [*args, *CFG.batch, '-c', context(ids)], env, CFG.ref / f'{part}.log')
+             [*args, *([] if own else CFG.batch), '-c', context(ids)], env, CFG.ref / f'{part}.log')
 
 
 def step_score(name, *parts):
@@ -367,9 +388,9 @@ def step_score(name, *parts):
              out / 'vision.log')
         return
     args, env = CFG.runs[name]
-    for part in parts or RELEASE_PARTS:
-        if part not in RELEASE_PARTS:
-            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)}')
+    for part in parts or CFG.release_parts:
+        if part not in CFG.text_parts:
+            sys.exit(f'unknown part {part}; parts: {" ".join(CFG.text_parts)}')
         if (out / f'{part}.json').exists():
             log(f'score {name} {part}: done')
             continue
@@ -410,8 +431,8 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
 
     seen = []
     for part in parts:
-        if part not in (*RELEASE_PARTS, 'vision'):
-            sys.exit(f'unknown part {part}; parts: {" ".join(RELEASE_PARTS)} vision')
+        if part not in (*CFG.text_parts, 'vision'):
+            sys.exit(f'unknown part {part}; parts: {" ".join(CFG.text_parts)} vision')
         if part not in seen:
             seen.append(part)
     for part in seen:
@@ -471,7 +492,7 @@ def _run_automoe_parts(parts, *, model_path=None, ple_path=None, out_dir=None, a
 def step_automoe(*raw_args):
     """Scores automoe_kld against the recorded reference using the family's candidate model."""
     ap = argparse.ArgumentParser(prog='kld.py automoe', description=step_automoe.__doc__)
-    ap.add_argument('parts', nargs='*', default=[FAST], help=f'parts to score (default: {FAST})')
+    ap.add_argument('parts', nargs='*', default=[CFG.fast], help=f'parts to score (default: {CFG.fast})')
     _add_automoe_args(ap)
     args = ap.parse_args(raw_args)
     _run_automoe_parts(args.parts, ple_path=CFG.automoe_ple, out_dir=args.out_dir, automoe_bin=args.automoe_bin,
@@ -500,22 +521,22 @@ def _run_tier(parts, args, *, update_baseline=False):
 
 
 def step_fast(*raw_args):
-    """Runs the daily tier (`fast-v4`): corpus, reference, llama.cpp baseline, automoe, and gate."""
+    """Runs the daily tier (the family's daily part): corpus, reference, llama.cpp baseline, automoe, and gate."""
     ap = argparse.ArgumentParser(prog='kld.py fast', description=step_fast.__doc__)
     _add_automoe_args(ap)
     ap.add_argument('--record', action='store_true', help='print the gate markdown table')
-    _run_tier((FAST,), ap.parse_args(raw_args))
+    _run_tier((CFG.fast,), ap.parse_args(raw_args))
 
 
 def step_release(*raw_args):
-    """Runs the release gate (`fast-v4` + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and gate."""
+    """Runs the release gate (daily part + `long-v4`): corpus, reference, llama.cpp baseline, automoe, and gate."""
     ap = argparse.ArgumentParser(prog='kld.py release', description=step_release.__doc__)
     _add_automoe_args(ap)
     ap.add_argument('--record', action='store_true', help='print the gate markdown table')
     ap.add_argument('--update-baseline', action='store_true',
                     help='record/update both parts in tools/kld/baselines/<family>.json')
     args = ap.parse_args(raw_args)
-    _run_tier(RELEASE_PARTS, args, update_baseline=args.update_baseline)
+    _run_tier(CFG.release_parts, args, update_baseline=args.update_baseline)
 
 
 # ---------------------------------------------------------------------------------------------------------- gate
@@ -568,7 +589,7 @@ def step_gate(*raw_args):
     ap = argparse.ArgumentParser(prog='kld.py gate', description=step_gate.__doc__)
     ap.add_argument('scores', nargs='?', type=Path, default=None,
                     help='directory of automoe_kld part JSONs (default: <OUT>/scores/automoe)')
-    ap.add_argument('--parts', default='', help='comma-separated subset (default: fast-v4,long-v4 and vision if present)')
+    ap.add_argument('--parts', default='', help='comma-separated subset (default: the release parts and vision if present)')
     ap.add_argument('--baseline', type=Path, default=None,
                     help='baseline JSON (default: tools/kld/baselines/<family>.json)')
     ap.add_argument('--record', action='store_true', help='print the markdown table')
@@ -580,7 +601,7 @@ def step_gate(*raw_args):
     if not scores_dir.is_dir():
         print(f'kld gate: {scores_dir} is not a directory', file=sys.stderr)
         sys.exit(2)
-    wanted = [p.strip() for p in args.parts.split(',') if p.strip()] or [*RELEASE_PARTS, 'vision']
+    wanted = [p.strip() for p in args.parts.split(',') if p.strip()] or [*CFG.release_parts, 'vision']
     rows = []
     for path in sorted(scores_dir.glob('*.json')):
         if path.name == 'compare.json':
@@ -643,11 +664,14 @@ def step_gate(*raw_args):
             part_failures = []
             notes = []
             # Pooled over parts is the main llama.cpp gate; individual parts ratchet against automoe's baseline
-            # when present, and only gate directly against llama.cpp if no automoe baseline exists yet.
+            # when present, and only gate directly against llama.cpp if no automoe baseline exists yet. Unpooled parts
+            # also gate their own mean against llama.cpp.
             if 'llama' in base:
                 f = _check_part_metrics(a, base['llama'], gate, 'llama', is_ratchet=False)
                 if len(text_rows) == 1 and 'automoe' not in base:
                     part_failures += f
+                elif part in CFG.unpooled and 'llama.mean' in f:
+                    part_failures.append('llama.mean')
                 ref_m = float(base['llama']['kld_mean'])
                 ratio = a['kld_mean'] / ref_m if ref_m else 0.0
                 notes.append(f'llama mean {ref_m:.6f} ratio {ratio:.4f}, p99 {base["llama"]["kld_p99"]:.6f}, '
@@ -675,9 +699,10 @@ def step_gate(*raw_args):
                 print(f'{part:>7}: mean {a["kld_mean"]:.6f} p99 {a.get("kld_p99", 0.0):.6f} '
                       f'same_top {100 * a.get("same_top", 0.0):.2f}% ppl {a.get("ppl", 0.0):.4f} '
                       f'({"; ".join(notes)})' + (f' FAIL {", ".join(part_failures)}' if part_failures else ''))
-            pooled_n += n
-            pooled_sum += n * a['kld_mean']
-            pooled_ref += n * ref_mean
+            if part not in CFG.unpooled:
+                pooled_n += n
+                pooled_sum += n * a['kld_mean']
+                pooled_ref += n * ref_mean
 
         if pooled_n > 0:
             pooled = pooled_sum / pooled_n
@@ -751,7 +776,7 @@ def step_compare(*raw_args):
     ap.add_argument('--gguf', type=Path, required=True, help='main GGUF passed to both engines')
     ap.add_argument('--ple', type=Path, default=None, help='optional PLE GGUF (defaults to family PLE if set)')
     ap.add_argument('--no-ple', action='store_true', help='do not pass a PLE table')
-    ap.add_argument('--parts', default=','.join(RELEASE_PARTS),
+    ap.add_argument('--parts', default=','.join(CFG.release_parts),
                     help='comma-separated parts or "release" (default: both parts)')
     ap.add_argument('--gpus', default=None, help='comma-separated GPU indices passed to automoe_kld --gpus')
     ap.add_argument('--kv-cache-type', choices=('f16', 'q8_0'), default=None)
@@ -769,8 +794,8 @@ def step_compare(*raw_args):
     if ple is not None and not Path(ple).is_file():
         print(f'kld compare: PLE table not found: {ple}', file=sys.stderr)
         sys.exit(2)
-    parts = list(RELEASE_PARTS) if args.parts == 'release' else [p.strip() for p in args.parts.split(',') if p.strip()]
-    if not parts or any(p not in RELEASE_PARTS for p in parts):
+    parts = list(CFG.release_parts) if args.parts == 'release' else [p.strip() for p in args.parts.split(',') if p.strip()]
+    if not parts or any(p not in CFG.text_parts for p in parts):
         print(f'kld compare: invalid --parts {args.parts!r}', file=sys.stderr)
         sys.exit(2)
 
@@ -822,19 +847,27 @@ def step_compare(*raw_args):
         rows.append({'part': part, 'positions': nl, 'llama_cpp': ml, 'automoe': ma,
                      'ratio': ma / ml, 'pass': _mean_passes(ma, ml, gate)})
 
-    total_n = sum(r['positions'] for r in rows)
-    pooled_l = sum(r['positions'] * r['llama_cpp'] for r in rows) / total_n
-    pooled_a = sum(r['positions'] * r['automoe'] for r in rows) / total_n
-    pooled = {'positions': total_n, 'llama_cpp': pooled_l, 'automoe': pooled_a,
-              'ratio': pooled_a / pooled_l, 'pass': _mean_passes(pooled_a, pooled_l, gate)}
+    failed = [r['part'] for r in rows if r['part'] in CFG.unpooled and not r['pass']]
+    pooled = None
+    pool = [r for r in rows if r['part'] not in CFG.unpooled]
+    if pool:
+        total_n = sum(r['positions'] for r in pool)
+        pooled_l = sum(r['positions'] * r['llama_cpp'] for r in pool) / total_n
+        pooled_a = sum(r['positions'] * r['automoe'] for r in pool) / total_n
+        pooled = {'positions': total_n, 'llama_cpp': pooled_l, 'automoe': pooled_a,
+                  'ratio': pooled_a / pooled_l, 'pass': _mean_passes(pooled_a, pooled_l, gate)}
+        if not pooled['pass']:
+            failed.append('pooled')
 
     print('\n| part | positions | llama.cpp | automoe | ratio | pass |')
     print('|---|---:|---:|---:|---:|---|')
     for r in rows:
+        verdict = 'pass' if r['pass'] else '**FAIL**' if r['part'] in failed else 'warn'
         print(f'| {r["part"]} | {r["positions"]:,} | {r["llama_cpp"]:.6f} | {r["automoe"]:.6f} | '
-              f'{r["ratio"]:.4f} | {"pass" if r["pass"] else "warn"} |')
-    print(f'| **pooled** | {pooled["positions"]:,} | {pooled["llama_cpp"]:.6f} | {pooled["automoe"]:.6f} | '
-          f'{pooled["ratio"]:.4f} | {"pass" if pooled["pass"] else "**FAIL**"} |')
+              f'{r["ratio"]:.4f} | {verdict} |')
+    if pooled:
+        print(f'| **pooled** | {pooled["positions"]:,} | {pooled["llama_cpp"]:.6f} | {pooled["automoe"]:.6f} | '
+              f'{pooled["ratio"]:.4f} | {"pass" if pooled["pass"] else "**FAIL**"} |')
 
     summary_path = run_dir / 'compare.json'
     summary = {
@@ -843,13 +876,13 @@ def step_compare(*raw_args):
         'gate': gate,
         'parts': rows,
         'pooled': pooled,
-        'pass': pooled['pass'],
+        'pass': not failed,
         'generated': datetime.now(timezone.utc).isoformat(timespec='seconds'),
     }
     write_atomic(summary_path, (json.dumps(summary, indent=2) + '\n').encode('utf-8'))
     print(f'\nsummary: {summary_path}')
-    if not pooled['pass']:
-        print(f'kld compare: FAIL (pooled must be at most {gate:.2f}x llama.cpp)')
+    if failed:
+        print(f'kld compare: FAIL on {", ".join(failed)} (must be at most {gate:.2f}x llama.cpp)')
         sys.exit(1)
     print('kld compare: PASS')
 
@@ -868,7 +901,7 @@ def step_table(*names):
         print(f'\n### {name}\n')
         print('| part ' + head.replace('\n', '\n|---'))
         depth = None
-        for part in RELEASE_PARTS:
+        for part in CFG.text_parts:
             f = CFG.out / 'scores' / name / f'{part}.json'
             if not f.exists():
                 continue

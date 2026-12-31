@@ -1,21 +1,21 @@
 {
   "family": "hy_v4_flash",
   "gate": 1.02,
-  "note": "Release KLD baseline (fast-v4 + long-v4, K=2048, 327,663 positions) for Serveurperso Hy4.1-flash IQ3_XXS_XXL (embedded Q8_0 engram) against Serveurperso BF16 unfused reference (4-part GGUF, Q8_0 engram).",
+  "note": "KLD baseline (K=2048) for Serveurperso Hy4.1-flash IQ3_XXS_XXL (embedded Q8_0 engram) against Serveurperso BF16 (4-part GGUF, Q8_0 engram). Daily part: chat-hy4-1-flash-128k (131,048 reply tokens, F32-activation / F32-KV reference); release adds long-v4 (unfused reference) as a separate, unpooled long-context check. fast-v4 is kept for explicit runs.",
   "parts": {
-    "fast-v4": {
-      "n": 65520,
-      "llama": {
-        "kld_mean": 0.23919796194620915,
-        "kld_p99": 6.080626117965048,
-        "same_top": 0.8647435897435898,
-        "ppl": 18.95667240703944
-      },
+    "chat-hy4-1-flash-128k": {
+      "n": 131048,
       "automoe": {
-        "kld_mean": 0.24139702736588428,
-        "kld_p99": 6.204740002517058,
-        "same_top": 0.8667887667887668,
-        "ppl": 19.033910607156088
+        "kld_mean": 0.023425033877280645,
+        "kld_p99": 0.3738509969114978,
+        "same_top": 0.9556879921860693,
+        "ppl": 1.5643975458568211
+      },
+      "llama": {
+        "kld_mean": 0.02361699094207823,
+        "kld_p99": 0.3727292475355658,
+        "same_top": 0.955894023563885,
+        "ppl": 1.565178255509748
       }
     },
     "long-v4": {
@@ -31,6 +31,21 @@
         "kld_p99": 14.04692745000507,
         "same_top": 0.8380769274785136,
         "ppl": 43.71795232147568
+      }
+    },
+    "fast-v4": {
+      "n": 65520,
+      "llama": {
+        "kld_mean": 0.23919796194620915,
+        "kld_p99": 6.080626117965048,
+        "same_top": 0.8647435897435898,
+        "ppl": 18.95667240703944
+      },
+      "automoe": {
+        "kld_mean": 0.24139702736588428,
+        "kld_p99": 6.204740002517058,
+        "same_top": 0.8667887667887668,
+        "ppl": 19.033910607156088
       }
     }
   }

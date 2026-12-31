@@ -8,11 +8,11 @@
 
 Measured with `automoe 0.4.0` vs `llama.cpp b13527` against `Serveurperso/Hy4.1-flash-GGUF` BF16.
 
-Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) + [`long-v4`](../kld-corpus/long-v4.md) (pooled).
+Corpus: [`chat-hy4-1-flash-128k`](../kld-corpus/chat-hy4-1-flash-128k.md).
 
 | Quant | automoe | llama.cpp | Ratio |
 |---|---:|---:|---:|
-| `IQ3_XXS_XXL` | 0.5254 | 0.5286 | 0.994x |
+| `IQ3_XXS_XXL` | 0.0234 | 0.0236 | 0.992x |
 
 - Uses the GGUF's embedded `Q8_0` engram.
 
@@ -34,61 +34,60 @@ Measured on 2x RTX 3080 20 GB + Ryzen 7 9800X3D with `Serveurperso/Hy4.1-flash-Q
 
 ## Quant comparison
 
-Measured on [`fast-v4`](../kld-corpus/fast-v4.md) against `Serveurperso/Hy4.1-flash-GGUF` BF16. `BF16` engram uses `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` BF16 PLE; `jesdga/Hy4.1-flash-Basalt` ran on `Basalt-Ampere 0.11.0-ampere.2`, all others on `automoe`.
+Measured on [`chat-hy4-1-flash-128k`](../kld-corpus/chat-hy4-1-flash-128k.md) against `Serveurperso/Hy4.1-flash-GGUF` BF16. The category columns are KLD.
 
-| Repo | Quant | Engram | KLD | Same top | PPL | Size without PLE/MTP |
-|---|---|---|---:|---:|---:|---:|
-| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-L-IQ4_XS` | BF16 | 0.1699 | 89.28% | 18.09 | 89.51 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ4_XS_XL` | BF16 | 0.1757 | 89.37% | 18.51 | 86.94 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.1768 | 89.19% | 18.67 | 86.94 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ4_XS_XL` | included (Q8_0) | 0.1775 | 89.37% | 18.31 | 86.94 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.2030 | 88.42% | 17.88 | 87.46 GB |
-| `jesdga/Hy4.1-flash-Basalt` | `NVFP4` | included (F8_E4M3) | 0.2070 | 87.96% | 18.41 | **92.62 GB** |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | included (Q4_0) | 0.2152 | 88.14% | 18.08 | 87.46 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `Q3_K_XL` | BF16 | 0.2229 | 87.24% | 18.24 | 76.48 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `Q3_K_XL` | included (Q8_0) | 0.2303 | 87.25% | 18.10 | 76.48 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | BF16 | 0.2343 | 87.58% | 19.24 | 78.57 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | included (IQ4_NL) | 0.2375 | 87.63% | 19.07 | 78.57 GB |
-| `AngelSlim/Hy4.1-flash-GGUF` | `Q3_K` | BF16 | 0.2406 | 86.13% | 18.94 | 84.52 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XXL` | BF16 | 0.2413 | 86.60% | 18.76 | 72.23 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XXL` | included (Q8_0) | 0.2414 | 86.68% | 19.03 | 72.23 GB |
-| `Me-Daniel/Hy4.1-flash-GGUF` | `86G-IQ4_XS` | BF16 | 0.2598 | 87.10% | 20.11 | 86.82 GB |
-| `Me-Daniel/Hy4.1-flash-GGUF` | `72G-IQ3_S` | BF16 | 0.2731 | 85.05% | 18.88 | 72.23 GB |
-| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-M-IQ3_XXS` | BF16 | 0.2859 | 84.25% | 18.55 | 68.39 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XL` | included (Q8_0) | 0.2888 | 84.50% | 19.10 | 64.88 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XL` | BF16 | 0.2903 | 84.54% | 19.10 | 64.88 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `Q3_K_L` | BF16 | 0.2923 | 84.87% | 17.68 | 76.24 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ3_M` | BF16 | 0.2958 | 84.54% | 19.42 | 75.19 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `Q3_K_L` | included (Q4_0) | 0.2997 | 84.89% | 17.89 | 76.24 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ3_M` | included (Q4_0) | 0.3045 | 84.34% | 19.49 | 75.19 GB |
-| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-Q3_K_M` | BF16 | 0.3081 | 84.19% | 19.77 | 72.21 GB |
-| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-Q3_K_M` | included (IQ4_NL) | 0.3174 | 83.95% | 20.35 | 72.21 GB |
-| `Me-Daniel/Hy4.1-flash-GGUF` | `64.5G-IQ3_XXS` | BF16 | 0.3317 | 82.93% | 20.39 | 64.88 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `Q2_K_XL` | included (Q8_0) | 0.3336 | 82.37% | 19.64 | 59.82 GB |
-| `Serveurperso/Hy4.1-flash-GGUF` | `Q2_K_XL` | BF16 | 0.3370 | 82.40% | 19.73 | 59.82 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ3_XXS` | BF16 | 0.3460 | 82.45% | 19.31 | 66.61 GB |
-| `V3sr/Hy4.1-flash-chonk-GGUF` | `IQ3_XS-Q6p` | BF16 | 0.3475 | 82.41% | 17.49 | 65.68 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | BF16 | 0.3503 | 84.46% | 22.32 | 72.23 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ3_XXS` | included (Q4_0) | 0.3537 | 82.29% | 19.36 | 66.61 GB |
-| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-Q3_K_S` | BF16 | 0.3723 | 81.87% | 21.56 | 68.66 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | included (IQ4_NL) | 0.3906 | 83.70% | 23.47 | 72.23 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_XXS` | BF16 | 0.4000 | 82.50% | 23.81 | 64.88 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_XXS` | included (IQ4_NL) | 0.4071 | 82.55% | 23.69 | 64.88 GB |
-| `kataguru/Hy4.1-Flash-QuantWise-v4.1-GGUF` | `QuantWise-Medium` | BF16 | 0.4570 | 79.22% | 18.20 | 58.93 GB |
-| `kataguru/Hy4.1-Flash-QuantWise-v4.1-GGUF` | `QuantWise-Medium` | included (IQ4_NL) | 0.4632 | 79.12% | 18.34 | 58.93 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ2_M` | BF16 | 0.4741 | 79.27% | 16.81 | 56.49 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ2_M` | included (Q4_0) | 0.4815 | 79.30% | 16.44 | 56.49 GB |
-| `V3sr/Hy4.1-flash-chonk-GGUF` | `IQ2_M-Q6p` | BF16 | 0.4950 | 78.84% | 14.92 | 57.17 GB |
-| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-Q2_K_XL` | BF16 | 0.5001 | 75.66% | 23.12 | 58.92 GB |
-| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-S-IQ2_S` | BF16 | 0.5023 | 80.12% | 15.60 | 52.97 GB |
-| `Xylolabs/Hy4.1-flash-GGUF` | `IQ2_M` | BF16 | 0.5247 | 78.98% | 23.82 | 56.26 GB |
-| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_AH` | BF16 | 0.5526 | 76.60% | 16.13 | 64.14 GB |
-| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_AH` | included (F8_E4M3) | 0.5563 | 76.59% | 15.99 | 64.14 GB |
-| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_CH` | BF16 | 0.5783 | 75.75% | 16.09 | 55.24 GB |
-| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_CH` | included (F8_E4M3) | 0.5787 | 75.78% | 16.24 | 55.24 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ2_S` | BF16 | 0.5829 | 76.87% | 15.72 | 51.09 GB |
-| `bartowski/Hy4.1-flash-GGUF` | `IQ2_S` | included (Q4_0) | 0.5839 | 76.92% | 15.81 | 51.09 GB |
-| `Me-Daniel/Hy4.1-flash-GGUF` | `51G-IQ2_S` | BF16 | 0.6027 | 76.35% | 26.00 | 51.53 GB |
-| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-XS-IQ2_XXS` | BF16 | 0.6176 | 76.03% | 15.73 | 44.78 GB |
-| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-IQ2_XXS` | BF16 | 0.6575 | 74.38% | 22.77 | 49.27 GB |
-| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-IQ1_S` | BF16 | 0.8695 | 70.21% | 19.07 | 39.32 GB |
+- `BF16` engram uses `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` BF16 PLE.
+- All ran on `automoe`, except `jesdga/Hy4.1-flash-Basalt` (`Basalt-Ampere 0.11.0-ampere.2`).
+
+| Repo | Quant | Engram | KLD | Same top | Code | Science | Agentic | Multilingual | Size without PLE/MTP |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `Serveurperso/Hy4.1-flash-GGUF` | `IQ4_XS_XL` | BF16 | 0.0121 | 96.82% | 0.0082 | 0.0104 | 0.0115 | 0.0183 | 86.94 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.0126 | 96.75% | 0.0089 | 0.0112 | 0.0123 | 0.0182 | 86.94 GB |
+| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-L-IQ4_XS` | BF16 | 0.0127 | 96.64% | 0.0088 | 0.0113 | 0.0124 | 0.0182 | 89.51 GB |
+| `Me-Daniel/Hy4.1-flash-GGUF` | `86G-IQ4_XS` | BF16 | 0.0139 | 96.49% | 0.0103 | 0.0129 | 0.0139 | 0.0185 | 86.82 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | BF16 | 0.0157 | 96.33% | 0.0110 | 0.0142 | 0.0150 | 0.0225 | 78.57 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `Q3_K_M` | included (IQ4_NL) | 0.0160 | 96.32% | 0.0112 | 0.0145 | 0.0153 | 0.0230 | 78.57 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | BF16 | 0.0170 | 96.07% | 0.0118 | 0.0149 | 0.0168 | 0.0243 | 87.46 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ4_XS` | included (Q4_0) | 0.0174 | 96.08% | 0.0122 | 0.0153 | 0.0170 | 0.0251 | 87.46 GB |
+| `jesdga/Hy4.1-flash-Basalt` | `NVFP4` | included (F8_E4M3) | 0.0179 | 96.07% | 0.0122 | 0.0156 | 0.0174 | 0.0264 | 92.62 GB |
+| `Serveurperso/Hy4.1-flash-GGUF` | `Q3_K_XL` | BF16 | 0.0192 | 95.83% | 0.0133 | 0.0166 | 0.0178 | 0.0294 | 76.48 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | BF16 | 0.0219 | 95.71% | 0.0156 | 0.0195 | 0.0207 | 0.0317 | 72.23 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_S` | included (IQ4_NL) | 0.0221 | 95.65% | 0.0159 | 0.0199 | 0.0207 | 0.0319 | 72.23 GB |
+| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XXL` | included (Q8_0) | 0.0234 | 95.57% | 0.0152 | 0.0201 | 0.0208 | 0.0376 | 72.23 GB |
+| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XXL` | BF16 | 0.0235 | 95.56% | 0.0153 | 0.0201 | 0.0210 | 0.0375 | 72.23 GB |
+| `AngelSlim/Hy4.1-flash-GGUF` | `Q3_K` | BF16 | 0.0304 | 94.86% | 0.0200 | 0.0261 | 0.0282 | 0.0474 | 84.52 GB |
+| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-Q3_K_S` | BF16 | 0.0317 | 94.41% | 0.0208 | 0.0269 | 0.0311 | 0.0482 | 68.66 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_XXS` | BF16 | 0.0351 | 94.70% | 0.0237 | 0.0321 | 0.0317 | 0.0528 | 64.88 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ3_XXS` | included (IQ4_NL) | 0.0352 | 94.69% | 0.0239 | 0.0317 | 0.0320 | 0.0533 | 64.88 GB |
+| `Serveurperso/Hy4.1-flash-GGUF` | `IQ3_XXS_XL` | BF16 | 0.0362 | 94.53% | 0.0239 | 0.0311 | 0.0321 | 0.0575 | 64.88 GB |
+| `Me-Daniel/Hy4.1-flash-GGUF` | `72G-IQ3_S` | BF16 | 0.0387 | 94.50% | 0.0234 | 0.0333 | 0.0357 | 0.0626 | 72.23 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ3_M` | BF16 | 0.0406 | 94.23% | 0.0283 | 0.0343 | 0.0394 | 0.0602 | 75.19 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ3_M` | included (Q4_0) | 0.0412 | 94.18% | 0.0286 | 0.0348 | 0.0397 | 0.0615 | 75.19 GB |
+| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-Q3_K_M` | BF16 | 0.0416 | 94.09% | 0.0265 | 0.0357 | 0.0398 | 0.0644 | 72.21 GB |
+| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-Q3_K_M` | included (IQ4_NL) | 0.0417 | 94.05% | 0.0267 | 0.0363 | 0.0396 | 0.0644 | 72.21 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `Q3_K_L` | BF16 | 0.0418 | 93.95% | 0.0278 | 0.0364 | 0.0404 | 0.0627 | 76.24 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `Q3_K_L` | included (Q4_0) | 0.0421 | 93.94% | 0.0282 | 0.0365 | 0.0407 | 0.0631 | 76.24 GB |
+| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-M-IQ3_XXS` | BF16 | 0.0466 | 93.90% | 0.0313 | 0.0419 | 0.0437 | 0.0695 | 68.39 GB |
+| `Serveurperso/Hy4.1-flash-GGUF` | `Q2_K_XL` | BF16 | 0.0475 | 93.56% | 0.0323 | 0.0411 | 0.0417 | 0.0747 | 59.82 GB |
+| `Me-Daniel/Hy4.1-flash-GGUF` | `64.5G-IQ3_XXS` | BF16 | 0.0531 | 93.64% | 0.0341 | 0.0452 | 0.0488 | 0.0841 | 64.88 GB |
+| `V3sr/Hy4.1-flash-chonk-GGUF` | `IQ3_XS-Q6p` | BF16 | 0.0595 | 92.92% | 0.0398 | 0.0508 | 0.0555 | 0.0920 | 65.68 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ3_XXS` | BF16 | 0.0637 | 92.91% | 0.0429 | 0.0555 | 0.0595 | 0.0967 | 66.61 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ3_XXS` | included (Q4_0) | 0.0640 | 92.92% | 0.0432 | 0.0560 | 0.0599 | 0.0970 | 66.61 GB |
+| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-IQ2_S` | BF16 | 0.0683 | 92.32% | 0.0412 | 0.0572 | 0.0631 | 0.1118 | 54.10 GB |
+| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-S-IQ2_S` | BF16 | 0.0748 | 92.22% | 0.0508 | 0.0685 | 0.0679 | 0.1122 | 52.97 GB |
+| `Xylolabs/Hy4.1-flash-GGUF` | `IQ2_M` | BF16 | 0.0779 | 92.24% | 0.0496 | 0.0707 | 0.0694 | 0.1221 | 56.26 GB |
+| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-Q2_K_XL` | BF16 | 0.0816 | 91.28% | 0.0532 | 0.0705 | 0.0769 | 0.1258 | 58.92 GB |
+| `V3sr/Hy4.1-flash-chonk-GGUF` | `IQ2_M-Q6p` | BF16 | 0.0999 | 91.13% | 0.0687 | 0.0849 | 0.0917 | 0.1542 | 57.17 GB |
+| `kataguru/Hy4.1-Flash-QuantWise-v4.1-GGUF` | `QuantWise-Medium` | included (IQ4_NL) | 0.1002 | 91.00% | 0.0672 | 0.0853 | 0.0935 | 0.1546 | 58.93 GB |
+| `kataguru/Hy4.1-Flash-QuantWise-v4.1-GGUF` | `QuantWise-Medium` | BF16 | 0.1003 | 90.98% | 0.0671 | 0.0857 | 0.0936 | 0.1550 | 58.93 GB |
+| `Me-Daniel/Hy4.1-flash-GGUF` | `51G-IQ2_S` | BF16 | 0.1043 | 91.01% | 0.0724 | 0.0953 | 0.0902 | 0.1593 | 51.53 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ2_M` | included (Q4_0) | 0.1131 | 90.60% | 0.0778 | 0.0977 | 0.1019 | 0.1749 | 56.49 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ2_M` | BF16 | 0.1132 | 90.57% | 0.0783 | 0.0969 | 0.1022 | 0.1754 | 56.49 GB |
+| `ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF` | `GSQ-RCO-IQ2_XXS` | BF16 | 0.1467 | 88.92% | 0.0908 | 0.1213 | 0.1407 | 0.2340 | 44.40 GB |
+| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_AH` | BF16 | 0.1472 | 89.21% | 0.0961 | 0.1260 | 0.1325 | 0.2343 | 64.14 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ2_S` | BF16 | 0.1572 | 88.92% | 0.1052 | 0.1363 | 0.1421 | 0.2451 | 51.09 GB |
+| `bartowski/Hy4.1-flash-GGUF` | `IQ2_S` | included (Q4_0) | 0.1573 | 88.94% | 0.1049 | 0.1363 | 0.1425 | 0.2453 | 51.09 GB |
+| `peasantsmith/Hy4.1-Flash-Maya-GGUF` | `Maya-XS-IQ2_XXS` | BF16 | 0.1576 | 88.89% | 0.1047 | 0.1387 | 0.1415 | 0.2456 | 44.78 GB |
+| `AngelSlim/Hy4.1-flash-GGUF` | `IQ2_CH` | BF16 | 0.1601 | 88.69% | 0.1053 | 0.1377 | 0.1439 | 0.2535 | 55.24 GB |
+| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-IQ2_XXS` | BF16 | 0.1668 | 88.34% | 0.1089 | 0.1427 | 0.1484 | 0.2674 | 49.27 GB |
+| `AtomicChat/Hy4.1-flash-GGUF` | `GSQ-RCO-IQ1_S` | BF16 | 0.3120 | 83.88% | 0.2101 | 0.2730 | 0.2789 | 0.4860 | 39.32 GB |
