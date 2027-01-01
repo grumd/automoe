@@ -4,9 +4,12 @@
 #include "../model/tiny_model.h"
 #include "engine/engine.h"
 #include "gpu/device.h"
+#include "gpu/memory.h"
+#include "gpu/stream.h"
 #include "model/qwen4/qwen4_loader.h"
 
 #include <chrono>
+#include <cmath>
 #include <doctest.h>
 #include <thread>
 #include <vector>
@@ -15,11 +18,9 @@ using am::test::must;
 
 namespace {
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 std::pair<std::vector<int32_t>, am::Finish> run_req(am::Engine& eng, am::Request req) {
@@ -45,7 +46,7 @@ void check_totals(const am::SpecTotals& got, const am::SpecTotals& want) {
 } // namespace
 
 TEST_CASE("Engine TP=2: decode graphs, 1-GPU parity, and prefix cache") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::test::TempDir dir;
@@ -106,7 +107,7 @@ TEST_CASE("Engine TP=2: decode graphs, 1-GPU parity, and prefix cache") {
 }
 
 TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::test::TempDir dir;
@@ -162,7 +163,7 @@ TEST_CASE("Engine TP=2: MTP speculation matches plain decode on both GPU counts"
 }
 
 TEST_CASE("Engine TP=2: DFlash speculation matches plain decode on both GPU counts") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::test::TempDir dir;
@@ -226,7 +227,7 @@ TEST_CASE("Engine TP=2: DFlash speculation matches plain decode on both GPU coun
 }
 
 TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybrid and plain") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::test::TempDir dir;
@@ -302,7 +303,7 @@ TEST_CASE("Engine TP=2: hybrid CPU decode at the cache floor matches 1-GPU hybri
 }
 
 TEST_CASE("Engine TP=2: pipelined prefill with KV RAM offload matches unpipelined") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::test::TempDir dir;
@@ -349,7 +350,7 @@ TEST_CASE("Engine TP=2: pipelined prefill with KV RAM offload matches unpipeline
 }
 
 TEST_CASE("Engine TP=2: prefill_logits borrows from pinned MoE cache and returns all chunks") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     const size_t unit = must(am::gpu::list_devices())[0].vram_granularity;
@@ -452,7 +453,7 @@ TEST_CASE("Engine TP=2: prefill_logits borrows from pinned MoE cache and returns
 }
 
 TEST_CASE("Engine TP=2: per-GPU keep_free_vram creates asymmetric elastic pools and expert caches") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     const auto devs = must(am::gpu::list_devices());
@@ -598,5 +599,217 @@ TEST_CASE("Engine TP=2: per-GPU keep_free_vram creates asymmetric elastic pools 
             CHECK(p.ranks[size_t(other_rank)].cache > p.ranks[size_t(tight_rank)].cache);
             CHECK(run_one(eng) == ref_tokens);
         }
+    }
+}
+
+TEST_CASE("Engine TP=2: CommMode::Host parity, prefix cache, prefill_logits, pipeline, and DFlash") {
+    if (!have_two_gpus())
+        return;
+
+    am::test::TempDir dir;
+    const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2);
+    const std::vector<std::string> paths{path};
+    const am::GgufModel gguf = must(am::GgufModel::open(paths));
+
+    const am::kernels::SamplingParams greedy{.temperature = 0.0f};
+    std::vector<int32_t> prompt(96);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = int32_t((i * 5 + 1) % am::test::kForwardTinyVocab);
+
+    // 1. 1-GPU vs TP=2 (CommMode::Host) greedy token parity + prefix cache replay with decode graphs.
+    {
+        const am::EngineOptions opt1{.device = 0,
+                                     .max_seqs = 2,
+                                     .max_context = 512,
+                                     .max_chunk = 128,
+                                     .decode_graphs = true,
+                                     .autotune = false,
+                                     .probe_min_h2d_s = 0.0,
+                                     .probe_vram = false,
+                                     .prefix_cache = true};
+        am::EngineOptions opt2 = opt1;
+        opt2.devices = {0, 1};
+        opt2.tp_comm_mode = am::CommMode::Host;
+
+        am::Engine eng1 = must(am::Engine::create(gguf, am::qwen4_loader(), opt1));
+        am::Engine eng2 = must(am::Engine::create(gguf, am::qwen4_loader(), opt2));
+        std::thread t1([&] { eng1.run(); });
+        std::thread t2([&] { eng2.run(); });
+
+        auto [tok1, fin1] = run_req(
+            eng1,
+            {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {},
+             .stop_tokens = {}});
+        auto [tok2, fin2] = run_req(
+            eng2,
+            {.prompt = prompt, .sampling = greedy, .max_tokens = 12, .images = {}, .image_spans = {},
+             .stop_tokens = {}});
+        CHECK(fin1.reason == am::FinishReason::Length);
+        CHECK(fin2.reason == am::FinishReason::Length);
+        CHECK(tok1 == tok2);
+
+        std::vector<int32_t> prompt2 = prompt;
+        for (int i = 0; i < 16; ++i)
+            prompt2.push_back(int32_t((i * 3 + 2) % am::test::kForwardTinyVocab));
+        auto [tok2_a, fin2_a] = run_req(
+            eng1,
+            {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {},
+             .stop_tokens = {}});
+        auto [tok2_b, fin2_b] = run_req(
+            eng2,
+            {.prompt = prompt2, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {},
+             .stop_tokens = {}});
+        CHECK(fin2_b.cached_tokens > 0);
+        CHECK(fin2_b.cached_tokens == fin2_a.cached_tokens);
+        CHECK(tok2_b == tok2_a);
+
+        eng1.stop();
+        eng2.stop();
+        t1.join();
+        t2.join();
+    }
+
+    // 2. prefill_logits parity under CommMode::Host (rank-0-only tp_logits_buf VMM access + host logits gather).
+    {
+        const am::EngineOptions opt1{.device = 0,
+                                     .max_seqs = 1,
+                                     .max_context = 512,
+                                     .max_chunk = 128,
+                                     .decode_graphs = true,
+                                     .autotune = false,
+                                     .probe_min_h2d_s = 0.0,
+                                     .probe_vram = false,
+                                     .prefix_cache = false,
+                                     .kv_ram_offload = am::KvRamOffload::Off};
+        am::EngineOptions opt2 = opt1;
+        opt2.devices = {0, 1};
+        opt2.tp_comm_mode = am::CommMode::Host;
+
+        am::Engine eng1 = must(am::Engine::create(gguf, am::qwen4_loader(), opt1));
+        am::Engine eng2 = must(am::Engine::create(gguf, am::qwen4_loader(), opt2));
+
+        std::vector<int32_t> long_prompt(300);
+        for (size_t i = 0; i < long_prompt.size(); ++i)
+            long_prompt[i] = int32_t((i * 7 + 3) % am::test::kForwardTinyVocab);
+        const am::Request req{
+            .prompt = long_prompt, .sampling = greedy, .max_tokens = 0, .images = {}, .image_spans = {},
+            .stop_tokens = {}};
+
+        auto collect_logits = [&](am::Engine& eng) {
+            std::vector<float> out(long_prompt.size() * size_t(am::test::kForwardTinyVocab));
+            int64_t rows_seen = 0;
+            must(eng.prefill_logits(req, /*first_logit_tok=*/0,
+                                    [&](const float* d_logits, int n_rows, int64_t first_tok,
+                                        cudaStream_t stream) -> am::Status {
+                                        am::gpu::set_device(0);
+                                        const size_t n_elems = size_t(n_rows) * size_t(am::test::kForwardTinyVocab);
+                                        am::gpu::copy_async(out.data() + size_t(first_tok) * size_t(am::test::kForwardTinyVocab),
+                                                            d_logits, n_elems * sizeof(float), stream);
+                                        am::gpu::sync_stream(stream);
+                                        rows_seen += n_rows;
+                                        return {};
+                                    }));
+            CHECK(rows_seen == int64_t(long_prompt.size()));
+            return out;
+        };
+
+        const std::vector<float> ref_logits = collect_logits(eng1);
+        const std::vector<float> host_logits = collect_logits(eng2);
+        CHECK(eng2.elastic_snapshot().mapped_prefill_bytes == 0);
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < ref_logits.size(); ++i) {
+            REQUIRE(std::isfinite(host_logits[i]));
+            const double d = double(host_logits[i]) - double(ref_logits[i]);
+            d2 += d * d;
+            r2 += double(ref_logits[i]) * double(ref_logits[i]);
+        }
+        const double rms = r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+        CHECK(rms < 1e-2);
+    }
+
+    // 3. Pipelined prefill under CommMode::Host (dual TpComm instances) matches unpipelined.
+    {
+        const am::EngineOptions pipe_opts{.device = 0,
+                                          .devices = {0, 1},
+                                          .max_seqs = 1,
+                                          .max_context = 2048,
+                                          .max_chunk = 1024,
+                                          .decode_graphs = true,
+                                          .prefill_pipeline = true,
+                                          .autotune = false,
+                                          .probe_min_h2d_s = 0.0,
+                                          .probe_vram = false,
+                                          .prefix_cache = false,
+                                          .kv_ram_offload = am::KvRamOffload::On,
+                                          .tp_comm_mode = am::CommMode::Host};
+        am::EngineOptions nopipe_opts = pipe_opts;
+        nopipe_opts.prefill_pipeline = false;
+
+        am::Engine eng_pipe = must(am::Engine::create(gguf, am::qwen4_loader(), pipe_opts));
+        am::Engine eng_nopipe = must(am::Engine::create(gguf, am::qwen4_loader(), nopipe_opts));
+        std::thread tp([&] { eng_pipe.run(); });
+        std::thread tnp([&] { eng_nopipe.run(); });
+
+        std::vector<int32_t> long_prompt(1024);
+        for (size_t i = 0; i < long_prompt.size(); ++i)
+            long_prompt[i] = int32_t((i * 7 + 3) % am::test::kForwardTinyVocab);
+        const am::Request req{
+            .prompt = long_prompt, .sampling = greedy, .max_tokens = 8, .images = {}, .image_spans = {},
+            .stop_tokens = {}};
+        auto [tok_p, fin_p] = run_req(eng_pipe, req);
+        auto [tok_np, fin_np] = run_req(eng_nopipe, req);
+        CHECK(fin_p.reason == am::FinishReason::Length);
+        CHECK(fin_np.reason == am::FinishReason::Length);
+        CHECK(tok_p == tok_np);
+
+        eng_pipe.stop();
+        eng_nopipe.stop();
+        tp.join();
+        tnp.join();
+    }
+
+    // 4. DFlash speculation under CommMode::Host (exercises Host broadcast + gather + LL all-reduce in graphs).
+    {
+        using TinyDraft = am::test::TinyDflashT<256, 8, 32, 256>;
+        TinyDraft tiny;
+        tiny.block_size = 8;
+        tiny.target_layers = {1, 3};
+        const std::string draft_path = tiny.write_finite(dir);
+        const std::vector<std::string> draft_paths{draft_path};
+        const am::GgufModel draft = must(am::GgufModel::open(draft_paths));
+
+        const am::EngineOptions plain_opts{.device = 0,
+                                           .devices = {0, 1},
+                                           .max_seqs = 2,
+                                           .max_context = 512,
+                                           .max_chunk = 128,
+                                           .decode_graphs = true,
+                                           .autotune = false,
+                                           .probe_min_h2d_s = 0.0,
+                                           .probe_vram = false,
+                                           .prefix_cache = false,
+                                           .tp_comm_mode = am::CommMode::Host};
+        am::EngineOptions df_opts = plain_opts;
+        df_opts.drafts = {{.kind = "dflash", .n_max = 7, .p_min = 0.0f, .model = &draft}};
+
+        am::Engine eng_plain = must(am::Engine::create(gguf, am::qwen4_loader(), plain_opts));
+        am::Engine eng_df = must(am::Engine::create(gguf, am::qwen4_loader(), df_opts));
+        std::thread tp([&] { eng_plain.run(); });
+        std::thread td([&] { eng_df.run(); });
+
+        const am::Request req{
+            .prompt = prompt, .sampling = greedy, .max_tokens = 24, .images = {}, .image_spans = {},
+            .stop_tokens = {}};
+        auto [tok_p, fin_p] = run_req(eng_plain, req);
+        auto [tok_d, fin_d] = run_req(eng_df, req);
+        CHECK(fin_p.reason == am::FinishReason::Length);
+        CHECK(fin_d.reason == am::FinishReason::Length);
+        CHECK(tok_d == tok_p);
+
+        eng_plain.stop();
+        eng_df.stop();
+        tp.join();
+        td.join();
+        check_totals(eng_df.spec_totals(), {.rounds = 20, .plain = 1, .drafted = 125, .accepted = 2});
     }
 }

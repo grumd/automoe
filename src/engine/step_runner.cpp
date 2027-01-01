@@ -255,7 +255,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
     const bool routed_single_call =
         r0().model->prefill_moe_tokens(int(step.tokens.size())) == int(step.tokens.size());
 
-    std::array<bool, 2> use_cpu_rank{false, false};
+    std::array<bool, kernels::kMaxTpRanks> use_cpu_rank{};
     if (has_moe()) {
         for (size_t r = 0; r < ranks.size(); ++r) {
             Rank& rk = ranks[r];
@@ -616,10 +616,10 @@ Status Engine::Impl::ensure_prefill_logits_capacity(int logit_rows) {
         rk.verify_graphs.clear();
         rk.verify_split_graphs.clear();
     }
-    if (ranks.size() == 2) {
+    if (ranks.size() > 1) {
         const size_t bytes = size_t(pf_lim.max_logit_rows) * size_t(n_vocab) * sizeof(float);
         AM_TRY(gpu::VirtualBuffer vb,
-               gpu::VirtualBuffer::reserve(*r0().chunk_pool, bytes, {ranks[0].device, ranks[1].device}));
+               gpu::VirtualBuffer::reserve(*r0().chunk_pool, bytes, tp->rank0_logits_access_devices()));
         tp_logits_buf.emplace(std::move(vb));
     }
     if (tp)
@@ -776,7 +776,7 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
     } cleanup{*this, s};
 
     // Reserve TP=2 gather buffer inside ChunkPool when all_logits chunks are needed.
-    const bool use_tp_gather = need_logits && ranks.size() == 2 && tp_logits_buf.has_value();
+    const bool use_tp_gather = need_logits && ranks.size() > 1 && tp_logits_buf.has_value();
     int tp_gather_cap = prefill_logits_cap;
     if (use_tp_gather) {
         const size_t chunk = r0().chunk_pool->chunk_bytes();

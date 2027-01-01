@@ -83,11 +83,9 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
     return p;
 }
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
@@ -97,6 +95,48 @@ std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, a
     const Output out = collect(*r.submit(std::move(req)));
     REQUIRE(out.finish.reason == am::FinishReason::Length);
     return out.tokens;
+}
+
+void run_tp2_replicated_tiered_kv_test(am::CommMode comm_mode) {
+    // Exercise both max_context > top_k (indexer all-reduce path) and max_context <= top_k (no indexer all-reduce,
+    // relying on TpComm::barrier for rank 0 -> rank 1 host-KV visibility).
+    for (int top_k : {4, 256}) {
+        CAPTURE(top_k);
+        am::test::TempDir dir;
+        const std::string path =
+            am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
+                                                   /*index_top_k=*/top_k);
+        const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
+        const std::vector<int32_t> prompt = prompt_of(100, 11 + top_k);
+
+        for (am::KvType kv_type : {am::KvType::F16, am::KvType::Q8_0}) {
+            CAPTURE(int(kv_type));
+            am::EngineOptions vram_opts{.devices = {0, 1},
+                                        .max_seqs = 2,
+                                        .max_context = 256,
+                                        .kv_step_tokens = 64,
+                                        .max_chunk = 32,
+                                        .decode_graphs = true,
+                                        .autotune = false,
+                                        .probe_min_h2d_s = 0.0,
+                                        .probe_vram = false,
+                                        .prefix_cache = true,
+                                        .kv_ram_offload = am::KvRamOffload::Off,
+                                        .kv_type = kv_type,
+                                        .tp_comm_mode = comm_mode};
+            am::EngineOptions tier_opts = vram_opts;
+            tier_opts.kv_ram_offload = am::KvRamOffload::On;
+
+            const std::vector<int32_t> ref = run_once(model, vram_opts, greedy(prompt, 6));
+            Running r(must(am::Engine::create(model, am::nemochonk_loader(), tier_opts)));
+            const Output first = collect(*r.submit(greedy(prompt, 6)));
+            const Output second = collect(*r.submit(greedy(prompt, 6)));
+            CHECK(first.finish.reason == am::FinishReason::Length);
+            CHECK(first.tokens == ref);
+            CHECK(second.tokens == ref);
+            CHECK(second.finish.cached_tokens == 64);
+        }
+    }
 }
 
 } // namespace
@@ -203,7 +243,7 @@ TEST_CASE("NemoChonk engine: Q8_0 KV, prefix cache and KV RAM offload") {
 }
 
 TEST_CASE("NemoChonk engine: TP=2 greedy output and prefix cache match 1-GPU") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     Fixture fx;
     const std::vector<int32_t> prompt = prompt_of(100, 7);
@@ -241,45 +281,13 @@ TEST_CASE("NemoChonk engine: TP=2 greedy output and prefix cache match 1-GPU") {
 }
 
 TEST_CASE("NemoChonk engine: TP=2 replicated tiered KV matches VRAM baseline with graphs and prefix cache") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
+    run_tp2_replicated_tiered_kv_test(am::CommMode::Auto);
+}
 
-    // Exercise both max_context > top_k (indexer all-reduce path) and max_context <= top_k (no indexer all-reduce,
-    // relying on TpComm::barrier for rank 0 -> rank 1 host-KV visibility).
-    for (int top_k : {4, 256}) {
-        CAPTURE(top_k);
-        am::test::TempDir dir;
-        const std::string path =
-            am::test::write_forward_tiny_nemochonk(dir, /*with_mtp=*/false, /*mtp_pre_norm=*/true, /*all_f32=*/true,
-                                                   /*index_top_k=*/top_k);
-        const am::GgufModel model = must(am::GgufModel::open(std::vector<std::string>{path}));
-        const std::vector<int32_t> prompt = prompt_of(100, 11 + top_k);
-
-        for (am::KvType kv_type : {am::KvType::F16, am::KvType::Q8_0}) {
-            CAPTURE(int(kv_type));
-            am::EngineOptions vram_opts{.devices = {0, 1},
-                                        .max_seqs = 2,
-                                        .max_context = 256,
-                                        .kv_step_tokens = 64,
-                                        .max_chunk = 32,
-                                        .decode_graphs = true,
-                                        .autotune = false,
-                                        .probe_min_h2d_s = 0.0,
-                                        .probe_vram = false,
-                                        .prefix_cache = true,
-                                        .kv_ram_offload = am::KvRamOffload::Off,
-                                        .kv_type = kv_type};
-            am::EngineOptions tier_opts = vram_opts;
-            tier_opts.kv_ram_offload = am::KvRamOffload::On;
-
-            const std::vector<int32_t> ref = run_once(model, vram_opts, greedy(prompt, 6));
-            Running r(must(am::Engine::create(model, am::nemochonk_loader(), tier_opts)));
-            const Output first = collect(*r.submit(greedy(prompt, 6)));
-            const Output second = collect(*r.submit(greedy(prompt, 6)));
-            CHECK(first.finish.reason == am::FinishReason::Length);
-            CHECK(first.tokens == ref);
-            CHECK(second.tokens == ref);
-            CHECK(second.finish.cached_tokens == 64);
-        }
-    }
+TEST_CASE("NemoChonk engine: TP=2 CommMode::Host with replicated tiered KV, graphs, and prefix cache") {
+    if (!have_two_gpus())
+        return;
+    run_tp2_replicated_tiered_kv_test(am::CommMode::Host);
 }

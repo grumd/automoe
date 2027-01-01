@@ -9,7 +9,7 @@
 #include "kernels/arch/vision.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <cstring>

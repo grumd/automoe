@@ -9,7 +9,7 @@
 #include "kernels/norm.h"
 #include "kernels/router.h"
 #include "model/nemochonk/nemochonk_internal.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <array>
@@ -29,29 +29,18 @@ float* router_weights_dst(const StepBuffers& b, float* router_weights_out) {
     return router_weights_out != nullptr ? router_weights_out : b.topk_weights;
 }
 
-// Sums `update`'s partials and applies the wide-residual write; decode-sized tensors fold both into one LL kernel.
+// Sums `update`'s partials and applies the wide-residual write.
 Status reduce_full_wide_write(const ModelRuntime& rt, int tp_rank, int tp_size, float* update,
                               const float* extra_update, float* residual, const float* write_scale,
                               const float* retention, int64_t n_embd, int64_t n_streams, int64_t n_tokens,
                               cudaStream_t stream) {
     if (n_tokens <= 0)
         return {};
-    if (tp_size <= 1) {
-        kernels::wide_residual_write(residual, update, extra_update, write_scale, retention, n_embd, n_streams,
-                                     n_tokens, stream);
-        return {};
+    if (tp_size > 1) {
+        if (rt.tp == nullptr)
+            return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
+        rt.tp->all_reduce_f32(tp_rank, update, n_tokens * n_embd, stream);
     }
-    if (rt.tp == nullptr)
-        return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
-    const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems <= rt.tp->ll_slot_lines()) {
-        const TpComm::LlSlot slot = rt.tp->ll_slot(tp_rank);
-        kernels::wide_residual_write_allreduce_ll(residual, update, extra_update, write_scale, retention, n_embd,
-                                                  n_streams, n_tokens, slot.seq_dev, slot.my_lines, slot.peer_lines,
-                                                  slot.slot_lines, stream);
-        return {};
-    }
-    rt.tp->all_reduce_f32(tp_rank, update, n_elems, stream);
     kernels::wide_residual_write(residual, update, extra_update, write_scale, retention, n_embd, n_streams, n_tokens,
                                  stream);
     return {};
@@ -65,23 +54,11 @@ Status reduce_full_wide_write_read_norm(const ModelRuntime& rt, int tp_rank, int
                                         cudaStream_t stream) {
     if (n_tokens <= 0)
         return {};
-    if (tp_size <= 1) {
-        kernels::wide_residual_write_read_norm(residual, update, extra_update, write_scale, retention, read_scale,
-                                               gamma, eps, out, n_embd, n_streams, n_tokens, stream);
-        return {};
+    if (tp_size > 1) {
+        if (rt.tp == nullptr)
+            return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
+        rt.tp->all_reduce_f32(tp_rank, update, n_tokens * n_embd, stream);
     }
-    if (rt.tp == nullptr)
-        return make_error("Nemochonk::forward: TP={} needs ModelRuntime::tp", tp_size);
-    const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems <= rt.tp->ll_slot_lines()) {
-        const TpComm::LlSlot slot = rt.tp->ll_slot(tp_rank);
-        kernels::wide_residual_write_allreduce_ll_read_norm(residual, update, extra_update, write_scale, retention,
-                                                            read_scale, gamma, eps, out, n_embd, n_streams, n_tokens,
-                                                            slot.seq_dev, slot.my_lines, slot.peer_lines,
-                                                            slot.slot_lines, stream);
-        return {};
-    }
-    rt.tp->all_reduce_f32(tp_rank, update, n_elems, stream);
     kernels::wide_residual_write_read_norm(residual, update, extra_update, write_scale, retention, read_scale, gamma,
                                            eps, out, n_embd, n_streams, n_tokens, stream);
     return {};

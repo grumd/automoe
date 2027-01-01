@@ -1,4 +1,4 @@
-#include "kernels/p2p.h"
+#include "kernels/comm.h"
 #include "model/qwen4/qwen4_internal.h"
 
 namespace am {
@@ -228,7 +228,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
             rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mix_peer != nullptr) {
             // Dump the reduced mixer output, not this rank's partial: add the peer partial here and pass none on.
-            kernels::p2p_add_f16_inplace(b.blk_out, mix_peer, T * c.n_embd, stream);
+            kernels::comm_add_f16_inplace(b.blk_out, mix_peer, T * c.n_embd, stream);
             mix_peer = nullptr;
         }
         if (dumper != nullptr)
@@ -341,7 +341,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
         mm_x(xq_out, qw.out.view(), b.blk_out);
         mixer_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
         if (dumper != nullptr && mixer_peer != nullptr) {
-            kernels::p2p_add_f16_inplace(b.blk_out, mixer_peer, T * c.n_embd, stream);
+            kernels::comm_add_f16_inplace(b.blk_out, mixer_peer, T * c.n_embd, stream);
             mixer_peer = nullptr;
         }
         if (dumper != nullptr)
@@ -392,7 +392,7 @@ void Qwen4::Impl::run_layer(const StepBuffers& b, int il, const LayerConfig& lc,
     }
     const uint16_t* ffn_peer = rt.tp != nullptr ? rt.tp->reduce_f32(tp_rank, b.blk_out, T * c.n_embd, stream) : nullptr;
     if (dumper != nullptr && ffn_peer != nullptr) {
-        kernels::p2p_add_f16_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
+        kernels::comm_add_f16_inplace(b.blk_out, ffn_peer, T * c.n_embd, stream);
         ffn_peer = nullptr;
     }
     if (dumper != nullptr)

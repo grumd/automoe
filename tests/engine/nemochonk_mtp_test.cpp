@@ -78,11 +78,9 @@ std::vector<int32_t> prompt_of(int n, int salt = 0) {
     return p;
 }
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 std::vector<int32_t> run_once(const am::GgufModel& model, am::EngineOptions o, am::Request req) {
@@ -254,7 +252,7 @@ TEST_CASE("NemoChonk MTP: depth 3 runs with KV RAM offload and tiered prefill") 
 }
 
 TEST_CASE("NemoChonk MTP: TP=2 inline and separate drafts match plain greedy decode") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     const std::vector<int32_t> prompt = prompt_of(30, 9);
     const am::EngineOptions base{.max_seqs = 2,

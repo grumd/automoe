@@ -6,7 +6,7 @@ automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/st
 automoe_module(kernels
   SOURCES kernels/activations.cu kernels/attention/attention.cu kernels/attention/decode.cu
     kernels/attention/prefill.cu kernels/commit_rows.cu kernels/expert_cache.cu kernels/kv_tier.cu kernels/matmul.cu
-    kernels/moe_combine.cu kernels/norm.cu kernels/p2p.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
+    kernels/moe_combine.cu kernels/norm.cu kernels/comm.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
     kernels/sampler_spec.cu
     kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu
     kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu
@@ -34,8 +34,8 @@ automoe_module(kernels_arch
 target_compile_options(automoe_kernels_arch PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
 automoe_module(runtime SOURCES runtime/cpu_moe.cpp runtime/expert_store.cpp runtime/host_tier.cpp
     runtime/kv_pool.cpp runtime/kv_slab_table.cpp runtime/moe_cache.cpp runtime/moe_executor.cpp
-    runtime/moe_planner.cpp runtime/moe_stream.cpp runtime/p2p.cpp runtime/row_store.cpp runtime/state_slots.cpp
-    runtime/tuner.cpp
+    runtime/moe_planner.cpp runtime/moe_stream.cpp runtime/row_store.cpp runtime/state_slots.cpp
+    runtime/tp_comm.cpp runtime/tp_comm_host.cpp runtime/tp_comm_p2p.cpp runtime/tuner.cpp
   DEPS base gguf gpu kernels)
 automoe_module(model SOURCES model/activation_dump.cpp model/dense_arena.cpp model/vision_image.cpp
     model/weight_binder.cpp DEPS base gguf gpu kernels runtime)

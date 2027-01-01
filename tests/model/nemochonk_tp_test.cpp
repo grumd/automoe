@@ -12,7 +12,7 @@
 #include "model/nemochonk/nemochonk.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "runtime/state_slots.h"
 #include "tiny_nemochonk.h"
 
@@ -28,11 +28,9 @@ using am::test::must;
 
 namespace {
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
@@ -123,7 +121,7 @@ am::ModelRuntime rt_of(DeviceRig& r, const am::TpComm* tp = nullptr) {
 } // namespace
 
 TEST_CASE("NemoChonk TP=2 matches 1-GPU text forward and reduces per-rank dense/state memory") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());
@@ -280,7 +278,7 @@ TEST_CASE("NemoChonk TP=2 matches 1-GPU text forward and reduces per-rank dense/
 }
 
 TEST_CASE("NemoChonk TP=2 span prefill matches 1-GPU span logits") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());
@@ -364,7 +362,7 @@ TEST_CASE("NemoChonk TP=2 span prefill matches 1-GPU span logits") {
 }
 
 TEST_CASE("NemoChonk TP=2 matches 1-GPU inline MTP forward") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());
@@ -458,7 +456,7 @@ TEST_CASE("NemoChonk TP=2 matches 1-GPU inline MTP forward") {
 }
 
 TEST_CASE("NemoChonk TP=2 shards nextn.output.weight and runs graphed MtpDraft bit-exactly") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());

@@ -15,7 +15,7 @@
 #include "runtime/kv_pool.h"
 #include "runtime/kv_slab_table.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "tiny_hy_v4_flash.h"
 
 #include <algorithm>
@@ -37,11 +37,9 @@ namespace {
 
 constexpr int kPageTokens = 64;
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
@@ -221,7 +219,7 @@ TEST_CASE("HyV4Flash TP=1: Table 0 KV RAM tier matches VRAM KV across staged pre
 }
 
 TEST_CASE("HyV4Flash TP=2: VRAM parity, CUDA-graph capture/replay, and Table 0 KV RAM tier parity") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());

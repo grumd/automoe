@@ -8,7 +8,7 @@
 #include "model/hy_v4_flash/dfly_config.h"
 #include "model/hy_v4_flash/dfly_weights.h"
 #include "model/hy_v4_flash/hy_v4_flash.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <cstdint>
 #include <memory>

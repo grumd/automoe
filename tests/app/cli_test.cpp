@@ -158,3 +158,31 @@ TEST_CASE("CLI parses --keep-free-vram-mib as scalar or per-GPU list") {
         REQUIRE_FALSE(cfg.ok());
     }
 }
+
+TEST_CASE("cli: --debug tp-comm parses auto, p2p, host and rejects invalid values") {
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.tp_comm_mode == am::CommMode::Auto);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--debug", "tp-comm=p2p"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.tp_comm_mode == am::CommMode::P2p);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--debug", "tp-comm=host"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.tp_comm_mode == am::CommMode::Host);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--debug", "tp-comm=auto"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().engine.tp_comm_mode == am::CommMode::Auto);
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--debug", "tp-comm=invalid"});
+        REQUIRE_FALSE(cfg.ok());
+        CHECK(cfg.error().message.find("tp-comm") != std::string::npos);
+    }
+}

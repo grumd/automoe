@@ -77,7 +77,7 @@ Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* cons
     const bool active_tuner = has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
     const float locked_share = decode_share_cfg.load(std::memory_order_acquire);
     const std::optional<float> tuner_arm = active_tuner ? share_tuner_for(n_seqs, W).arm() : std::nullopt;
-    std::array<bool, 2> use_cpu_rank{false, false};
+    std::array<bool, kernels::kMaxTpRanks> use_cpu_rank{};
     if (has_moe()) {
         for (size_t r = 0; r < ranks.size(); ++r) {
             Rank& rk = ranks[r];
@@ -134,18 +134,22 @@ Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* cons
         accepted[size_t(i)] = std::clamp(spec_n_acc_host[i], 1, max_l);
     }
     on_accepted(accepted);
-    if (ranks.size() == 2 && ranks[1].states && ranks[1].verify_scratch) {
-        Rank& r1 = ranks[1];
-        gpu::set_device(r1.device);
+    if (ranks.size() > 1) {
         std::vector<int32_t> commit_buf(size_t(2 * n_seqs));
         for (int i = 0; i < n_seqs; ++i) {
             commit_buf[size_t(i)] = batch[size_t(i)]->slot;
             commit_buf[size_t(n_seqs + i)] = accepted[size_t(i)];
         }
-        auto* dev_buf = static_cast<int32_t*>(r1.spec_commit->data());
-        gpu::copy_async(dev_buf, commit_buf.data(), commit_buf.size() * sizeof(int32_t), *r1.stream);
-        r1.states->commit(dev_buf, dev_buf + n_seqs, n_seqs, W, *r1.verify_scratch, *r1.stream);
-        r1.stream->sync();
+        for (size_t r = 1; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            if (!rk.states || !rk.verify_scratch)
+                continue;
+            gpu::set_device(rk.device);
+            auto* dev_buf = static_cast<int32_t*>(rk.spec_commit->data());
+            gpu::copy_async(dev_buf, commit_buf.data(), commit_buf.size() * sizeof(int32_t), *rk.stream);
+            rk.states->commit(dev_buf, dev_buf + n_seqs, n_seqs, W, *rk.verify_scratch, *rk.stream);
+            rk.stream->sync();
+        }
     }
     out_ms = sw.elapsed_ms();
     if (active_tuner) {

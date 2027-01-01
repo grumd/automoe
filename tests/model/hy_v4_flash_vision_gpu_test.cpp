@@ -1,7 +1,7 @@
 // Synthetic Hy4.1-flash vision-tower and multimodal GPU tests:
 // - Tiny 2-block, 4-head (head_dim=72, hidden=288) mmproj with Conv2d projector + image_newline, tested across square
 //   and non-square aspect ratios (both fused and split QKV + optional pre_ln/post_ln) against an FP64 CPU reference.
-// - TP=1 vs TP=2 vision parity when 2 P2P GPUs are available.
+// - TP=1 vs TP=2 vision parity when 2 GPUs are available.
 // - Text+image forward in HyV4Flash verifying mmproj attachment, image embedding splice before ihc_init, Engram
 //   dead-cell masking on image tokens (zero delta on image cells, non-zero on text cells), and 4-tuple pool_pos M-RoPE.
 
@@ -20,7 +20,7 @@
 #include "model/hy_v4_flash/vision/vision.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "tiny_hy_v4_flash.h"
 
 #include <algorithm>
@@ -527,8 +527,8 @@ TEST_CASE("hy_v4_flash vision encoder matches fp64 cpu reference across aspect r
 
 TEST_CASE("hy_v4_flash vision encoder TP=1 vs TP=2 parity") {
     const auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2 || !am::gpu::can_access_peer(0, 1) || !am::gpu::can_access_peer(1, 0)) {
-        MESSAGE("[SKIP] need 2 P2P GPUs for TP=2 vision parity");
+    if (!devs || devs.value().size() < 2) {
+        MESSAGE("[SKIP] need 2 GPUs for TP=2 vision parity");
         return;
     }
     am::gpu::set_device(0);
@@ -562,7 +562,7 @@ TEST_CASE("hy_v4_flash vision encoder TP=1 vs TP=2 parity") {
     s0.sync();
 
     const std::array<int, 2> tp_devs{0, 1};
-    am::TpComm tp = must(am::TpComm::create(tp_devs, /*stage_elems=*/1 << 20));
+    am::TpComm tp = must(am::TpComm::create(tp_devs, {.stage_elems = 1 << 20}));
     const float* out0 = nullptr;
     const float* out1 = nullptr;
     std::thread t0([&] {
