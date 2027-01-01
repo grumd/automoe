@@ -75,24 +75,29 @@ Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* cons
     }
 
     const bool active_tuner = has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump_dir.empty();
-    float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
-    if (active_tuner) {
-        const std::optional<float> arm = share_tuner_for(n_seqs, W).arm();
-        chosen_share = arm.has_value() ? *arm : -1.0f;
-    }
-    const bool use_cpu = has_cpu_pools() && chosen_share >= 0.0f && dump_dir.empty();
+    const float locked_share = decode_share_cfg.load(std::memory_order_acquire);
+    const std::optional<float> tuner_arm = active_tuner ? share_tuner_for(n_seqs, W).arm() : std::nullopt;
+    std::array<bool, 2> use_cpu_rank{false, false};
     if (has_moe()) {
-        for (Rank& rk : ranks)
-            rk.moe->set_prefill_streamed(false);
-        if (use_cpu && chosen_share != applied_decode_share) {
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            float rank_share = locked_share;
+            if (active_tuner) {
+                if (decode_tuner_rank < 0 || decode_tuner_rank == int(r))
+                    rank_share = tuner_arm.has_value() ? *tuner_arm : -1.0f;
+                else
+                    rank_share = rk.seeded_decode_share.value_or(-1.0f);
             }
-            applied_decode_share = chosen_share;
+            const bool use_cpu_r = rank_has_cpu_pool(r) && rank_share >= 0.0f && dump_dir.empty();
+            use_cpu_rank[r] = use_cpu_r;
+            rk.moe->set_prefill_streamed(false);
+            if (use_cpu_r && rank_share != rk.applied_decode_share) {
+                gpu::set_device(rk.device);
+                rk.moe->set_decode_fetch_share(rank_share, rk.stream->get());
+                rk.applied_decode_share = rank_share;
+            }
+            rk.moe->begin_decode_step(seq, use_cpu_r);
         }
-        for (Rank& rk : ranks)
-            rk.moe->begin_decode_step(seq, use_cpu);
     }
 
     Status enqueued;
@@ -103,13 +108,19 @@ Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* cons
         const size_t gidx = verify_graph_index(n_seqs, W, bucket);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (use_cpu && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[gidx] : rk.verify_graphs[gidx];
+            return (use_cpu_rank[r] && !rk.verify_split_graphs.empty()) ? rk.verify_split_graphs[gidx]
+                                                                        : rk.verify_graphs[gidx];
         });
     } else {
         StepShape launch_shape = shape.position_table ? shape : verify_shape(n_seqs, W, plan.max_context);
         launch_shape.staging_set = shape.staging_set;
-        enqueued = launch_eager_ranks(launch_shape, use_cpu,
-                                      [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
+        enqueued = launch_eager_ranks(
+            launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()),
+            [&](size_t r, const StepShape& sh) { return enqueue_model(r, sh, nullptr, rts[r]); });
+        if (enqueued.ok()) {
+            gpu::set_device(r0().device);
+            enqueue_verify_accept_rank0(last_logits, launch_shape);
+        }
     }
     record_step_done();
     const Status io = await_enqueued_io();

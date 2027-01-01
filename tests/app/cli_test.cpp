@@ -103,3 +103,58 @@ TEST_CASE("CLI parses --max-seqs with default 4 and rejects out-of-range values"
         REQUIRE_FALSE(cfg.ok());
     }
 }
+
+TEST_CASE("CLI parses --keep-free-vram-mib as scalar or per-GPU list") {
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().keep_free_vram.mib == std::vector<uint64_t>{512});
+        CHECK_FALSE(cfg.value().keep_free_vram.from_flag);
+        CHECK(cfg.value().engine.keep_free_vram_bytes == uint64_t(512) << 20);
+        CHECK(cfg.value().engine.keep_free_vram_bytes_per_gpu == std::vector<uint64_t>{uint64_t(512) << 20});
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--keep-free-vram-mib", "1024"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().keep_free_vram.mib == std::vector<uint64_t>{1024});
+        CHECK(cfg.value().keep_free_vram.from_flag);
+        CHECK(cfg.value().engine.keep_free_vram_bytes == uint64_t(1024) << 20);
+        CHECK(cfg.value().engine.keep_free_vram_bytes_per_gpu == std::vector<uint64_t>{uint64_t(1024) << 20});
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--gpus", "0,1", "--keep-free-vram-mib", "1024"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().keep_free_vram.mib == std::vector<uint64_t>{1024});
+        CHECK(cfg.value().keep_free_vram.from_flag);
+        CHECK(cfg.value().engine.keep_free_vram_bytes == uint64_t(1024) << 20);
+        CHECK(cfg.value().engine.keep_free_vram_bytes_per_gpu == std::vector<uint64_t>{uint64_t(1024) << 20});
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--gpus", "0,1", "--keep-free-vram-mib", "512,2048"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().keep_free_vram.mib == std::vector<uint64_t>{512, 2048});
+        CHECK(cfg.value().keep_free_vram.from_flag);
+        CHECK(cfg.value().engine.keep_free_vram_bytes == uint64_t(512) << 20);
+        CHECK(cfg.value().engine.keep_free_vram_bytes_per_gpu ==
+              std::vector<uint64_t>{uint64_t(512) << 20, uint64_t(2048) << 20});
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--gpus", "0,1", "--keep-free-vram-mib", "0,0"});
+        REQUIRE_MESSAGE(cfg.ok(), cfg.error().message);
+        CHECK(cfg.value().keep_free_vram.mib == std::vector<uint64_t>{0, 0});
+        CHECK(cfg.value().engine.keep_free_vram_bytes == 0);
+        CHECK(cfg.value().engine.keep_free_vram_bytes_per_gpu == std::vector<uint64_t>{0, 0});
+    }
+    {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--keep-free-vram-mib", "512,2048"});
+        REQUIRE_FALSE(cfg.ok());
+        CHECK(cfg.error().message.find("--keep-free-vram-mib") != std::string::npos);
+        CHECK(cfg.error().message.find("--gpus") != std::string::npos);
+    }
+    for (const char* bad :
+         {"512,1024,2048", "", ",512", "512,", "512,,1024", "-1", "abc", "16777217", "512,16777217"}) {
+        auto cfg = parse({"automoe", "--model", "m.gguf", "--gpus", "0,1", "--keep-free-vram-mib", bad});
+        CAPTURE(bad);
+        REQUIRE_FALSE(cfg.ok());
+    }
+}

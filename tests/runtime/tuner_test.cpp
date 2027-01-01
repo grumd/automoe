@@ -397,3 +397,50 @@ TEST_CASE("tuner: ShareTuner reaches 0.06 floor and resists marginal flip to pla
     REQUIRE(tuner.current().has_value());
     CHECK(*tuner.current() == doctest::Approx(0.06f));
 }
+
+TEST_CASE("tuner: partition_cpu_lanes weights physical cores by miss-fetch demand") {
+    am::CpuInfo smt8;
+    smt8.logical_cpus = 16;
+    smt8.physical_core_cpus = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    // Single eligible rank in TP=2 (other rank VRAM-resident, weight 0): gets all phys - 1 cores.
+    {
+        const double w[2] = {0.0, 10.0};
+        const auto lanes = am::partition_cpu_lanes(smt8, w);
+        REQUIRE(lanes.size() == 2);
+        CHECK(lanes[0].empty());
+        CHECK(lanes[1] == std::vector<int>{1, 2, 3, 4, 5, 6, 7});
+    }
+    // Equal weights on 8-core SMT: 4+4 symmetric split with core 0 as last helper slot.
+    {
+        const double w[2] = {1.0, 1.0};
+        const auto lanes = am::partition_cpu_lanes(smt8, w);
+        REQUIRE(lanes.size() == 2);
+        CHECK(lanes[0] == std::vector<int>{1, 2, 3, 4});
+        CHECK(lanes[1] == std::vector<int>{5, 6, 7, 0});
+    }
+    // 3:1 weights (e.g. 40% vs 80% residency on equal links): 6+2 split.
+    {
+        const double w[2] = {0.6, 0.2};
+        const auto lanes = am::partition_cpu_lanes(smt8, w);
+        REQUIRE(lanes.size() == 2);
+        CHECK(lanes[0].size() == 6);
+        CHECK(lanes[1].size() == 2);
+    }
+    // Extreme 100:1 weights (e.g. PCIe 3.0 x4 vs PCIe 4.0 x16): heavier rank gets 7, lighter still gets at least 1.
+    {
+        const double w[2] = {100.0, 1.0};
+        const auto lanes = am::partition_cpu_lanes(smt8, w);
+        REQUIRE(lanes.size() == 2);
+        CHECK(lanes[0].size() == 7);
+        CHECK(lanes[1].size() == 1);
+    }
+    // Non-SMT 8-core keeps core 0 free for engine thread (7 worker cores total).
+    {
+        am::CpuInfo nosmt8 = smt8;
+        nosmt8.logical_cpus = 8;
+        const double w[2] = {1.0, 1.0};
+        const auto lanes = am::partition_cpu_lanes(nosmt8, w);
+        CHECK(lanes[0].size() + lanes[1].size() == 7);
+    }
+}

@@ -26,13 +26,14 @@ struct TpComm::Impl {
         std::optional<gpu::DeviceBuffer> stage_flag;  // 2 uint2s
         std::optional<gpu::DeviceBuffer> logits_flag;  // 2 uint2s
         std::optional<gpu::DeviceBuffer> logits_seq;   // 1 uint64_t
-        std::optional<gpu::DeviceBuffer> barrier_flag; // 2 uint2s
-        std::optional<gpu::DeviceBuffer> barrier_seq;  // 1 uint64_t
-        std::optional<gpu::DeviceBuffer> broadcast;    // rank 0 -> rank 1 slot (rank 0's unused)
+        std::optional<gpu::DeviceBuffer> barrier_flag;   // 2 uint2s
+        std::optional<gpu::DeviceBuffer> barrier_seq;    // 1 uint64_t
+        std::optional<gpu::DeviceBuffer> broadcast_flag; // 2 uint2s
+        std::optional<gpu::DeviceBuffer> broadcast_seq;  // 1 uint64_t
+        std::optional<gpu::DeviceBuffer> broadcast;      // rank 0 -> rank 1 slot (rank 0's unused)
     };
     std::array<RankBufs, 2> bufs;
     size_t broadcast_bytes = 0;
-    std::optional<gpu::Event> broadcast_done; // rank 0's copy completed; rank 1 waits on it
     // Host-side sequence per rank for the staged path: its slot and flag are known before the DMA copy is enqueued. The
     // two ranks drive it in lockstep (one engine thread), so each rank's counter and flags match the peer's.
     mutable std::array<uint64_t, 2> stage_seq = {0, 0};
@@ -69,7 +70,7 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
     const size_t send_stage_bytes = size_t(impl->stage_slot_stride) * sizeof(uint16_t);
     const size_t flag_bytes = 2 * sizeof(uint2);
     const size_t seq_bytes = sizeof(uint64_t);
-    impl->per_gpu_bytes = ll_bytes + stage_bytes + send_stage_bytes + 3 * flag_bytes + 3 * seq_bytes + broadcast_bytes;
+    impl->per_gpu_bytes = ll_bytes + stage_bytes + send_stage_bytes + 4 * flag_bytes + 4 * seq_bytes + broadcast_bytes;
 
     for (int r = 0; r < 2; ++r) {
         const int dev = devices[size_t(r)];
@@ -83,6 +84,8 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
         AM_TRY(b.logits_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
         AM_TRY(b.barrier_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
         AM_TRY(b.barrier_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
+        AM_TRY(b.broadcast_flag, gpu::DeviceBuffer::create(dev, flag_bytes));
+        AM_TRY(b.broadcast_seq, gpu::DeviceBuffer::create(dev, seq_bytes));
         if (broadcast_bytes > 0) {
             AM_TRY(b.broadcast, gpu::DeviceBuffer::create(dev, broadcast_bytes));
         }
@@ -95,10 +98,9 @@ Result<TpComm> TpComm::create(std::span<const int> devices, int64_t stage_elems,
         gpu::memset_async(b.logits_seq->data(), 0, seq_bytes, s);
         gpu::memset_async(b.barrier_flag->data(), 0, flag_bytes, s);
         gpu::memset_async(b.barrier_seq->data(), 0, seq_bytes, s);
+        gpu::memset_async(b.broadcast_flag->data(), 0, flag_bytes, s);
+        gpu::memset_async(b.broadcast_seq->data(), 0, seq_bytes, s);
         s.sync();
-    }
-    if (broadcast_bytes > 0) {
-        AM_TRY(impl->broadcast_done, gpu::Event::create(devices[0], /*timing=*/false));
     }
 
     log_info("p2p: GPU {} <-> GPU {}, {:.1f} MiB fixed buffers", devices[0], devices[1],
@@ -256,13 +258,17 @@ Result<const void*> TpComm::broadcast(int rank, const void* src, size_t bytes, c
     if (rank == 0) {
         if (src == nullptr)
             return make_error("TpComm::broadcast: rank 0 has nothing to send");
-        gpu::copy_peer_async(impl_->bufs[1].broadcast->data(), impl_->devices[1], src, impl_->devices[0], bytes,
-                             stream);
-        impl_->broadcast_done->record(stream);
+        const auto& r0 = impl_->bufs[0];
+        const auto& r1 = impl_->bufs[1];
+        gpu::copy_peer_async(r1.broadcast->data(), impl_->devices[1], src, impl_->devices[0], bytes, stream);
+        kernels::p2p_signal(static_cast<uint64_t*>(r0.broadcast_seq->data()),
+                            static_cast<uint2*>(r1.broadcast_flag->data()), stream);
         return src;
     }
-    impl_->broadcast_done->make_wait(stream);
-    return static_cast<const void*>(impl_->bufs[1].broadcast->data());
+    const auto& r1 = impl_->bufs[1];
+    kernels::p2p_wait(static_cast<uint64_t*>(r1.broadcast_seq->data()),
+                      static_cast<const uint2*>(r1.broadcast_flag->data()), stream);
+    return static_cast<const void*>(r1.broadcast->data());
 }
 
 } // namespace am

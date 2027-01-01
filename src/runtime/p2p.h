@@ -78,10 +78,9 @@ public:
     // writes on one rank before reads on the peer).
     void barrier(int rank, cudaStream_t stream) const;
 
-    // Rank 0 peer-copies `bytes` of `src` into rank 1's fixed slot and records an event; rank 1 waits and reads its
-    // slot (its `src` is ignored). Returns rank 0's `src`, or rank 1's slot. Rank 0's call must be enqueued first, and
-    // successive broadcasts must be ordered after rank 1's consumer (e.g. by the gather_logits signal). Uses a
-    // cross-device event, so it is not graph-capturable.
+    // Rank 0 peer-copies `bytes` of `src` into rank 1's fixed slot and signals via a GPU-side flag; rank 1 waits and
+    // reads its slot (its `src` is ignored). Returns rank 0's `src`, or rank 1's slot. Enqueue-order independent and
+    // graph-capturable; successive broadcasts must still be ordered after rank 1's consumer (e.g. by gather_logits).
     Result<const void*> broadcast(int rank, const void* src, size_t bytes, cudaStream_t stream) const;
 
 private:

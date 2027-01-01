@@ -94,6 +94,9 @@ struct EngineOptions {
     int device = 0;            // single-GPU shorthand when `devices` is empty
     std::vector<int> devices = {};     // 1 or 2 CUDA device ordinals (--gpus); overrides `device` when non-empty
     uint64_t keep_free_vram_bytes = 0; // --keep-free-vram-mib
+    // Per-GPU VRAM reserves (--keep-free-vram-mib): empty uses keep_free_vram_bytes for all GPUs; size 1 applies to
+    // all GPUs; size == devices.size() sets per-GPU reserves in `devices` order.
+    std::vector<uint64_t> keep_free_vram_bytes_per_gpu = {};
     uint64_t keep_free_ram_bytes = 0;  // --keep-free-ram-mib
     int max_seqs = 4;                  // --max-seqs: maximum parallel sequences (no auto-adjustment)
     int max_context = 0;               // --max-context (0 = auto: largest fitting elastic pool, <= model n_ctx)
@@ -126,9 +129,29 @@ struct EngineOptions {
     bool window_free = true;                          // --debug window-free=on|off: free pages behind a KV window
 };
 
+// Per-GPU VRAM accounting inside MemoryPlan (1 entry on single-GPU, 2 entries on TP=2).
+struct RankMemoryPlan {
+    int device = 0;
+    uint64_t vram_total = 0;
+    uint64_t vram_free = 0;
+    uint64_t vram_allocatable = 0;
+    uint64_t context = 0;
+    uint64_t budget = 0;
+    uint64_t dense = 0;
+    uint64_t elastic_pool = 0;
+    uint64_t cache = 0;
+    uint64_t cache_mapped = 0;
+    uint64_t cache_floor = 0;
+    int64_t unaccounted = 0;
+    int64_t left = 0;
+    bool vram_resident_experts = false;
+};
+
 // The memory plan of the engine's GPU at startup (ARCHITECTURE.md 4). Bytes; the CUDA context, the fixed regions
 // (dense, workspace, graphs), the elastic ChunkPool, and `unaccounted` are what the process uses, and that plus
 // `left` is the budget. Inside `elastic_pool`, KV, state slots, and the expert cache grow and shrink dynamically.
+// On TP=2, top-level budget fields reflect the bottleneck GPU and pool/cache fields reflect rank 0; see `ranks` for
+// exact per-GPU accounting.
 struct MemoryPlan {
     uint64_t vram_total = 0;
     uint64_t vram_free = 0;        // at startup, with the CUDA context, before the engine allocated anything
@@ -157,6 +180,16 @@ struct MemoryPlan {
     uint64_t ram_budget = 0;
     uint64_t ram_pinned = 0;
     uint64_t ram_tier = 0;
+    std::vector<RankMemoryPlan> ranks;
+};
+
+// Per-GPU elastic VRAM residency snapshot.
+struct RankElasticSnapshot {
+    int device = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t mapped_cache_bytes = 0;
+    uint64_t mapped_prefill_bytes = 0;
+    uint64_t free_chunks = 0;
 };
 
 // Live elastic VRAM residency snapshot, updated on the engine thread after every resize (thread-safe to read).
@@ -175,6 +208,7 @@ struct ElasticSnapshot {
     int ram_pages = 0;
     int ram_snapshots = 0;
     uint64_t ram_pinned_bytes = 0; // the RAM tier's pinned blocks (they stay pinned once used)
+    std::vector<RankElasticSnapshot> ranks;
 };
 
 // Speculation counters since create(): verify rounds, plain W = 1 rounds while speculating, drafts, accepted drafts.

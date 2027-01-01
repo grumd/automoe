@@ -13,10 +13,19 @@
 #include <cstddef>
 #include <deque>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace am {
+
+// Measured per-GPU H2D transfer speed from the startup PCIe probe.
+struct H2dProbe {
+    double h2d_gb_s = 0.0;
+    double fetch_us = 0.0; // mean-size expert H2D time
+    size_t mean_expert_bytes = 0;
+    gpu::PcieLink pcie;
+};
 
 // Measured hardware speeds from the startup probe (seeds tuners; nothing is persisted).
 struct HostProfile {
@@ -35,10 +44,18 @@ struct HostProfile {
     gpu::PcieLink pcie;
 };
 
-// Measures H2D (until PCIe link wakes and settles, min_h2d_s..max_h2d_s), CPU expert rate (at 1 and 32 tokens over
-// fresh experts), and concurrent CPU + H2D rate. Runs right after dense upload + expert pinning.
+// Measures per-GPU H2D bandwidth (until PCIe link wakes and settles, min_h2d_s..max_h2d_s).
+Result<H2dProbe> probe_h2d(const ExpertStore& store, int device, double min_h2d_s = 0.4, double max_h2d_s = 1.0);
+
+// Partitions physical CPU core indices across ranks proportionally to `weights` (typically uncached_bytes / h2d_gb_s).
+// Ranks with weight <= 0 receive no lanes; each eligible rank gets at least 1 core when physical cores allow.
+std::vector<std::vector<int>> partition_cpu_lanes(const CpuInfo& cpu, std::span<const double> weights);
+
+// Measures H2D (reusing `premeasured_h2d` when supplied), CPU expert rate (at 1 and 32 tokens over fresh experts),
+// and concurrent CPU + H2D rate. Runs right after dense upload + expert pinning.
 Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, int device, const CpuInfo& cpu,
-                               double min_h2d_s = 0.4, double max_h2d_s = 1.0);
+                               double min_h2d_s = 0.4, double max_h2d_s = 1.0,
+                               const H2dProbe* premeasured_h2d = nullptr);
 
 // Decisions derived from HostProfile and refined online (ARCHITECTURE.md section 6).
 struct TunedParams {

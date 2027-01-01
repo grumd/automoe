@@ -69,47 +69,43 @@ Status Engine::Impl::carve_sampler(int max_seqs) {
     return {};
 }
 
-// The capturable part of a step on rank `r`: the model, and on rank 0 one token per sampled row.
-Status Engine::Impl::enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump,
-                                  const ModelRuntime& rt) {
+void Engine::Impl::enqueue_sample_rank0(const float* logits, int n_sampled) {
+    if (n_sampled <= 0)
+        return;
+    Rank& rk = r0();
+    gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *rk.stream);
+    kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
+                           rk.stream->get());
+}
+
+void Engine::Impl::enqueue_verify_accept_rank0(const float* logits, const StepShape& shape) {
+    Rank& rk = r0();
+    const int n_seqs = int(shape.n_seqs);
+    const int W = int(shape.n_seq_tokens);
+    gpu::copy_async(params_dev, params_host, size_t(n_seqs) * sizeof(kernels::SamplingParams), *rk.stream);
+    if (W > 1)
+        gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(n_seqs) * size_t(W - 1) * sizeof(int32_t), *rk.stream);
+    gpu::copy_async(spec_slot_dev, spec_slot_host, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
+    const size_t n_cand = size_t(std::min(kernels::kDraftCandidates, int(n_vocab)));
+    const size_t cand_n = size_t(n_seqs) * size_t(W - 1) * n_cand;
+    if (cand_n > 0) {
+        gpu::copy_async(spec_cand_ids_dev, spec_cand_ids_host, cand_n * sizeof(int32_t), *rk.stream);
+        gpu::copy_async(spec_cand_q_dev, spec_cand_q_host, cand_n * sizeof(float), *rk.stream);
+    }
+    kernels::speculative_accept(logits, n_seqs, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
+                                spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
+                                sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
+    if (rk.states && rk.verify_scratch)
+        rk.states->commit(spec_slot_dev, spec_n_acc_dev, n_seqs, W, *rk.verify_scratch, *rk.stream);
+    gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
+}
+
+// Collective model forward on rank `r` (no rank-0 post-collective ops, so run_on_ranks stays strictly collective).
+Status Engine::Impl::enqueue_model(size_t r, const StepShape& shape, const char* dump, const ModelRuntime& rt) {
     Rank& rk = ranks[r];
     AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), r == 0 ? dump : nullptr));
     if (r == 0)
         last_logits = logits;
-    if (r == 0 && n_sampled > 0) {
-        gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *rk.stream);
-        kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
-                               rk.stream->get());
-    }
-    return {};
-}
-
-// The capturable part of a batched verify step (n_seqs x W) on rank `r`:
-// non-mutating trunk forward + speculative acceptance + on-device StateSlots::commit(L) (rank 0).
-Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt) {
-    Rank& rk = ranks[r];
-    AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), nullptr));
-    if (r == 0) {
-        const int n_seqs = int(shape.n_seqs);
-        const int W = int(shape.n_seq_tokens);
-        gpu::copy_async(params_dev, params_host, size_t(n_seqs) * sizeof(kernels::SamplingParams), *rk.stream);
-        if (W > 1)
-            gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(n_seqs) * size_t(W - 1) * sizeof(int32_t),
-                            *rk.stream);
-        gpu::copy_async(spec_slot_dev, spec_slot_host, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
-        const size_t n_cand = size_t(std::min(kernels::kDraftCandidates, int(n_vocab)));
-        const size_t cand_n = size_t(n_seqs) * size_t(W - 1) * n_cand;
-        if (cand_n > 0) {
-            gpu::copy_async(spec_cand_ids_dev, spec_cand_ids_host, cand_n * sizeof(int32_t), *rk.stream);
-            gpu::copy_async(spec_cand_q_dev, spec_cand_q_host, cand_n * sizeof(float), *rk.stream);
-        }
-        kernels::speculative_accept(logits, n_seqs, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
-                                    spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
-                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
-        if (rk.states && rk.verify_scratch)
-            rk.states->commit(spec_slot_dev, spec_n_acc_dev, n_seqs, W, *rk.verify_scratch, *rk.stream);
-        gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
-    }
     return {};
 }
 
@@ -147,7 +143,9 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
             for (int bucket_ctx : graph_buckets) {
                 for (int n = 1; n <= plan.max_seqs; ++n) {
                     gpu::Graph::begin_capture(*rk.stream);
-                    const Status enqueued = enqueue_step(r, decode_shape(n, bucket_ctx), n, nullptr, capture_rt);
+                    const Status enqueued = enqueue_model(r, decode_shape(n, bucket_ctx), nullptr, capture_rt);
+                    if (enqueued.ok() && r == 0)
+                        enqueue_sample_rank0(last_logits, n);
                     Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
                     AM_CHECK(enqueued);
                     if (!graph)
@@ -176,7 +174,10 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
                     for (int w = 2; w <= verify_max_w; ++w) {
                         for (int bucket_ctx : graph_buckets) {
                             gpu::Graph::begin_capture(*rk.stream);
-                            const Status enqueued = enqueue_verify(r, verify_shape(n, w, bucket_ctx), verify_rt);
+                            const StepShape vsh = verify_shape(n, w, bucket_ctx);
+                            const Status enqueued = enqueue_model(r, vsh, nullptr, verify_rt);
+                            if (enqueued.ok() && r == 0)
+                                enqueue_verify_accept_rank0(last_logits, vsh);
                             Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
                             AM_CHECK(enqueued);
                             if (!graph)
@@ -193,7 +194,7 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
         }
         if (rk.moe) {
             rk.moe->set_decode_use_cpu(false);
-            rk.moe->set_routed_use_cpu(routed_use_cpu);
+            rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
         }
     }
     if (first) {
@@ -246,59 +247,64 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
 
     const bool active_decode_tuner =
         decode && served && has_cpu_pools() && tune_decode.load(std::memory_order_acquire) && dump == nullptr;
-    float chosen_share = decode_share_cfg.load(std::memory_order_acquire);
-    if (active_decode_tuner) {
-        const std::optional<float> arm = share_tuner_for(shape.n_seqs, 1).arm();
-        chosen_share = arm.has_value() ? *arm : -1.0f;
-    }
-    const bool use_cpu = decode && has_cpu_pools() && chosen_share >= 0.0f && dump == nullptr;
+    const float locked_share = decode_share_cfg.load(std::memory_order_acquire);
+    const std::optional<float> tuner_arm = active_decode_tuner ? share_tuner_for(shape.n_seqs, 1).arm() : std::nullopt;
+
     // Multiple activation sub-chunks of one layer share a step sequence but consume the routed CPU mailbox once per
     // layer; keep routed prefill CPU offload to steps whose MoE calls are whole-step.
     const bool routed_single_call =
         r0().model->prefill_moe_tokens(int(step.tokens.size())) == int(step.tokens.size());
-    bool prefill_routed_cpu = !decode && has_cpu_pools() && routed_use_cpu && dump == nullptr &&
-                              !cur_prefill_streamed && !cur_prefill_split && routed_single_call;
-    std::optional<float> chunk_routed_share;
-    if (!decode && has_moe() && has_cpu_pools() && tune_routed && host_profile && dump == nullptr &&
-        !cur_prefill_streamed && !cur_prefill_split && routed_single_call && r0().store &&
-        r0().store->bytes() > 0) {
-        const double res = double(r0().moe->cache_bytes()) / double(r0().store->bytes());
-        chunk_routed_share = derive_routed_share(*host_profile, res, int(step.tokens.size()), n_expert, n_expert_used,
-                                                 int(r0().model->spec().n_embd));
-        prefill_routed_cpu = chunk_routed_share.has_value();
-    }
+
+    std::array<bool, 2> use_cpu_rank{false, false};
     if (has_moe()) {
-        for (Rank& rk : ranks)
-            rk.moe->set_prefill_streamed(!decode && cur_prefill_streamed);
-        if (!decode && cur_prefill_streamed) {
-            // Streamed span prefills share the routed_use_cpu gate; do not inherit a prior routed chunk's temporary
-            // GPU-only selection from derive_routed_share().
-            for (Rank& rk : ranks)
-                rk.moe->set_routed_use_cpu(routed_use_cpu);
-        }
-        if (use_cpu && chosen_share != applied_decode_share) {
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                rk.moe->set_decode_fetch_share(chosen_share, rk.stream->get());
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rk = ranks[r];
+            const bool has_pool = rank_has_cpu_pool(r);
+            float rank_share = locked_share;
+            if (active_decode_tuner) {
+                if (decode_tuner_rank < 0 || decode_tuner_rank == int(r))
+                    rank_share = tuner_arm.has_value() ? *tuner_arm : -1.0f;
+                else
+                    rank_share = rk.seeded_decode_share.value_or(-1.0f);
             }
-            applied_decode_share = chosen_share;
-        }
-        if (!decode && tune_routed && !cur_prefill_streamed && !cur_prefill_split && dump == nullptr) {
-            for (Rank& rk : ranks) {
-                rk.moe->set_routed_use_cpu(prefill_routed_cpu);
-                if (chunk_routed_share && *chunk_routed_share != applied_routed_share) {
+            const bool use_cpu_r = decode && has_pool && rank_share >= 0.0f && dump == nullptr;
+            use_cpu_rank[r] = use_cpu_r;
+
+            const bool streamed_r = !decode && rk.cur_prefill_streamed;
+            rk.moe->set_prefill_streamed(streamed_r);
+            if (streamed_r) {
+                // Streamed span prefills share the routed_use_cpu gate; do not inherit a prior routed chunk's
+                // temporary GPU-only selection from derive_routed_share().
+                rk.moe->set_routed_use_cpu(rk.routed_use_cpu);
+            }
+            if (use_cpu_r && rank_share != rk.applied_decode_share) {
+                gpu::set_device(rk.device);
+                rk.moe->set_decode_fetch_share(rank_share, rk.stream->get());
+                rk.applied_decode_share = rank_share;
+            }
+
+            bool prefill_routed_cpu_r = !decode && has_pool && rk.routed_use_cpu && dump == nullptr && !streamed_r &&
+                                        !cur_prefill_split && routed_single_call;
+            std::optional<float> chunk_routed_share_r;
+            if (!decode && has_pool && tune_routed && rk.host_profile && dump == nullptr && !streamed_r &&
+                !cur_prefill_split && routed_single_call && rk.store && rk.store->bytes() > 0) {
+                const double res = double(rk.moe->cache_bytes()) / double(rk.store->bytes());
+                chunk_routed_share_r = derive_routed_share(*rk.host_profile, res, int(step.tokens.size()), n_expert,
+                                                           n_expert_used, int(rk.model->spec().n_embd));
+                prefill_routed_cpu_r = chunk_routed_share_r.has_value();
+            }
+            if (!decode && tune_routed && !streamed_r && !cur_prefill_split && dump == nullptr) {
+                rk.moe->set_routed_use_cpu(prefill_routed_cpu_r);
+                if (chunk_routed_share_r && *chunk_routed_share_r != rk.applied_routed_share) {
                     gpu::set_device(rk.device);
-                    rk.moe->set_routed_fetch_share(*chunk_routed_share, rk.stream->get());
+                    rk.moe->set_routed_fetch_share(*chunk_routed_share_r, rk.stream->get());
+                    rk.applied_routed_share = *chunk_routed_share_r;
                 }
             }
-            if (chunk_routed_share)
-                applied_routed_share = *chunk_routed_share;
-        }
-        for (Rank& rk : ranks) {
             if (decode)
-                rk.moe->begin_decode_step(seq, use_cpu);
+                rk.moe->begin_decode_step(seq, use_cpu_r);
             else
-                rk.moe->begin_prefill_step(seq, prefill_routed_cpu);
+                rk.moe->begin_prefill_step(seq, prefill_routed_cpu_r, int(step.tokens.size()), rk.stream->get());
         }
     }
 
@@ -311,14 +317,22 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         const size_t idx = bucket * size_t(plan.max_seqs) + size_t(shape.n_seqs - 1);
         launch_graph_ranks(seq, [&](size_t r) -> gpu::Graph& {
             Rank& rk = ranks[r];
-            return (use_cpu && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx] : rk.decode_graphs[idx];
+            return (use_cpu_rank[r] && !rk.decode_split_graphs.empty()) ? rk.decode_split_graphs[idx]
+                                                                        : rk.decode_graphs[idx];
         });
     } else {
         StepShape launch_shape = decode && !shape.position_table ? decode_shape(shape.n_seqs, max_context) : shape;
         launch_shape.staging_set = shape.staging_set;
-        enqueued = launch_eager_ranks(launch_shape, use_cpu, [&](size_t r, const StepShape& sh) {
-            return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
-        });
+        enqueued = launch_eager_ranks(
+            launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()), [&](size_t r, const StepShape& sh) {
+                return enqueue_model(r, sh, r == 0 ? dump : nullptr, rts[r]);
+            });
+        // Rank-0 post-collective sampling runs after run_on_ranks joins so first-time local-memory setup
+        // (k_sample_tokens, ~3.2 KiB/thread) cannot sync GPU 0 while rank 1 still has unsubmitted P2P barriers.
+        if (enqueued.ok() && !params.empty()) {
+            gpu::set_device(r0().device);
+            enqueue_sample_rank0(last_logits, int(params.size()));
+        }
     }
     record_step_done();
     const Status io = await_enqueued_io();
@@ -384,10 +398,13 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
     for (size_t i = 0; i < sampling.size(); i += 2)
         sampling[i] = {.temperature = 1.0f, .top_k = 0, .top_p = 0.95f, .min_p = 0.05f, .seed = 1, .step = 0};
 
-    for (Rank& rk : ranks) {
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        Rank& rk = ranks[r];
+        const bool want_stream_r = rank_want_streamed(r, warm_stream);
         AM_CHECK(rk.model->resize_prefill(n));
         if (rk.moe)
-            AM_CHECK(rk.moe->resize_prefill(n, warm_stream));
+            AM_CHECK(rk.moe->resize_prefill(n, want_stream_r));
+        rk.cur_prefill_streamed = want_stream_r;
     }
     StepPlan p;
     p.tokens = std::span(tokens).first(size_t(n));
@@ -456,26 +473,14 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                 gpu::set_device(rk.device);
                 rk.verify_graphs[verify_graph_index(1, W, 0)].launch(*rk.stream, 1);
             }
-        } else if (ranks.size() == 2) {
-            Status r1_st;
-            std::thread t1([&] {
-                gpu::set_device(ranks[1].device);
-                if (ranks[1].moe)
-                    ranks[1].moe->set_decode_use_cpu(false);
-                r1_st = enqueue_verify(1, vsh, rts[1]);
-            });
-            gpu::set_device(ranks[0].device);
-            if (ranks[0].moe)
-                ranks[0].moe->set_decode_use_cpu(false);
-            Status r0_st = enqueue_verify(0, vsh, rts[0]);
-            t1.join();
-            AM_CHECK(r0_st);
-            AM_CHECK(r1_st);
         } else {
-            gpu::set_device(ranks[0].device);
-            if (ranks[0].moe)
-                ranks[0].moe->set_decode_use_cpu(false);
-            AM_CHECK(enqueue_verify(0, vsh, rts[0]));
+            AM_CHECK(run_on_ranks([&](size_t r) {
+                if (ranks[r].moe)
+                    ranks[r].moe->set_decode_use_cpu(false);
+                return enqueue_model(r, vsh, nullptr, rts[r]);
+            }));
+            gpu::set_device(r0().device);
+            enqueue_verify_accept_rank0(last_logits, vsh);
         }
         for (Rank& rk : ranks)
             rk.model->fence_staging(rk.stream->get());
@@ -778,12 +783,19 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
         sync_all_streams();
         AM_CHECK(release_prefill_buffers());
 
-        // Pick the largest gather capacity whose gather buffer + prefill workspace fit in elastic VRAM.
-        const size_t avail = prefill_avail_chunks();
+        // Pick the largest gather capacity whose gather buffer (rank 0 only) + prefill workspace fit on every rank.
+        const size_t avail0 = prefill_avail_chunks(0);
         const auto fits_gather = [&](int rows) {
             const size_t g_chunks = ceil_div(size_t(rows) * size_t(n_vocab) * sizeof(float), chunk);
-            const size_t p_chunks = prefill_workspace_chunks(rows, false, false);
-            return p_chunks != SIZE_MAX && g_chunks + p_chunks <= avail;
+            const size_t p0 = prefill_workspace_chunks(0, rows, false, false);
+            if (p0 == SIZE_MAX || g_chunks + p0 > avail0)
+                return false;
+            for (size_t r = 1; r < ranks.size(); ++r) {
+                const size_t pr = prefill_workspace_chunks(r, rows, false, false);
+                if (pr == SIZE_MAX || pr > prefill_avail_chunks(r))
+                    return false;
+            }
+            return true;
         };
         int chosen = 0;
         if (fits_gather(prefill_logits_cap)) {
@@ -799,23 +811,13 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
         }
         if (chosen <= 0)
             return make_error("elastic: not enough VRAM for TP=2 prefill_logits gather buffer ({} chunks available)",
-                              avail);
+                              avail0);
         tp_gather_cap = chosen;
         const size_t want_bytes = size_t(tp_gather_cap) * size_t(n_vocab) * sizeof(float);
         const size_t need_chunks = ceil_div(want_bytes, chunk);
         const size_t free = r0().chunk_pool->free_chunks();
-        if (need_chunks > free && has_moe()) {
-            const size_t cur_cache = r0().moe->mapped_cache_bytes() / chunk;
-            const size_t shortfall = need_chunks - free;
-            const size_t target_chunks = cur_cache > shortfall ? cur_cache - shortfall : 0;
-            const size_t cache_target = cache_target_for_chunks(target_chunks);
-            if (cache_target == 0)
-                return make_error("elastic: cannot borrow {} chunks for TP=2 prefill_logits gather buffer", shortfall);
-            for (Rank& rk : ranks) {
-                gpu::set_device(rk.device);
-                AM_CHECK(rk.moe->resize(cache_target, rk.stream->get()));
-            }
-        }
+        if (need_chunks > free && has_moe())
+            AM_CHECK(borrow_cache_chunks(0, need_chunks - free, tp_gather_cap));
         AM_CHECK(tp_logits_buf->resize(want_bytes));
     }
 
@@ -845,16 +847,23 @@ Result<void> Engine::Impl::prefill_logits(const Request& request, int64_t first_
             n = c.tokens;
         } else {
             const int64_t want = end_cap - start;
-            const size_t avail = prefill_avail_chunks();
+            const auto fits_all = [&](int t) {
+                for (size_t r = 0; r < ranks.size(); ++r) {
+                    const size_t need = prefill_workspace_chunks(r, t, false, false);
+                    if (need == SIZE_MAX || need > prefill_avail_chunks(r))
+                        return false;
+                }
+                return true;
+            };
             int chosen = 0;
-            if (prefill_workspace_chunks(int(want), false, false) <= avail) {
+            if (fits_all(int(want))) {
                 chosen = int(want);
             } else {
                 constexpr int kCandidates[] = {2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1};
                 for (int cand : kCandidates) {
                     if (cand >= want)
                         continue;
-                    if (prefill_workspace_chunks(cand, false, false) <= avail) {
+                    if (fits_all(cand)) {
                         chosen = cand;
                         break;
                     }

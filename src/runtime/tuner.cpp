@@ -75,16 +75,11 @@ int dominant_moe_layer(const ExpertStore& store, size_t& out_mean_expert_bytes) 
 
 } // namespace
 
-Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, int device, const CpuInfo& cpu,
-                               double min_h2d_s, double max_h2d_s) {
-    HostProfile prof;
-    prof.physical_cores = std::max(1, int(cpu.physical_core_cpus.size()));
-    prof.cpu_workers = cpu_pool.n_threads();
-    prof.cpu_isa = cpu_pool.isa();
-
-    const int layer = dominant_moe_layer(store, prof.mean_expert_bytes);
-    if (layer < 0 || prof.mean_expert_bytes == 0)
-        return make_error("probe_host: ExpertStore has no MoE layers");
+Result<H2dProbe> probe_h2d(const ExpertStore& store, int device, double min_h2d_s, double max_h2d_s) {
+    H2dProbe out;
+    const int layer = dominant_moe_layer(store, out.mean_expert_bytes);
+    if (layer < 0 || out.mean_expert_bytes == 0)
+        return make_error("probe_h2d: ExpertStore has no MoE layers");
 
     gpu::set_device(device);
     const gpu::DeviceInfo& dinfo = gpu::current_device_info();
@@ -92,9 +87,8 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
     AM_TRY(gpu::Event t0, gpu::Event::create(device, /*timing=*/true));
     AM_TRY(gpu::Event t1, gpu::Event::create(device, /*timing=*/true));
 
-    // 1. H2D probe: copy 8 mean-size experts until the PCIe link wakes and the last 8 timings agree within 10%.
     constexpr int kCopyExperts = 8;
-    const size_t copy_bytes = std::max<size_t>(prof.mean_expert_bytes * kCopyExperts, 4096);
+    const size_t copy_bytes = std::max<size_t>(out.mean_expert_bytes * kCopyExperts, 4096);
     AM_TRY(gpu::PinnedBuffer h_src, gpu::PinnedBuffer::create(copy_bytes));
     AM_TRY(gpu::DeviceBuffer d_dst, gpu::DeviceBuffer::create(device, copy_bytes));
     std::fill_n(static_cast<uint8_t*>(h_src.host()), copy_bytes, uint8_t(0x5A));
@@ -119,9 +113,92 @@ Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, i
                 break;
         }
     }
-    prof.fetch_us = *std::min_element(last8.begin(), last8.end());
-    prof.h2d_gb_s = prof.fetch_us > 0.0 ? (double(prof.mean_expert_bytes) / (prof.fetch_us * 1e3)) : 0.0;
-    prof.pcie = gpu::read_link_now(dinfo.pci_bus_id);
+    out.fetch_us = *std::min_element(last8.begin(), last8.end());
+    out.h2d_gb_s = out.fetch_us > 0.0 ? (double(out.mean_expert_bytes) / (out.fetch_us * 1e3)) : 0.0;
+    out.pcie = gpu::read_link_now(dinfo.pci_bus_id);
+    return out;
+}
+
+std::vector<std::vector<int>> partition_cpu_lanes(const CpuInfo& cpu, std::span<const double> weights) {
+    std::vector<std::vector<int>> lanes(weights.size());
+    std::vector<size_t> eligible;
+    for (size_t r = 0; r < weights.size(); ++r)
+        if (weights[r] > 0.0)
+            eligible.push_back(r);
+    const int phys = int(cpu.physical_core_cpus.size());
+    if (eligible.empty() || phys < 2)
+        return lanes;
+
+    if (eligible.size() == 1) {
+        const size_t r = eligible[0];
+        lanes[r].reserve(size_t(phys - 1));
+        for (int idx = 1; idx < phys; ++idx)
+            lanes[r].push_back(cpu.physical_core_cpus[size_t(idx)]);
+        return lanes;
+    }
+
+    // Two eligible ranks: normally keep physical core 0 for the engine thread and split the rest proportionally
+    // to weights (e.g. uncached_bytes / h2d_gb_s). When SMT is available and reserving core 0 would leave a physical
+    // core idle across symmetric TP ranks (e.g. 8 cores / 16 threads -> 3+3 instead of 4+4), use all physical cores
+    // and place core 0 as the last helper slot.
+    const size_t r0 = eligible[0];
+    const size_t r1 = eligible[1];
+    const bool use_all_phys = cpu.logical_cpus > phys && phys >= 4 && (phys - 1) / 2 < phys / 2;
+    const int total = use_all_phys ? phys : (phys - 1);
+    if (total < 2)
+        return lanes;
+    const double sum_w = weights[r0] + weights[r1];
+    const double frac0 = sum_w > 0.0 ? (weights[r0] / sum_w) : 0.5;
+    const int n0 = std::clamp(int(std::llround(frac0 * double(total))), 1, total - 1);
+    const int n1 = total - n0;
+
+    lanes[r0].reserve(size_t(n0));
+    lanes[r1].reserve(size_t(n1));
+    for (int k = 0; k < n0; ++k)
+        lanes[r0].push_back(cpu.physical_core_cpus[size_t(1 + k)]);
+    for (int k = 0; k < n1; ++k) {
+        const int idx = 1 + n0 + k;
+        if (idx < phys)
+            lanes[r1].push_back(cpu.physical_core_cpus[size_t(idx)]);
+        else if (use_all_phys && idx == phys)
+            lanes[r1].push_back(cpu.physical_core_cpus[0]);
+    }
+    return lanes;
+}
+
+Result<HostProfile> probe_host(const ExpertStore& store, CpuMoePool& cpu_pool, int device, const CpuInfo& cpu,
+                               double min_h2d_s, double max_h2d_s, const H2dProbe* premeasured_h2d) {
+    HostProfile prof;
+    prof.physical_cores = std::max(1, int(cpu.physical_core_cpus.size()));
+    prof.cpu_workers = cpu_pool.n_threads();
+    prof.cpu_isa = cpu_pool.isa();
+
+    const int layer = dominant_moe_layer(store, prof.mean_expert_bytes);
+    if (layer < 0 || prof.mean_expert_bytes == 0)
+        return make_error("probe_host: ExpertStore has no MoE layers");
+
+    // 1. H2D probe (reuse pre-measured result when available).
+    if (premeasured_h2d != nullptr && premeasured_h2d->fetch_us > 0.0) {
+        prof.fetch_us = premeasured_h2d->fetch_us;
+        prof.h2d_gb_s = premeasured_h2d->h2d_gb_s;
+        prof.pcie = premeasured_h2d->pcie;
+    } else {
+        AM_TRY(const H2dProbe h2d, probe_h2d(store, device, min_h2d_s, max_h2d_s));
+        prof.fetch_us = h2d.fetch_us;
+        prof.h2d_gb_s = h2d.h2d_gb_s;
+        prof.pcie = h2d.pcie;
+    }
+
+    gpu::set_device(device);
+    AM_TRY(gpu::Stream stream, gpu::Stream::create(device));
+    AM_TRY(gpu::Event t0, gpu::Event::create(device, /*timing=*/true));
+    AM_TRY(gpu::Event t1, gpu::Event::create(device, /*timing=*/true));
+
+    constexpr int kCopyExperts = 8;
+    const size_t copy_bytes = std::max<size_t>(prof.mean_expert_bytes * kCopyExperts, 4096);
+    AM_TRY(gpu::PinnedBuffer h_src, gpu::PinnedBuffer::create(copy_bytes));
+    AM_TRY(gpu::DeviceBuffer d_dst, gpu::DeviceBuffer::create(device, copy_bytes));
+    std::fill_n(static_cast<uint8_t*>(h_src.host()), copy_bytes, uint8_t(0x5A));
 
     // 2. CPU probe: run dominant pool layer with top_k fresh experts at 1 and 32 tokens (rotating across experts).
     const ExpertStore::LayerBanks& b = store.host_banks(layer);
