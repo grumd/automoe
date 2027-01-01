@@ -71,11 +71,9 @@ std::vector<int32_t> repeated_prompt() {
     return p;
 }
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 am::test::TinyDflyOptions default_dfly_opts() {
@@ -240,7 +238,7 @@ TEST_CASE("HyV4Flash DFly2.1: lossless greedy equivalence on TP=1") {
 }
 
 TEST_CASE("HyV4Flash DFly2.1: multi-GPU TP=2 equivalence") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     init_gpu0();
     am::test::TempDir dir;

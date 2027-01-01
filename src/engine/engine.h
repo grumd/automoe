@@ -6,6 +6,7 @@
 #include "model/loader.h"
 #include "model/model.h"
 #include "model/vision_image.h"
+#include "runtime/tp_comm.h"
 
 #include <array>
 #include <atomic>
@@ -127,6 +128,7 @@ struct EngineOptions {
     KvRamOffload kv_ram_offload = KvRamOffload::Auto; // --kv-ram-offload auto|on|off
     KvType kv_type = KvType::F16;                     // --kv-cache-type f16|q8_0
     bool window_free = true;                          // --debug window-free=on|off: free pages behind a KV window
+    CommMode tp_comm_mode = CommMode::Auto;           // --debug tp-comm=auto|p2p|host: TP transport selection
 };
 
 // Per-GPU VRAM accounting inside MemoryPlan (1 entry on single-GPU, 2 entries on TP=2).

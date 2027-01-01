@@ -402,11 +402,9 @@ std::vector<float> download(const float* src, size_t n, const am::gpu::Stream& s
     return out;
 }
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 } // namespace
@@ -468,7 +466,7 @@ TEST_CASE("the synthetic tiny Pixtral tower matches an fp64 CPU reference") {
 }
 
 TEST_CASE("the synthetic tiny Pixtral tower runs TP=2 and matches single-GPU") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     am::gpu::set_device(0);
     must(am::kernels::init());

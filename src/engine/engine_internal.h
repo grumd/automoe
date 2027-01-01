@@ -17,6 +17,7 @@
 #include "runtime/host_tier.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
+#include "kernels/comm.h"
 #include "runtime/tp_comm.h"
 #include "runtime/state_slots.h"
 #include "runtime/tuner.h"
@@ -665,21 +666,32 @@ struct Engine::Impl {
             pick(r).launch(*rk.stream, seq);
         }
     }
-    // Runs `fn(rank)` on every rank with its CUDA device selected. With two ranks they launch concurrently: many eager
-    // layers exceed one GPU's command pushbuffer (~1024 kernels), so launching rank 0 first would stall at its first
-    // P2P all-reduce.
+    // Runs `fn(rank)` on every rank with its CUDA device selected. With multiple ranks they launch concurrently:
+    // many eager layers exceed one GPU's command pushbuffer (~1024 kernels), so launching rank 0 first would stall
+    // at its first collective.
     template <class Fn>
     Status run_on_ranks(Fn&& fn) {
-        if (ranks.size() == 2) {
-            Status r1_st;
-            std::thread t1([&] {
-                gpu::set_device(ranks[1].device);
-                r1_st = fn(1);
-            });
+        if (ranks.size() > 1) {
+            std::vector<Status> peer_st(ranks.size() - 1);
+            std::vector<std::thread> workers;
+            workers.reserve(ranks.size() - 1);
+            for (size_t r = 1; r < ranks.size(); ++r) {
+                workers.emplace_back([&, r] {
+                    gpu::set_device(ranks[r].device);
+                    peer_st[r - 1] = fn(r);
+                });
+            }
             gpu::set_device(ranks[0].device);
             Status st = fn(0);
-            t1.join();
-            return st.ok() && !r1_st.ok() ? std::move(r1_st) : std::move(st);
+            for (std::thread& t : workers)
+                t.join();
+            if (st.ok()) {
+                for (Status& pst : peer_st) {
+                    if (!pst.ok())
+                        return std::move(pst);
+                }
+            }
+            return st;
         }
         gpu::set_device(ranks[0].device);
         return fn(0);

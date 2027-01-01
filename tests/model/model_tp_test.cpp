@@ -35,11 +35,9 @@ using am::test::must;
 
 namespace {
 
-bool have_two_p2p_gpus() {
+bool have_two_gpus() {
     auto devs = am::gpu::list_devices();
-    if (!devs || devs.value().size() < 2)
-        return false;
-    return am::gpu::can_access_peer(0, 1) && am::gpu::can_access_peer(1, 0);
+    return devs && devs.value().size() >= 2;
 }
 
 double rel_rms(const std::vector<float>& a, const std::vector<float>& b) {
@@ -100,22 +98,12 @@ double kl_divergence(const std::vector<float>& p_logits, const std::vector<float
     return kl;
 }
 
-} // namespace
-
-TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
-    if (!have_two_p2p_gpus())
-        return;
-
+void run_qwen4_tp2_forward_parity(am::test::TinyPairs pairs, am::CommMode mode, int64_t logits_stage_elems) {
     am::gpu::set_device(0);
     must(am::kernels::init());
     am::gpu::set_device(1);
     must(am::kernels::init());
 
-    auto pairs = am::test::TinyPairs::Default;
-    SUBCASE("fused pairs") {}
-    SUBCASE("unfused pairs with a .scale per half") {
-        pairs = am::test::TinyPairs::SplitScaled;
-    }
     am::test::TempDir dir;
     const std::string path = am::test::write_forward_tiny_gguf(dir, /*tp_scale=*/2, /*with_mtp=*/false,
                                                                /*index_top_k=*/64, /*n_expert=*/4, pairs);
@@ -146,7 +134,13 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     // --- 2-GPU TP=2 ---
     const std::array<int, 2> devs = {0, 1};
     am::TpComm comm = must(am::TpComm::create(devs, {.stage_elems = am::TpComm::kStageElems,
-                                                      .broadcast_bytes = 8 * 256 * 4}));
+                                                      .broadcast_bytes = 8 * 256 * 4,
+                                                      .logits_stage_elems = logits_stage_elems,
+                                                      .mode = mode}));
+    if (mode == am::CommMode::Host) {
+        CHECK(comm.transport() == am::CommTransport::Host);
+        CHECK(comm.rank0_logits_access_devices() == std::vector<int>{0});
+    }
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
     must(q1.read_step_inputs_from(q0));
@@ -169,12 +163,9 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
 
     const am::ModelRuntime rt_ref{.moe = &moe_ref, .kv = std::span(&kv_ref, 1), .states = &st_ref};
     const am::ModelRuntime rt0{.moe = &moe0, .kv = std::span(&kv0, 1), .states = &st0, .tp = &comm};
-    const am::ModelRuntime rt1{.moe = &moe1,
-                               .kv = std::span(&kv1, 1),
-                               .states = &st1,
-                               .tp = &comm};
+    const am::ModelRuntime rt1{.moe = &moe1, .kv = std::span(&kv1, 1), .states = &st1, .tp = &comm};
 
-    // The shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 over the fixed P2P slot, each rank
+    // The shared LM head over TP=2. Rank 0 hands 8 hidden rows to rank 1 via broadcast, each rank
     // computes its vocab shard and rank 0 gathers them; the 1-GPU head is the reference.
     {
         constexpr int kHeadRows = 8;
@@ -193,8 +184,8 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
         am::gpu::copy_async(h0.data(), h.data(), h.size() * sizeof(float), s0);
         am::gpu::copy_async(ids.data(), ids_host.data(), ids_host.size() * sizeof(int32_t), s0);
 
-        const float* ref_logits = must(q_ref.project_logits(as<const float>(h_ref.data()), kHeadRows, rt_ref,
-                                                            s_ref.get()));
+        const float* ref_logits =
+            must(q_ref.project_logits(as<const float>(h_ref.data()), kHeadRows, rt_ref, s_ref.get()));
         const float* tp_logits = must(q0.project_logits(as<const float>(h0.data()), kHeadRows, rt0, s0.get()));
         must(q1.project_logits(nullptr, kHeadRows, rt1, s1.get()));
         std::vector<float> ref_host(size_t(kHeadRows) * size_t(head_n_vocab));
@@ -256,8 +247,6 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     }
 
     // 2. Prefill 70 tokens (chunked GDN >= 64, QSA, PLE, MoE, LM head) + 4 decode steps.
-    // Note: at T=70, 1-GPU n_in=512 dispatches mmq_few while 2-GPU n_in=256 dispatches mmq (different quantization
-    // rounding), so tolerance is 1e-2 on the tiny synthetic model.
     st_ref.reset(0, s_ref);
     st0.reset(0, s0);
     st1.reset(0, s1);
@@ -317,8 +306,31 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
     }
 }
 
+} // namespace
+
+TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
+    if (!have_two_gpus())
+        return;
+
+    auto pairs = am::test::TinyPairs::Default;
+    SUBCASE("fused pairs") {}
+    SUBCASE("unfused pairs with a .scale per half") {
+        pairs = am::test::TinyPairs::SplitScaled;
+    }
+    run_qwen4_tp2_forward_parity(pairs, am::CommMode::Auto, /*logits_stage_elems=*/0);
+}
+
+TEST_CASE("Qwen4 TP=2 CommMode::Host forward, broadcast, and chunked gather_logits_f32 match 1-GPU") {
+    if (!have_two_gpus())
+        return;
+
+    // Small logits_stage_elems forces multi-chunk host logits gather on kHeadRows=8, T=8, and T=70.
+    run_qwen4_tp2_forward_parity(am::test::TinyPairs::Default, am::CommMode::Host,
+                                 /*logits_stage_elems=*/4 * am::test::kForwardTinyVocab);
+}
+
 TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
 
     am::gpu::set_device(0);
@@ -578,7 +590,7 @@ TEST_CASE("Qwen4 TP=2: two-chunk prefill pipeline matches the eager schedule") {
 }
 
 TEST_CASE("vision::Model TP=2 matches 1-GPU on real mmproj") {
-    if (!have_two_p2p_gpus())
+    if (!have_two_gpus())
         return;
     const char* model_dir_env = std::getenv("AUTOMOE_TEST_MODEL_DIR");
     if (model_dir_env == nullptr || *model_dir_env == '\0')

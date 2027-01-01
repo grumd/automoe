@@ -139,11 +139,20 @@ Status parse_debug(std::string_view list, EngineOptions& eng) {
             if (!n || *n < 1 || *n > 1024)
                 return make_error("--debug cpu-threads={}: expected a positive integer", value);
             eng.cpu_threads = *n;
+        } else if (key == "tp-comm") {
+            if (value == "auto")
+                eng.tp_comm_mode = CommMode::Auto;
+            else if (value == "p2p")
+                eng.tp_comm_mode = CommMode::P2p;
+            else if (value == "host")
+                eng.tp_comm_mode = CommMode::Host;
+            else
+                return make_error("--debug tp-comm={}: expected auto, p2p or host", value);
         } else {
             return make_error(
                 "--debug: unknown key '{}' (known: cache-mib=N, dump=DIR, graphs=on|off, pipeline=on|off, "
                 "logit-dump=FILE, autotune=on|off, decode-share=plain|F, routed-share=gpu|F, stream-cutoff=N, "
-                "cpu-threads=N, prefix-cache=on|off, window-free=on|off)",
+                "cpu-threads=N, prefix-cache=on|off, window-free=on|off, tp-comm=auto|p2p|host)",
                 key);
         }
     }
