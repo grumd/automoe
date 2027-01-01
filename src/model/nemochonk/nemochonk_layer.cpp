@@ -9,7 +9,7 @@
 #include "kernels/norm.h"
 #include "kernels/router.h"
 #include "model/nemochonk/nemochonk_internal.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <array>

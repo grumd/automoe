@@ -60,8 +60,8 @@ automoe_test(kernels_test SOURCES kernels/matmul_test.cpp kernels/mmvq_schedule_
 automoe_test(runtime_unit SOURCES runtime/row_store_test.cpp runtime/tuner_test.cpp runtime/moe_planner_test.cpp
   DEPS runtime LABELS unit gpu)
 automoe_test(runtime_test SOURCES runtime/state_test.cpp runtime/moe_test.cpp DEPS runtime kernels_arch LABELS gpu)
-automoe_test(p2p_multigpu SOURCES runtime/p2p_test.cpp DEPS runtime LABELS gpu multigpu)
-set_tests_properties(p2p_multigpu PROPERTIES TIMEOUT 300)
+automoe_test(tp_comm_multigpu SOURCES runtime/tp_comm_test.cpp DEPS runtime LABELS gpu multigpu)
+set_tests_properties(tp_comm_multigpu PROPERTIES TIMEOUT 300)
 automoe_test(ops_parity SOURCES kernels/ops_parity_test.cpp DEPS kernels gguf runtime model_qwen4 LABELS gpu parity qwen4)
 automoe_test(model_unit SOURCES model/model_unit_test.cpp model/ple_hash_test.cpp model/step_history_test.cpp DEPS model_qwen4 LABELS unit qwen4)
 automoe_test(dflash_unit SOURCES model/dflash_unit_test.cpp DEPS model_qwen4 LABELS unit qwen4)

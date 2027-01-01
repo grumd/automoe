@@ -10,7 +10,7 @@
 #include "kernels/arch/arch.h"
 #include "kernels/kernels.h"
 #include "model/nemochonk/vision/vision.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <array>

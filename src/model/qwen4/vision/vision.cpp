@@ -6,7 +6,7 @@
 #include "kernels/activations.h"
 #include "kernels/kernels.h"
 #include "kernels/arch/vision.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <array>

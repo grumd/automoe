@@ -241,10 +241,12 @@ Result<Engine> Engine::create(const GgufModel& model, const ModelLoader& loader,
         const int64_t ll_slot_lines =
             std::max(TpComm::kLlSlotLines, int64_t(max_dec_tok_req) * std::max<int64_t>(sp.n_embd, 4096));
         // The fixed rank 0 -> rank 1 broadcast slot a drafter sends its hidden rows through (none without one).
-        AM_TRY(TpComm comm, TpComm::create(devs, stage_elems, m.drafts.peer_broadcast_bytes(), ll_slot_lines));
+        AM_TRY(TpComm comm, TpComm::create(devs, {.stage_elems = stage_elems,
+                                                  .broadcast_bytes = m.drafts.peer_broadcast_bytes(),
+                                                  .ll_slot_lines = ll_slot_lines}));
         m.tp.emplace(std::move(comm));
         if (split) {
-            AM_TRY(TpComm comm_b, TpComm::create(devs, stage_elems / 2));
+            AM_TRY(TpComm comm_b, TpComm::create(devs, {.stage_elems = stage_elems / 2}));
             m.tp_b.emplace(std::move(comm_b));
         }
     }

@@ -20,7 +20,7 @@
 #include "model/hy_v4_flash/vision/vision.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "tiny_hy_v4_flash.h"
 
 #include <algorithm>
@@ -562,7 +562,7 @@ TEST_CASE("hy_v4_flash vision encoder TP=1 vs TP=2 parity") {
     s0.sync();
 
     const std::array<int, 2> tp_devs{0, 1};
-    am::TpComm tp = must(am::TpComm::create(tp_devs, /*stage_elems=*/1 << 20));
+    am::TpComm tp = must(am::TpComm::create(tp_devs, {.stage_elems = 1 << 20}));
     const float* out0 = nullptr;
     const float* out1 = nullptr;
     std::thread t0([&] {

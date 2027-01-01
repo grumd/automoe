@@ -86,6 +86,7 @@
 #include "runtime/moe.h"
 #include "runtime/row_store.h"
 #include "runtime/state_slots.h"
+#include "runtime/tp_comm.h"
 #include "runtime/tuner.h"
 #include "server/api.h"
 #include "server/server.h"

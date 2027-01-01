@@ -15,7 +15,7 @@
 #include "runtime/kv_pool.h"
 #include "runtime/kv_slab_table.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "tiny_hy_v4_flash.h"
 
 #include <algorithm>

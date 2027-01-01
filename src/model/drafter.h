@@ -8,7 +8,7 @@
 #include "gpu/stream.h"
 #include "kernels/sampler.h"
 #include "model/model.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 
 #include <algorithm>
 #include <cstddef>

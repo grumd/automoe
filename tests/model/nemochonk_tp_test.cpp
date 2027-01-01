@@ -12,7 +12,7 @@
 #include "model/nemochonk/nemochonk.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "runtime/state_slots.h"
 #include "tiny_nemochonk.h"
 

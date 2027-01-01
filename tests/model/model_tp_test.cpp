@@ -12,7 +12,7 @@
 #include "model/vision_image.h"
 #include "runtime/kv_pool.h"
 #include "runtime/moe.h"
-#include "runtime/p2p.h"
+#include "runtime/tp_comm.h"
 #include "runtime/state_slots.h"
 #include "tiny_model.h"
 
@@ -145,7 +145,8 @@ TEST_CASE("Qwen4 TP=2 forward pass matches 1-GPU (prefill + decode)") {
 
     // --- 2-GPU TP=2 ---
     const std::array<int, 2> devs = {0, 1};
-    am::TpComm comm = must(am::TpComm::create(devs, am::TpComm::kStageElems, /*broadcast_bytes=*/8 * 256 * 4));
+    am::TpComm comm = must(am::TpComm::create(devs, {.stage_elems = am::TpComm::kStageElems,
+                                                      .broadcast_bytes = 8 * 256 * 4}));
     am::Qwen4 q0 = must(am::Qwen4::load(gguf, 0, 0, 2));
     am::Qwen4 q1 = must(am::Qwen4::load(gguf, 1, 1, 2));
     must(q1.read_step_inputs_from(q0));
