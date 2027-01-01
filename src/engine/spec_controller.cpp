@@ -114,8 +114,13 @@ Result<std::vector<int>> Engine::Impl::run_verify_batch(std::span<Sequence* cons
     } else {
         StepShape launch_shape = shape.position_table ? shape : verify_shape(n_seqs, W, plan.max_context);
         launch_shape.staging_set = shape.staging_set;
-        enqueued = launch_eager_ranks(launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()),
-                                      [&](size_t r, const StepShape& sh) { return enqueue_verify(r, sh, rts[r]); });
+        enqueued = launch_eager_ranks(
+            launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()),
+            [&](size_t r, const StepShape& sh) { return enqueue_model(r, sh, nullptr, rts[r]); });
+        if (enqueued.ok()) {
+            gpu::set_device(r0().device);
+            enqueue_verify_accept_rank0(last_logits, launch_shape);
+        }
     }
     record_step_done();
     const Status io = await_enqueued_io();

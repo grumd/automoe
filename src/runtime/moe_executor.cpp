@@ -148,10 +148,14 @@ void MoeExecutor::begin_decode_step(uint64_t step_seq, bool use_cpu) {
         impl_->cpu_pool->begin_step(step_seq);
 }
 
-void MoeExecutor::begin_prefill_step(uint64_t step_seq, bool use_cpu) {
+void MoeExecutor::begin_prefill_step(uint64_t step_seq, bool use_cpu, int n_tokens, cudaStream_t stream) {
     impl_->decode_step_seq = step_seq;
     impl_->step_cpu_active = use_cpu && impl_->cpu_pool != nullptr;
     impl_->routed_cpu_layer_seq.assign(impl_->layers.size(), 0);
+    if (impl_->step_cpu_active && n_tokens > 0) {
+        if (Status st = impl_->ensure_prefill_mailbox(std::min(n_tokens, kMaxMoeCallTokens), stream); !st)
+            fatal("MoeExecutor::begin_prefill_step: failed to allocate prefill CPU mailbox: {}", st.error().message);
+    }
     if (impl_->prefill_mailbox != nullptr)
         impl_->prefill_mailbox->step_seq = step_seq;
     if (impl_->step_cpu_active)
@@ -333,10 +337,12 @@ void MoeExecutor::run(int layer, const float* x, const int32_t* topk_ids, const 
         }
     }
     // Slice calls whose routes exceed live pool slots so every classify call satisfies n_active <= n_slots.
-    const int64_t slice_cap = pool.n_slots < pool.n_expert
+    // VRAM-resident pools (including warm-up temp_moe) pre-map all experts with 0 misses, so no slicing or demotion.
+    const bool vram_resident = !impl_->store->is_pinned();
+    const int64_t slice_cap = (!vram_resident && pool.n_slots < pool.n_expert)
                                   ? std::max<int64_t>(1, int64_t(pool.n_slots) / top_k)
                                   : int64_t(kMaxMoeCallTokens);
-    const bool demote = is_prepared ? false : (n_rows > pool.n_slots || n_rows >= pool.n_expert);
+    const bool demote = (is_prepared || vram_resident) ? false : (n_rows > pool.n_slots || n_rows >= pool.n_expert);
     const bool has_db = impl_->cpu_pool != nullptr && size_t(layer) < impl_->done_dbs.size() &&
                         impl_->done_dbs[size_t(layer)].has_value();
     const bool decode_cpu = is_prepared ? impl_->prepared_use_cpu

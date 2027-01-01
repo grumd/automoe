@@ -718,8 +718,9 @@ struct Engine::Impl {
 
     // step_runner.cpp
     Status carve_sampler(int max_seqs);
-    Status enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump, const ModelRuntime& rt);
-    Status enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt);
+    void enqueue_sample_rank0(const float* logits, int n_sampled);
+    void enqueue_verify_accept_rank0(const float* logits, const StepShape& shape);
+    Status enqueue_model(size_t r, const StepShape& shape, const char* dump, const ModelRuntime& rt);
     Status capture_decode_graphs(int max_context);
     // Awaits every rank's input reads (outside the timed region); a failure only logs, the step reads its own.
     void await_step_io();

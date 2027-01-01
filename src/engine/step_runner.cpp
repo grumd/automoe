@@ -69,47 +69,43 @@ Status Engine::Impl::carve_sampler(int max_seqs) {
     return {};
 }
 
-// The capturable part of a step on rank `r`: the model, and on rank 0 one token per sampled row.
-Status Engine::Impl::enqueue_step(size_t r, const StepShape& shape, int n_sampled, const char* dump,
-                                  const ModelRuntime& rt) {
+void Engine::Impl::enqueue_sample_rank0(const float* logits, int n_sampled) {
+    if (n_sampled <= 0)
+        return;
+    Rank& rk = r0();
+    gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *rk.stream);
+    kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
+                           rk.stream->get());
+}
+
+void Engine::Impl::enqueue_verify_accept_rank0(const float* logits, const StepShape& shape) {
+    Rank& rk = r0();
+    const int n_seqs = int(shape.n_seqs);
+    const int W = int(shape.n_seq_tokens);
+    gpu::copy_async(params_dev, params_host, size_t(n_seqs) * sizeof(kernels::SamplingParams), *rk.stream);
+    if (W > 1)
+        gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(n_seqs) * size_t(W - 1) * sizeof(int32_t), *rk.stream);
+    gpu::copy_async(spec_slot_dev, spec_slot_host, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
+    const size_t n_cand = size_t(std::min(kernels::kDraftCandidates, int(n_vocab)));
+    const size_t cand_n = size_t(n_seqs) * size_t(W - 1) * n_cand;
+    if (cand_n > 0) {
+        gpu::copy_async(spec_cand_ids_dev, spec_cand_ids_host, cand_n * sizeof(int32_t), *rk.stream);
+        gpu::copy_async(spec_cand_q_dev, spec_cand_q_host, cand_n * sizeof(float), *rk.stream);
+    }
+    kernels::speculative_accept(logits, n_seqs, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
+                                spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
+                                sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
+    if (rk.states && rk.verify_scratch)
+        rk.states->commit(spec_slot_dev, spec_n_acc_dev, n_seqs, W, *rk.verify_scratch, *rk.stream);
+    gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
+}
+
+// Collective model forward on rank `r` (no rank-0 post-collective ops, so run_on_ranks stays strictly collective).
+Status Engine::Impl::enqueue_model(size_t r, const StepShape& shape, const char* dump, const ModelRuntime& rt) {
     Rank& rk = ranks[r];
     AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), r == 0 ? dump : nullptr));
     if (r == 0)
         last_logits = logits;
-    if (r == 0 && n_sampled > 0) {
-        gpu::copy_async(params_dev, params_host, size_t(n_sampled) * sizeof(kernels::SamplingParams), *rk.stream);
-        kernels::sample_tokens(logits, n_sampled, n_vocab, params_dev, sampled_ids, sample_ws, sample_ws_bytes,
-                               rk.stream->get());
-    }
-    return {};
-}
-
-// The capturable part of a batched verify step (n_seqs x W) on rank `r`:
-// non-mutating trunk forward + speculative acceptance + on-device StateSlots::commit(L) (rank 0).
-Status Engine::Impl::enqueue_verify(size_t r, const StepShape& shape, const ModelRuntime& rt) {
-    Rank& rk = ranks[r];
-    AM_TRY(const float* logits, rk.model->enqueue(shape, rt, rk.stream->get(), nullptr));
-    if (r == 0) {
-        const int n_seqs = int(shape.n_seqs);
-        const int W = int(shape.n_seq_tokens);
-        gpu::copy_async(params_dev, params_host, size_t(n_seqs) * sizeof(kernels::SamplingParams), *rk.stream);
-        if (W > 1)
-            gpu::copy_async(spec_drafts_dev, spec_drafts_host, size_t(n_seqs) * size_t(W - 1) * sizeof(int32_t),
-                            *rk.stream);
-        gpu::copy_async(spec_slot_dev, spec_slot_host, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
-        const size_t n_cand = size_t(std::min(kernels::kDraftCandidates, int(n_vocab)));
-        const size_t cand_n = size_t(n_seqs) * size_t(W - 1) * n_cand;
-        if (cand_n > 0) {
-            gpu::copy_async(spec_cand_ids_dev, spec_cand_ids_host, cand_n * sizeof(int32_t), *rk.stream);
-            gpu::copy_async(spec_cand_q_dev, spec_cand_q_host, cand_n * sizeof(float), *rk.stream);
-        }
-        kernels::speculative_accept(logits, n_seqs, W, n_vocab, params_dev, spec_drafts_dev, spec_cand_ids_dev,
-                                    spec_cand_q_dev, int64_t(n_cand), spec_out_tokens_host, spec_n_acc_dev, sample_ws,
-                                    sample_ws_bytes, rk.stream->get(), /*block_verify=*/drafts.block_verify());
-        if (rk.states && rk.verify_scratch)
-            rk.states->commit(spec_slot_dev, spec_n_acc_dev, n_seqs, W, *rk.verify_scratch, *rk.stream);
-        gpu::copy_async(spec_n_acc_host, spec_n_acc_dev, size_t(n_seqs) * sizeof(int32_t), *rk.stream);
-    }
     return {};
 }
 
@@ -147,7 +143,9 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
             for (int bucket_ctx : graph_buckets) {
                 for (int n = 1; n <= plan.max_seqs; ++n) {
                     gpu::Graph::begin_capture(*rk.stream);
-                    const Status enqueued = enqueue_step(r, decode_shape(n, bucket_ctx), n, nullptr, capture_rt);
+                    const Status enqueued = enqueue_model(r, decode_shape(n, bucket_ctx), nullptr, capture_rt);
+                    if (enqueued.ok() && r == 0)
+                        enqueue_sample_rank0(last_logits, n);
                     Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
                     AM_CHECK(enqueued);
                     if (!graph)
@@ -176,7 +174,10 @@ Status Engine::Impl::capture_decode_graphs(int max_context) {
                     for (int w = 2; w <= verify_max_w; ++w) {
                         for (int bucket_ctx : graph_buckets) {
                             gpu::Graph::begin_capture(*rk.stream);
-                            const Status enqueued = enqueue_verify(r, verify_shape(n, w, bucket_ctx), verify_rt);
+                            const StepShape vsh = verify_shape(n, w, bucket_ctx);
+                            const Status enqueued = enqueue_model(r, vsh, nullptr, verify_rt);
+                            if (enqueued.ok() && r == 0)
+                                enqueue_verify_accept_rank0(last_logits, vsh);
                             Result<gpu::Graph> graph = gpu::Graph::end_capture(*rk.stream);
                             AM_CHECK(enqueued);
                             if (!graph)
@@ -303,7 +304,7 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
             if (decode)
                 rk.moe->begin_decode_step(seq, use_cpu_r);
             else
-                rk.moe->begin_prefill_step(seq, prefill_routed_cpu_r);
+                rk.moe->begin_prefill_step(seq, prefill_routed_cpu_r, int(step.tokens.size()), rk.stream->get());
         }
     }
 
@@ -324,8 +325,14 @@ Result<std::span<const int32_t>> Engine::Impl::run_step(const StepPlan& step,
         launch_shape.staging_set = shape.staging_set;
         enqueued = launch_eager_ranks(
             launch_shape, std::span<const bool>(use_cpu_rank.data(), ranks.size()), [&](size_t r, const StepShape& sh) {
-                return enqueue_step(r, sh, int(params.size()), r == 0 ? dump : nullptr, rts[r]);
+                return enqueue_model(r, sh, r == 0 ? dump : nullptr, rts[r]);
             });
+        // Rank-0 post-collective sampling runs after run_on_ranks joins so first-time local-memory setup
+        // (k_sample_tokens, ~3.2 KiB/thread) cannot sync GPU 0 while rank 1 still has unsubmitted P2P barriers.
+        if (enqueued.ok() && !params.empty()) {
+            gpu::set_device(r0().device);
+            enqueue_sample_rank0(last_logits, int(params.size()));
+        }
     }
     record_step_done();
     const Status io = await_enqueued_io();
@@ -466,26 +473,14 @@ Status Engine::Impl::warm_up(int max_context, int warm_prefill, bool warm_stream
                 gpu::set_device(rk.device);
                 rk.verify_graphs[verify_graph_index(1, W, 0)].launch(*rk.stream, 1);
             }
-        } else if (ranks.size() == 2) {
-            Status r1_st;
-            std::thread t1([&] {
-                gpu::set_device(ranks[1].device);
-                if (ranks[1].moe)
-                    ranks[1].moe->set_decode_use_cpu(false);
-                r1_st = enqueue_verify(1, vsh, rts[1]);
-            });
-            gpu::set_device(ranks[0].device);
-            if (ranks[0].moe)
-                ranks[0].moe->set_decode_use_cpu(false);
-            Status r0_st = enqueue_verify(0, vsh, rts[0]);
-            t1.join();
-            AM_CHECK(r0_st);
-            AM_CHECK(r1_st);
         } else {
-            gpu::set_device(ranks[0].device);
-            if (ranks[0].moe)
-                ranks[0].moe->set_decode_use_cpu(false);
-            AM_CHECK(enqueue_verify(0, vsh, rts[0]));
+            AM_CHECK(run_on_ranks([&](size_t r) {
+                if (ranks[r].moe)
+                    ranks[r].moe->set_decode_use_cpu(false);
+                return enqueue_model(r, vsh, nullptr, rts[r]);
+            }));
+            gpu::set_device(r0().device);
+            enqueue_verify_accept_rank0(last_logits, vsh);
         }
         for (Rank& rk : ranks)
             rk.model->fence_staging(rk.stream->get());

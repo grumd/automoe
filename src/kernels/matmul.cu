@@ -358,6 +358,16 @@ void float_matmul(const WeightView& w, const float* x, float* y, int64_t n_token
 
 } // namespace
 
+// Pre-warms the device's per-context local-memory pool to >= 256 B/thread while the GPU is idle so no kernel inside a
+// multi-rank collective forward pass triggers an implicit local-memory resize sync mid-step.
+__global__ void k_prewarm_local_memory(uint32_t* sink) {
+    volatile uint32_t scratch[64];
+    const uint32_t idx = threadIdx.x & 63u;
+    scratch[idx] = idx;
+    if (sink != nullptr)
+        *sink = scratch[idx];
+}
+
 Status init() {
     const int cc = device_cc();
     if (highest_compiled_arch(cc) < CC_TURING)
@@ -367,6 +377,8 @@ Status init() {
     mmq_init();
     if (few_row_device())
         mmq_few_init();
+    k_prewarm_local_memory<<<1, 1>>>(nullptr);
+    gpu::check_last_error("kernels::init local-memory prewarm");
     static std::once_flag logged;
     std::call_once(logged, [] {
         log_info("kernels: crossovers (measured): float GEMM {} tokens, F16/BF16 tensor cores {} tokens",

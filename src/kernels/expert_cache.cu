@@ -149,7 +149,8 @@ __global__ void __launch_bounds__(kClassifyThreads)
 
     const int n_slots = *t.n_slots;
     if (tid == 0) {
-        if (n_slots < n_active)
+        // Victim selection only runs when n_miss > 0; VRAM-resident warm-up aliases slots with 0 misses.
+        if (n_miss > 0 && n_slots < n_active)
             __trap();
         if (!has_split || n_miss == 0) {
             s_n_fetch = n_miss;

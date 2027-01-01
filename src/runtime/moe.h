@@ -197,7 +197,9 @@ public:
     void begin_decode_step(uint64_t step_seq, bool use_cpu);
     // Prepares the prefill CPU mailbox for an eager prefill step (`step_seq` >= 1) and wakes workers if `use_cpu`
     // without arming the decode watchdog. Routed-prefill CPU offload activates only while a CPU step bracket is open.
-    void begin_prefill_step(uint64_t step_seq, bool use_cpu);
+    // Bracket a prefill step before run_on_ranks: wakes CpuMoePool and pre-sizes the prefill CPU mailbox so
+    // MoeExecutor::run() never synchronizes a stream mid-collective.
+    void begin_prefill_step(uint64_t step_seq, bool use_cpu, int n_tokens = 0, cudaStream_t stream = nullptr);
     // Disarms the CPU pool watchdog / active prefill spin and closes the active CPU-offload step bracket.
     void end_decode_step();
 
