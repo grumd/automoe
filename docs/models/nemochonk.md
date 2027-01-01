@@ -7,7 +7,7 @@
 
 ## KLD
 
-Measured with `automoe 0.4.0` vs `llama.cpp b13527` against llama.cpp's precise F32-activation / F32-KV reference using UD-Q8_K_XL (which is a lossless original precision GGUF conversion).
+Measured with `automoe 0.5.0` vs `llama.cpp b13527` against llama.cpp's precise F32-activation / F32-KV reference using UD-Q8_K_XL (which is a lossless original precision GGUF conversion).
 
 Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) + [`long-v4`](../kld-corpus/long-v4.md) (pooled).
 
@@ -20,14 +20,14 @@ Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) + [`long-v4`](../kld-corpus/long-
 
 Measured on 2x RTX 3080 20 GB + Ryzen 7 9800X3D with `Unsloth UD-Q8_K_XL` (F16 KV, no speculation).
 
-| Metric | automoe `0.4.0` | llama.cpp `b13527` |
+| Metric | automoe `0.5.0` | llama.cpp `b13527` |
 |---|---:|---:|
-| Decode @ 4k | 97.2 tok/s | 49.9 tok/s |
-| Decode @ 64k | 94.4 tok/s | 50.0 tok/s |
-| Prefill 64 (warm) | 0.13 s (955 tok/s) | 1.11 s (67 tok/s) |
-| Prefill 512 (warm) | 0.43 s (1,408 tok/s) | 2.32 s (227 tok/s) |
-| Prefill 4k | 2.07 s (2,000 tok/s) | 4.91 s (843 tok/s) |
-| Prefill 16k | 5.14 s (3,195 tok/s) | 13.49 s (1,218 tok/s) |
+| Decode @ 4k | 96.1 tok/s | 49.9 tok/s |
+| Decode @ 64k | 93.9 tok/s | 50.0 tok/s |
+| Prefill 64 (warm) | 0.13 s (978 tok/s) | 1.11 s (67 tok/s) |
+| Prefill 512 (warm) | 0.39 s (1,466 tok/s) | 2.32 s (227 tok/s) |
+| Prefill 4k | 1.90 s (2,178 tok/s) | 4.91 s (843 tok/s) |
+| Prefill 16k | 5.15 s (3,190 tok/s) | 13.49 s (1,218 tok/s) |
 
 - **automoe:** `--gpus 0,1` defaults.
 - **llama.cpp:** `-ngl 99 --moe-cache-fit --moe-cache-cpu-share 0.9 -fa on -c 131072 -lm dio -ub 8192 -b 8192 -t 8 -tb 8` (resolved to `-cmoe --moe-cache-mib 12760`).
