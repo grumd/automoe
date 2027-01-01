@@ -42,18 +42,17 @@ The server binary is built at `build/release/bin/automoe` (or `build/bin/automoe
 | `--max-context` | `auto` | Max context in tokens |
 | `--kv-cache-type` | `f16` | KV cache type: `f16`, `q8_0` |
 | `--kv-ram-offload` | `auto` | Offload KV cache to RAM: `auto`, `on`, `off` |
-| `--keep-free-vram-mib` | `512` | Free VRAM headroom per GPU (MiB). |
-| `--keep-free-ram-mib` | `4096` | Free system RAM headroom (MiB). |
+| `--keep-free-vram-mib` | `512` | Free VRAM headroom in MiB: one value for all GPUs, or a list matching `--gpus` (e.g. `1024,512`) |
+| `--keep-free-ram-mib` | `4096` | Free system RAM headroom (MiB) |
 | `--prefix-cache-ram-mib` | `8192` | RAM cap for cached sessions in MiB |
-| `--spec` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, `dflash`, `dfly`, `dfly,ngram`. |
-
-Run `automoe --help` for the full list of options, including `--spec-*` tuning flags.
+| `--spec` | `off` | Speculative decoding: `off`, `mtp`, `ngram`, `mtp,ngram`, `dflash`, `dfly`, `dfly,ngram` |
+| `--help` | - | Full list of options, including `--spec-*` tuning flags |
 
 ### Memory & Tuning
 
 Most setups work out of the box with just `--model` (and `--gpus 0,1` for two GPUs). At startup, `automoe` measures your GPUs, RAM, and CPU and configures placement automatically:
 
-- **Expert cache:** When all routed experts fit in VRAM alongside the KV cache, they load directly into VRAM without keeping a duplicate copy in RAM. Otherwise, `automoe` caches the hottest experts in VRAM and runs cache misses on the CPU.
+- **Expert cache:** When all routed experts fit in VRAM alongside the KV cache, they load directly into VRAM without keeping a copy in RAM. Otherwise, `automoe` caches the hottest experts in VRAM and runs cache misses on the CPU.
 - **KV cache offload (`--kv-ram-offload auto`):** With `--kv-ram-offload auto` KV stays fully in VRAM when all experts and the target context fit; otherwise offloads the KV cache to RAM behind a VRAM block cache so long context doesn't evict experts from VRAM. No effect on quality, saves VRAM for more expert cache, costs ~1% decode speed at short context for a much faster decode at long context.
 - **KV cache quantization (`--kv-cache-type q8_0`):** Use `--kv-cache-type q8_0` to reduce context storage footprint by ~45%. KLD between q8_0 and f16 at 256k of context: Mean 0.004-0.009, p99 0.067-0.085. That's like going from UD-Q5_K_XL to UD-Q5_K_S.
 - **Context length (`--max-context auto`):** Picks the largest context up to the model's limit that fits available VRAM (and RAM when KV offload is active).
