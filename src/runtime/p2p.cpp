@@ -5,7 +5,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/norm.h"
-#include "kernels/p2p.h"
+#include "kernels/comm.h"
 
 #include <algorithm>
 #include <array>
@@ -132,7 +132,7 @@ const uint16_t* TpComm::reduce_f32(int rank, float* x, int64_t n_elems, cudaStre
     const auto& me = impl_->bufs[size_t(rank)];
     const auto& peer = impl_->bufs[size_t(1 - rank)];
     if (n_elems <= impl_->ll_slot_lines) {
-        kernels::p2p_allreduce_f32_ll(x, n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
+        kernels::comm_allreduce_f32_p2p_ll(x, n_elems, static_cast<uint64_t*>(me.ll_seq->data()),
                                       static_cast<const uint2*>(me.ll_inbox->data()),
                                       static_cast<uint2*>(peer.ll_inbox->data()), impl_->ll_slot_lines, stream);
         return nullptr;
@@ -145,10 +145,10 @@ const uint16_t* TpComm::reduce_f32(int rank, float* x, int64_t n_elems, cudaStre
     auto* my_send = static_cast<uint16_t*>(me.send_stage->data());
     auto* my_stage = static_cast<uint16_t*>(me.stage->data()) + int64_t(slot) * impl_->stage_slot_stride;
     auto* peer_stage = static_cast<uint16_t*>(peer.stage->data()) + int64_t(slot) * impl_->stage_slot_stride;
-    kernels::p2p_narrow_f32_to_f16(x, my_send, n_elems, stream);
+    kernels::comm_narrow_f32_to_f16(x, my_send, n_elems, stream);
     gpu::copy_peer_async(peer_stage, impl_->devices[size_t(1 - rank)], my_send, impl_->devices[size_t(rank)],
                          size_t(n_elems) * sizeof(uint16_t), stream);
-    kernels::p2p_stage_barrier(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
+    kernels::comm_stage_barrier_p2p(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
                                static_cast<uint2*>(peer.stage_flag->data()), stream);
     return my_stage;
 }
@@ -164,7 +164,7 @@ void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t st
     for (int64_t off = 0; off < n_elems; off += fp32_slot_elems) {
         const int64_t chunk = std::min(fp32_slot_elems, n_elems - off);
         if (chunk <= impl_->ll_slot_lines) {
-            kernels::p2p_allreduce_f32_ll(x + off, chunk, static_cast<uint64_t*>(me.ll_seq->data()),
+            kernels::comm_allreduce_f32_p2p_ll(x + off, chunk, static_cast<uint64_t*>(me.ll_seq->data()),
                                           static_cast<const uint2*>(me.ll_inbox->data()),
                                           static_cast<uint2*>(peer.ll_inbox->data()), impl_->ll_slot_lines, stream);
             continue;
@@ -176,7 +176,7 @@ void TpComm::all_reduce_f32(int rank, float* x, int64_t n_elems, cudaStream_t st
         auto* peer_stage = static_cast<float*>(peer.stage->data()) + int64_t(slot) * fp32_slot_elems;
         gpu::copy_peer_async(peer_stage, impl_->devices[size_t(1 - rank)], x + off, impl_->devices[size_t(rank)],
                              size_t(chunk) * sizeof(float), stream);
-        kernels::p2p_stage_wait_add_f32(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
+        kernels::comm_stage_wait_add_f32_p2p(flag, slot, static_cast<const uint2*>(me.stage_flag->data()),
                                         static_cast<uint2*>(peer.stage_flag->data()), x + off, my_stage, chunk,
                                         stream);
     }
@@ -214,16 +214,16 @@ void TpComm::gather_logits_f32(int rank, const float* local_logits, int64_t n_ro
     float* dst = impl_->rank0_logits + vocab_offset;
     if (rank == 0) {
         if (local_logits != dst || n_rows > 1)
-            kernels::p2p_copy_rows_f32(dst, full_vocab, local_logits, local_vocab, n_rows, local_vocab, stream);
+            kernels::comm_copy_rows_f32(dst, full_vocab, local_logits, local_vocab, n_rows, local_vocab, stream);
         const auto& me = impl_->bufs[0];
-        kernels::p2p_wait(static_cast<uint64_t*>(me.logits_seq->data()),
-                          static_cast<const uint2*>(me.logits_flag->data()), stream);
+        kernels::comm_wait_p2p(static_cast<uint64_t*>(me.logits_seq->data()),
+                               static_cast<const uint2*>(me.logits_flag->data()), stream);
     } else {
-        kernels::p2p_copy_rows_f32(dst, full_vocab, local_logits, local_vocab, n_rows, local_vocab, stream);
+        kernels::comm_copy_rows_f32(dst, full_vocab, local_logits, local_vocab, n_rows, local_vocab, stream);
         const auto& me = impl_->bufs[1];
         const auto& r0 = impl_->bufs[0];
-        kernels::p2p_signal(static_cast<uint64_t*>(me.logits_seq->data()),
-                            static_cast<uint2*>(r0.logits_flag->data()), stream);
+        kernels::comm_signal_p2p(static_cast<uint64_t*>(me.logits_seq->data()),
+                                 static_cast<uint2*>(r0.logits_flag->data()), stream);
     }
 }
 
@@ -232,9 +232,9 @@ void TpComm::barrier(int rank, cudaStream_t stream) const {
         fatal("TpComm::barrier: rank {} is outside 0..1", rank);
     const auto& me = impl_->bufs[size_t(rank)];
     const auto& peer = impl_->bufs[size_t(1 - rank)];
-    kernels::p2p_barrier_dev(static_cast<uint64_t*>(me.barrier_seq->data()),
-                             static_cast<const uint2*>(me.barrier_flag->data()),
-                             static_cast<uint2*>(peer.barrier_flag->data()), stream);
+    kernels::comm_barrier_p2p(static_cast<uint64_t*>(me.barrier_seq->data()),
+                              static_cast<const uint2*>(me.barrier_flag->data()),
+                              static_cast<uint2*>(peer.barrier_flag->data()), stream);
 }
 
 Result<const void*> TpComm::broadcast(int rank, const void* src, size_t bytes, cudaStream_t stream) const {
@@ -250,13 +250,13 @@ Result<const void*> TpComm::broadcast(int rank, const void* src, size_t bytes, c
         const auto& r0 = impl_->bufs[0];
         const auto& r1 = impl_->bufs[1];
         gpu::copy_peer_async(r1.broadcast->data(), impl_->devices[1], src, impl_->devices[0], bytes, stream);
-        kernels::p2p_signal(static_cast<uint64_t*>(r0.broadcast_seq->data()),
-                            static_cast<uint2*>(r1.broadcast_flag->data()), stream);
+        kernels::comm_signal_p2p(static_cast<uint64_t*>(r0.broadcast_seq->data()),
+                                 static_cast<uint2*>(r1.broadcast_flag->data()), stream);
         return src;
     }
     const auto& r1 = impl_->bufs[1];
-    kernels::p2p_wait(static_cast<uint64_t*>(r1.broadcast_seq->data()),
-                      static_cast<const uint2*>(r1.broadcast_flag->data()), stream);
+    kernels::comm_wait_p2p(static_cast<uint64_t*>(r1.broadcast_seq->data()),
+                           static_cast<const uint2*>(r1.broadcast_flag->data()), stream);
     return static_cast<const void*>(r1.broadcast->data());
 }
 

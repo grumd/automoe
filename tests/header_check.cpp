@@ -29,6 +29,7 @@
 #include "kernels/arch/qsa.h"
 #include "kernels/arch/wide_residual.h"
 #include "kernels/attention.h"
+#include "kernels/comm.h"
 #include "kernels/commit_rows.h"
 #include "kernels/cpu_quant.h"
 #include "kernels/expert_cache.h"

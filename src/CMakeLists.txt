@@ -6,7 +6,7 @@ automoe_module(gpu SOURCES gpu/device.cpp gpu/doorbell.cpp gpu/memory.cpp gpu/st
 automoe_module(kernels
   SOURCES kernels/activations.cu kernels/attention/attention.cu kernels/attention/decode.cu
     kernels/attention/prefill.cu kernels/commit_rows.cu kernels/expert_cache.cu kernels/kv_tier.cu kernels/matmul.cu
-    kernels/moe_combine.cu kernels/norm.cu kernels/p2p.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
+    kernels/moe_combine.cu kernels/norm.cu kernels/comm.cu kernels/rope.cu kernels/router.cu kernels/sampler.cu
     kernels/sampler_spec.cu
     kernels/float/gemm.cu kernels/float/mmf.cu kernels/float/mmvf.cu
     kernels/quant/getrows.cu kernels/quant/mmid.cu kernels/quant/mmq.cu kernels/quant/mmq_few.cu

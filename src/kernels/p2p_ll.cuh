@@ -1,6 +1,6 @@
 #pragma once
 
-// Reusable device side of the 1-CTA Lowtide/direct P2P all-reduce (see kernels/p2p.h): each float is sent to the
+// Reusable device side of the 1-CTA Lowtide/direct P2P all-reduce (see kernels/comm.h): each float is sent to the
 // peer's fixed inbox line as (bits, flag) and the peer value is read back from this rank's inbox. The sequence
 // counter lives on the device so captures stay graph replayable; one call advances it and alternates 2 parity
 // slots. Fused kernels (RMS norm, wide-residual write) use the same helpers so the all-reduce protocol has one

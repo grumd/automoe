@@ -7,7 +7,7 @@
 #include "kernels/arch/arch.h"
 #include "kernels/arch/hc.h"
 #include "kernels/kernels.h"
-#include "kernels/p2p.h"
+#include "kernels/comm.h"
 #include "kernels/norm.h"
 #include "matmul_test_util.h"
 
@@ -214,7 +214,7 @@ TEST_CASE("hc_post and hc_post_rms_norm fold a peer all-reduce partial bit-ident
         auto gamma = random_floats(size_t(hc * n_embd), uint64_t(n_embd * 29 + hc + 3));
         auto d_peer_f32 = upload(peer, stream);
         auto d_peer = must(gpu::DeviceBuffer::create(0, blk_n * sizeof(uint16_t)));
-        kernels::p2p_narrow_f32_to_f16(as<float>(d_peer_f32.data()), as<uint16_t>(d_peer.data()), int64_t(blk_n),
+        kernels::comm_narrow_f32_to_f16(as<float>(d_peer_f32.data()), as<uint16_t>(d_peer.data()), int64_t(blk_n),
                                        stream.get());
         const auto peer_rt = download<float>(d_peer_f32, blk_n, stream);
         std::vector<float> block_sum(blk_n);

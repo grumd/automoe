@@ -9,7 +9,7 @@
 #include "kernels/arch/ihc.h"
 #include "kernels/kernels.h"
 #include "kernels/norm.h"
-#include "kernels/p2p.h"
+#include "kernels/comm.h"
 #include "matmul_test_util.h"
 
 #include <algorithm>
@@ -195,7 +195,7 @@ struct PeerData {
 PeerData make_peer(const std::vector<float>& peer, const gpu::Stream& stream) {
     auto f32 = upload(peer, stream);
     auto f16 = must(gpu::DeviceBuffer::create(0, std::max<size_t>(peer.size(), 1) * sizeof(uint16_t)));
-    kernels::p2p_narrow_f32_to_f16(as<float>(f32.data()), as<uint16_t>(f16.data()), int64_t(peer.size()), stream.get());
+    kernels::comm_narrow_f32_to_f16(as<float>(f32.data()), as<uint16_t>(f16.data()), int64_t(peer.size()), stream.get());
     auto rt = download<float>(f32, peer.size(), stream);
     return PeerData{std::move(f32), std::move(f16), std::move(rt)};
 }

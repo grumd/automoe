@@ -3,7 +3,7 @@
 #include "gpu/memory.h"
 #include "gpu/stream.h"
 #include "kernels/norm.h"
-#include "kernels/p2p.h"
+#include "kernels/comm.h"
 #include "runtime/p2p.h"
 
 #include <array>
@@ -95,9 +95,9 @@ TEST_CASE("TpComm: LL and staged all-reduce bit-exact across 2 GPUs") {
             REQUIRE(stage1 != nullptr);
 
             am::gpu::set_device(0);
-            am::kernels::p2p_add_f16_inplace(static_cast<float*>(d0.data()), stage0, n, s0.get());
+            am::kernels::comm_add_f16_inplace(static_cast<float*>(d0.data()), stage0, n, s0.get());
             am::gpu::set_device(1);
-            am::kernels::p2p_add_f16_inplace(static_cast<float*>(d1.data()), stage1, n, s1.get());
+            am::kernels::comm_add_f16_inplace(static_cast<float*>(d1.data()), stage1, n, s1.get());
 
             std::vector<float> out0(un), out1(un);
             am::gpu::copy_async(out0.data(), d0.data(), un * sizeof(float), s0);

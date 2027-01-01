@@ -4,6 +4,7 @@
 
 #include "base/log.h"
 #include "gpu/device.h"
+#include "kernels/comm_host.cuh"
 #include "kernels/norm.cuh"
 #include "kernels/norm.h"
 #include "kernels/p2p_ll.cuh"
@@ -406,6 +407,56 @@ void launch_rms_norm_allreduce_ll(float* x, const float* gamma, int ncols, float
     gpu::check_last_error("rms_norm_allreduce_f32_ll");
 }
 
+template <int block_size, int vpt, bool do_vec, bool do_gamma>
+__global__ void __launch_bounds__(block_size)
+    k_rms_norm_allreduce_host(float* __restrict__ x, const float* __restrict__ gamma, int ncols, float eps, int rank,
+                              int world_size, uint64_t* seq_dev, float* host_data, uint64_t* host_flags,
+                              int64_t slot_stride) {
+    constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
+    __shared__ float smem[smem_n];
+    comm_host_ll_allreduce_cta<block_size, do_vec>(x, ncols, rank, world_size, seq_dev, host_data, host_flags,
+                                                   slot_stride);
+    if constexpr (do_vec)
+        rms_norm_row_vec<block_size, vpt, do_gamma, false>(x, x, ncols, eps, gamma, nullptr, 1.0f, smem);
+    else
+        rms_norm_row_scalar<block_size, do_gamma, false>(x, x, ncols, eps, gamma, nullptr, 1.0f, smem);
+}
+
+template <bool do_gamma>
+void launch_rms_norm_allreduce_host(float* x, const float* gamma, int ncols, float eps, int rank, int world_size,
+                                    uint64_t* seq_dev, float* host_data, uint64_t* host_flags, int64_t slot_stride,
+                                    cudaStream_t stream) {
+    bool vec = (ncols % 4 == 0) && is_aligned16(x) && is_aligned16(host_data) && ((slot_stride & 3) == 0);
+    if constexpr (do_gamma)
+        vec = vec && is_aligned16(gamma);
+#define AM_LAUNCH_HOST_NORM(BS, VPT, VEC)                                                                              \
+    k_rms_norm_allreduce_host<BS, VPT, VEC, do_gamma><<<1, BS, 0, stream>>>(                                           \
+        x, gamma, ncols, eps, rank, world_size, seq_dev, host_data, host_flags, slot_stride)
+    const int n4 = ncols / 4;
+    if (vec) {
+        if (n4 <= 32)
+            AM_LAUNCH_HOST_NORM(32, 1, true);
+        else if (n4 <= 128)
+            AM_LAUNCH_HOST_NORM(128, 1, true);
+        else if (n4 <= 256)
+            AM_LAUNCH_HOST_NORM(256, 1, true);
+        else if (n4 <= 512)
+            AM_LAUNCH_HOST_NORM(512, 1, true);
+        else if (n4 <= 1024)
+            AM_LAUNCH_HOST_NORM(1024, 1, true);
+        else if (n4 <= 4096)
+            AM_LAUNCH_HOST_NORM(1024, 4, true);
+        else
+            AM_LAUNCH_HOST_NORM(1024, 1, false);
+    } else if (ncols < 1024) {
+        AM_LAUNCH_HOST_NORM(256, 1, false);
+    } else {
+        AM_LAUNCH_HOST_NORM(1024, 1, false);
+    }
+#undef AM_LAUNCH_HOST_NORM
+    gpu::check_last_error("rms_norm_allreduce_f32_host");
+}
+
 } // namespace
 
 void rms_norm_allreduce_f32_ll(float* x, const float* gamma, int64_t row_size, float eps, uint64_t* seq_dev,
@@ -422,6 +473,23 @@ void rms_norm_allreduce_f32_ll(float* x, const float* gamma, int64_t row_size, f
         launch_rms_norm_allreduce_ll<true>(x, gamma, int(row_size), eps, seq_dev, my, peer, slot_lines, stream);
     else
         launch_rms_norm_allreduce_ll<false>(x, nullptr, int(row_size), eps, seq_dev, my, peer, slot_lines, stream);
+}
+
+void rms_norm_allreduce_f32_host(float* x, const float* gamma, int64_t row_size, float eps, int rank, int world_size,
+                                 uint64_t* seq_dev, float* host_data, uint64_t* host_flags, int64_t slot_stride,
+                                 cudaStream_t stream) {
+    if (row_size <= 0)
+        return;
+    if (row_size > slot_stride)
+        fatal("rms_norm_allreduce_f32_host: {} elements exceed the {}-element slot", row_size, slot_stride);
+    if (x == nullptr || seq_dev == nullptr || host_data == nullptr || host_flags == nullptr)
+        fatal("rms_norm_allreduce_f32_host: missing buffer");
+    if (gamma != nullptr)
+        launch_rms_norm_allreduce_host<true>(x, gamma, int(row_size), eps, rank, world_size, seq_dev, host_data,
+                                             host_flags, slot_stride, stream);
+    else
+        launch_rms_norm_allreduce_host<false>(x, nullptr, int(row_size), eps, rank, world_size, seq_dev, host_data,
+                                              host_flags, slot_stride, stream);
 }
 
 void rms_norm(const float* x, const float* gamma, float* out, int64_t n_rows, int64_t row_size, int64_t gamma_rows,
