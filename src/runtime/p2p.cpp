@@ -200,17 +200,6 @@ void TpComm::all_reduce_f32_rms_norm(int rank, float* x, const float* gamma, int
     kernels::rms_norm(x, gamma, x, n_rows, row_size, gamma_rows, eps, stream);
 }
 
-TpComm::LlSlot TpComm::ll_slot(int rank) const {
-    if (rank < 0 || rank > 1)
-        fatal("TpComm::ll_slot: rank {} is outside 0..1", rank);
-    const auto& me = impl_->bufs[size_t(rank)];
-    const auto& peer = impl_->bufs[size_t(1 - rank)];
-    return {.seq_dev = static_cast<uint64_t*>(me.ll_seq->data()),
-            .my_lines = me.ll_inbox->data(),
-            .peer_lines = peer.ll_inbox->data(),
-            .slot_lines = impl_->ll_slot_lines};
-}
-
 void TpComm::set_rank0_logits(float* ptr) {
     impl_->rank0_logits = ptr;
 }

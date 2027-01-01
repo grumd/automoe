@@ -5,7 +5,6 @@
 #include "base/log.h"
 #include "gpu/device.h"
 #include "kernels/arch/wide_residual.h"
-#include "kernels/p2p_ll.cuh"
 #include "kernels/norm.cuh"
 
 #include <cstdint>
@@ -59,97 +58,6 @@ __global__ void k_wide_write(float* __restrict__ residual, const float* __restri
     if (extra_update != nullptr)
         upd += extra_update[t * n_embd + i];
     residual[idx] = fmaf(upd, write_scale[s], residual[idx] * retention[s]);
-}
-
-template <int kStreams>
-__device__ __forceinline__ void wide_write_residual_vec(float* __restrict__ residual,
-                                                         const float* __restrict__ update,
-                                                         const float* __restrict__ extra_update,
-                                                         const float* __restrict__ write_scale,
-                                                         const float* __restrict__ retention, int64_t n_embd4,
-                                                         int64_t n_elems4) {
-    for (int64_t i4 = threadIdx.x; i4 < n_elems4; i4 += 512) {
-        const int64_t t = i4 / n_embd4;
-        const int64_t col4 = i4 - t * n_embd4;
-        float4 upd = reinterpret_cast<const float4*>(update)[i4];
-        if (extra_update != nullptr) {
-            const float4 ex = reinterpret_cast<const float4*>(extra_update)[i4];
-            upd.x += ex.x;
-            upd.y += ex.y;
-            upd.z += ex.z;
-            upd.w += ex.w;
-        }
-        float4* rrow = reinterpret_cast<float4*>(residual) + t * kStreams * n_embd4 + col4;
-        if constexpr (kStreams >= 1) {
-            const float ws = write_scale[0], rt = retention[0];
-            float4 r = rrow[0];
-            rrow[0] = make_float4(fmaf(upd.x, ws, r.x * rt), fmaf(upd.y, ws, r.y * rt),
-                                  fmaf(upd.z, ws, r.z * rt), fmaf(upd.w, ws, r.w * rt));
-        }
-        if constexpr (kStreams >= 2) {
-            const float ws = write_scale[1], rt = retention[1];
-            float4 r = rrow[n_embd4];
-            rrow[n_embd4] = make_float4(fmaf(upd.x, ws, r.x * rt), fmaf(upd.y, ws, r.y * rt),
-                                        fmaf(upd.z, ws, r.z * rt), fmaf(upd.w, ws, r.w * rt));
-        }
-        if constexpr (kStreams >= 3) {
-            const float ws = write_scale[2], rt = retention[2];
-            float4 r = rrow[2 * n_embd4];
-            rrow[2 * n_embd4] = make_float4(fmaf(upd.x, ws, r.x * rt), fmaf(upd.y, ws, r.y * rt),
-                                            fmaf(upd.z, ws, r.z * rt), fmaf(upd.w, ws, r.w * rt));
-        }
-        if constexpr (kStreams >= 4) {
-            const float ws = write_scale[3], rt = retention[3];
-            float4 r = rrow[3 * n_embd4];
-            rrow[3 * n_embd4] = make_float4(fmaf(upd.x, ws, r.x * rt), fmaf(upd.y, ws, r.y * rt),
-                                            fmaf(upd.z, ws, r.z * rt), fmaf(upd.w, ws, r.w * rt));
-        }
-    }
-}
-
-// Two-rank LL all-reduce of update[t, i] fused with the wide-residual write: same per-element arithmetic and order
-// as p2p_allreduce_f32_ll followed by k_wide_write, in one launch. The LL exchange runs first (freeing the peer
-// inbox early), then a vectorized single-CTA epilogue writes the streams with unrolled stream count.
-template <bool vec>
-__global__ void __launch_bounds__(512) k_wide_write_allreduce_ll(
-    float* __restrict__ residual, float* __restrict__ update, const float* __restrict__ extra_update,
-    const float* __restrict__ write_scale, const float* __restrict__ retention, int64_t n_embd, int64_t n_streams,
-    int64_t n_elems, uint64_t* seq_dev, const uint2* my_lines, uint2* peer_lines, int64_t slot_lines) {
-    const P2pLlCall c = p2p_ll_begin(seq_dev, slot_lines);
-    for (int64_t i = threadIdx.x; i < n_elems; i += 512)
-        p2p_ll_store(peer_lines, c.off + i, __float_as_uint(update[i]), c.flag);
-    for (int64_t i = threadIdx.x; i < n_elems; i += 512)
-        update[i] = update[i] + p2p_ll_wait_value(my_lines, c.off + i, c.flag);
-    p2p_ll_end(seq_dev, c.seq);
-    if constexpr (vec) {
-        const int64_t n_embd4 = n_embd / 4;
-        const int64_t n_elems4 = n_elems / 4;
-        switch (n_streams) {
-        case 1:
-            wide_write_residual_vec<1>(residual, update, extra_update, write_scale, retention, n_embd4, n_elems4);
-            break;
-        case 2:
-            wide_write_residual_vec<2>(residual, update, extra_update, write_scale, retention, n_embd4, n_elems4);
-            break;
-        case 3:
-            wide_write_residual_vec<3>(residual, update, extra_update, write_scale, retention, n_embd4, n_elems4);
-            break;
-        default:
-            wide_write_residual_vec<4>(residual, update, extra_update, write_scale, retention, n_embd4, n_elems4);
-            break;
-        }
-    } else {
-        for (int64_t i = threadIdx.x; i < n_elems; i += 512) {
-            const int64_t t = i / n_embd;
-            const int64_t col = i - t * n_embd;
-            float upd = update[i];
-            if (extra_update != nullptr)
-                upd += extra_update[i];
-            float* rrow = residual + t * n_streams * n_embd + col;
-            for (int64_t s = 0; s < n_streams; ++s)
-                rrow[s * n_embd] = fmaf(upd, write_scale[s], rrow[s * n_embd] * retention[s]);
-        }
-    }
 }
 
 // Shared row body of the fused read + RMS norm: one block computes one token row `t`.
@@ -302,71 +210,6 @@ __global__ void k_wide_write_read_norm(float* __restrict__ residual, const float
                                                          n_streams, smem);
 }
 
-// Two-rank LL all-reduce + wide-residual write + stream mix + RMS norm. The LL exchange and write run first, then
-// each token row is normalized by the same block geometry as wide_residual_read_norm, bit-identical to the three
-// separate launches.
-template <int block_size, int vpt, bool do_vec, bool do_gamma>
-__global__ void k_wide_write_allreduce_ll_read_norm(
-    float* __restrict__ residual, float* __restrict__ update, const float* __restrict__ extra_update,
-    const float* __restrict__ write_scale, const float* __restrict__ retention,
-    const float* __restrict__ read_scale, const float* __restrict__ gamma, float eps, float* __restrict__ out,
-    int ncols, int64_t n_streams, int64_t n_tokens, int64_t n_elems, bool write_vec, uint64_t* seq_dev,
-    const uint2* my_lines, uint2* peer_lines, int64_t slot_lines) {
-    constexpr int smem_n = block_size > WARP_SIZE ? block_size / WARP_SIZE : 1;
-    __shared__ float smem[smem_n];
-    const P2pLlCall c = p2p_ll_begin(seq_dev, slot_lines);
-    for (int64_t i = threadIdx.x; i < n_elems; i += blockDim.x)
-        p2p_ll_store(peer_lines, c.off + i, __float_as_uint(update[i]), c.flag);
-    for (int64_t i = threadIdx.x; i < n_elems; i += blockDim.x)
-        update[i] = update[i] + p2p_ll_wait_value(my_lines, c.off + i, c.flag);
-    p2p_ll_end(seq_dev, c.seq);
-
-    if (write_vec) {
-        const int64_t ncols4 = ncols / 4;
-        const int64_t n_elems4 = n_elems / 4;
-        const float4* upd4 = reinterpret_cast<const float4*>(update);
-        const float4* ex4 = extra_update != nullptr ? reinterpret_cast<const float4*>(extra_update) : nullptr;
-        float4* res4 = reinterpret_cast<float4*>(residual);
-        for (int64_t i4 = threadIdx.x; i4 < n_elems4; i4 += blockDim.x) {
-            const int64_t t = i4 / ncols4;
-            const int64_t col4 = i4 - t * ncols4;
-            float4 upd = upd4[i4];
-            if (ex4 != nullptr) {
-                const float4 ex = ex4[i4];
-                upd.x += ex.x;
-                upd.y += ex.y;
-                upd.z += ex.z;
-                upd.w += ex.w;
-            }
-            float4* rrow = res4 + t * n_streams * ncols4 + col4;
-            for (int64_t s = 0; s < n_streams; ++s) {
-                const float ws = write_scale[s];
-                const float rt = retention[s];
-                const float4 r = rrow[s * ncols4];
-                rrow[s * ncols4] = make_float4(fmaf(upd.x, ws, r.x * rt), fmaf(upd.y, ws, r.y * rt),
-                                               fmaf(upd.z, ws, r.z * rt), fmaf(upd.w, ws, r.w * rt));
-            }
-        }
-    } else {
-        for (int64_t i = threadIdx.x; i < n_elems; i += blockDim.x) {
-            const int64_t t = i / ncols;
-            const int64_t col = i - t * ncols;
-            float upd = update[i];
-            if (extra_update != nullptr)
-                upd += extra_update[i];
-            float* rrow = residual + t * n_streams * ncols + col;
-            for (int64_t s = 0; s < n_streams; ++s)
-                rrow[s * ncols] = fmaf(upd, write_scale[s], rrow[s * ncols] * retention[s]);
-        }
-    }
-    __syncthreads();
-    for (int64_t t = 0; t < n_tokens; ++t) {
-        wide_read_norm_row<block_size, vpt, do_vec, do_gamma>(residual, read_scale, gamma, eps, out, t, ncols,
-                                                             n_streams, smem);
-        __syncthreads();
-    }
-}
-
 template <bool do_gamma>
 void launch_read_norm(const float* residual, const float* read_scale, const float* gamma, float eps, float* out,
                       int ncols, int64_t n_streams, int64_t n_tokens, cudaStream_t stream) {
@@ -447,49 +290,6 @@ void launch_write_read_norm(float* residual, const float* update, const float* e
     }
 #undef AM_LAUNCH_WIDE_WRITE_READ_NORM
     gpu::check_last_error("wide_residual_write_read_norm");
-}
-
-template <bool do_gamma>
-void launch_write_allreduce_ll_read_norm(float* residual, float* update, const float* extra_update,
-                                         const float* write_scale, const float* retention, const float* read_scale,
-                                         const float* gamma, float eps, float* out, int ncols, int64_t n_streams,
-                                         int64_t n_tokens, uint64_t* seq_dev, const void* my_lines, void* peer_lines,
-                                         int64_t slot_lines, cudaStream_t stream) {
-    const int64_t n_elems = n_tokens * ncols;
-    const bool write_vec = (ncols % 4 == 0) && (n_elems % 4 == 0) && aligned16(residual) && aligned16(update) &&
-                           (extra_update == nullptr || aligned16(extra_update));
-    const bool read_vec = (ncols % 4 == 0) && aligned16(residual) && aligned16(out) &&
-                          (!do_gamma || aligned16(gamma));
-
-#define AM_LAUNCH_WIDE_LL_READ_NORM(BS, VPT, VEC)                                                                      \
-    k_wide_write_allreduce_ll_read_norm<BS, VPT, VEC, do_gamma><<<1, BS, 0, stream>>>(                                \
-        residual, update, extra_update, write_scale, retention, read_scale, gamma, eps, out, ncols, n_streams,         \
-        n_tokens, n_elems, write_vec, seq_dev, static_cast<const uint2*>(my_lines), static_cast<uint2*>(peer_lines),   \
-        slot_lines)
-
-    const int n4 = ncols / 4;
-    if (read_vec) {
-        if (n4 <= 32)
-            AM_LAUNCH_WIDE_LL_READ_NORM(32, 1, true);
-        else if (n4 <= 128)
-            AM_LAUNCH_WIDE_LL_READ_NORM(128, 1, true);
-        else if (n4 <= 256)
-            AM_LAUNCH_WIDE_LL_READ_NORM(256, 1, true);
-        else if (n4 <= 512)
-            AM_LAUNCH_WIDE_LL_READ_NORM(512, 1, true);
-        else if (n4 <= 1024)
-            AM_LAUNCH_WIDE_LL_READ_NORM(1024, 1, true);
-        else if (n4 <= 4096)
-            AM_LAUNCH_WIDE_LL_READ_NORM(1024, 4, true);
-        else
-            AM_LAUNCH_WIDE_LL_READ_NORM(1024, 1, false);
-    } else if (ncols < 1024) {
-        AM_LAUNCH_WIDE_LL_READ_NORM(256, 1, false);
-    } else {
-        AM_LAUNCH_WIDE_LL_READ_NORM(1024, 1, false);
-    }
-#undef AM_LAUNCH_WIDE_LL_READ_NORM
-    gpu::check_last_error("wide_residual_write_allreduce_ll_read_norm");
 }
 
 } // namespace
@@ -578,64 +378,6 @@ void wide_residual_write_read_norm(float* residual, const float* update, const f
     else
         launch_write_read_norm<false>(residual, update, extra_update, write_scale, retention, read_scale, nullptr, eps,
                                       out, int(n_embd), n_streams, n_tokens, stream);
-}
-
-void wide_residual_write_allreduce_ll_read_norm(float* residual, float* update, const float* extra_update,
-                                                const float* write_scale, const float* retention,
-                                                const float* read_scale, const float* gamma, float eps, float* out,
-                                                int64_t n_embd, int64_t n_streams, int64_t n_tokens,
-                                                uint64_t* seq_dev, const void* my_lines, void* peer_lines,
-                                                int64_t slot_lines, cudaStream_t stream) {
-    if (n_tokens <= 0)
-        return;
-    if (n_embd <= 0 || n_embd > INT32_MAX || n_streams <= 0)
-        fatal("wide_residual_write_allreduce_ll_read_norm: invalid shape n_embd={} n_streams={}", n_embd, n_streams);
-    if (eps < 0.0f)
-        fatal("wide_residual_write_allreduce_ll_read_norm: negative eps {}", eps);
-    if (residual == nullptr || update == nullptr || write_scale == nullptr || retention == nullptr ||
-        read_scale == nullptr || out == nullptr)
-        fatal("wide_residual_write_allreduce_ll_read_norm: missing residual, update, scale, retention, read_scale or "
-              "out");
-    const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems > slot_lines)
-        fatal("wide_residual_write_allreduce_ll_read_norm: {} elements exceed the {}-element LL slot", n_elems,
-              slot_lines);
-    if (gamma != nullptr)
-        launch_write_allreduce_ll_read_norm<true>(residual, update, extra_update, write_scale, retention, read_scale,
-                                                  gamma, eps, out, int(n_embd), n_streams, n_tokens, seq_dev, my_lines,
-                                                  peer_lines, slot_lines, stream);
-    else
-        launch_write_allreduce_ll_read_norm<false>(residual, update, extra_update, write_scale, retention, read_scale,
-                                                   nullptr, eps, out, int(n_embd), n_streams, n_tokens, seq_dev,
-                                                   my_lines, peer_lines, slot_lines, stream);
-}
-
-void wide_residual_write_allreduce_ll(float* residual, float* update, const float* extra_update,
-                                      const float* write_scale, const float* retention, int64_t n_embd,
-                                      int64_t n_streams, int64_t n_tokens, uint64_t* seq_dev, const void* my_lines,
-                                      void* peer_lines, int64_t slot_lines, cudaStream_t stream) {
-    if (n_tokens <= 0)
-        return;
-    if (n_embd <= 0 || n_streams <= 0)
-        fatal("wide_residual_write_allreduce_ll: invalid shape n_embd={} n_streams={}", n_embd, n_streams);
-    if (residual == nullptr || update == nullptr || write_scale == nullptr || retention == nullptr)
-        fatal("wide_residual_write_allreduce_ll: missing residual, update, write_scale or retention");
-    const int64_t n_elems = n_tokens * n_embd;
-    if (n_elems > slot_lines)
-        fatal("wide_residual_write_allreduce_ll: {} elements exceed the {}-element LL slot", n_elems, slot_lines);
-    const bool vec = (n_embd % 4 == 0) && (n_elems % 4 == 0) && n_streams >= 1 && n_streams <= 4 &&
-                     aligned16(residual) && aligned16(update) && (extra_update == nullptr || aligned16(extra_update));
-    if (vec)
-        k_wide_write_allreduce_ll<true><<<1, 512, 0, stream>>>(residual, update, extra_update, write_scale, retention,
-                                                               n_embd, n_streams, n_elems, seq_dev,
-                                                               static_cast<const uint2*>(my_lines),
-                                                               static_cast<uint2*>(peer_lines), slot_lines);
-    else
-        k_wide_write_allreduce_ll<false><<<1, 512, 0, stream>>>(residual, update, extra_update, write_scale, retention,
-                                                                n_embd, n_streams, n_elems, seq_dev,
-                                                                static_cast<const uint2*>(my_lines),
-                                                                static_cast<uint2*>(peer_lines), slot_lines);
-    gpu::check_last_error("wide_residual_write_allreduce_ll");
 }
 
 } // namespace am::kernels

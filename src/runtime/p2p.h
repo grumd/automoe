@@ -53,16 +53,6 @@ public:
     void all_reduce_f32_rms_norm(int rank, float* x, const float* gamma, int64_t n_rows, int64_t row_size,
                                  int64_t gamma_rows, float eps, cudaStream_t stream) const;
 
-    // Raw device pointers of this rank's 1-CTA LL all-reduce inbox slot (for fused kernels that use the same
-    // protocol without a separate pass).
-    struct LlSlot {
-        uint64_t* seq_dev = nullptr;
-        const void* my_lines = nullptr;
-        void* peer_lines = nullptr;
-        int64_t slot_lines = 0;
-    };
-    LlSlot ll_slot(int rank) const;
-
     // Registers rank 0's full logits destination buffer [n_out, n_vocab] (fixed DeviceBuffer address) so rank 1 can
     // write its vocab slice directly into it inside a captured graph.
     void set_rank0_logits(float* ptr);
