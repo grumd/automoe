@@ -6,7 +6,7 @@
 
 ## KLD
 
-Measured with `automoe 0.4.0` vs `llama.cpp b13527` against `Qwen4-35B-A3B` BF16.
+Measured with `automoe 0.5.0` vs `llama.cpp b13527` against `Qwen4-35B-A3B` BF16.
 
 Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) + [`long-v4`](../kld-corpus/long-v4.md) (pooled).
 
@@ -23,14 +23,14 @@ Corpora: [`fast-v4`](../kld-corpus/fast-v4.md) + [`long-v4`](../kld-corpus/long-
 
 Measured on 2x RTX 3080 20 GB + Ryzen 7 9800X3D with `Unsloth UD-Q4_K_XL` + `engram-Q8_0` (F16 KV, no speculation).
 
-| Metric | automoe `0.4.0` | llama.cpp `b13527` | Strata `0.2.44` (`0.1.96`) | Basalt-Ampere `0.11.0-ampere.2` |
+| Metric | automoe `0.5.0` | llama.cpp `b13527` | Strata `0.2.44` (`0.1.96`) | Basalt-Ampere `0.11.0-ampere.2` |
 |---|---:|---:|---:|---:|
-| Decode @ 4k | 168.0 tok/s | 117.7 tok/s | 138.6 tok/s | 141.8 tok/s |
-| Decode @ 64k | 158.5 tok/s | 111.1 tok/s | 139.1 tok/s | 131.1 tok/s |
-| Prefill 64 (warm) | 0.06 s (1,804 tok/s) | 0.11 s (765 tok/s) | 0.11 s (768 tok/s) | 0.15 s (577 tok/s) |
-| Prefill 512 (warm) | 0.14 s (4,050 tok/s) | 0.21 s (2,547 tok/s) | 0.25 s (2,162 tok/s) | 0.25 s (2,168 tok/s) |
-| Prefill 4k | 0.69 s (6,062 tok/s) | 0.87 s (4,776 tok/s) | 1.06 s (3,943 tok/s) | 0.80 s (5,195 tok/s) |
-| Prefill 16k | 2.57 s (6,405 tok/s) | 3.34 s (4,925 tok/s) | 2.82 s (5,833 tok/s) | 2.80 s (5,871 tok/s) |
+| Decode @ 4k | 165.7 tok/s | 117.7 tok/s | 138.6 tok/s | 141.8 tok/s |
+| Decode @ 64k | 156.7 tok/s | 111.1 tok/s | 139.1 tok/s | 131.1 tok/s |
+| Prefill 64 (warm) | 0.07 s (2,144 tok/s) | 0.11 s (765 tok/s) | 0.11 s (768 tok/s) | 0.15 s (577 tok/s) |
+| Prefill 512 (warm) | 0.14 s (3,985 tok/s) | 0.21 s (2,547 tok/s) | 0.25 s (2,162 tok/s) | 0.25 s (2,168 tok/s) |
+| Prefill 4k | 0.71 s (5,840 tok/s) | 0.87 s (4,776 tok/s) | 1.06 s (3,943 tok/s) | 0.80 s (5,195 tok/s) |
+| Prefill 16k | 2.65 s (6,214 tok/s) | 3.34 s (4,925 tok/s) | 2.82 s (5,833 tok/s) | 2.80 s (5,871 tok/s) |
 
 - **automoe:** `--gpus 0,1` defaults.
 - **llama.cpp:** `-ngl 99 -fa on -c 131072 -b 8192 -ub 8192 -t 8 -tb 8 --ple engram-Q8_0`.

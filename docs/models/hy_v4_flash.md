@@ -6,7 +6,7 @@
 
 ## KLD
 
-Measured with `automoe 0.4.0` vs `llama.cpp b13527` against `Serveurperso/Hy4.1-flash-GGUF` BF16.
+Measured with `automoe 0.5.0` vs `llama.cpp b13527` against `Serveurperso/Hy4.1-flash-GGUF` BF16.
 
 Corpus: [`chat-hy4-1-flash-128k`](../kld-corpus/chat-hy4-1-flash-128k.md).
 
